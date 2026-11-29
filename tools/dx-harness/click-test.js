@@ -2681,18 +2681,42 @@ async function pageTarget() {
       await humanClick('[data-slot-id="slotB"] [data-testid="aiondx-account"]');
       await sleep(300);
       items = await menuItems();
-      check(sc, 'a member offers only the Claude agents to switch to in place (and, apart, the swap list and its next model)', items.filter((i) => i.group === 'here').length === 2 && items.every((i) => i.group === 'here' || i.group === 'swap' || i.group === 'model'), JSON.stringify(items));
-      // November 28th, 2026: a lane that is not running offers the model it starts on (AionUi's own picker has nothing before it starts)
-      const models = items.filter((i) => i.group === 'model').map((i) => i.text.split(/Starts on this|Saved now/)[0]);
-      await clogShot('0.28.7', 'A lane\u2019s model before it starts', '.aiondx-acct-menu');
-      check(sc, 'a Claude lane that is not running lists the model it will start on: Default, Fable, Opus, Sonnet, Haiku', JSON.stringify(models) === JSON.stringify(['Default', 'Fable', 'Opus', 'Sonnet', 'Haiku']), JSON.stringify(models));
+      check(sc, 'a member offers only the Claude agents to switch to in place (and, apart, the swap list)', items.filter((i) => i.group === 'here').length === 2 && items.every((i) => i.group === 'here' || i.group === 'swap'), JSON.stringify(items));
+      // November 29th, 2026: no second model menu. The agent menu has no model group; the lane's own model pill, read-only in AionUi while
+      // the lane is not running ("Select Model", a press only wakes it), opens the model list.
+      check(sc, 'the agent menu has no model group of its own', !(await js('!!document.querySelector(".aiondx-acct-menu [data-group=\\"model\\"]")')));
+      await js('document.body.dispatchEvent(new MouseEvent("mousedown", { bubbles: true })); 0');
+      await sleep(200);
+      await js(`(() => { const p = document.querySelector('[data-slot-id="slotB"] [data-testid="acp-model-selector"]'); p.setAttribute('data-testid', 'acp-model-selector-warmup');
+        p.textContent = 'Select Model'; p.style.cursor = 'pointer'; window.__woke = 0; p.addEventListener('click', () => { window.__woke++; }); return 0; })()`);
+      await humanClick('[data-slot-id="slotB"] [data-testid="acp-model-selector-warmup"]');
+      await sleep(300);
+      const lm = await js(`[...document.querySelectorAll('.aiondx-lane-model-menu [data-model]')].map(e => e.querySelector('.aiondx-item-title').textContent)`);
+      await clogShot('0.28.7', 'A lane\u2019s model before it starts', '.aiondx-lane-model-menu');
+      check(sc, "a Claude lane that is not running: its own model pill lists Default, Fable, Opus, Sonnet, Haiku, and does not wake it", JSON.stringify(lm) === JSON.stringify(['Default', 'Fable', 'Opus', 'Sonnet', 'Haiku']) &&
+        (await js('window.__woke')) === 0, JSON.stringify([lm, await js('window.__woke')]));
+      check(sc, 'with Start it now for the wake its press used to do', (await js(`(document.querySelector('.aiondx-lane-model-menu [data-wake]') || {}).textContent || ''`)).indexOf('Start it now') === 0);
       await js(`(() => { window.__stub.routes['PATCH /api/teams/team1/agents/slotB/model'] = { success: true }; window.__calls.length = 0; return 0; })()`);
-      await humanClick('.aiondx-acct-menu [data-model="fable"]');
+      await humanClick('.aiondx-lane-model-menu [data-model="fable"]');
       await sleep(500);
+      // AionCore's roster keeps the pick (team service update_agent_model); the stub's team does the same
+      await js(`(() => { const d = window.__stub.routes['GET /api/teams/team1'].data; (d.assistants || d.agents || []).forEach(m => { if (m.slot_id === 'slotB') m.model = 'fable'; }); return 0; })()`);
       const mset = await js(`window.__calls.filter(c => c.method === 'PATCH' && /\\/model$/.test(c.path)).map(c => [c.path, c.body])`);
       check(sc, 'choosing Fable saves it for the lane, through AionCore\'s roster route, and starts nothing', mset.length === 1 && mset[0][0] === '/api/teams/team1/agents/slotB/model' && mset[0][1] && mset[0][1].model_id === 'fable' &&
-        (await js(`window.__calls.filter(c => /runtime\\/(restart|ensure)|\\/messages$/.test(c.path)).length`)) === 0, JSON.stringify(mset));
-      check(sc, 'and says so', (await toasts()).some((x) => /starts on Fable with its next message\.Nothing was started, so nothing was cached on the old model\./.test(x)), JSON.stringify(await toasts()));
+        (await js(`window.__calls.filter(c => /runtime\\/(restart|ensure)|\\/attach$|\\/messages$/.test(c.path)).length`)) === 0 && (await js('window.__woke')) === 0, JSON.stringify(mset));
+      check(sc, 'and says so', (await toasts()).some((x) => /starts on Fable\.Nothing was started, so nothing was cached on another model\./.test(x)), JSON.stringify(await toasts()));
+      check(sc, 'the pill shows the saved model', (await js(`document.querySelector('[data-slot-id="slotB"] [data-testid="acp-model-selector-warmup"]').textContent.trim()`)) === 'Fable',
+        await js(`document.querySelector('[data-slot-id="slotB"] [data-testid="acp-model-selector-warmup"]').textContent`));
+      await humanClick('[data-slot-id="slotB"] [data-testid="acp-model-selector-warmup"]');
+      await sleep(300);
+      check(sc, 'reopened, Fable is ticked', (await js(`(document.querySelector('.aiondx-lane-model-menu [data-model="fable"]') || {}).getAttribute && document.querySelector('.aiondx-lane-model-menu [data-model="fable"]').getAttribute('aria-checked')`)) === 'true');
+      await humanClick('.aiondx-lane-model-menu [data-wake]');
+      await sleep(200);
+      check(sc, 'Start it now passes the press on to AionUi (it wakes the lane), once', (await js('window.__woke')) === 1 && !(await js('!!document.querySelector(".aiondx-lane-model-menu")')), String(await js('window.__woke')));
+      await js(`(() => { const p = document.querySelector('[data-slot-id="slotB"] [data-testid="acp-model-selector-warmup"]'); p.setAttribute('data-testid', 'acp-model-selector'); p.textContent = 'Sonnet \u00b7 High'; p.style.cursor = ''; return 0; })()`);
+      await humanClick('[data-slot-id="slotA"] [data-testid="acp-model-selector"]');
+      await sleep(200);
+      check(sc, "a running lane's picker is AionUi's own: no AionDX list", !(await js('!!document.querySelector(".aiondx-lane-model-menu")')));
       await humanClick('[data-slot-id="slotB"] [data-testid="aiondx-account"]');
       await sleep(300);
       items = await menuItems();
@@ -5041,15 +5065,18 @@ async function pageTarget() {
       await sleep(400);
       p = await P();
       check(sc, 'a click on a tab shows it', JSON.stringify(p.tabs) === JSON.stringify(['Overview*', 'Decisions']) && /The overview text\./.test(p.body) && !/Price/.test(p.body), JSON.stringify(p));
-      await humanClick('#tbox [data-testid="aiondx-dx-tabmenu"]');
+      // November 29th, 2026: no ▾ button after the tabs; a tab's menu is its right-click
+      check(sc, 'there is no ▾ button after the tabs', await js(`!document.querySelector('#tbox [data-testid="aiondx-dx-tabmenu"], #tbox .dx-tabmenu')`));
+      await rightClick('#tbox [data-testid="aiondx-dx-tab"][data-tabid="t1"]');
       await sleep(250);
+      check(sc, "a right-click on a tab opens its menu, and not the app's", await js(`!!document.querySelector('[data-testid="aiondx-dx-tabmenu-list"]')`));
       await js(`(() => { [...document.querySelectorAll('[data-testid="aiondx-dx-tabmenu-list"] button')].find((x) => x.textContent === 'Move right').click(); return 0; })()`);
       await sleep(600);
       p = await P();
       await clogShot("0.28.0", "Tabs in your docs", "#tbox .dx-tabstrip");
       check(sc, 'the tab menu moves a tab', JSON.stringify(p.tabs) === JSON.stringify(['Decisions', 'Overview*']), JSON.stringify(p));
       // a tab's colour from its menu (November 17th, 2026): the swatch row, blue saved in the doc and drawn on the tab, none takes it away
-      await humanClick('#tbox [data-testid="aiondx-dx-tabmenu"]');
+      await rightClick('#tbox [data-testid="aiondx-dx-tab"][data-tabid="t1"]');
       await sleep(250);
       const sw = await js(`[...document.querySelectorAll('[data-testid="aiondx-dx-tabcolors"] .dx-tabcolor')].map((b) => b.getAttribute('data-color') + (b.classList.contains('dx-tabcolor--on') ? '*' : ''))`);
       await humanClick('[data-testid="aiondx-dx-tabcolors"] .dx-tabcolor[data-color="blue"]');
@@ -5058,11 +5085,22 @@ async function pageTarget() {
       check(sc, 'the tab menu has a colour row (none and eight colours, none chosen); blue puts the colour on the open tab',
         JSON.stringify(sw) === JSON.stringify(['*', 'gray', 'red', 'orange', 'yellow', 'green', 'blue', 'purple', 'pink']) && blue.tab === 'Overview' && /59, 130, 246/.test(blue.edge), JSON.stringify([sw, blue]));
       await clogShot("0.28.4", "Tab colours in your docs", '#tbox .dx-tabstrip');
-      await humanClick('#tbox [data-testid="aiondx-dx-tabmenu"]');
+      await rightClick('#tbox [data-testid="aiondx-dx-tab"][data-tabid="t1"]');
       await sleep(250);
       await humanClick('[data-testid="aiondx-dx-tabcolors"] .dx-tabcolor[data-color=""]');
       await sleep(700);
       check(sc, 'and No colour takes it away', await js(`!document.querySelector('#tbox [data-testid="aiondx-dx-tab"][data-color]')`));
+      // a right-click on a tab that is not open acts on that tab
+      await rightClick('#tbox [data-testid="aiondx-dx-tab"][data-tabid="t2"]');
+      await sleep(250);
+      await humanClick('[data-testid="aiondx-dx-tabcolors"] .dx-tabcolor[data-color="green"]');
+      await sleep(700);
+      check(sc, 'a right-click on a tab that is not open colours that tab', (await js(`(document.querySelector('#tbox [data-testid="aiondx-dx-tab"][data-color="green"]') || {}).textContent || ''`)) === 'Decisions',
+        await js(`[...document.querySelectorAll('#tbox [data-testid="aiondx-dx-tab"]')].map((b) => b.textContent + ':' + (b.getAttribute('data-color') || ''))`));
+      await rightClick('#tbox [data-testid="aiondx-dx-tab"][data-tabid="t2"]');
+      await sleep(250);
+      await humanClick('[data-testid="aiondx-dx-tabcolors"] .dx-tabcolor[data-color=""]');
+      await sleep(700);
       await js(`(() => { const b = [...document.querySelectorAll('#tbox [data-testid="aiondx-dx-tab"]')].find((x) => /Decisions/.test(x.textContent)); b.dispatchEvent(new MouseEvent('dblclick', { bubbles: true })); return 0; })()`);
       await nameBox('Pricing');
       p = await P();

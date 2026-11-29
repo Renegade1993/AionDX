@@ -256,7 +256,7 @@
     '"Delivery retry limit reached" notice; those can be stale.';
 
   // Shared with agents; see the header.
-  var BUILD = '2026-11-28.2';
+  var BUILD = '2026-11-29.1';
   var PAGE_LOADED_AT = /[?&]dxopen=0(&|$)/.test(String(location.search || '')) ? 0 : Date.now();   // (the test harness passes dxopen=0) 2026-10-31: nothing the Loop does starts within a minute of the page opening, and a resume time that passed before it opened is dropped
   var SHARED_PREFIX = 'aiondx.loop.';
   var STATUS_PREFIX = 'aiondx.loopstatus.';
@@ -6037,6 +6037,7 @@
     var live = {}, liveUsage = {};
     var list = acctTargets();
     if (list.length) loadAgents(false);
+    try { paintLanePills(); } catch (e) { /* the pills are AionUi's; nothing to paint */ }
     list.forEach(function (t) {
       var convId = t.kind === 'conv' ? t.convId : (teamCache[t.teamId] && teamCache[t.teamId].map[t.slotId]);
       if (!convId) { if (usageEls[t.key]) liveUsage[t.key] = true; if (t.kind === 'team') memberConversation(t).then(function (r) { if (r && r.convId) schedule(); }, function () {}); return; }
@@ -6107,7 +6108,7 @@
   }
   function onAcctOutside(ev) {
     if (!acctMenu) return;
-    var pill = acctEls[acctMenu._key];
+    var pill = acctMenu._pill || acctEls[acctMenu._key];
     if (acctMenu.contains(ev.target) || (pill && pill.contains(ev.target))) return;
     closeAcctMenu();
   }
@@ -6222,7 +6223,6 @@
         : 'A new chat starts fresh with the conversation so far; this chat stays as it is.';
     } else {
       note.textContent = 'The member restarts between turns and carries on with its memory of this chat, on the other account from its next turn.';
-      if (info.backend === 'claude') addNextModel(m, t);
       // A request of 2026-10-20: any agent type in any slot, the lead's included. AionCore's replace route (patch core-0006) keeps the slot, the name and the
       // role, gives the slot a new conversation on the new agent, and stops the team's running agents; they start again on the next message.
       var cache = teamCache[t.teamId];
@@ -6275,48 +6275,121 @@
   // one first (a cache written on it, then thrown away). AionCore saves a lane's model without starting it (PATCH .../agents/{slot}/model,
   // into the roster and the lane's own chat state; read at its next start). So a Claude lane's agent menu lists the Claude models while
   // the lane is not running, with the roster's one ticked.
+  // A request of 2026-11-29: no second menu for it. The list is the lane's own model pill in its header (AionUi's picker): while the
+  // lane is not running AionUi shows that pill read-only ("Select Model", a press only wakes the lane), so AionDX answers the press
+  // with the model list itself, the saved model ticked and shown on the pill, and "Start it now" for the wake AionUi's press did.
+  // A running lane keeps AionUi's own dropdown.
   var NEXT_MODELS = [['default', 'Default'], ['fable', 'Fable'], ['opus', 'Opus'], ['sonnet', 'Sonnet'], ['haiku', 'Haiku']];
   function nextModelName(id, name) { var v = modelLabels[name]; return v && v !== name ? v : name; }
-  function addNextModel(m, t) {
-    var live = agentLive[t.key];
-    if (live && (live.state === 'working' || live.state === 'queued')) return;   // a running lane has AionUi's own picker
-    var more = m.querySelector('.aiondx-acct-more');
-    var grp = document.createElement('div');
-    grp.className = 'aiondx-acct-nextmodel';
-    grp.setAttribute('data-testid', 'aiondx-next-model');
-    grp.innerHTML = '<div class="arco-dropdown-menu-group-title">Model for its next start</div><div class="aiondx-acct-items" data-group="model"></div>';
-    more.parentNode.insertBefore(grp, more);
-    var box = grp.querySelector('[data-group="model"]');
+  var LANE_PILL_SEL = '[data-testid="acp-model-selector-warmup"], [data-testid="acp-model-selector-loading"]';
+  var laneWakeOk = null;     // the pill whose press is passed on to AionUi (Start it now)
+  /** The team lane a model pill belongs to, when that lane runs on Claude (the model list is Claude's). */
+  function lanePillTarget(pill) {
+    var list = acctTargets();
+    for (var i = 0; i < list.length; i++) {
+      var t = list[i];
+      if (t.kind !== 'team' || !t.anchor || !t.anchor.contains(pill)) continue;
+      var c = teamCache[t.teamId], cid = c && c.map ? c.map[t.slotId] : '';
+      var info = cid ? convInfo[cid] : null;
+      return info && info.backend === 'claude' ? t : null;
+    }
+    return null;
+  }
+  function laneModelOf(t) { var c = teamCache[t.teamId]; return c && c.models ? String(c.models[t.slotId] || '').toLowerCase() : ''; }
+  function watchLanePill() {
+    document.addEventListener('click', function (ev) {
+      try {
+        var pill = ev.target && ev.target.closest ? ev.target.closest(LANE_PILL_SEL) : null;
+        if (!pill || pill === laneWakeOk) return;
+        var t = lanePillTarget(pill);
+        if (!t) return;
+        ev.preventDefault();
+        ev.stopPropagation();
+        if (ev.stopImmediatePropagation) ev.stopImmediatePropagation();
+        if (acctMenu && acctMenu._key === 'model:' + t.key) { closeAcctMenu(); return; }
+        openLaneModelMenu(pill, t);
+      } catch (e) { console.log('[dx] lane pill', e); }
+    }, true);
+  }
+  function openLaneModelMenu(pill, t) {
+    closeAcctMenu();
+    closeMenu();
+    hideTip();
+    closeSchedMenu();
+    var m = document.createElement('div');
+    m.className = 'aiondx-menu aiondx-acct-menu aiondx-lane-model-menu';
+    m.setAttribute('role', 'menu');
+    m.setAttribute('data-testid', 'aiondx-lane-model');
+    m._key = 'model:' + t.key;
+    m._pill = pill;
+    m.addEventListener('keydown', function (ev) { ev.stopPropagation(); if (ev.key === 'Escape') closeAcctMenu(); });
+    m.innerHTML = '<div class="arco-dropdown-menu"><div class="arco-dropdown-menu-group-title">Model</div><div class="aiondx-acct-items" data-group="model"></div>' +
+      '<div class="aiondx-acct-items" data-group="wake"></div><div class="aiondx-note aiondx-acct-note"></div></div>';
+    document.body.appendChild(m);
+    acctMenu = m;
+    var box = m.querySelector('[data-group="model"]'), wake = m.querySelector('[data-group="wake"]');
+    m.querySelector('.aiondx-acct-note').textContent = 'Not running yet: a pick is saved and nothing starts.';
+    var canWake = pill.getAttribute('data-testid') === 'acp-model-selector-warmup' && pill.style.cursor === 'pointer';
     var paint = function (cur) {
       box.innerHTML = '';
       NEXT_MODELS.forEach(function (x) {
-        var it = menuItem(nextModelName(x[0], x[1]), x[0] === cur ? 'Starts on this' : 'Saved now; nothing starts until its next message', 'data-model', x[0]);
+        var it = menuItem(nextModelName(x[0], x[1]), '', 'data-model', x[0]);   // names only, as AionUi's own model list
         markCurrent(it, x[0] === cur);
         it.addEventListener('click', function (ev) {
           ev.preventDefault();
           ev.stopPropagation();
-          if (x[0] === cur) { closeAcctMenu(); return; }
           closeAcctMenu();
-          setNextModel(t, x[0], nextModelName(x[0], x[1])).catch(function (e) { console.log('[dx] next model', e); });
+          if (x[0] !== cur) setNextModel(t, x[0], nextModelName(x[0], x[1])).catch(function (e) { console.log('[dx] next model', e); });
         });
         box.appendChild(it);
       });
-      placeAcctMenu(acctEls[t.key]);
+      wake.innerHTML = '';
+      if (canWake) {
+        var w = menuItem('Start it now', 'On the model ticked; nothing is sent to it', 'data-wake', '1');
+        w.setAttribute('role', 'menuitem');
+        w.addEventListener('click', function (ev) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          closeAcctMenu();
+          laneWakeOk = pill;
+          try { pill.click(); } finally { laneWakeOk = null; }
+        });
+        wake.appendChild(w);
+      }
+      placeAcctMenu(pill);
     };
-    var c = teamCache[t.teamId];
-    paint(c && c.models ? String(c.models[t.slotId] || '').toLowerCase() : '');
+    paint(laneModelOf(t));
+    setTimeout(function () { document.addEventListener('mousedown', onAcctOutside, true); }, 0);
     getJson('/api/teams/' + t.teamId).then(function (g) {
       if (!g || g.err || !g.data) return;
-      var cc = readTeam(t.teamId, g.data);
-      if (acctMenu && acctMenu._key === t.key && !acctMenu._confirming && cc && cc.models) paint(String(cc.models[t.slotId] || '').toLowerCase());
+      readTeam(t.teamId, g.data);
+      if (acctMenu === m) paint(laneModelOf(t));
     }, function () {});
+  }
+  /** A lane that is not running shows its saved model on its own pill, where AionUi says "Select Model". */
+  function paintLanePills() {
+    var pills = document.querySelectorAll('[data-testid="acp-model-selector-warmup"]');
+    for (var i = 0; i < pills.length; i++) {
+      var pill = pills[i];
+      var t = lanePillTarget(pill);
+      var id = t ? laneModelOf(t) : '';
+      var x = null;
+      for (var k = 0; k < NEXT_MODELS.length; k++) if (NEXT_MODELS[k][0] === id) x = NEXT_MODELS[k];
+      if (!x || id === 'default') continue;
+      var name = nextModelName(x[0], x[1]);
+      // AionUi's own text node, changed in place: React keeps writing to it when its label changes
+      var walk = document.createTreeWalker(pill, NodeFilter.SHOW_TEXT, null), n, node = null;
+      while ((n = walk.nextNode())) if (n.nodeValue && n.nodeValue.trim()) { node = n; break; }
+      if (node && node.nodeValue !== name && (node.nodeValue === 'Select Model' || node._dxModel)) { node.nodeValue = name; node._dxModel = true; }
+    }
   }
   async function setNextModel(t, model, name) {
     var r = await sendJson('PATCH', '/api/teams/' + encodeURIComponent(t.teamId) + '/agents/' + encodeURIComponent(t.slotId) + '/model', { model_id: model });
     if (!r || !r.ok) { notify(t, 'The model was not saved (' + (r ? r.status : 'no answer') + ').', ''); return; }
     var c = teamCache[t.teamId];
     if (c && c.models) c.models[t.slotId] = model;
-    notify(t, '{who} starts on ' + name + ' with its next message.', 'Nothing was started, so nothing was cached on the old model.');
+    paintLanePills();
+    notify(t, '{who} starts on ' + name + '.', 'Nothing was started, so nothing was cached on another model.');
   }
   var pendingMoves = {};     // target key -> { t, convId, name, at }: restart once the agent is idle
   async function switchAgent(t, convId, info, a, byAgent) {
@@ -10022,6 +10095,7 @@
     '.aiondx-menu .aiondx-item--current{background-color:var(--color-fill-2)}',
     '.aiondx-check{width:16px;flex-shrink:0;color:rgb(var(--primary-6))}',
     '.aiondx-item-desc{display:block;font-size:12px;line-height:18px;color:var(--color-text-3)}',
+    '.aiondx-item-desc:empty{display:none}',
     '.aiondx-divider{height:1px;margin:4px 0;background:var(--color-fill-3)}',
     '.aiondx-field{padding:4px 12px 8px}',
     '.aiondx-textarea{display:block;box-sizing:border-box;width:100%;min-height:76px;resize:vertical;',
@@ -14627,7 +14701,7 @@
       ['The context ring after a compaction', 'When a chat compacts, a notice says how big it is now and how big it was, and the context ring shows the new size at once. A Claude chat’s ring now shows the size AionDX measures on every reply: after a compaction it no longer sticks at the size before, and a chat is no longer compacted again because of that old number. Agents read the same number (aiondx context) and say it in their first reply after a compaction.'],
       ['Your accent under every theme', 'The accent you choose in Settings > Appearance now colours links, buttons and switches under every theme, AionUi’s own Light and Dark too. The light/dark button on the Settings pages keeps the AionDX theme: it used to put AionUi’s own Light or Dark in its place, which hid the accent. Where that happened, the AionDX theme comes back once by itself.'],
       ['Answer now in a team lane', 'In a team, a lane that is working shows a lightning bolt on each message of yours it has not reached yet: press it to stop the step the agent is on, and it reads your message at once. While a lane works and its box has text, a bolt beside Send sends it and stops the step, as in a solo chat.'],
-      ['A lane\u2019s model before it starts', 'Click the agent button in a team lane\u2019s header: a lane that is not running lists the model it will start on (Default, Fable, Opus, Sonnet, Haiku). Pick one and it is saved without starting anything, so nothing is cached on the old model first.'],
+      ['A lane\u2019s model before it starts', 'Click the model button in a team lane\u2019s header, where it says Select Model: a lane that is not running lists the models (Default, Fable, Opus, Sonnet, Haiku). Pick one and it is saved without starting anything, so nothing is cached on another model first; Start it now wakes it.'],
       ['Run a missed task', 'When a scheduled task was missed while the PC was off or asleep, its notice in the chat has a Run the task now button.'],
     ],
     // earlier releases' items, shown to anyone who has not seen them (someone updating from 0.27.4 sees 0.27.5's too)
@@ -14653,7 +14727,7 @@
     ] }, { release: '0.28.4', date: '2026-11-17', items: [
       ['Settings, made over', 'Every Settings page has one look: a coloured header, cards with icons, the help under each setting, AionDX’s own switches, and your accent colour (Appearance) on what is on or chosen. Agents shows the agents on this PC first, each with its state in colour.'],
       ['The Changelog', 'Settings > About > Changelog lists everything new in AionDX, release by release, each with a picture of where it is. The What’s new card links to it.'],
-      ['Tab colours in your docs', 'A doc’s tab can have a colour: choose one in the tab’s ▾ menu, or ask the agent to colour it.'],
+      ['Tab colours in your docs', 'A doc’s tab can have a colour: right-click the tab and choose one, or ask the agent to colour it.'],
       ['Pictures full screen', 'Click a picture in a DX Doc to see it full screen: the mouse wheel zooms, dragging moves it, Esc closes it.'],
       ['Fixes', 'The voice settings are on Typing, links and voice (they showed on other pages). AionDX’s settings sit above AI Core in the list. The Light theme previews are drawn light. An agent proposing a change to a skill can no longer lose the skill it is changing. A doc you left open in a chat, on its tab, is open again when you come back.'],
     ] }, { release: '0.28.3', date: '2026-11-16', items: [
@@ -14671,7 +14745,7 @@
       ['Your messages go out as you type them', 'AionDX no longer adds a line to a message it took for a correction, and the bell no longer says an agent had to be corrected.'],
       ['Fixes', 'Chats you keep on a drive come in on another PC whole; moving them again leaves nothing behind, and they no longer show under Projects. The What\u2019s new card fits on screen; a team member\u2019s agent menu no longer lists the same account twice.'],
     ] }, { release: '0.28.0', date: '2026-11-15', items: [
-      ['Tabs in your docs', 'A DX Doc can hold several tabs, and sub-tabs under a tab: + beside the tabs adds one, a double-click renames it, its \u25be menu moves or deletes it. Agents write into any tab. Export one tab or all of them to Word, PDF or a Markdown file.'],
+      ['Tabs in your docs', 'A DX Doc can hold several tabs, and sub-tabs under a tab: + beside the tabs adds one, a double-click renames it, a right-click on it moves or deletes it. Agents write into any tab. Export one tab or all of them to Word, PDF or a Markdown file.'],
       ['Comments, the Claude Docs way', 'Commented words are highlighted; click them to open the thread beside them, reply or resolve it there. Comments opens the list at its own height (drag its top edge) with its own scroll bar; resolved ones are a click away. Comment on a chart or a drawing with its Comment button.'],
       ['Suggest edits yourself', 'Switch on Suggesting in a doc: what you type is proposed, not made, and the agent is told. Talk on any suggestion, and Accept all or Reject all in one go.'],
       ['Questions, approvals, dates and statuses', 'Insert \u25be puts a date, a status with its own options, a mention, a link to a tab or doc, a question, an Approve button or a callout in the doc. Your answer, your approval or a mention of an agent goes to that agent at once.'],
@@ -14951,7 +15025,7 @@
     { id: 'dxsuggest', sel: '[data-testid="aiondx-dx-sg"]', title: 'A suggestion',
       text: 'An agent proposes this change; the doc is untouched until you press Accept. Reject drops it. Hover the card to see where it is in the doc.' },
     { id: 'dxtabs', sel: '[data-testid="aiondx-dx-tabadd"]', title: 'Tabs',
-      text: 'Add a tab with +, rename one with a double-click, and move or delete it from \u25be. A tab under another is a sub-tab. Agents write into any tab.' },
+      text: 'Add a tab with +, rename one with a double-click, and right-click a tab to move it, colour it, add a sub-tab or delete it. A tab under another is a sub-tab. Agents write into any tab.' },
     { id: 'dxinsert', sel: '.dx-fmt-b[data-fmt="insert"]', title: 'Insert',
       text: 'A date, a status with its options, a mention (a mention of an agent tells it), a link to a tab or doc, a question for an agent to read the answer to, an Approve button, or a callout.' },
     { id: 'dxtable', sel: '.dx-fmt-b[data-fmt="tablemenu"]', title: 'Shape a table',
@@ -15938,15 +16012,12 @@
       b.setAttribute('aria-selected', String(t.id === dx.tab));
       b.setAttribute('data-testid', 'aiondx-dx-tab');
       b.style.marginLeft = t.depth ? (t.depth * 10) + 'px' : '';
-      b.title = t.title + ' (double-click to rename)';
+      b.title = t.title + ' (double-click to rename; right-click for more)';
       b.textContent = (t.depth ? '↳ ' : '') + t.title;
       if (t.id !== dx.tab && dxTabChanged(t.id)) { b.classList.add('dx-tabbtn--changed'); b.title += ' (changed since you looked)'; }
       strip.appendChild(b);
     });
-    var menu = document.createElement('button');
-    menu.type = 'button'; menu.className = 'dx-tabbtn dx-tabmenu'; menu.textContent = '▾'; menu.title = 'This tab: rename, sub-tab, move, delete';
-    menu.setAttribute('data-testid', 'aiondx-dx-tabmenu');
-    strip.appendChild(menu);
+    // a tab's menu is its right-click (a request of 2026-11-29: the ▾ button after the tabs went)
     var add = document.createElement('button');
     add.type = 'button'; add.className = 'dx-tabbtn dx-tabadd'; add.textContent = '+'; add.title = 'Add a tab';
     add.setAttribute('data-testid', 'aiondx-dx-tabadd');
@@ -15996,10 +16067,12 @@
       setTimeout(function () { document.addEventListener('mousedown', off, true); input.focus(); input.select(); }, 0);
     });
   }
-  function dxTabMenu(anchor) {
+  /** The menu of a tab (the one right-clicked), at the pointer when there is one. */
+  function dxTabMenu(anchor, tabId, at0) {
     var old = document.querySelector('.dx-menu');
-    if (old) { old.remove(); return; }
-    var t = dx.tabs.filter(function (x) { return x.id === dx.tab; })[0];
+    if (old) old.remove();
+    var want = tabId || dx.tab;
+    var t = dx.tabs.filter(function (x) { return x.id === want; })[0];
     if (!t) return;
     var sibs = dx.tabs.filter(function (x) { return (x.parent || '') === (t.parent || ''); });
     var at = sibs.indexOf(t);
@@ -16016,9 +16089,13 @@
       }).join('') + '</div>' +
       (dx.tabs.length > 1 ? '<button type="button" data-act="delete">Delete tab</button>' : '');
     var rc = anchor.getBoundingClientRect();
-    m.style.top = Math.round(rc.bottom + 4) + 'px';
-    m.style.left = Math.round(Math.max(8, Math.min(rc.left, window.innerWidth - 220))) + 'px';
+    var px = at0 ? at0.x : rc.left, py = at0 ? at0.y : rc.bottom + 4;
+    m.style.top = Math.round(py) + 'px';
+    m.style.left = Math.round(Math.max(8, Math.min(px, window.innerWidth - 220))) + 'px';
     document.body.appendChild(m);
+    // kept inside the window (a right-click low on the screen)
+    var mh = m.getBoundingClientRect().height;
+    if (py + mh > window.innerHeight - 8) m.style.top = Math.round(Math.max(8, window.innerHeight - 8 - mh)) + 'px';
     var off = function (ev) { if (!m.contains(ev.target)) { m.remove(); document.removeEventListener('mousedown', off, true); } };
     setTimeout(function () { document.addEventListener('mousedown', off, true); }, 0);
     m.addEventListener('click', async function (ev) {
@@ -16026,12 +16103,12 @@
       if (!b) return;
       m.remove();
       var a = b.getAttribute('data-act');
-      if (a === 'rename') { var n = await dxAskName(anchor, 'Tab name', t.title); if (n && n !== t.title) dxTabOps([{ op: 'rename_tab', tab: t.id, to: n }], t.id); }
+      if (a === 'rename') { var n = await dxAskName(anchor, 'Tab name', t.title); if (n && n !== t.title) dxTabOps([{ op: 'rename_tab', tab: t.id, to: n }], dx.tab); }
       else if (a === 'sub') { var s = await dxAskName(anchor, 'Name of the sub-tab', ''); if (s) dxTabOps([{ op: 'add_tab', title: s, parent: t.id }]); }
-      else if (a === 'left') dxTabOps([{ op: 'move_tab', tab: t.id, before: sibs[at - 1].id }], t.id);
-      else if (a === 'right') dxTabOps([{ op: 'move_tab', tab: t.id, after: sibs[at + 1].id }], t.id);
-      else if (a === 'up') dxTabOps([{ op: 'move_tab', tab: t.id, after: t.parent }], t.id);
-      else if (a === 'color') { var col = b.getAttribute('data-color') || ''; if (col !== (t.color || '')) dxTabOps([{ op: 'set_tab_color', tab: t.id, color: col || 'none' }], t.id); }
+      else if (a === 'left') dxTabOps([{ op: 'move_tab', tab: t.id, before: sibs[at - 1].id }], dx.tab);
+      else if (a === 'right') dxTabOps([{ op: 'move_tab', tab: t.id, after: sibs[at + 1].id }], dx.tab);
+      else if (a === 'up') dxTabOps([{ op: 'move_tab', tab: t.id, after: t.parent }], dx.tab);
+      else if (a === 'color') { var col = b.getAttribute('data-color') || ''; if (col !== (t.color || '')) dxTabOps([{ op: 'set_tab_color', tab: t.id, color: col || 'none' }], dx.tab); }
       else if (a === 'delete') {
         var kids = dx.tabs.filter(function (x) { return x.parent === t.id; }).length;
         if (!(await dxConfirm(anchor, 'Delete the tab "' + t.title + '"' + (kids ? ' and its ' + kids + ' sub-tab' + (kids > 1 ? 's' : '') : '') + '? Earlier versions keep it.', 'Delete'))) return;
@@ -16088,8 +16165,14 @@
       var b = ev.target.closest('.dx-tabbtn');
       if (!b) return;
       if (b.classList.contains('dx-tabadd')) { dxAskName(b, 'Name of the new tab', '').then(function (n) { if (n) dxTabOps([{ op: 'add_tab', title: n }]); }); return; }
-      if (b.classList.contains('dx-tabmenu')) { dxTabMenu(b); return; }
       dxSwitchTab(b.getAttribute('data-tabid'));
+    });
+    strip.addEventListener('contextmenu', function (ev) {
+      var b = ev.target.closest('[data-tabid]');
+      if (!b) return;
+      ev.preventDefault();      // the page's own menu, so the app's right-click menu stays out
+      ev.stopPropagation();
+      dxTabMenu(b, b.getAttribute('data-tabid'), { x: ev.clientX, y: ev.clientY });
     });
     strip.addEventListener('dblclick', function (ev) {
       var b = ev.target.closest('[data-tabid]');
@@ -18754,6 +18837,7 @@
     window.addEventListener('resize', schedule);
     guardColumnScroll();
     watchPickerPress();
+    watchLanePill();
     // Bubble phase: AionUi's own right-click menus run first and mark the event handled.
     document.addEventListener('contextmenu', onContextMenu);
     render();

@@ -23,10 +23,17 @@ if (first < 0 || tail < 0) { console.error('run-sections: click-test.js does not
 const body = lines.slice(first, tail);
 const blocks = [];
 let cur = null;
+// Lines between sections (a block ends at its own "    }") are kept when they define a helper (const, let, var, function) that later
+// sections use; November 29th, 2026: the agent section stopped on "putStore is not defined", defined between two earlier sections.
+const glue = [];
+let stmt = null;
 for (let i = 0; i < body.length; i++) {
   const m = body[i] === '    {' && /^ {6}const sc = '([^']+)';/.exec(body[i + 1] || '');
-  if (m) { cur = { name: m[1], lines: [] }; blocks.push(cur); }
-  if (cur) cur.lines.push(body[i]);
+  if (m) { cur = { name: m[1], lines: [] }; blocks.push(cur); stmt = null; }
+  if (cur) { cur.lines.push(body[i]); if (body[i] === '    }') cur = null; continue; }
+  const l = body[i];
+  if (/^ {4}[^ )\]}]/.test(l)) { stmt = /^ {4}(const|let|var|function|async function) /.test(l) ? [] : null; if (stmt) glue.push(stmt); }
+  if (stmt) stmt.push(l);
 }
 const names = [...new Set(blocks.map((b) => b.name))];
 let want = process.argv.slice(2);
@@ -40,7 +47,7 @@ if (want[0] === '--upto') {
 const unknown = want.filter((w) => !names.includes(w));
 if (unknown.length) { console.error('run-sections: no section named ' + unknown.join(', ') + '. Sections: ' + names.join(' ')); process.exit(2); }
 const picked = blocks.filter((b) => want.includes(b.name)).map((b) => b.lines.join('\n')).join('\n');
-let out = lines.slice(0, first).join('\n') + '\n' + picked + '\n' + lines.slice(tail).join('\n');
+let out = lines.slice(0, first).join('\n') + '\n' + glue.map((g) => g.join('\n')).join('\n') + '\n' + picked + '\n' + lines.slice(tail).join('\n');
 // the runner lives in %TEMP%: point its own folder references back at the harness
 out = out.split('__dirname').join(JSON.stringify(__dirname));
 const runner = path.join(os.tmpdir(), 'aiondx-click-sections.js');
