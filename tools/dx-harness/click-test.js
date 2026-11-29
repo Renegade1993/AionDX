@@ -1708,6 +1708,26 @@ async function pageTarget() {
       const order = await js(`window.__calls.filter(c => /harness1\\/(runtime\\/hold|messages)$/.test(c.path)).map(c => c.path.split('/').pop() + (c.body && c.body.hold === false ? ':release' : ''))`);
       check(sc, 'a message you send releases the hold first, then goes to the agent', mine === 200 && JSON.stringify(order) === JSON.stringify(['hold:release', 'messages']) && !(await store())['aiondx.dead.harness1'], JSON.stringify([mine, order]));
       await js(`(() => { const b = document.querySelector('#solo .sendbox-stop-button'); if (b) b.remove(); return 0; })()`);
+      // November 29th, 2026: after a Stop of the whole team, your message to the lead releases the members that Stop held (the lead
+      // hands them work); a member you stopped by itself stays stopped
+      await load('team=1&theme=dark');
+      await sleep(900);
+      await putStore('aiondx.dead.convB', { at: Date.now() - 60000, key: 'team:team1:slotB', team: 'team1', slot: 'slotB', crew: true });
+      await putStore('aiondx.dead.convZ', { at: Date.now() - 60000, key: 'team:team1:slotZ' });
+      await js(`(() => { ['convB', 'convZ'].forEach(c => { window.__stub.routes['POST /api/conversations/' + c + '/runtime/hold'] = { success: true }; });
+        window.__stub.routes['POST /api/teams/team1/agents/slotB/attach'] = { success: true }; return 0; })()`);
+      await js('window.__aionDx.pullNow()');
+      await sleep(400);
+      await js('window.__calls.length = 0; 0');
+      await js(`(() => { document.querySelector('[data-slot-id="slotA"] [data-testid="sendbox-input"]').value = 'continue running the team'; return 0; })()`);
+      await humanClick('[data-slot-id="slotA"] [data-testid="sendbox-send-btn"]');
+      await sleep(900);
+      const rel = await js(`window.__calls.filter(c => c.method === 'POST' && /(runtime\\/hold|\\/attach)$/.test(c.path)).map(c => c.path + (c.body && c.body.hold === false ? ':release' : ''))`);
+      const st2 = await store();
+      check(sc, 'your message to the lead after a team Stop releases the members that Stop held, and clears their failed start',
+        rel.includes('/api/conversations/convB/runtime/hold:release') && rel.includes('/api/teams/team1/agents/slotB/attach') && !st2['aiondx.dead.convB'], JSON.stringify([rel, st2['aiondx.dead.convB']]));
+      check(sc, 'a member stopped by itself stays stopped', !rel.some((p) => /convZ/.test(p)) && !!st2['aiondx.dead.convZ'], JSON.stringify([rel, st2['aiondx.dead.convZ']]));
+      await putStore('aiondx.dead.convZ', null);
     }
 
     // ---- limits (2026-10-01): the Loop pauses while the account is at its limit, and resumes at the reset ----

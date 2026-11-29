@@ -256,7 +256,7 @@
     '"Delivery retry limit reached" notice; those can be stale.';
 
   // Shared with agents; see the header.
-  var BUILD = '2026-11-29.1';
+  var BUILD = '2026-11-29.2';
   var PAGE_LOADED_AT = /[?&]dxopen=0(&|$)/.test(String(location.search || '')) ? 0 : Date.now();   // (the test harness passes dxopen=0) 2026-10-31: nothing the Loop does starts within a minute of the page opening, and a resume time that passed before it opened is dropped
   var SHARED_PREFIX = 'aiondx.loop.';
   var STATUS_PREFIX = 'aiondx.loopstatus.';
@@ -5451,8 +5451,12 @@
       holdConv(id, true, false).catch(function () {});
     });
   }
-  async function markDead(t, convId) {
+  // crew: stopped by a Stop of the whole team (its menu's Stop every member). A request of 2026-11-29: after such a Stop the user told the
+  // lead "continue running the team"; the lead's messages to its members were refused (they were held) and left five of them failed to
+  // start. Your own message to the lead now releases the members that Stop held; a member you stopped by itself stays stopped.
+  async function markDead(t, convId, crew) {
     var rec = { at: Date.now(), key: t.key };
+    if (crew && t.kind === 'team') { rec.team = t.teamId; rec.slot = t.slotId; rec.crew = true; }
     deadStops[convId] = rec;
     var b = {};
     b[DEAD_PREFIX + convId] = rec;
@@ -5477,15 +5481,28 @@
   }
   /** Your send to a stopped chat: held back while the chat is released, then sent as you sent it. A team lane sends through the app's
    *  own channel (not fetch), so the release has to come before AionUi sees the press. */
+  /** The members a Stop of the whole team holds (see markDead): each { convId, t } for its release. */
+  function crewStopped(teamId) {
+    var out = [];
+    Object.keys(deadStops).forEach(function (id) {
+      var r = deadStops[id];
+      if (r && r.crew && r.team === teamId && r.slot) out.push({ convId: id, t: { kind: 'team', key: 'team:' + teamId + ':' + r.slot, teamId: teamId, slotId: r.slot } });
+    });
+    return out;
+  }
   function wakeFirst(ev, node) {
     var t = targetOf(node);
     var convId = t ? laneConv(t) : null;
-    if (!convId || !isDead(convId)) return false;
+    // your message to a team's lead also releases the members its team Stop held, so the lead can hand them work
+    var crew = t && t.kind === 'team' && isLeadRole(t.role) ? crewStopped(t.teamId).filter(function (x) { return x.convId !== convId; }) : [];
+    if (!convId || (!isDead(convId) && !crew.length)) return false;
     ev.preventDefault();
     ev.stopImmediatePropagation();
     userActAt = Date.now();
     var panel = node.closest && node.closest('.sendbox-panel');
-    releaseDead(convId, t).catch(function () {}).then(function () {
+    var lets = crew.map(function (x) { return releaseDead(x.convId, x.t).catch(function () {}); });
+    if (isDead(convId)) lets.push(releaseDead(convId, t).catch(function () {}));
+    Promise.all(lets).then(function () {
       var send = panel && panel.querySelector('[data-testid="sendbox-send-btn"]');
       if (send && !send.disabled) send.click();
     });
@@ -5509,13 +5526,13 @@
   var haltWatch = {};          // target key -> { at, token }
   var userSendAt = {};         // target key -> when you last sent something from this page
   function haltNote(text, sub) { toast(text, sub || ''); }
-  async function deadHalt(t, convId) {
+  async function deadHalt(t, convId, crew) {
     if (!t) return;
     if (!convId && t.kind === 'team') { var m = await memberConversation(t); convId = m && m.convId; }
     if (!convId) return;
     var key = t.key, start = Date.now(), token = (haltWatch[key] && haltWatch[key].token || 0) + 1;
     try { if (state(t).on) setOn(t, false, 'you pressed Stop', true); } catch (e) { /* no Loop here */ }
-    await markDead(t, convId).catch(function () {});
+    await markDead(t, convId, crew).catch(function () {});
     var again = !!haltWatch[key];
     haltWatch[key] = { at: start, token: token };
     var live = function () { return haltWatch[key] && haltWatch[key].token === token; };
@@ -12440,10 +12457,10 @@
       if (!t.convId) continue;
       var g = await getJson('/api/conversations/' + t.convId).catch(function () { return {}; });
       // an idle member is stopped too (a request of 2026-11-28): marked and held, so its lead or the Loop cannot wake it
-      if (!(g && g.data && convBusy(g.data))) { try { if (state(t).on) setOn(t, false, 'you pressed Stop', true); } catch (e) {} markDead(t, t.convId).then(function (cid) { return function () { return holdDead(cid); }; }(t.convId)).catch(function () {}); continue; }
+      if (!(g && g.data && convBusy(g.data))) { try { if (state(t).on) setOn(t, false, 'you pressed Stop', true); } catch (e) {} markDead(t, t.convId, true).then(function (cid) { return function () { return holdDead(cid); }; }(t.convId)).catch(function () {}); continue; }
       n++;
       hardStop(t).catch(function () {});
-      deadHalt(t, t.convId).catch(function () {});
+      deadHalt(t, t.convId, true).catch(function () {});
     }
     return n;
   }
