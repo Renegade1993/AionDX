@@ -1,7 +1,8 @@
 'use strict';
 // test-live-dead-stop.js - a Stop is dead (2026-11-28): the staged app with the edited aiondx-ui.js, a throwaway profile, a two-member team
 // whose lead runs on Haiku. The lead runs a minute-long command; AionUi's own Stop is pressed in its lane. Then a message goes to the lead the
-// way another agent's does (straight to AionCore, past the page): the lead must stay asleep. Then a message typed in its box must wake it.
+// way another agent's does (straight to AionCore, past the page): the lead must stay asleep. The team page's session check must leave it
+// dormant, not failed (core-0026). Then a message typed in its box must wake it.
 // Spends two short Haiku turns. Output: .tmp\test-live-dead-stop.out
 const fs = require('fs');
 const os = require('os');
@@ -86,6 +87,19 @@ const WANT = (fs.readFileSync(path.join(__dirname, '..', 'patches', '0001-render
     let woke = false;
     for (let i = 0; i < 15; i++) { await sleep(1000); const r2 = await call('GET', '/api/teams/' + teamId + '/run-state'); const l2 = ((r2[1] && r2[1].slot_work) || []).find((w) => /lead/i.test(String(w.role || ''))); if (l2 && l2.active_turn_id) { woke = true; break; } }
     check('a message from another agent does not wake the stopped lead', !woke);
+    // November 29th, 2026 (core-0026): the team page's own session check (sent on every visit, model switch and send) used to try to start
+    // the held lead, fail, and put the whole-team failure card up ("failed to start"). The held lead stays dormant now.
+    const sess = await call('POST', '/api/teams/' + teamId + '/session', {});
+    log('session check: ' + JSON.stringify(sess).slice(0, 300));
+    await app.js(`location.hash = '#/'; 0`);
+    await sleep(1500);
+    await app.js(`location.hash = '#/team/${teamId}'; 0`);
+    await sleep(6000);
+    const card = await app.js(`/failed to start/i.test(document.body.innerText)`);
+    check("the team page's session check leaves the stopped lead dormant: no failure, no failure card", sess[0] === 200 && card === false, JSON.stringify([sess[0], card]));
+    let woke2 = false;
+    for (let i = 0; i < 6; i++) { await sleep(1000); const r4 = await call('GET', '/api/teams/' + teamId + '/run-state'); const l4 = ((r4[1] && r4[1].slot_work) || []).find((w) => /lead/i.test(String(w.role || ''))); if (l4 && l4.active_turn_id) { woke2 = true; break; } }
+    check('and it does not wake it either', !woke2);
     // yours does
     await sendText('Reply with the single word back.');
     let started = false;

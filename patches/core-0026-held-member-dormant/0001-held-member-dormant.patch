@@ -1,0 +1,161 @@
+diff --git a/crates/aionui-team/src/member_runtime.rs b/crates/aionui-team/src/member_runtime.rs
+index 3e4d3dc3..7054b8d9 100644
+--- a/crates/aionui-team/src/member_runtime.rs
++++ b/crates/aionui-team/src/member_runtime.rs
+@@ -16,6 +16,8 @@ pub(crate) enum AttachOutcome {
+     Failed(MemberRuntimeFailure),
+     Removed,
+     SessionStopped,
++    /// AionDX core-0026: the member's conversation is held by the user's Stop (core-0020); nothing was started and nothing failed.
++    Held,
+ }
+ 
+ #[derive(Debug, Clone, PartialEq, Eq)]
+@@ -352,6 +354,32 @@ impl MemberRuntimeRegistry {
+         true
+     }
+ 
++    /// AionDX core-0026: end an attach that did not start because the user's Stop holds the member. The entry goes (the member is
++    /// dormant, not failed), and waiters get `Held`.
++    pub(crate) fn commit_held(&self, lease: &AttachLease) -> bool {
++        if lease.session_generation != self.session_generation {
++            return false;
++        }
++        let mut entries = self.lock_entries();
++        if self.stopped.load(Ordering::Acquire) {
++            return false;
++        }
++        let Some(MemberRuntimeEntry::Attaching {
++            operation_id: current_operation_id,
++            outcome_tx,
++        }) = entries.get(&lease.agent_id)
++        else {
++            return false;
++        };
++        if *current_operation_id != lease.operation_id() {
++            return false;
++        }
++        let outcome_tx = outcome_tx.clone();
++        entries.remove(&lease.agent_id);
++        outcome_tx.send_replace(AttachSignal::Terminal(AttachOutcome::Held));
++        true
++    }
++
+     pub(crate) fn commit_failed(&self, lease: &AttachLease, failure: MemberRuntimeFailure) -> bool {
+         if lease.session_generation != self.session_generation {
+             return false;
+@@ -605,6 +633,32 @@ mod tests {
+         assert_eq!(registry.snapshot("worker-1"), MemberRuntimeSnapshot::Ready);
+     }
+ 
++    /// AionDX core-0026: an attach the user's Stop holds back ends as Held, leaves no entry (dormant, not failed), and the next
++    /// reservation starts a fresh attach (a failed one would be joined, and stay failed, until a reconcile).
++    #[tokio::test]
++    async fn held_attach_leaves_the_member_dormant_and_retryable() {
++        let registry = MemberRuntimeRegistry::new(43);
++        let lease = match registry.reserve_attach("worker-1", false) {
++            ReserveAttach::Start(lease) => lease,
++            _ => panic!("first reservation must start"),
++        };
++        let joined = match registry.reserve_attach("worker-1", false) {
++            ReserveAttach::Join(waiter) => waiter,
++            _ => panic!("a second reservation joins the attach in flight"),
++        };
++        assert!(registry.commit_held(&lease));
++        assert_eq!(lease.waiter().wait().await, AttachOutcome::Held);
++        assert_eq!(joined.wait().await, AttachOutcome::Held);
++        assert_eq!(registry.snapshot("worker-1"), MemberRuntimeSnapshot::Absent);
++        assert!(!registry.commit_held(&lease), "a lease is ended once");
++        let again = match registry.reserve_attach("worker-1", false) {
++            ReserveAttach::Start(lease) => lease,
++            _ => panic!("after a hold the next reservation starts afresh"),
++        };
++        assert!(registry.commit_ready(&again));
++        assert_eq!(again.waiter().wait().await, AttachOutcome::Ready);
++    }
++
+     #[tokio::test]
+     async fn failed_operation_is_retried_only_by_a_later_reconcile() {
+         let registry = MemberRuntimeRegistry::new(42);
+diff --git a/crates/aionui-team/src/service.rs b/crates/aionui-team/src/service.rs
+index 980b25f4..17a1c52d 100644
+--- a/crates/aionui-team/src/service.rs
++++ b/crates/aionui-team/src/service.rs
+@@ -1251,7 +1251,7 @@ impl TeamSessionService {
+                             conversation_id: removed.conversation_id,
+                             public_reason: failure.public_reason,
+                         }),
+-                        AttachOutcome::Ready | AttachOutcome::SessionStopped => {
++                        AttachOutcome::Ready | AttachOutcome::SessionStopped | AttachOutcome::Held => {
+                             Err(TeamError::SessionNotFound(team_id.to_owned()))
+                         }
+                     };
+@@ -1790,7 +1790,8 @@ impl TeamSessionService {
+         };
+ 
+         match leader_outcome {
+-            AttachOutcome::Ready | AttachOutcome::Removed => {}
++            // AionDX core-0026: a lead held by the user's Stop stays dormant; the team opens without it
++            AttachOutcome::Ready | AttachOutcome::Removed | AttachOutcome::Held => {}
+             AttachOutcome::Failed(failure) => {
+                 self.broadcast_session_status(
+                     &user_id,
+@@ -1993,7 +1994,8 @@ impl TeamSessionService {
+                 continue;
+             }
+             match outcome {
+-                AttachOutcome::Ready | AttachOutcome::Removed => {}
++                // AionDX core-0026: a member held by the user's Stop stays dormant, not failed
++                AttachOutcome::Ready | AttachOutcome::Removed | AttachOutcome::Held => {}
+                 AttachOutcome::Failed(failure) => {
+                     // Session-level Failed / the whole-team error are leader-scoped
+                     // (spec 5.4/5.5): only a leader failure raises the full-screen
+@@ -3009,6 +3011,11 @@ impl TeamSessionService {
+             }),
+             AttachOutcome::Removed => Err(TeamError::AgentNotFound(slot_id.to_owned())),
+             AttachOutcome::SessionStopped => Err(TeamError::SessionNotFound(team_id.to_owned())),
++            // AionDX core-0026
++            AttachOutcome::Held => Err(TeamError::InvalidRequest(format!(
++                "HELD: the user stopped this member ({}); a message from the user starts it",
++                agent.conversation_id
++            ))),
+         }
+     }
+ 
+diff --git a/crates/aionui-team/src/session.rs b/crates/aionui-team/src/session.rs
+index 50dd8351..da6e72c0 100644
+--- a/crates/aionui-team/src/session.rs
++++ b/crates/aionui-team/src/session.rs
+@@ -2529,6 +2529,32 @@ async fn attach_member_runtime_inner(
+     let started_at = Instant::now();
+     let operation_id = lease.operation_id();
+     let generation = session.generation().to_owned();
++    // AionDX core-0026: a member the user stopped is held (core-0020); its process is not started, by a message, the team page's
++    // session check or a retry. It stays dormant, not failed (a failed lead blanked the whole team page), and what is sent to it waits
++    // in its mailbox until the user's own message releases the hold and attaches it.
++    if task_manager.is_held(&agent.conversation_id) {
++        session
++            .work_coordinator
++            .set_runtime_constraint(&agent.slot_id, RuntimeConstraint::Starting { operation_id: 0 });
++        if session.member_runtimes.commit_held(&lease) {
++            service.broadcast_agent_runtime_status(
++                session.user_id(),
++                session.team_id(),
++                &agent,
++                TeamAgentRuntimeStatus::Dormant,
++                None,
++            );
++        }
++        info!(
++            team_id = session.team_id(),
++            slot_id = agent.slot_id,
++            conversation_id = agent.conversation_id,
++            operation_id,
++            generation,
++            "team member runtime attach skipped: held by the user's Stop"
++        );
++        return AttachOutcome::Held;
++    }
+     session
+         .work_coordinator
+         .set_runtime_constraint(&agent.slot_id, RuntimeConstraint::Starting { operation_id });
