@@ -6347,7 +6347,7 @@
         var d = new DataTransfer();
         got.forEach(function (f) { d.items.add(f); });
         emptyPasteOn = true;
-        try { (target && target.isConnected ? target : document.activeElement || document.body).dispatchEvent(new ClipboardEvent('paste', { clipboardData: d, bubbles: true, cancelable: true })); }
+        try { (target && target.isConnected ? target : document.activeElement || document.body).dispatchEvent(new window.ClipboardEvent('paste', { clipboardData: d, bubbles: true, cancelable: true })); }
         finally { emptyPasteOn = false; }
       });
     }, true);
