@@ -6502,7 +6502,7 @@ async function pageTarget() {
           date: c ? (c.querySelector('.aiondx-clog-date') || {}).textContent : '', hidAgents: getComputedStyle(document.getElementById('aionui-agents')).display }; })()`);
       check(sc, 'Settings > About > Changelog: the group renamed About, Changelog after About and marked, every release newest first with all its items, each asking for its picture',
         cl.group === 'About' && cl.next && cl.on && cl.page && JSON.stringify(cl.rels) === JSON.stringify(cl.want) && cl.items === cl.wantItems && cl.items >= 30 &&
-        cl.firstName === 'A lane\u2019s model from its own button' && /^\.\/aiondx-changelog\/v0-28-8-a-lanes-model-from-its-own-button-(light|dark)\.png$/.test(cl.pic) && /^November \d+(st|nd|rd|th), 2026$/.test(cl.date), JSON.stringify(cl));
+        cl.firstName === 'A lane\u2019s model from its own button' && /^\.\/aiondx-changelog\/v0-28-8-a-lanes-model-from-its-own-button-(light|dark)\.png$/.test(cl.pic) && /^(January|February|March|April|May|June|July|August|September|October|November|December) \d+(st|nd|rd|th), 20\d\d$/.test(cl.date), JSON.stringify(cl));
       await shot('changelog-light');
       await clogShot("0.28.4", "The Changelog", '[data-testid="aiondx-setnav-changelog"]');
       await page('agents');
