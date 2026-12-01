@@ -256,7 +256,7 @@
     '"Delivery retry limit reached" notice; those can be stale.';
 
   // Shared with agents; see the header.
-  var BUILD = '2026-11-29.2';
+  var BUILD = '2026-12-01.1';
   var PAGE_LOADED_AT = /[?&]dxopen=0(&|$)/.test(String(location.search || '')) ? 0 : Date.now();   // (the test harness passes dxopen=0) 2026-10-31: nothing the Loop does starts within a minute of the page opening, and a resume time that passed before it opened is dropped
   var SHARED_PREFIX = 'aiondx.loop.';
   var STATUS_PREFIX = 'aiondx.loopstatus.';
@@ -6313,6 +6313,45 @@
     return null;
   }
   function laneModelOf(t) { var c = teamCache[t.teamId]; return c && c.models ? String(c.models[t.slotId] || '').toLowerCase() : ''; }
+  // A picture pasted into a message box reached the agent as an empty file (a request of 2026-12-01: image-1.png, 0 bytes, so the agent
+  // could not see it). Some programs put a picture on the clipboard to be handed over later; the paste event then carries a File of 0
+  // bytes, and AionUi uploads it as it is (PasteService: file.arrayBuffer(), then the upload). Such a paste is held back here, the
+  // clipboard is read again (navigator.clipboard.read, which makes the program hand the picture over) and the paste goes on with that.
+  // When there is still nothing, a notice says so, so nothing empty is sent.
+  var emptyPasteOn = false;
+  async function clipboardPictures() {
+    try {
+      var items = await navigator.clipboard.read(), out = [];
+      for (var i = 0; i < items.length; i++) {
+        var type = items[i].types.filter(function (x) { return /^image\//.test(x); })[0];
+        if (!type) continue;
+        var blob = await items[i].getType(type);
+        if (blob && blob.size) out.push(new File([blob], 'image.' + (type.split('/')[1] || 'png'), { type: type, lastModified: Date.now() }));
+      }
+      return out;
+    } catch (e) { return []; }
+  }
+  function watchEmptyPaste() {
+    document.addEventListener('paste', function (ev) {
+      if (emptyPasteOn) return;
+      var dt = ev.clipboardData, files = dt && dt.files;
+      if (!files || !files.length) return;
+      var empty = false;
+      for (var i = 0; i < files.length; i++) if (files[i] && /^image\//.test(files[i].type) && !files[i].size && !files[i].path) empty = true;
+      if (!empty) return;
+      ev.preventDefault();
+      ev.stopImmediatePropagation();
+      var target = ev.target;
+      clipboardPictures().then(function (got) {
+        if (!got.length) { toast('The picture you pasted came through empty, so it was not attached.', 'The program it came from had not handed it over. Copy it again, or save it and attach the file.'); return; }
+        var d = new DataTransfer();
+        got.forEach(function (f) { d.items.add(f); });
+        emptyPasteOn = true;
+        try { (target && target.isConnected ? target : document.activeElement || document.body).dispatchEvent(new ClipboardEvent('paste', { clipboardData: d, bubbles: true, cancelable: true })); }
+        finally { emptyPasteOn = false; }
+      });
+    }, true);
+  }
   function watchLanePill() {
     document.addEventListener('click', function (ev) {
       try {
@@ -14710,8 +14749,14 @@
   // opens on the Welcome screen, marks it seen without showing it.
   var WHATS_NEW = {
     // the release being built: its date is set the day it is released (the Changelog shows it)
-    release: '0.28.7', date: '2026-11-28',
+    release: '0.28.8', date: '2026-12-01',
     items: [
+      ['A lane\u2019s model from its own button', 'In a team lane that is not running, click Select Model in its header: it lists the models (Default, Fable, Opus, Sonnet, Haiku). A pick is saved and starts nothing; Start it now at the bottom wakes the lane. The separate model list in the agent menu is gone.'],
+      ['Right-click a tab', 'In a DX Doc, right-click a tab to rename it, add a sub-tab, move it, colour it or delete it. The \u25be button after the tabs is gone.'],
+      ['Fixes', 'After you stop a whole team, your next message to its lead starts the members that Stop held, so the lead can give them work. A stopped lead or member stays asleep: it no longer shows \u201cfailed to start\u201d over the whole team. A picture pasted from a program that hands it over late is attached in full, or a notice says it came through empty. Pictures an agent shows you go into the chat\u2019s own folder, so they draw.'],
+    ],
+    // earlier releases' items, shown to anyone who has not seen them (someone updating from 0.27.4 sees 0.27.5's too)
+    earlier: [{ release: '0.28.7', date: '2026-11-28', items: [
       ['Stop means stop', 'When you press Stop, that chat or team member stays stopped: the Loop goes off, and nothing wakes it again but you. Not its team lead, another chat, a scheduled message, a resume after a limit or the automatic compaction. Send it a message from its box and it starts as usual.'],
       ['Keep some lanes, leave the rest', 'In a team’s menu, Turn back into separate chats has a Keep box for every lane, the lead’s too. Ticked lanes become chats of their own; the ones you untick are left behind with the team, archived (Settings > Archived brings one back) or, if you choose, deleted. Agents can do it for you on your word.'],
       ['Ctrl+Z as in other programs', 'In the message box, Ctrl+Z takes back the last word you typed, a paste, or text put in by voice or an @@ name, and brings deleted text back selected; Ctrl+Y or Ctrl+Shift+Z puts it back. Right-click the box for Undo and Redo too. Each chat keeps its own history until you send.'],
@@ -14720,9 +14765,7 @@
       ['Answer now in a team lane', 'In a team, a lane that is working shows a lightning bolt on each message of yours it has not reached yet: press it to stop the step the agent is on, and it reads your message at once. While a lane works and its box has text, a bolt beside Send sends it and stops the step, as in a solo chat.'],
       ['A lane\u2019s model before it starts', 'Click the model button in a team lane\u2019s header, where it says Select Model: a lane that is not running lists the models (Default, Fable, Opus, Sonnet, Haiku). Pick one and it is saved without starting anything, so nothing is cached on another model first; Start it now wakes it.'],
       ['Run a missed task', 'When a scheduled task was missed while the PC was off or asleep, its notice in the chat has a Run the task now button.'],
-    ],
-    // earlier releases' items, shown to anyone who has not seen them (someone updating from 0.27.4 sees 0.27.5's too)
-    earlier: [{ release: '0.28.6', date: '2026-11-24', items: [
+    ] }, { release: '0.28.6', date: '2026-11-24', items: [
       ['Any colour for a lane', 'Right-click a team member\u2019s button for 24 colours, chosen to look as different from each other as possible and to read in light and dark mode, or More colours for any colour at all: a colour field, red, green and blue, hex, or a colour picked from the screen, with how it reads in each mode. Settings > Appearance has the same, and its Dark and Light boxes open it too. Lanes you have not coloured take the new colours in lane order, the lead still blue.'],
       ['Write your own answer', 'Every question in a DX Doc has a line under its options for your own answer: type it and press Enter or Send, and it is saved in the doc and sent to the agent, like a ticked option. Where you can tick several, your own answer goes with them.'],
       ['Answer a message now', 'A message of yours the agent has but has not read yet (Unread) has a lightning bolt beside it. Press it to stop the step the agent is on: your message starts its next turn at once. Messages still waiting in a team member’s queue keep their bolt, which puts them first.'],
@@ -18855,6 +18898,7 @@
     guardColumnScroll();
     watchPickerPress();
     watchLanePill();
+    watchEmptyPaste();
     // Bubble phase: AionUi's own right-click menus run first and mark the event handled.
     document.addEventListener('contextmenu', onContextMenu);
     render();

@@ -62,7 +62,8 @@ const slash = {
 let down = false;
 const memberModels = {};
 const memberOpts = { mode: 'default', effort: 'medium' };
-const stub = { pause: 'ok', restart: 'ok' };   // what the pause and restart routes answer
+const stub = { pause: 'ok', restart: 'ok' };
+let showWorkspace = null;   // the chat folder GET /api/conversations/convShow reports (aiondx show, 2026-12-01)   // what the pause and restart routes answer
 // Each member's queue, as GET /api/teams/{id}/run-state reports it (aionui-api-types team.rs TeamSlotWorkPayload).
 const work = { slotL: { state: 'running', fg: 0, bg: 0 }, slotW: { state: 'running', fg: 0, bg: 3 }, slotV: { state: 'idle', fg: 0, bg: 0 } };
 
@@ -120,6 +121,7 @@ server = http.createServer((req, res) => {
       return reply(res, 401, { success: false, message: 'Invalid runtime token' });
     }
     let m;
+    if (req.method === 'GET' && url.pathname === '/api/conversations/convShow') return reply(res, 200, { success: true, data: { id: 'convShow', extra: { workspace: showWorkspace } } });
     if (req.method === 'GET' && url.pathname === '/api/teams') return reply(res, 200, { success: true, data: teams });
     if (req.method === 'GET' && url.pathname === '/api/teams/team1') {
       return reply(res, 200, { success: true, data: { id: 'team1', name: 'Team One', assistants: teams[0].assistants.map((a) => ({ ...a, assistant_name: a.name + ' agent', assistant_id: 'bare:' + a.slot_id, model: memberModels[a.slot_id] || 'default' })) } });
@@ -1262,8 +1264,11 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   fs.writeFileSync(path.join(showOut, 'map one.png'), Buffer.from('89504e470d0a1a0a', 'hex'));
   fs.writeFileSync(path.join(showOut, 'Install Game (test build).exe'), 'MZ');
   fs.writeFileSync(path.join(showOut, 'notes.txt'), 'hi');
-  const showRun = (args) => new Promise((resolve) => {
-    const c = spawn(CLI, args, { cwd: showWork, env: Object.assign({}, process.env, { AIONDX_CONVERSATION_ID: 'convS' }), windowsHide: true });
+  showWorkspace = showWork;
+  const showEnv = (conv) => ({ SYSTEMROOT: process.env.SYSTEMROOT, AIONDX_LOOP_LOG_DIR: LOGDIR, AIONDX_MCP_FILE: MCPFILE,
+    AIONDX_BASE_URL: `http://127.0.0.1:${server.address().port}`, AIONDX_RUNTIME_TOKEN: TOKEN, AIONDX_USER_ID: 'u1', AIONDX_CONVERSATION_ID: conv });
+  const showRun = (args, cwd, conv) => new Promise((resolve) => {
+    const c = spawn(CLI, args, { cwd: cwd || showWork, env: showEnv(conv || 'convShow'), windowsHide: true });
     children.push(c);
     let out = '';
     c.stdout.on('data', (d) => { out += d; });
@@ -1287,6 +1292,19 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   fs.writeFileSync(inWork, Buffer.from('89504e470d0a1a0a', 'hex'));
   sh = await showRun(['show', inWork]);
   check('a picture already in the working folder is not copied', sh.status === 0 && sh.stdout.includes('![shot.png](./shot.png)') && !/was copied/.test(sh.stdout), sh.stdout);
+  // 2026-12-01: the shell's current directory moves with every cd; the picture goes to the chat's own folder (its workspace), wherever
+  // the command runs (it had gone under %TEMP% after a cd, with a link the chat could not draw)
+  const elsewhere = path.join(showRoot, 'elsewhere');
+  fs.mkdirSync(elsewhere, { recursive: true });
+  fs.writeFileSync(path.join(showOut, 'map two.png'), Buffer.from('89504e470d0a1a0a', 'hex'));
+  sh = await showRun(['show', path.join(showOut, 'map two.png')], elsewhere);
+  check("run from another folder, a picture still goes into the chat's own folder, and the link points there", sh.status === 0 &&
+    fs.existsSync(path.join(showWork, '.aiondx-pictures', 'map two.png')) && !fs.existsSync(path.join(elsewhere, '.aiondx-pictures')) &&
+    sh.stdout.includes('![map two.png](<./.aiondx-pictures/map two.png>)'), sh.stdout);
+  fs.writeFileSync(path.join(showOut, 'map three.png'), Buffer.from('89504e470d0a1a0a', 'hex'));
+  sh = await showRun(['show', path.join(showOut, 'map three.png')], elsewhere, 'convNoSuch');
+  check("a chat whose folder cannot be read falls back to the current folder", sh.status === 0 &&
+    fs.existsSync(path.join(elsewhere, '.aiondx-pictures', 'map three.png')), sh.stdout);
   try { fs.rmSync(showRoot, { recursive: true, force: true }); } catch { /* left for the OS */ }
 
   const alertTool = startTool('convS');

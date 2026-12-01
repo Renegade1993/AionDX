@@ -107,7 +107,7 @@ namespace AionDx
             return dx;
         }
 
-        const string Version = "1.16.2";
+        const string Version = "1.16.3";
         const long HoldDefault = 45;   // minutes of short replies the Loop keeps the cache warm through (aiondx-ui.js HOLD_MIN)
         const long HoldMax = 240;      // aiondx-ui.js HOLD_MIN_MAX
         const long ResumeWarmMaxMs = 50 * 60000;   // aiondx-ui.js RESUME_WARM_MAX_MS
@@ -1150,6 +1150,22 @@ namespace AionDx
             return url;
         }
 
+        /// <summary>The calling chat's working folder, from AionCore (extra.workspace); null when it cannot be read.</summary>
+        static string ChatFolder()
+        {
+            try
+            {
+                var id = Id(false);
+                if (id == null || string.IsNullOrEmpty(id.ConvId)) return null;
+                var conv = Api("GET", "/api/conversations/" + Uri.EscapeDataString(id.ConvId), null) as Dictionary<string, object>;
+                var extra = conv != null && conv.ContainsKey("extra") ? conv["extra"] as Dictionary<string, object> : null;
+                string ws = extra != null ? Str(extra, "workspace") : null;
+                if (string.IsNullOrWhiteSpace(ws) || !Directory.Exists(ws)) return null;
+                return Path.GetFullPath(ws).TrimEnd('\\', '/');
+            }
+            catch (Exception) { return null; }
+        }
+
         static bool UnderFolder(string path, string folder)
         {
             string f = folder.TrimEnd('\\', '/') + Path.DirectorySeparatorChar;
@@ -1172,7 +1188,10 @@ namespace AionDx
             sb.Append("Paste these lines into your reply, exactly as they are.\n");
             if (isFile && Array.IndexOf(PictureExts, ext) >= 0)
             {
-                string cwd = Directory.GetCurrentDirectory();
+                // the chat's own folder (its workspace), which is where the chat draws pictures from: the shell's current directory
+                // moves with every cd (a request of 2026-12-01: a picture copied under %TEMP% after a cd printed a link the chat could not
+                // draw). The current directory only when the chat's folder cannot be read (no chat identity, AionDX closed).
+                string cwd = ChatFolder() ?? Directory.GetCurrentDirectory();
                 string inside = full;
                 if (!UnderFolder(full, cwd))
                 {
