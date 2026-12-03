@@ -24,17 +24,22 @@ const WORK = path.join(os.tmpdir(), 'aiondx-chatteam-work');
     app = await launch({ port: 9605, profile: path.join(os.tmpdir(), 'aiondx-chatteam-profile'), deadlineMs: 240000 });
     for (let i = 0; i < 60; i++) { if ((await app.js('!!window.__aionDx && !!window.__backendPort')) === true) break; await sleep(1000); }
     const call = (method, url, body) => app.js(`(async () => {
-      const csrf = window.__coreCsrfToken || ((document.cookie.match(/(?:^|;\\s*)aionui-csrf-token=([^;]+)/) || [])[1] || '');
+      const csrf = window.__coreCsrfToken || ((document.cookie.match(/(?:^|;\\s*)aiondx-csrf-token=([^;]+)/) || document.cookie.match(/(?:^|;\\s*)aionui-csrf-token=([^;]+)/) || [])[1] || '');
       const r = await fetch('http://127.0.0.1:' + window.__backendPort + ${JSON.stringify(url)}, { method: ${JSON.stringify(method)}, credentials: 'include',
         headers: { 'Content-Type': 'application/json', 'x-csrf-token': decodeURIComponent(csrf) }, body: ${body === undefined ? 'undefined' : JSON.stringify(JSON.stringify(body))} });
       let j = null; try { j = await r.json(); } catch (e) { /* none */ }
       return [r.status, j]; })()`);
     const data = (r) => (r && r[1] && r[1].data !== undefined) ? r[1].data : (r && r[1]);
 
-    const as = await call('GET', '/api/assistants');
-    const list = (data(as) || []).filter((a) => a && a.id && a.enabled !== false);
+    let as = null, list = [];
+    for (let i = 0; i < 40; i++) {
+      as = await call('GET', '/api/assistants');
+      list = (data(as) || []).filter((a) => a && a.id && a.enabled !== false);
+      if (as && as[0] === 200 && list.some((a) => /claude/i.test(String(a.name || '')))) break;   // the first run's setup switches Aion CLI off a moment after the app is up
+      await sleep(1000);
+    }
     check('the app lists assistants', as[0] === 200 && list.length >= 1, as[0] + ' ' + list.length);
-    const a1 = list[0];
+    const a1 = list.find((a) => /claude/i.test(String(a.name || ''))) || list[0];
     console.log('using', a1.id);
 
     // A plain chat, in its own folder.

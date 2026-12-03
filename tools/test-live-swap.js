@@ -24,15 +24,21 @@ const WORK = path.join(os.tmpdir(), 'aiondx-swap-work');
     for (let i = 0; i < 60; i++) { if ((await app.js('!!window.__aionDx && !!window.__backendPort')) === true) break; await sleep(1000); }
     // The page's own fetch, with its session: [status, body].
     const call = (method, url, body) => app.js(`(async () => {
-      const csrf = window.__coreCsrfToken || ((document.cookie.match(/(?:^|;\\s*)aionui-csrf-token=([^;]+)/) || [])[1] || '');
+      const csrf = window.__coreCsrfToken || ((document.cookie.match(/(?:^|;\\s*)aiondx-csrf-token=([^;]+)/) || document.cookie.match(/(?:^|;\\s*)aionui-csrf-token=([^;]+)/) || [])[1] || '');
       const r = await fetch('http://127.0.0.1:' + window.__backendPort + ${JSON.stringify(url)}, { method: ${JSON.stringify(method)}, credentials: 'include',
         headers: { 'Content-Type': 'application/json', 'x-csrf-token': decodeURIComponent(csrf) }, body: ${body === undefined ? 'undefined' : JSON.stringify(JSON.stringify(body))} });
       let j = null; try { j = await r.json(); } catch (e) { /* none */ }
       return [r.status, j]; })()`);
     const data = (r) => (r && r[1] && r[1].data !== undefined) ? r[1].data : (r && r[1]);
 
-    const as = await call('GET', '/api/assistants');
-    const list = (data(as) || []).filter((a) => a && a.id && a.enabled !== false);
+    // asked until the app has its session and its agents (2026-12-03: the first answer was an empty list in two release runs)
+    let as = null, list = [];
+    for (let i = 0; i < 40; i++) {
+      as = await call('GET', '/api/assistants');
+      list = (data(as) || []).filter((a) => a && a.id && a.enabled !== false);
+      if (as && as[0] === 200 && list.length >= 2) break;
+      await sleep(1000);
+    }
     check('the app lists assistants to build a team from', as[0] === 200 && list.length >= 2, as[0] + ' ' + list.length);
     const ids = list.map((a) => a.id);
     // Prefer assistants of different kinds, so the swap changes the backend.

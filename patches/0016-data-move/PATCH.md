@@ -60,3 +60,9 @@ Run by AionDX's main process (patch 0009, `aiondx-places-main.js`, IPC `aiondx:p
 - `status`: every chat not in a team and every team, its folder, whether it is there, whether it is placed.
 
 Exit codes 0 ok, 1 refused or failed and undone, 2 failed and not fully undone. Tests: `test-place-move.js` (109, with a second drive at H: when present), `patches\0009-identity\test-places-main.js` (37), the click section `places` (37), `tools\test-live-places.js` (the built app).
+
+## December 3rd, 2026: a team package whose team is not here
+
+`cmdImport` called `itemInfo` for a team package whose chats were on this PC but whose team row was not (the team turned back into chats
+here) and raised "No team <id>"; the drive sync retried it every minute and logged a warning each time. Such a package is now skipped
+(`imported.skipped`: its chats are here without the team), nothing is written. Test: test-place-move-second-pc.js (fails without the change).
