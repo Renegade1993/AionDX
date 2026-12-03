@@ -250,7 +250,10 @@ async function pageTarget() {
       await sleep(200);
     };
     const armVia = async (scope) => {
+      // a notice from the step before can sit on the button and take the click (the suite stopped here twice, 2026-11-29 and 12-03)
+      await js('document.querySelectorAll(".aiondx-toast").forEach((t) => t.remove()); 0');
       await humanClick(`${scope} .aiondx-loop button`);
+      for (let i = 0; i < 10 && !(await js('!!document.querySelector(".aiondx-menu .arco-dropdown-menu-item")')); i++) await sleep(100);
       await humanClick('.aiondx-menu .arco-dropdown-menu-item');   // first item is "On"
     };
 
@@ -1730,6 +1733,27 @@ async function pageTarget() {
       await putStore('aiondx.dead.convZ', null);
     }
 
+    // ---- every notice has a close button (2026-12-03) ----
+    {
+      const sc = 'toastx';
+      await load('theme=light');
+      await sleep(500);
+      await js(`(() => { document.querySelectorAll('.aiondx-toast').forEach((t) => t.remove()); window.__opened = 0; window.addEventListener('hashchange', () => { window.__opened++; });
+        window.__aionDx.toastNow('A plain notice.', 'with a note'); window.__aionDx.toastNow('A notice that opens a page.', '', { where: 'Team · Lead', href: '#/team/team1' }); return 0; })()`);
+      await sleep(200);
+      check(sc, 'every notice has a close button, a plain one and one that opens a page', (await js(`document.querySelectorAll('.aiondx-toast .aiondx-toast-close').length`)) === 2);
+      await humanClick('.aiondx-toast:not(.aiondx-toast--link) .aiondx-toast-close');
+      await sleep(150);
+      check(sc, 'the button closes the plain notice and only that one', (await js(`document.querySelectorAll('.aiondx-toast').length`)) === 1 && (await js(`document.querySelectorAll('.aiondx-toast--link').length`)) === 1);
+      await humanClick('.aiondx-toast--link .aiondx-toast-close');
+      await sleep(250);
+      check(sc, "and the one that opens a page closes without opening it", (await js(`document.querySelectorAll('.aiondx-toast').length`)) === 0 && (await js('window.__opened')) === 0, await js('location.hash'));
+      await js(`window.__aionDx.toastNow('A notice to look at.', 'it stays up until its time or its button', { where: 'Team · Lead' }); 0`);
+      await sleep(200);
+      await clogShot('0.28.8', 'Notices you can close', '.aiondx-toast .aiondx-toast-close');
+      await shot('toast-close-light');
+    }
+
     // ---- a picture pasted as an empty file (2026-12-01) ----
     {
       const sc = 'emptypaste';
@@ -3068,6 +3092,16 @@ async function pageTarget() {
         return { mine: bg('#message-u1 .bg-aou-2'), mineText: getComputedStyle(document.querySelector('#message-u1 .whitespace-pre-wrap')).color,
           loop: bg('#message-u2 .bg-aou-2'), a2a: bg('#message-u3 .bg-aou-2'), agent: bg('#message-a1 [data-testid="message-text-content"]'),
           agentText: body ? getComputedStyle(body).color : null }; })()`);
+      // 2026-12-03: the compaction AionDX asks for shows as "/compact" only; a message you wrote is never touched
+      const FOCUS = 'Keep, under “Lessons for skills”, anything this session taught that one of your skills should hold, naming the skill, so you can propose the change after this.';
+      await js(`(() => { const u1 = document.getElementById('message-u1');
+        const mk = (id, text) => { const r = u1.cloneNode(true); r.id = id; r.removeAttribute('data-aiondx-kind'); r.querySelector('.whitespace-pre-wrap').textContent = text; u1.parentNode.appendChild(r); };
+        mk('message-cx1', '/compact ' + ${JSON.stringify(FOCUS)}); mk('message-cx2', 'Please /compact later. ' + ${JSON.stringify(FOCUS)}); mk('message-cx3', '/compact'); return 0; })()`);
+      await js('window.__aionDx.repaint()');
+      await sleep(300);
+      const cx = await js(`['message-cx1', 'message-cx2', 'message-cx3'].map((id) => document.getElementById(id).querySelector('[data-testid="message-text-content"]').textContent.trim())`);
+      check(sc, 'the compaction AionDX sends shows as "/compact" only; a message that merely contains the words, and a bare /compact, are left as they are',
+        cx[0] === '/compact' && cx[1] === 'Please /compact later. ' + FOCUS && cx[2] === '/compact', JSON.stringify(cx));
       check(sc, 'each kind takes its own dark-mode colour', look && look.mine === 'rgb(30, 64, 175)' && look.loop === 'rgb(63, 63, 70)' &&
         look.a2a === 'rgb(124, 45, 18)' && look.agent === 'rgb(20, 83, 45)', JSON.stringify(look));
       check(sc, "with text that reads on it, inside the reply's Markdown shadow root too", look && look.mineText === 'rgb(255, 255, 255)' && look.agentText === 'rgb(255, 255, 255)', JSON.stringify(look));
@@ -4268,14 +4302,14 @@ async function pageTarget() {
       const c = await card();
       const NEW28 = ['Tabs in your docs', 'Comments, the Claude Docs way', 'Suggest edits yourself', 'Questions, approvals, dates and statuses', 'Richer writing and tables', 'More charts, and drawings', 'Docs you can find', '@@ and @@@ in every chat', 'Chats where you choose', 'Skills in every chat', 'One set of skills for every agent', 'DX Skills', 'Skills that improve themselves', 'Agents plan before they build'];
       const NEW281 = ['Install Claude Code from AionDX', 'Docs stay as you left them', 'Skill changes your way', 'Projects are optional', 'Your messages go out as you type them', 'Fixes'];
-      const NEW288 = ['A lane\u2019s model from its own button', 'Right-click a tab', 'Fixes'];
+      const NEW288 = ['A lane\u2019s model from its own button', 'Right-click a tab', 'Notices you can close', 'Fixes'];
       const NEW287 = ['Stop means stop', 'Keep some lanes, leave the rest', 'Ctrl+Z as in other programs', 'The context ring after a compaction', 'Your accent under every theme', 'Answer now in a team lane', 'A lane\u2019s model before it starts', 'Run a missed task'];
       const NEW286 = ['Any colour for a lane', 'Write your own answer', 'Answer a message now', 'More than one Claude account', 'A chat becomes a team, and back', 'New Chat keeps your draft', 'Fixes'];
       const NEW285 = ['Lane colours', 'Pictures of any size', 'What changed in your docs', 'Big files go in as links', 'Folders go in as links', 'Archived chats stay where they are kept', 'Chats on a drive work on another PC', 'Usage alerts go off once', 'Claude Code installs with a meter', 'Fixes'];
       const NEW284 = ['Settings, made over', 'The Changelog', 'Tab colours in your docs', 'Pictures full screen', 'Fixes'];
       const NEW283 = ['AionDX settings', 'Chats that share a folder move together', 'Docs go where the chat goes', 'Request notes you can check', 'Ask-first chats are guarded', 'Fixes'];
       check(sc, 'after an update the card names each new thing and says how to use it', c && c.title === 'New in AionDX 0.28.8' && JSON.stringify(c.names) === JSON.stringify(NEW288) &&
-        /click Select Model in its header/.test(c.hows[0]) && /right-click a tab/.test(c.hows[1]) && /failed to start/.test(c.hows[2]), JSON.stringify(c));
+        /click Select Model in its header/.test(c.hows[0]) && /right-click a tab/.test(c.hows[1]) && /× that closes it/.test(c.hows[2]) && /failed to start/.test(c.hows[3]), JSON.stringify(c));
       await js(`(() => { localStorage.setItem('aionui.dx.whatsnew.seen', '0.28.5'); return 0; })()`);
       await load('theme=light&keepls=1');
       await sleep(3600);
@@ -4327,7 +4361,7 @@ async function pageTarget() {
       await load('theme=dark&keepls=1');
       await sleep(3600);
       const fd = await js(`(() => { const c = document.querySelector('[data-testid="aiondx-whatsnew"]'); if (!c) return null; const r = c.getBoundingClientRect(); return { top: Math.round(r.top), h: Math.round(r.height), n: c.querySelectorAll('.aiondx-whatsnew-item').length }; })()`);
-      check(sc, 'at 1720 x 1392, dark: the 0.28.8 card (with 0.28.7\'s, 0.28.6\'s, 0.28.5\'s, 0.28.4\'s, 0.28.3\'s, 0.28.2\'s and 0.28.0\'s) is on screen, at most 520 high', fd && fd.top >= 16 && fd.h <= 520 && fd.n === 59, JSON.stringify(fd));
+      check(sc, 'at 1720 x 1392, dark: the 0.28.8 card (with 0.28.7\'s, 0.28.6\'s, 0.28.5\'s, 0.28.4\'s, 0.28.3\'s, 0.28.2\'s and 0.28.0\'s) is on screen, at most 520 high', fd && fd.top >= 16 && fd.h <= 520 && fd.n === 60, JSON.stringify(fd));
       await shot('whatsnew-dark');
       await send('Emulation.clearDeviceMetricsOverride', {});
     }

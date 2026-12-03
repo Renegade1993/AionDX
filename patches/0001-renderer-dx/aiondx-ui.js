@@ -2121,13 +2121,18 @@
     el.setAttribute('role', 'status');
     el.innerHTML = '<span class="aiondx-toast-icon" aria-hidden="true">' + ICON_LOOP + '</span>' +
       '<span class="aiondx-toast-body"><span class="aiondx-toast-where"></span><span class="aiondx-toast-text"></span>' +
-      '<span class="aiondx-toast-sub"></span></span>';
+      '<span class="aiondx-toast-sub"></span></span>' +
+      '<button type="button" class="aiondx-toast-close" aria-label="Dismiss" title="Dismiss" data-testid="aiondx-toast-close">×</button>';
     el.querySelector('.aiondx-toast-text').textContent = text;
     var subEl = el.querySelector('.aiondx-toast-sub');
     if (sub) subEl.textContent = sub; else subEl.parentNode.removeChild(subEl);
     var whereEl = el.querySelector('.aiondx-toast-where');
     if (place && place.where) whereEl.textContent = place.where; else whereEl.parentNode.removeChild(whereEl);
     var remove = function () { if (el.parentNode) el.parentNode.removeChild(el); };
+    // Every notice has a close button (a request of 2026-12-03: they covered the team's header while the user moved between members). It
+    // only closes the notice: a notice that opens a page on a click does not open it from here.
+    el.querySelector('.aiondx-toast-close').addEventListener('click', function (ev) { ev.preventDefault(); ev.stopPropagation(); remove(); });
+    el.querySelector('.aiondx-toast-close').addEventListener('keydown', function (ev) { ev.stopPropagation(); });
     if (place && place.href) {
       el.classList.add('aiondx-toast--link');
       el.setAttribute('role', 'link');
@@ -3121,6 +3126,18 @@
     return 'mine';
   }
   /** Tags each text row with its kind and whose it is, for the colours above. */
+  /** A compaction AionDX asks for goes out as "/compact" plus a line telling the summary what to keep (COMPACT_FOCUS); the chat shows only
+   *  "/compact" (a request of 2026-12-03: the long line was annoying to see). The agent still gets the whole message. */
+  function tidyCompact(content) {
+    var txt = (content.textContent || '').trim();
+    var want = '/compact ' + COMPACT_FOCUS;
+    if (txt !== want) return;   // only the whole message AionDX sends, never a message you wrote
+    var w = document.createTreeWalker(content, NodeFilter.SHOW_TEXT, null), n;
+    while ((n = w.nextNode())) {
+      var v = n.nodeValue || '';
+      if (v.indexOf('/compact ') >= 0 && v.indexOf(COMPACT_FOCUS) >= 0) { n.nodeValue = '/compact'; return; }
+    }
+  }
   function tagBubbles() {
     var r = route();
     var teamId = r && r.kind === 'team' ? r.id : '';
@@ -3145,6 +3162,7 @@
       var row = rows[i];
       var content = row.querySelector('[data-testid="message-text-content"]');
       if (!content) continue;
+      tidyCompact(content);
       var kind = row.getAttribute('data-aiondx-kind');
       if (!kind) {
         kind = rowKind(row, content);
@@ -6422,7 +6440,9 @@
       if (acctMenu === m) paint(laneModelOf(t));
     }, function () {});
   }
-  /** A lane that is not running shows its saved model on its own pill, where AionUi says "Select Model". */
+  /** A lane that is not running shows its saved model on its own pill: AionUi shows "Select Model", or the lane's raw model id (it repeats
+   *  the text in several spans for its scrolling), until the lane has started. Every such text is changed in place, as AionUi's own
+   *  text nodes (React keeps writing to them when its label changes). */
   function paintLanePills() {
     var pills = document.querySelectorAll('[data-testid="acp-model-selector-warmup"]');
     for (var i = 0; i < pills.length; i++) {
@@ -6431,12 +6451,17 @@
       var id = t ? laneModelOf(t) : '';
       var x = null;
       for (var k = 0; k < NEXT_MODELS.length; k++) if (NEXT_MODELS[k][0] === id) x = NEXT_MODELS[k];
-      if (!x || id === 'default') continue;
+      if (!x) continue;
       var name = nextModelName(x[0], x[1]);
-      // AionUi's own text node, changed in place: React keeps writing to it when its label changes
-      var walk = document.createTreeWalker(pill, NodeFilter.SHOW_TEXT, null), n, node = null;
-      while ((n = walk.nextNode())) if (n.nodeValue && n.nodeValue.trim()) { node = n; break; }
-      if (node && node.nodeValue !== name && (node.nodeValue === 'Select Model' || node._dxModel)) { node.nodeValue = name; node._dxModel = true; }
+      var known = {};
+      NEXT_MODELS.forEach(function (m) { known[m[0]] = true; known[String(m[1]).toLowerCase()] = true; known[String(nextModelName(m[0], m[1])).toLowerCase()] = true; });
+      known['select model'] = true;
+      var walk = document.createTreeWalker(pill, NodeFilter.SHOW_TEXT, null), n;
+      while ((n = walk.nextNode())) {
+        var v = (n.nodeValue || '').trim();
+        if (!v) continue;
+        if ((n._dxModel || known[v.toLowerCase()]) && n.nodeValue !== name) { n.nodeValue = name; n._dxModel = true; }
+      }
     }
   }
   async function setNextModel(t, model, name) {
@@ -9328,6 +9353,9 @@
     '.aiondx-toast-action:hover{background:var(--color-fill-2)}',
     // Where a notice happened, and a click that opens it.
     '.aiondx-toast-where{font-size:12px;line-height:18px;font-weight:600;color:var(--color-text-2)}',
+    '.aiondx-toast-close{flex:none;align-self:flex-start;width:22px;height:22px;margin:-2px -6px 0 4px;padding:0;border:0;border-radius:4px;background:transparent;',
+    '  color:var(--color-text-3);font-size:18px;line-height:22px;cursor:pointer}',
+    '.aiondx-toast-close:hover,.aiondx-toast-close:focus-visible{background:var(--color-fill-3);color:var(--color-text-1);outline:none}',
     '.aiondx-toasts .aiondx-toast--link{cursor:pointer}',
     '.aiondx-toasts .aiondx-toast--link:hover,.aiondx-toasts .aiondx-toast--link:focus-visible{outline:none;',
     '  box-shadow:0 0 0 1px rgb(var(--primary-6)),0 4px 10px rgba(0,0,0,.12)}',
@@ -14753,6 +14781,7 @@
     items: [
       ['A lane\u2019s model from its own button', 'In a team lane that is not running, click Select Model in its header: it lists the models (Default, Fable, Opus, Sonnet, Haiku). A pick is saved and starts nothing; Start it now at the bottom wakes the lane. The separate model list in the agent menu is gone.'],
       ['Right-click a tab', 'In a DX Doc, right-click a tab to rename it, add a sub-tab, move it, colour it or delete it. The \u25be button after the tabs is gone.'],
+      ['Notices you can close', 'Every notice at the top of the window has an × that closes it, and closing one never opens the page it is about. A compaction AionDX asks for shows in the chat as just /compact.'],
       ['Fixes', 'After you stop a whole team, your next message to its lead starts the members that Stop held, so the lead can give them work. A stopped lead or member stays asleep: it no longer shows \u201cfailed to start\u201d over the whole team. A picture pasted from a program that hands it over late is attached in full, or a notice says it came through empty. Pictures an agent shows you go into the chat\u2019s own folder, so they draw.'],
     ],
     // earlier releases' items, shown to anyone who has not seen them (someone updating from 0.27.4 sees 0.27.5's too)
@@ -18931,6 +18960,16 @@
   window.__aionDx = {
     clogBalloon: function (sel, title, text) { return clogBalloon(sel, title, text); },
     clogBalloonClear: function () { clogBalloonClear(); },
+    toastNow: function (text, sub, place) { toast(text, sub, place); },
+    lanePillInfo: function (sel) {
+      var pill = document.querySelector(sel);
+      if (!pill) return { pill: false };
+      var list = acctTargets(), out = { pill: true, route: route(), targets: list.map(function (t) { return { key: t.key, kind: t.kind, hasAnchor: !!t.anchor, contains: !!(t.anchor && t.anchor.contains(pill)) }; }) };
+      var t = lanePillTarget(pill);
+      out.target = t ? t.key : null;
+      if (list.length) { var c = teamCache[list[0].teamId]; out.cache = c ? { ok: !!c.ok, map: c.map, backendOf: Object.keys(c.map || {}).map(function (k) { var i = convInfo[c.map[k]]; return i ? i.backend : null; }) } : null; }
+      return out;
+    },
     whatsNew: function () { return clogReleases().map(function (r) { return { release: r.release, date: r.date, items: r.items.map(function (it) { return { title: it[0], how: it[1], pic: clogPicture(r.release, it[0]) }; }) }; }); },
     placesSyncNow: function () { return placesSync(); },
     placesLoadNow: function () { return placesLoad(); },

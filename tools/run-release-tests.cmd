@@ -38,6 +38,9 @@ echo ==== theme and accent >> "%OUT%"
 node tools\test-live-theme.js >> "%OUT%" 2>&1
 echo ==== undo >> "%OUT%"
 node tools\test-live-undo.js >> "%OUT%" 2>&1
+echo ==== lane model button >> "%OUT%"
+node tools\test-live-lane-model.js >> "%OUT%" 2>&1
+type .tmp\test-live-lane-model.out >> "%OUT%"
 echo ==== team lane bolts (Haiku) >> "%OUT%"
 node tools\test-live-lane-bolt.js >> "%OUT%" 2>&1
 type .tmp\test-live-lane-bolt.out >> "%OUT%"
