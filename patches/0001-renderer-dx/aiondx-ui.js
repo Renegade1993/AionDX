@@ -256,7 +256,7 @@
     '"Delivery retry limit reached" notice; those can be stale.';
 
   // Shared with agents; see the header.
-  var BUILD = '2026-12-01.1';
+  var BUILD = '2026-12-03.1';
   var PAGE_LOADED_AT = /[?&]dxopen=0(&|$)/.test(String(location.search || '')) ? 0 : Date.now();   // (the test harness passes dxopen=0) 2026-10-31: nothing the Loop does starts within a minute of the page opening, and a resume time that passed before it opened is dropped
   var SHARED_PREFIX = 'aiondx.loop.';
   var STATUS_PREFIX = 'aiondx.loopstatus.';
@@ -266,7 +266,7 @@
   var MSG_PUSH_DELAY_MS = 800;       // an edited continue message is written once typing pauses
   var AGENT_MARK_MS = 10 * 60000;    // how long the button keeps its "changed by an agent" mark
   var ANNOUNCE_MS = 2 * 60000;       // older changes (read after a restart, say) mark the button without a notice
-  var TOAST_MS = 9000;
+  var TOAST_MS = 9000, TOAST_STAY_MS = 60000;
   var COMPACT_CMDS = ['compact', 'compress'];   // Claude and Codex; Gemini CLI and Qwen
 
   // ---------------------------------------------------------------- state
@@ -1735,6 +1735,8 @@
       label: 'Keep lessons through a compaction', desc: 'A Claude chat’s /compact asks its summary to keep, under “Lessons for skills”, what the session taught that a skill should hold.' },
     { id: 'loop.skillsLine', group: 'The Loop', type: 'bool', default: true,
       label: 'Remind agents of their skills', desc: 'Each Loop nudge to keep working ends with one line: check the project\u2019s skills before a task, and update the matching skill when you learn a better way. Agents rarely open a skill unless told (measured on a team, November 10th).' },
+    { id: 'loop.resumeAfterLimit', group: 'The Loop', type: 'bool', default: false,
+      label: 'Carry on after a usage limit resets', desc: 'Off: when the usage limit a Loop was waiting out resets, the Loop switches off and says so, and nothing starts until you switch it on. On: it sends one nudge at the reset and carries on, for a run you leave overnight.' },
     { id: 'spellcheck', group: 'Typing', type: 'bool', default: true,
       label: 'Check spelling', desc: 'Underline misspelled words in message boxes; right-click one for suggestions.' },
     { id: 'draft.quote', group: 'Typing', type: 'bool', default: true,
@@ -2163,9 +2165,14 @@
       el.querySelector('.aiondx-toast-body').appendChild(actRow);
     }
     toastBox.appendChild(el);
-    // stay: a notice that must not slip by (a chat that came in but cannot be opened) stays until clicked
-    if (place && place.stay) { el.classList.add('aiondx-toast--stay'); el.title = 'Click to close'; if (!place.href) el.addEventListener('click', remove); }
-    else setTimeout(remove, TOAST_MS);
+    // stay: a notice that must not slip by (a chat that came in but cannot be opened) stays much longer than the rest, but no notice stays
+    // for good (a request of 2026-12-03 and of 2026-11-25). The time stops while the pointer is on the notice and starts again when it leaves.
+    var ms = place && place.stay ? TOAST_STAY_MS : TOAST_MS, timer = 0;
+    if (place && place.stay) { el.classList.add('aiondx-toast--stay'); if (!place.href) el.addEventListener('click', remove); }
+    var arm = function () { clearTimeout(timer); timer = setTimeout(remove, ms); };
+    el.addEventListener('mouseenter', function () { clearTimeout(timer); });
+    el.addEventListener('mouseleave', arm);
+    arm();
     return el;
   }
 
@@ -3129,7 +3136,10 @@
   /** A compaction AionDX asks for goes out as "/compact" plus a line telling the summary what to keep (COMPACT_FOCUS); the chat shows only
    *  "/compact" (a request of 2026-12-03: the long line was annoying to see). The agent still gets the whole message. */
   function tidyCompact(content) {
+    var row = content.closest ? content.closest('[id^="message-"]') : null;
+    if (row && row.getAttribute('data-aiondx-cx')) return;   // looked at once: a sent message does not change
     var txt = (content.textContent || '').trim();
+    if (row && txt) row.setAttribute('data-aiondx-cx', '1');
     var want = '/compact ' + COMPACT_FOCUS;
     if (txt !== want) return;   // only the whole message AionDX sends, never a message you wrote
     var w = document.createTreeWalker(content, NodeFilter.SHOW_TEXT, null), n;
@@ -3914,10 +3924,21 @@
     var lim = accountLimit(convId);
     if (lim) {
       if (s.limitUntil !== lim.until) { s.limitUntil = lim.until; s.limitDone = 0; save(t, s); }
-      why(t, s, 'Paused: your Claude account is at its ' + lim.name + ' limit. The Loop carries on at ' + hhmm(lim.until + LIMIT_MARGIN_MS) + ', when it resets.');
+      why(t, s, 'Paused: your Claude account is at its ' + lim.name + ' limit. ' + (opt('loop.resumeAfterLimit') === true
+        ? 'The Loop carries on at ' + hhmm(lim.until + LIMIT_MARGIN_MS) + ', when it resets.'
+        : 'The Loop switches off at ' + hhmm(lim.until + LIMIT_MARGIN_MS) + ', when it resets; nothing starts without you.'));
       return;
     }
-    if (s.limitUntil) { s.limitDone = s.limitUntil; s.limitUntil = 0; save(t, s); }
+    if (s.limitUntil) {
+      if (opt('loop.resumeAfterLimit') === true) { s.limitDone = s.limitUntil; s.limitUntil = 0; save(t, s); }
+      else {
+        // a request of 2026-12-03 ("I NEVER WANT LANES FIRING UP WITHOUT MY ACTION": a Loop left on for two days nudged a lane at the reset)
+        s.limitUntil = 0; s.limitDone = 0; save(t, s);
+        setOn(t, false, 'the limit it was waiting out reset: nothing starts without you');
+        notify(t, 'Loop off for {who}: the usage limit it was waiting out has reset.', 'Nothing starts without you. Switch the Loop on to carry on, or turn on “Carry on after a usage limit resets” in Settings > AionDX > Agents.');
+        return;
+      }
+    }
     var limitResume = !!s.limitDone && (s.lastFired || 0) < s.limitDone;
     // A resume time (see RESUME_WARM_MAX_MS): due now, or still ahead.
     var wake = s.wakeAt || 0;
@@ -6360,14 +6381,78 @@
       ev.preventDefault();
       ev.stopImmediatePropagation();
       var target = ev.target;
+      var typed = ''; try { typed = dt.getData('text') || ''; } catch (e) { typed = ''; }   // read now: the clipboard data of this event is gone later
       clipboardPictures().then(function (got) {
-        if (!got.length) { toast('The picture you pasted came through empty, so it was not attached.', 'The program it came from had not handed it over. Copy it again, or save it and attach the file.'); return; }
+        if (!got.length) {
+          // the text that came with it still goes in; only the empty picture is left out
+          if (typed) {
+            var dt2 = new DataTransfer(); dt2.setData('text', typed);
+            emptyPasteOn = true;
+            try { (target && target.isConnected ? target : document.activeElement || document.body).dispatchEvent(new window.ClipboardEvent('paste', { clipboardData: dt2, bubbles: true, cancelable: true })); }
+            finally { emptyPasteOn = false; }
+          }
+          toast('The picture you pasted came through empty, so it was not attached.', 'The program it came from had not handed it over. Copy it again, or save it and attach the file.');
+          return;
+        }
         var d = new DataTransfer();
         got.forEach(function (f) { d.items.add(f); });
+        if (typed) d.setData('text', typed);
         emptyPasteOn = true;
         try { (target && target.isConnected ? target : document.activeElement || document.body).dispatchEvent(new window.ClipboardEvent('paste', { clipboardData: d, bubbles: true, cancelable: true })); }
         finally { emptyPasteOn = false; }
       });
+    }, true);
+  }
+  // An attachment can be sent with nothing typed (a request of 2026-12-03). AionUi's Send stays off while the box is empty, whatever is
+  // attached. So when files are attached and the box is empty, the box is filled with "Attached: <names>" and every character of it
+  // selected: Send and Enter work at once, and typing replaces it. When the files go and the box still holds only that text, it
+  // goes too. The text is in the box, where you see and change it, before it is sent.
+  function attachedChips(panel) {
+    var out = [], all = panel.querySelectorAll('.relative.inline-block');
+    for (var i = 0; i < all.length; i++) {
+      var c = all[i];
+      if (!c.querySelector('.rd-8px') && !c.querySelector('img')) continue;
+      if (c.closest('[data-testid="sendbox-input"]')) continue;
+      var nm = c.querySelector('span.truncate');
+      out.push(nm ? (nm.textContent || '').trim() : '');
+    }
+    return out;
+  }
+  function attachedLine(names) {
+    var shown = names.map(function (n, i) { return n || (names.length > 1 ? 'picture ' + (i + 1) : 'picture'); });
+    if (shown.length > 3) return 'Attached: ' + shown.length + ' files';
+    return 'Attached: ' + shown.join(', ');
+  }
+  function syncAttachedText() {
+    if (disabled()) return;
+    var panels = document.querySelectorAll('.sendbox-panel');
+    for (var i = 0; i < panels.length; i++) {
+      var panel = panels[i];
+      var box = panel.querySelector('[data-testid="sendbox-input"]');
+      var ta = box && (/^(TEXTAREA|INPUT)$/.test(box.tagName) ? box : box.querySelector('textarea, input'));
+      if (!ta) continue;
+      var names = attachedChips(panel);
+      if (names.length && !ta.value.trim() && !ta._dxAttached) {
+        var line = attachedLine(names);
+        ta._dxAttached = line;
+        setComposerValue(ta, line);
+        try { ta.setSelectionRange(0, line.length); } catch (e) { /* not selectable now */ }
+      } else if (ta._dxAttached) {
+        if (ta.value !== ta._dxAttached) ta._dxAttached = null;                                      // you typed: it is yours now
+        else if (!names.length) { ta._dxAttached = null; setComposerValue(ta, ''); }               // the files went
+        else { var again = attachedLine(names); if (again !== ta._dxAttached) { ta._dxAttached = again; setComposerValue(ta, again); try { ta.setSelectionRange(0, again.length); } catch (e) {} } }
+      }
+    }
+  }
+  function watchAttachedText() {
+    setInterval(function () { try { syncAttachedText(); } catch (e) { /* next tick */ } }, 400);
+    // typing, pasting or deleting while the box holds only the line starts from an empty box
+    document.addEventListener('beforeinput', function (ev) {
+      var ta = ev.target;
+      if (!ta || !ta._dxAttached || ta.value !== ta._dxAttached) return;
+      ta._dxAttached = null;
+      if (/^delete/.test(ev.inputType || '')) { ev.preventDefault(); setComposerValue(ta, ''); return; }
+      setComposerValue(ta, '');
     }, true);
   }
   function watchLanePill() {
@@ -7052,6 +7137,15 @@
     if (!lim) { delete limitNoticed[t.key]; return; }
     if (limitNoticed[t.key] === lim.until) return;
     limitNoticed[t.key] = lim.until;
+    // once per account per limit, whatever chat or lane is on screen, and not again after a reload (a request of 2026-11-25: a team whose lanes
+    // share one account got one notice per lane)
+    var acctKey = 'aionui.dx.limitnotice', seen = {};
+    try { seen = JSON.parse(localStorage.getItem(acctKey)) || {}; } catch (e) { seen = {}; }
+    var uc = usageConv[convId], who = (uc && uc.acct) || convId, nkey = who + ':' + lim.name + ':' + lim.until;
+    Object.keys(seen).forEach(function (k) { if (Number(seen[k]) < Date.now() - 8 * 86400000) delete seen[k]; });
+    if (seen[nkey]) return;
+    seen[nkey] = Date.now();
+    try { localStorage.setItem(acctKey, JSON.stringify(seen)); } catch (e) { /* not kept */ }
     var acts = [];
     var others = claudeAgents().filter(function (a) { return a.agentId !== chatAgent(convId, info).id; });
     if (others.length) acts.push({ label: 'Move to another account', run: function () { var el = acctEls[t.key]; if (el && document.body.contains(el)) openAcctMenu(el); else toast('Open the chat and use its agent button, just left of the model picker.', ''); } });
@@ -7437,6 +7531,7 @@
       if (!box) return;
       var scope = draftScope(t);
       var text = box.value || '';
+      if (box._dxAttached && text === box._dxAttached) text = '';   // the "Attached: ..." line is not a draft: the files it names are not kept
       if (!draftRestored[scope]) {
         // Give AionUi's own in-memory draft a moment to fill the box first.
         var first = draftSeen ? draftSeen.get(box) : 0;
@@ -9353,6 +9448,8 @@
     '.aiondx-toast-action:hover{background:var(--color-fill-2)}',
     // Where a notice happened, and a click that opens it.
     '.aiondx-toast-where{font-size:12px;line-height:18px;font-weight:600;color:var(--color-text-2)}',
+    // a solid background: the message dividers behind a see-through notice showed through it
+    '.aiondx-toasts .aiondx-toast{background:var(--color-bg-popup,var(--color-bg-2)) !important}',
     '.aiondx-toast-close{flex:none;align-self:flex-start;width:22px;height:22px;margin:-2px -6px 0 4px;padding:0;border:0;border-radius:4px;background:transparent;',
     '  color:var(--color-text-3);font-size:18px;line-height:22px;cursor:pointer}',
     '.aiondx-toast-close:hover,.aiondx-toast-close:focus-visible{background:var(--color-fill-3);color:var(--color-text-1);outline:none}',
@@ -13009,6 +13106,17 @@
             action: null });
         });
       }
+      // an account at its usage limit stays visible here until the reset (the notice at the top goes by itself): one item per account, not one per lane
+      var seenLim = {};
+      chats.forEach(function (c) {
+        var lim = accountLimit(c.conv);
+        if (!lim) return;
+        var uc = usageConv[c.conv], id = 'limit:' + ((uc && uc.acct) || c.conv) + ':' + lim.until;
+        if (seenLim[id]) return;
+        seenLim[id] = 1;
+        list.push({ id: id, kind: 'limit', conv: c.conv, who: '', slot: null, team: null, title: 'Claude account at its ' + lim.name + ' limit until ' + hhmm(lim.until),
+          text: 'Nothing sent to an agent on this account is answered until then, so the Loop waits. The Loop switches off at the reset and nothing starts without you; another of your accounts can carry on now (the agent button).', action: null });
+      });
       // skills waiting in a project are one thing, not one per team member (November 16th, 2026: a card per member)
       var seenSk = {};
       list = list.filter(function (n) { if (n.kind !== 'skills') return true; if (seenSk[n.id]) return false; seenSk[n.id] = 1; n.who = ''; n.slot = null; return true; });
@@ -14781,7 +14889,9 @@
     items: [
       ['A lane\u2019s model from its own button', 'In a team lane that is not running, click Select Model in its header: it lists the models (Default, Fable, Opus, Sonnet, Haiku). A pick is saved and starts nothing; Start it now at the bottom wakes the lane. The separate model list in the agent menu is gone.'],
       ['Right-click a tab', 'In a DX Doc, right-click a tab to rename it, add a sub-tab, move it, colour it or delete it. The \u25be button after the tabs is gone.'],
-      ['Notices you can close', 'Every notice at the top of the window has an × that closes it, and closing one never opens the page it is about. A compaction AionDX asks for shows in the chat as just /compact.'],
+      ['Notices you can close', 'Every notice at the top of the window has an × that closes it, and closing one never opens the page it is about. Each goes by itself (after 9 seconds, or a minute for the ones that matter), and the time stops while the pointer is on it. A usage limit is announced once for the account, not once per lane or after a reload, and stays in the chat’s bell until it resets. A compaction AionDX asks for shows in the chat as just /compact.'],
+      ['Send a file with no words', 'Attach a file or a picture to an empty message box and the box fills with “Attached: its name”, all of it selected: press Send or Enter, or type over it.'],
+      ['A usage limit no longer restarts a Loop', 'When the usage limit a Loop was waiting out resets, the Loop switches off and says so, and nothing starts until you switch it on. For a run you leave overnight, turn on “Carry on after a usage limit resets” in Settings > AionDX > Agents.'],
       ['Fixes', 'After you stop a whole team, your next message to its lead starts the members that Stop held, so the lead can give them work. A stopped lead or member stays asleep: it no longer shows \u201cfailed to start\u201d over the whole team. A picture pasted from a program that hands it over late is attached in full, or a notice says it came through empty. Pictures an agent shows you go into the chat\u2019s own folder, so they draw.'],
     ],
     // earlier releases' items, shown to anyone who has not seen them (someone updating from 0.27.4 sees 0.27.5's too)
@@ -18928,6 +19038,7 @@
     watchPickerPress();
     watchLanePill();
     watchEmptyPaste();
+    watchAttachedText();
     // Bubble phase: AionUi's own right-click menus run first and mark the event handled.
     document.addEventListener('contextmenu', onContextMenu);
     render();

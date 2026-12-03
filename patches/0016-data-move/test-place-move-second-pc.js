@@ -181,6 +181,25 @@ try {
   check('D7: the first PC\'s folder under another user is not used', !T.homeHere(path.join(users, 'Other', 'AionDX', 'chat'), { home: path.join(users, 'Me') }));
   check('D7: a folder of this user is', T.homeHere(path.join(users, 'Me', 'AionDX', 'chat'), { home: path.join(users, 'Me') }));
   check('D7: a folder whose parent is not on this PC is not', !T.homeHere(path.join(BASE, 'nope', 'deeper', 'chat'), { home: path.join(users, 'Me') }));
+  // ---- December 3rd, 2026: a team package whose chats are on this PC without the team (turned back into chats here). The sync used to
+  // raise "No team ..." for it every minute; it is skipped and said so, and nothing is written.
+  {
+    const pc8 = makePc('pc8', ['system_default_user', 'u8']);
+    exec(pc8, 'INSERT INTO conversations (id, user_id, name, type, extra, created_at, updated_at) VALUES (?,?,?,?,?,?,?)', 'tc1', 'u8', 'Former lead', 'acp', JSON.stringify({ workspace: path.join(pc8.pc, 'w') }), 1, 5);
+    const pc9 = makePc('pc9', ['system_default_user', 'u9']);
+    const wsT = path.join(pc9.pc, 'tw');
+    fs.mkdirSync(wsT, { recursive: true });
+    exec(pc9, 'INSERT INTO conversations (id, user_id, name, type, extra, created_at, updated_at) VALUES (?,?,?,?,?,?,?)', 'tc1', 'u9', 'Former lead', 'acp', JSON.stringify({ workspace: wsT, teamId: 't9', role: 'lead' }), 1, 5);
+    exec(pc9, 'INSERT INTO teams (id, user_id, name, workspace, agents, created_at, updated_at) VALUES (?,?,?,?,?,?,?)', 't9', 'u9', 'TEP Team', wsT, JSON.stringify([{ slot_id: 's1', conversation_id: 'tc1' }]), 1, 5);
+    const drive9 = path.join(pc9.pc, 'drive');
+    fs.mkdirSync(drive9);
+    let rt = run(pc9, 'move', { items: [{ kind: 't', id: 't9' }], to: drive9 });
+    check('a team is placed on the first PC', rt.code === 0, rt.raw);
+    const tpkg = fs.readdirSync(drive9).map((n) => path.join(drive9, n)).filter((p) => fs.existsSync(path.join(p, 'aiondx-chat.json')))[0];
+    rt = run(pc8, 'import', { package: tpkg });
+    check('a team package whose chats are here without the team is skipped, not an error', rt.code === 0 && rt.out && rt.out.imported && /without the team/.test(String(rt.out.imported.skipped)), rt.raw);
+    check('and nothing was written: no team, the chat as it was', q(pc8, 'SELECT id FROM teams').length === 0 && q(pc8, 'SELECT name FROM conversations')[0].name === 'Former lead' && q(pc8, 'SELECT COUNT(*) AS n FROM conversations')[0].n === 1);
+  }
 } catch (e) {
   check('no exception', false, e.stack);
 } finally {

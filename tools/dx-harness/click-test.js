@@ -1733,6 +1733,38 @@ async function pageTarget() {
       await putStore('aiondx.dead.convZ', null);
     }
 
+    // ---- an attachment goes with nothing typed (2026-12-03) ----
+    {
+      const sc = 'attachonly';
+      await load('theme=light');
+      await sleep(600);
+      const ta = '#solo [data-testid="sendbox-input"]';
+      const val = () => js(`document.querySelector('${ta}').value`);
+      const chip = (name) => js(`(() => { const p = document.querySelector('#solo .sendbox-panel'); const c = document.createElement('div'); c.className = 'relative inline-block mb-10px'; c.setAttribute('data-test-chip', '1');
+        c.innerHTML = '<div class="h-60px flex items-center rd-8px bg-bg-2"><span class="text-14px truncate">' + ${JSON.stringify(name)} + '</span></div>'; p.insertBefore(c, p.firstChild); return 0; })()`);
+      check(sc, 'with nothing attached and nothing typed, the box stays empty', (await val()) === '');
+      await chip('report.pdf');
+      await sleep(900);
+      const sel = await js(`(() => { const t = document.querySelector('${ta}'); return [t.value, t.selectionStart, t.selectionEnd]; })()`);
+      check(sc, 'a file attached to an empty box fills it with "Attached: report.pdf", all of it selected, so Send works', JSON.stringify(sel) === JSON.stringify(['Attached: report.pdf', 0, 20]), JSON.stringify(sel));
+      await clogShot('0.28.8', 'Send a file with no words', '#solo .sendbox-panel');
+      await humanClick(ta);
+      await js(`(() => { const t = document.querySelector('${ta}'); t.focus(); t.setSelectionRange(0, t.value.length); return 0; })()`);
+      await send('Input.insertText', { text: 'what is in it?' });
+      await sleep(500);
+      check(sc, 'typing replaces it', (await val()) === 'what is in it?', await val());
+      await js(`(() => { document.querySelector('[data-test-chip]').remove(); return 0; })()`);
+      await sleep(900);
+      check(sc, 'and what you typed stays when the file goes', (await val()) === 'what is in it?', await val());
+      await js(`(() => { const t = document.querySelector('${ta}'); t.value = ''; t.dispatchEvent(new Event('input', { bubbles: true })); return 0; })()`);
+      await chip('a.png'); await chip('b.pdf');
+      await sleep(900);
+      check(sc, 'two files are named in the line', /^Attached: (a\.png, b\.pdf|b\.pdf, a\.png)$/.test(await val()), await val());
+      await js(`(() => { document.querySelectorAll('[data-test-chip]').forEach((c) => c.remove()); return 0; })()`);
+      await sleep(900);
+      check(sc, 'when the files go and the box still holds only that line, the line goes too', (await val()) === '', await val());
+    }
+
     // ---- every notice has a close button (2026-12-03) ----
     {
       const sc = 'toastx';
@@ -1751,6 +1783,16 @@ async function pageTarget() {
       await js(`window.__aionDx.toastNow('A notice to look at.', 'it stays up until its time or its button', { where: 'Team · Lead' }); 0`);
       await sleep(200);
       await clogShot('0.28.8', 'Notices you can close', '.aiondx-toast .aiondx-toast-close');
+      // a notice goes by itself after 9 s, and the time stops while the pointer is on it
+      await js(`(() => { document.querySelectorAll('.aiondx-toast').forEach((t) => t.remove()); window.__aionDx.toastNow('Hovered notice.', ''); return 0; })()`);
+      await sleep(300);
+      const hp = await centerOf('.aiondx-toast');
+      await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: hp.x, y: hp.y });
+      await sleep(10500);
+      check(sc, 'a notice stays while the pointer is on it', (await js(`document.querySelectorAll('.aiondx-toast').length`)) === 1);
+      await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: 5, y: 600 });
+      await sleep(10500);
+      check(sc, 'and goes by itself once the pointer leaves', (await js(`document.querySelectorAll('.aiondx-toast').length`)) === 0);
       await shot('toast-close-light');
     }
 
@@ -1759,7 +1801,7 @@ async function pageTarget() {
       const sc = 'emptypaste';
       await load('theme=light');
       await sleep(500);
-      await js(`(() => { window.__pastes = []; document.addEventListener('paste', (e) => { window.__pastes.push([...e.clipboardData.files].map((f) => f.name + ':' + f.size)); });
+      await js(`(() => { window.__pastes = []; document.addEventListener('paste', (e) => { window.__pastes.push([...e.clipboardData.files].map((f) => f.name + ':' + f.size)); window.__pasteText = e.clipboardData.getData('text'); });
         window.__clip = [{ types: ['image/png'], getType: async () => new Blob([new Uint8Array([137, 80, 78, 71, 13, 10])], { type: 'image/png' }) }];
         Object.defineProperty(navigator.clipboard, 'read', { configurable: true, value: async () => window.__clip });
         document.querySelectorAll('.aiondx-toast').forEach((t) => t.remove()); return 0; })()`);
@@ -1770,6 +1812,11 @@ async function pageTarget() {
       check(sc, 'a picture pasted as an empty file is held back, the clipboard read again, and the paste goes on with the picture',
         JSON.stringify(await js('window.__pastes')) === JSON.stringify([['image.png:6']]), JSON.stringify(await js('window.__pastes')));
       await js('window.__pastes = []; window.__clip = []; 0');
+      await js(`(() => { const d = new DataTransfer(); d.setData('text', 'some words'); d.items.add(new File([new Uint8Array(0)], 'image.png', { type: 'image/png' }));
+        document.querySelector('#solo [data-testid="sendbox-input"]').dispatchEvent(new ClipboardEvent('paste', { clipboardData: d, bubbles: true, cancelable: true })); return 0; })()`);
+      await sleep(400);
+      check(sc, 'an empty picture that came with text: the text still goes in, the picture does not', JSON.stringify(await js('window.__pastes')) === JSON.stringify([[]]) && (await js('window.__pasteText')) === 'some words', JSON.stringify([await js('window.__pastes'), await js('window.__pasteText')]));
+      await js('window.__pastes = []; 0');
       await pasteIn(0);
       await sleep(400);
       check(sc, 'with still nothing on the clipboard, nothing empty is attached and a notice says why',
@@ -1794,7 +1841,7 @@ async function pageTarget() {
       await js('window.__aionDx.tickNow()');
       check(sc, 'an account at its 5-hour limit gets no nudge', (await posts('/api/conversations/harness1/messages')).length === 0);
       let st = await saved('aionui.dx.harness1');
-      check(sc, 'and the Loop says why, and when it carries on', st && /^Paused: your Claude account is at its 5-hour limit\. The Loop carries on at \d\d:\d\d, when it resets\.$/.test(st.why || ''), st && st.why);
+      check(sc, 'and the Loop says why, and when it carries on', st && /^Paused: your Claude account is at its 5-hour limit\. The Loop switches off at \d\d:\d\d, when it resets; nothing starts without you\.$/.test(st.why || ''), st && st.why);
       check(sc, 'the Loop stays on', (await label('')) === 'Loop · On');
       await js('window.__aionDx.tickNow()');
       check(sc, 'still none on the next check', (await posts('/api/conversations/harness1/messages')).length === 0);
@@ -1810,16 +1857,48 @@ async function pageTarget() {
       await sleep(400);
       check(sc, 'and Move to another account opens the chat\u2019s agent menu', await js(`!!document.querySelector('.aiondx-acct-menu')`));
       await js('document.body.dispatchEvent(new MouseEvent("mousedown", { bubbles: true })); 0');
+      // 2026-12-03: said once per account per limit, and not again after a reload
+      await js('document.querySelectorAll(".aiondx-toast").forEach((t) => t.remove()); 0');
+      await load('theme=light&keepls=1');
+      await armVia('');
+      await putStore('aiondx.usage.acct.k9', { label: 'Main', at: Date.now() - 20000, status: 'rejected',
+        five_hour: { u: 1, reset: nowS + 3600, status: 'rejected' }, seven_day: { u: 0.4, reset: nowS + 3 * 86400, status: 'allowed' } });
+      await putStore('aiondx.usage.conv.harness1', { acct: 'k9', at: Date.now() });
+      await js('window.__aionDx.pullNow()');
+      await js('window.__aionDx.tickNow()');
+      for (let i = 0; i < 5; i++) { await js('window.__aionDx.repaint()'); await sleep(150); }
+      check(sc, 'after a reload the same limit is not announced again', (await js(`[...document.querySelectorAll('.aiondx-toast')].filter((t) => /limit until/.test(t.textContent)).length`)) === 0);
       // The reset passes.
       await putStore('aiondx.usage.acct.k9', { label: 'Main', at: Date.now() - 20000, status: 'rejected',
         five_hour: { u: 1, reset: nowS - 120, status: 'rejected' }, seven_day: { u: 0.4, reset: nowS + 3 * 86400, status: 'allowed' } });
       await js('window.__aionDx.pullNow()');
       await js('window.__aionDx.tickNow()');
+      // 2026-12-03: by default nothing is sent at the reset: the Loop goes off and says so
+      const p0 = await posts('/api/conversations/harness1/messages');
+      st = await saved('aionui.dx.harness1');
+      check(sc, 'at the reset nothing is sent: the Loop switches itself off and says why', p0.length === 0 && st && st.on === false && /nothing starts without you/.test(st.offReason || ''), JSON.stringify([p0.length, st && st.on, st && st.offReason]));
+      await clogShot('0.28.8', 'A usage limit no longer restarts a Loop', '.aiondx-toast');
+      check(sc, 'with a notice that names the way back', (await toasts()).some((x) => /^Loop off for this chat: the usage limit it was waiting out has reset\.Nothing starts without you\./.test(x)), JSON.stringify(await toasts()));
+      // with the option on, the old behaviour: one nudge at the reset
+      await load('theme=light');
+      await js(`window.__aionDx.setOption('loop.resumeAfterLimit', true); 0`);
+      await armVia('');
+      await putStore('aiondx.usage.acct.k9', { label: 'Main', at: Date.now() - 20000, status: 'rejected',
+        five_hour: { u: 1, reset: nowS + 3600, status: 'rejected' }, seven_day: { u: 0.4, reset: nowS + 3 * 86400, status: 'allowed' } });
+      await putStore('aiondx.usage.conv.harness1', { acct: 'k9', at: Date.now() });
+      await js('window.__aionDx.pullNow()');
+      await js('window.__aionDx.tickNow()');
+      await putStore('aiondx.usage.acct.k9', { label: 'Main', at: Date.now() - 20000, status: 'rejected',
+        five_hour: { u: 1, reset: nowS - 120, status: 'rejected' }, seven_day: { u: 0.4, reset: nowS + 3 * 86400, status: 'allowed' } });
+      await js('window.__calls.length = 0; 0');
+      await js('window.__aionDx.pullNow()');
+      await js('window.__aionDx.tickNow()');
       const p = await posts('/api/conversations/harness1/messages');
-      check(sc, 'after the reset it sends one resume nudge that says so', p.length === 1 && /^\[AionDX Loop[^\]]*\] Your Claude account's usage limit has reset \(it is \d\d:\d\d\)\./.test(p[0].body.content), JSON.stringify(p));
+      check(sc, 'with "Carry on after a usage limit resets" on, it sends one resume nudge that says so', p.length === 1 && /^\[AionDX Loop[^\]]*\] Your Claude account's usage limit has reset \(it is \d\d:\d\d\)\./.test(p[0].body.content), JSON.stringify(p));
       check(sc, 'with the usage line at its end', p.length === 1 && /\n\[Usage: 5-hour 0% \(reset\), week 40%\.\]$/.test(p[0].body.content), p[0] && p[0].body.content);
       st = await saved('aionui.dx.harness1');
       check(sc, 'and the pause is cleared', st && !st.limitUntil && !st.limitDone, st && JSON.stringify([st.limitUntil, st.limitDone]));
+      await js(`window.__aionDx.setOption('loop.resumeAfterLimit', false); localStorage.removeItem('aionui.dx.options'); 0`);
 
       // The usage line on an ordinary nudge, and its warning near a limit.
       await load('theme=light');
@@ -3095,7 +3174,7 @@ async function pageTarget() {
       // 2026-12-03: the compaction AionDX asks for shows as "/compact" only; a message you wrote is never touched
       const FOCUS = 'Keep, under “Lessons for skills”, anything this session taught that one of your skills should hold, naming the skill, so you can propose the change after this.';
       await js(`(() => { const u1 = document.getElementById('message-u1');
-        const mk = (id, text) => { const r = u1.cloneNode(true); r.id = id; r.removeAttribute('data-aiondx-kind'); r.querySelector('.whitespace-pre-wrap').textContent = text; u1.parentNode.appendChild(r); };
+        const mk = (id, text) => { const r = u1.cloneNode(true); r.id = id; r.removeAttribute('data-aiondx-kind'); r.removeAttribute('data-aiondx-cx'); r.querySelector('.whitespace-pre-wrap').textContent = text; u1.parentNode.appendChild(r); };
         mk('message-cx1', '/compact ' + ${JSON.stringify(FOCUS)}); mk('message-cx2', 'Please /compact later. ' + ${JSON.stringify(FOCUS)}); mk('message-cx3', '/compact'); return 0; })()`);
       await js('window.__aionDx.repaint()');
       await sleep(300);
@@ -4213,6 +4292,22 @@ async function pageTarget() {
       await shot('bell-paused-light');
       await js(`(() => { window.__stub.routes['GET /api/teams/team1/run-state'] = window.__rsWas; return 0; })()`);
       await js('(() => { delete window.aiondxNotices; delete window.aiondxSignin; const h = document.getElementById("th"); if (h) h.remove(); return 0; })()');
+      // 2026-12-03: an account at its limit stays in the bell until the reset
+      await js("localStorage.removeItem('aionui.dx.bell.seen'); 0");
+      await load('theme=light');
+      await stub([]);
+      await header();
+      const nowL = Math.floor(Date.now() / 1000);
+      await putStore('aiondx.usage.acct.k9', { label: 'Main', at: Date.now() - 20000, status: 'rejected',
+        five_hour: { u: 1, reset: nowL + 3600, status: 'rejected' }, seven_day: { u: 0.4, reset: nowL + 3 * 86400, status: 'allowed' } });
+      await putStore('aiondx.usage.conv.harness1', { acct: 'k9', at: Date.now() });
+      await js('window.__aionDx.pullNow()');
+      await sleep(2800);
+      await humanClick('#th [data-testid="aiondx-bell"]');
+      await sleep(500);
+      const lb = await js(`[...document.querySelectorAll('.aiondx-bell-pop .aiondx-bell-title')].map((e) => e.textContent)`);
+      check(sc, 'an account at its limit is listed in the bell with the time it resets', lb.length === 1 && /^Claude account at its 5-hour limit until \d\d:\d\d$/.test(lb[0]), JSON.stringify(lb));
+      await js('document.querySelectorAll(".aiondx-bell-pop").forEach((e) => e.remove()); 0');
     }
 
     // ---- Claude Docs inside AionDX (R-110, 2026-11-13) ----
@@ -4302,14 +4397,14 @@ async function pageTarget() {
       const c = await card();
       const NEW28 = ['Tabs in your docs', 'Comments, the Claude Docs way', 'Suggest edits yourself', 'Questions, approvals, dates and statuses', 'Richer writing and tables', 'More charts, and drawings', 'Docs you can find', '@@ and @@@ in every chat', 'Chats where you choose', 'Skills in every chat', 'One set of skills for every agent', 'DX Skills', 'Skills that improve themselves', 'Agents plan before they build'];
       const NEW281 = ['Install Claude Code from AionDX', 'Docs stay as you left them', 'Skill changes your way', 'Projects are optional', 'Your messages go out as you type them', 'Fixes'];
-      const NEW288 = ['A lane\u2019s model from its own button', 'Right-click a tab', 'Notices you can close', 'Fixes'];
+      const NEW288 = ['A lane\u2019s model from its own button', 'Right-click a tab', 'Notices you can close', 'Send a file with no words', 'A usage limit no longer restarts a Loop', 'Fixes'];
       const NEW287 = ['Stop means stop', 'Keep some lanes, leave the rest', 'Ctrl+Z as in other programs', 'The context ring after a compaction', 'Your accent under every theme', 'Answer now in a team lane', 'A lane\u2019s model before it starts', 'Run a missed task'];
       const NEW286 = ['Any colour for a lane', 'Write your own answer', 'Answer a message now', 'More than one Claude account', 'A chat becomes a team, and back', 'New Chat keeps your draft', 'Fixes'];
       const NEW285 = ['Lane colours', 'Pictures of any size', 'What changed in your docs', 'Big files go in as links', 'Folders go in as links', 'Archived chats stay where they are kept', 'Chats on a drive work on another PC', 'Usage alerts go off once', 'Claude Code installs with a meter', 'Fixes'];
       const NEW284 = ['Settings, made over', 'The Changelog', 'Tab colours in your docs', 'Pictures full screen', 'Fixes'];
       const NEW283 = ['AionDX settings', 'Chats that share a folder move together', 'Docs go where the chat goes', 'Request notes you can check', 'Ask-first chats are guarded', 'Fixes'];
       check(sc, 'after an update the card names each new thing and says how to use it', c && c.title === 'New in AionDX 0.28.8' && JSON.stringify(c.names) === JSON.stringify(NEW288) &&
-        /click Select Model in its header/.test(c.hows[0]) && /right-click a tab/.test(c.hows[1]) && /× that closes it/.test(c.hows[2]) && /failed to start/.test(c.hows[3]), JSON.stringify(c));
+        /click Select Model in its header/.test(c.hows[0]) && /right-click a tab/.test(c.hows[1]) && /× that closes it/.test(c.hows[2]) && /Attached: its name/.test(c.hows[3]) && /switches off and says so/.test(c.hows[4]) && /failed to start/.test(c.hows[5]), JSON.stringify(c));
       await js(`(() => { localStorage.setItem('aionui.dx.whatsnew.seen', '0.28.5'); return 0; })()`);
       await load('theme=light&keepls=1');
       await sleep(3600);
@@ -4361,7 +4456,7 @@ async function pageTarget() {
       await load('theme=dark&keepls=1');
       await sleep(3600);
       const fd = await js(`(() => { const c = document.querySelector('[data-testid="aiondx-whatsnew"]'); if (!c) return null; const r = c.getBoundingClientRect(); return { top: Math.round(r.top), h: Math.round(r.height), n: c.querySelectorAll('.aiondx-whatsnew-item').length }; })()`);
-      check(sc, 'at 1720 x 1392, dark: the 0.28.8 card (with 0.28.7\'s, 0.28.6\'s, 0.28.5\'s, 0.28.4\'s, 0.28.3\'s, 0.28.2\'s and 0.28.0\'s) is on screen, at most 520 high', fd && fd.top >= 16 && fd.h <= 520 && fd.n === 60, JSON.stringify(fd));
+      check(sc, 'at 1720 x 1392, dark: the 0.28.8 card (with 0.28.7\'s, 0.28.6\'s, 0.28.5\'s, 0.28.4\'s, 0.28.3\'s, 0.28.2\'s and 0.28.0\'s) is on screen, at most 520 high', fd && fd.top >= 16 && fd.h <= 520 && fd.n === 62, JSON.stringify(fd));
       await shot('whatsnew-dark');
       await send('Emulation.clearDeviceMetricsOverride', {});
     }
@@ -6385,10 +6480,10 @@ async function pageTarget() {
       const onPage = async (pg) => { await js(`(() => { let w = document.getElementById('dxset-host'); if (!w) { w = document.createElement('div'); w.id = 'dxset-host'; w.className = 'settings-page-wrapper'; const c = document.createElement('div'); c.className = 'settings-page-content'; const own = document.createElement('div'); own.id = 'aionui-agents'; own.textContent = 'AionUi agent list'; c.appendChild(own); w.appendChild(c); document.body.appendChild(w); const sd = document.createElement('div'); sd.className = 'settings-sider'; sd.id = 'dxset-sider'; const hd = document.createElement('div'); hd.className = 'settings-sider__group-header'; hd.textContent = 'AI Core'; sd.appendChild(hd); const ag = document.createElement('div'); ag.setAttribute('data-settings-id', 'agent'); ag.className = 'settings-sider__item'; ag.textContent = 'Agents'; sd.appendChild(ag); document.body.appendChild(sd); } location.hash = '#/settings/agent?aiondx=PG'; return 0; })()`.replace('PG', pg)); await sleep(800); return js(`[...document.querySelectorAll('[data-testid="aiondx-dxset-' + ${JSON.stringify(pg)} + '"] .aiondx-opt-row')].map(r => r.getAttribute('data-opt'))`); };
       const pgAgents = await onPage('agents'), pgChats = await onPage('chats'), pgTyping = await onPage('typing');
       check(sc, 'each AionDX Settings page has its own options: Agents the Stop and Loop ones, Chats and drives the long-chat ones, Typing the rest',
-        JSON.stringify(pgAgents) === JSON.stringify(['stop.show', 'stop.force', 'loop.skillsLine']) && JSON.stringify(pgChats) === JSON.stringify(['compact.auto', 'lag.bigPage', 'lag.chainPages']) &&
+        JSON.stringify(pgAgents) === JSON.stringify(['stop.show', 'stop.force', 'loop.skillsLine', 'loop.resumeAfterLimit']) && JSON.stringify(pgChats) === JSON.stringify(['compact.auto', 'lag.bigPage', 'lag.chainPages']) &&
         JSON.stringify(pgTyping) === JSON.stringify(['spellcheck', 'draft.quote', 'links.files', 'links.docs', 'voice.system', 'help.tips']), JSON.stringify([pgAgents, pgChats, pgTyping]));
-      const optionIds = ['links.files', 'links.docs', 'help.tips', 'compact.auto', 'skills.atCompact', 'loop.skillsLine', 'spellcheck', 'draft.quote', 'voice.system', 'stop.show', 'stop.force', 'lag.bigPage', 'lag.chainPages'];
-      check(sc, 'every option of the one list is on one of them (Skills on DX Skills)', JSON.stringify(optionIds) === JSON.stringify(['links.files', 'links.docs', 'help.tips', 'compact.auto', 'skills.atCompact', 'loop.skillsLine', 'spellcheck', 'draft.quote', 'voice.system', 'stop.show', 'stop.force', 'lag.bigPage', 'lag.chainPages']), JSON.stringify(optionIds));
+      const optionIds = ['links.files', 'links.docs', 'help.tips', 'compact.auto', 'skills.atCompact', 'loop.skillsLine', 'loop.resumeAfterLimit', 'spellcheck', 'draft.quote', 'voice.system', 'stop.show', 'stop.force', 'lag.bigPage', 'lag.chainPages'];
+      check(sc, 'every option of the one list is on one of them (Skills on DX Skills)', JSON.stringify(optionIds) === JSON.stringify(['links.files', 'links.docs', 'help.tips', 'compact.auto', 'skills.atCompact', 'loop.skillsLine', 'loop.resumeAfterLimit', 'spellcheck', 'draft.quote', 'voice.system', 'stop.show', 'stop.force', 'lag.bigPage', 'lag.chainPages']), JSON.stringify(optionIds));
       const schema = ((await store())['aiondx.options.schema'] || {});
       check(sc, 'the list is published to the settings store for the command line', schema.build && Array.isArray(schema.options) && schema.options.some((o) => o.id === 'links.files' && o.default === 'outside' && o.choices.length === 2) && !schema.options.some((o) => o.id === 'links.external') &&
         schema.options.some((o) => o.id === 'via.loop' && o.type === 'command' && /aiondx loop/.test(o.via)), JSON.stringify(schema).slice(0, 160));

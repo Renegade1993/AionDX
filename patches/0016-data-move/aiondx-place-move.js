@@ -986,6 +986,11 @@ function cmdImport(db, a, ctx) {
   const here = m.convIds.filter((id) => db.prepare('SELECT 1 FROM conversations WHERE id = ?').get(id));
   const last = (a.lastSync || {});   // { version: local version when they last met, exportedAt: the package's then }
   let mode = 'new';
+  // A team package whose chats are here but whose team is not (the team was turned back into chats on this PC): nothing to compare it with,
+  // and bringing it in would write over those chats or make a second team of them. It is left alone, and said so (December 3rd, 2026: the
+  // sync read "No team ..." every minute for such a package, as a failure).
+  if (here.length && m.kind === 't' && !db.prepare('SELECT 1 FROM teams WHERE id = ?').get(m.id))
+    return { imported: { id: m.id, skipped: 'its chats are on this PC without the team (turned back into chats here), so the team was not brought in' } };
   if (here.length) {
     const info = itemInfo(db, { kind: m.kind, id: m.id });
     const localChanged = !last.version || !sameVersion(db, info, last.version);
