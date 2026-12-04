@@ -41,6 +41,9 @@ node tools\test-live-undo.js >> "%OUT%" 2>&1
 echo ==== lane model button >> "%OUT%"
 node tools\test-live-lane-model.js >> "%OUT%" 2>&1
 type .tmp\test-live-lane-model.out >> "%OUT%"
+echo ==== a chat made into a team, from its menu >> "%OUT%"
+node tools\test-live-maketeam.js >> "%OUT%" 2>&1
+type .tmp\test-live-maketeam.out >> "%OUT%"
 echo ==== file with no words (Haiku) >> "%OUT%"
 node tools\test-live-attach.js >> "%OUT%" 2>&1
 type .tmp\test-live-attach.out >> "%OUT%"
