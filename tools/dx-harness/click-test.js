@@ -6351,6 +6351,12 @@ async function pageTarget() {
       um = await meter('[data-slot-id="slotB"]');
       check(sc, 'a team column shows the bars alone, and a reached limit is marked', um && um.compact && um.limit === 'reached' && /5-hour window 100%, limit reached/.test(um.title), JSON.stringify(um));
       check(sc, 'a member with no reading shows none', !(await meter('[data-slot-id="slotA"]')));
+      // a lane wide enough (a one-member team, 2026-12-04: two 36 px bars across a whole window) shows the whole meter, figures too
+      const wide = await js(`(() => { const m = document.querySelector('[data-slot-id="slotB"] [data-testid="aiondx-usage"]'); if (!m) return null; const p = m.parentNode;
+        const keep = p.style.cssText; p.style.cssText = keep + ';width:900px;min-width:900px'; window.__aionDx.repaint();
+        const r = { compact: m.classList.contains('aiondx-usage--compact'), text: getComputedStyle(m.querySelector('.aiondx-usage-text')).display !== 'none' && m.querySelector('.aiondx-usage-text').textContent };
+        p.style.cssText = keep; window.__aionDx.repaint(); r.after = m.classList.contains('aiondx-usage--compact'); return r; })()`);
+      check(sc, 'a team lane wide enough shows the whole meter with its figures, and the bars alone again when narrow', wide && wide.compact === false && wide.text === '5h 100% · wk 80%' && wide.after === true, JSON.stringify(wide));
       // The single view of a team: no column around the member in front (a request of 2026-10-02).
       await load('team=1&single=1&front=slotB&theme=light');
       await putStore('aiondx.usage.acct.k2', { label: 'Second', at: Date.now(), status: 'allowed_warning',
@@ -7284,6 +7290,15 @@ async function pageTarget() {
       const mk = await posts('/api/teams/from-conversation');
       check(sc, 'Make this a team asks AionCore to make this chat the lead, by its id, with the name given', mk.length === 1 && mk[0].body.conversation_id === 'harness1' && mk[0].body.name === 'Harness team', JSON.stringify(mk));
       check(sc, 'then opens the new team and says the chat keeps its history and folder', (await js('location.hash')) === '#/team/teamN' && /^This chat now leads "Harness team"\./.test((await toasts())[0] || '') && /Same history and folder/.test((await toasts())[0] || ''), JSON.stringify([await js('location.hash'), await toasts()]));
+      // the name typed is the team's name even when AionCore stored another (2026-12-04, K: "it names them whatever it wants")
+      await load('theme=light');
+      await js(`(() => { const R = window.__stub.routes; R['POST /api/teams/from-conversation'] = { __status: 201, success: true, data: { id: 'teamM', name: 'Suggested team' } };
+        R['GET /api/teams/teamM'] = { success: true, data: { id: 'teamM', name: 'Suggested team', agents: [] } }; R['PATCH /api/teams/teamM/name'] = { success: true };
+        window.__calls.length = 0; document.querySelectorAll('.aiondx-toast').forEach((t) => t.remove()); return 0; })()`);
+      await js(`window.__aionDx.makeTeam('harness1', 'What I Typed')`);
+      await sleep(400);
+      const rn = await js("window.__calls.filter(c => c.method === 'PATCH' && c.path === '/api/teams/teamM/name').map(c => c.body)");
+      check(sc, 'a name AionCore stored differently is set to the typed one', rn.length === 1 && rn[0] && rn[0].name === 'What I Typed' && /leads "What I Typed"/.test((await toasts())[0] || ''), JSON.stringify([rn, await toasts()]));
       // a chat that is working is not changed
       await load('theme=light');
       await js(`(() => { const R = window.__stub.routes; const c = R['GET /api/conversations/harness1'].data; c.runtime = Object.assign({}, c.runtime || {}, { is_processing: true, state: 'running', turn_id: 't9' });

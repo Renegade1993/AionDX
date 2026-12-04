@@ -7216,6 +7216,7 @@
     if (plan) label = label.replace(/\s*\((?:Free|Pro|Max|Ultra)\)\s*$/i, '');
     return (label ? ', ' + label : '') + (plan ? (label ? ' · ' : ', ') + plan : '');
   }
+  var USAGE_FULL_MIN_PX = 620;   // a team lane's header at least this wide shows the whole usage meter
   function placeUsage(t, beforeEl, convId) {
     var a = usageOf(convId);
     var el = usageEls[t.key];
@@ -7230,7 +7231,10 @@
       usageEls[t.key] = el;
     }
     el._t = t;
-    el.classList.toggle('aiondx-usage--compact', t.kind === 'team' && !t.single);
+    // A team lane shows the bars alone only where its header is narrow (2026-12-04: a one-member team, its header the window's whole width,
+    // showed two 36 px bars and no figures); a wide lane shows the whole meter, as a chat does.
+    var hdrW = beforeEl.parentNode && beforeEl.parentNode.getBoundingClientRect ? beforeEl.parentNode.getBoundingClientRect().width : 0;
+    el.classList.toggle('aiondx-usage--compact', t.kind === 'team' && !t.single && !(hdrW >= USAGE_FULL_MIN_PX));
     if (el.parentNode !== beforeEl.parentNode || el.nextSibling !== beforeEl) beforeEl.parentNode.insertBefore(el, beforeEl);
     // An account with no 5-hour window (Ultra, from 2026-10-30) has no 5-hour figure in its readings: the meter then shows the week alone.
     var has5 = !!windowNow(a.five_hour);
@@ -7253,7 +7257,7 @@
     if (el.title !== tip) { el.title = tip; el.setAttribute('aria-label', tip); }
     el.setAttribute('data-limit', five.status === 'rejected' || week.status === 'rejected' ? 'reached' : '');
     // Too narrow for the whole meter: it gives way, and hovering the account pill shows the same figures.
-    if (t.kind !== 'team' || t.single) {
+    if (!el.classList.contains('aiondx-usage--compact')) {
       el.removeAttribute('data-narrow');
       if (tx.scrollWidth > tx.clientWidth + 1) el.setAttribute('data-narrow', '1');
     }
@@ -12768,6 +12772,14 @@
     if (!r.ok) { toast('Not made into a team.', (j && (j.error || j.message)) || ('HTTP ' + r.status)); return; }
     var t = j ? unwrap(j) : null;
     if (!t || !t.id) { toast('The team was made, but AionDX could not read its id.', 'It is in the Teams list.'); return; }
+    // The name typed in the box is the team's name, whatever answered (2026-12-04, K: "it names them whatever it wants"): read back, set again if not.
+    var back = await getJson('/api/teams/' + encodeURIComponent(t.id));
+    var stored = (back && back.data && back.data.name) || t.name || '';
+    if (stored !== name) {
+      var rn = await sendJson('PATCH', '/api/teams/' + encodeURIComponent(t.id) + '/name', { name: name }).catch(function () { return null; });
+      if (!rn || !rn.ok) toast('The team was made as "' + stored + '", not "' + name + '".', 'Rename it from its menu in the sidebar.', { stay: true });
+    }
+    if (groupCache['t:' + t.id]) groupCache['t:' + t.id].name = name;
     if (groupsState.items['c:' + convId]) { var gid = groupsState.items['c:' + convId]; assignGroup('c:' + convId, null); assignGroup('t:' + t.id, gid); }
     delete convInfo[convId];   // what was read of this chat before it led a team is out of date
     location.hash = '#/team/' + t.id;
