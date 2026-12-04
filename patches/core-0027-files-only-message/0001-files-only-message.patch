@@ -1,0 +1,58 @@
+diff --git a/crates/aionui-conversation/src/service.rs b/crates/aionui-conversation/src/service.rs
+index 3299d435..a9a477a2 100644
+--- a/crates/aionui-conversation/src/service.rs
++++ b/crates/aionui-conversation/src/service.rs
+@@ -4173,7 +4173,8 @@ impl ConversationService {
+         record_message: bool,
+         task_manager: &Arc<dyn IWorkerTaskManager>,
+     ) -> Result<SteerActiveTurn, ConversationError> {
+-        if content.trim().is_empty() {
++        // AionDX core-0027: a message may be files alone, with no words.
++        if content.trim().is_empty() && files.is_empty() {
+             return Err(ConversationError::BadRequest {
+                 reason: "Message content must not be empty".into(),
+             });
+@@ -4276,7 +4277,8 @@ impl ConversationService {
+         req: SendMessageRequest,
+         task_manager: &Arc<dyn IWorkerTaskManager>,
+     ) -> Result<SendMessageResponse, ConversationError> {
+-        if req.content.trim().is_empty() {
++        // AionDX core-0027: a message may be files alone, with no words (the files become its content below).
++        if req.content.trim().is_empty() && req.files.is_empty() {
+             return Err(ConversationError::BadRequest {
+                 reason: "Message content must not be empty".into(),
+             });
+diff --git a/crates/aionui-conversation/src/service_test.rs b/crates/aionui-conversation/src/service_test.rs
+index 43ea9ad3..882c6b72 100644
+--- a/crates/aionui-conversation/src/service_test.rs
++++ b/crates/aionui-conversation/src/service_test.rs
+@@ -4026,6 +4026,29 @@ async fn send_message_returns_accepted() {
+     assert_ne!(response.msg_id, response.turn_id, "turn_id must not reuse msg_id");
+ }
+ 
++/// AionDX core-0027: an empty message with no files is refused; an empty message with files gets past that check
++/// (here it stops later, at the file resolution this test service has no project service for).
++#[tokio::test]
++async fn send_message_with_files_and_no_words_is_not_refused_as_empty() {
++    let (svc, _broadcaster, _repo, _task_mgr) = make_service();
++    let task_mgr: Arc<dyn IWorkerTaskManager> = Arc::new(MockTaskManager::new());
++    let conv = svc.create("user_1", make_create_req()).await.unwrap();
++
++    let empty: SendMessageRequest = serde_json::from_value(json!({ "content": "  " })).unwrap();
++    let err = svc.send_message("user_1", &conv.id, empty, &task_mgr).await.unwrap_err();
++    assert!(err.to_string().contains("must not be empty"), "no words and no files is refused: {err}");
++
++    let files_only: SendMessageRequest = serde_json::from_value(json!({
++        "content": "",
++        "files": [{ "kind": "local", "path": "C:/nowhere/picture.png" }]
++    }))
++    .unwrap();
++    let res = svc.send_message("user_1", &conv.id, files_only, &task_mgr).await;
++    if let Err(e) = &res {
++        assert!(!e.to_string().contains("must not be empty"), "files alone are a message: {e}");
++    }
++}
++
+ /// B5 test double: a mid-turn-capable agent that records `deliver_midturn`
+ /// calls; `scripted_error` lets a test replay a steer rejection. `held_claim`
+ /// (when set) is dropped BEFORE the rejection returns — modelling the live

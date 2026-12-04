@@ -148,7 +148,7 @@ if ($idx -notmatch 'aiondx-mobile-settings\.js') {
 Copy-Item "$root\patches\0020-mobile-settings\qrcodegen.js" "$ext\out\renderer\aiondx-qrcodegen.js" -Force
 Copy-Item "$root\patches\0020-mobile-settings\aiondx-mobile-settings.js" "$ext\out\renderer\aiondx-mobile-settings.js" -Force
 Say "patch 0020: aiondx-qrcodegen.js, aiondx-mobile-settings.js and their script tags"
-foreach ($p in @('0003-local-account', '0006-butler-to-antigravity', '0009-identity', '0012-no-builtin-browser', '0013-chat-anchors', '0014-mcp-oauth-ui-state', '0017-dollar-text', '0018-reply-lane', '0019-question-notice')) {
+foreach ($p in @('0003-local-account', '0006-butler-to-antigravity', '0009-identity', '0012-no-builtin-browser', '0013-chat-anchors', '0014-mcp-oauth-ui-state', '0017-dollar-text', '0018-reply-lane', '0019-question-notice', '0021-send-files-only')) {
   Run $node @("$root\patches\$p\apply.js", $ext) "patch $p"
   Say "patch $p applied"
 }

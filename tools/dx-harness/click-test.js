@@ -1733,7 +1733,9 @@ async function pageTarget() {
       await putStore('aiondx.dead.convZ', null);
     }
 
-    // ---- an attachment goes with nothing typed (2026-12-03) ----
+    // ---- an attachment goes with nothing typed, and nothing is written into the box for it (R-164) ----
+    // Send itself is AionUi's (bundle patch 0021) and is proved on the real app by tools\test-live-attach.js; this stub page proves the
+    // page script leaves the box alone.
     {
       const sc = 'attachonly';
       await load('theme=light');
@@ -1744,25 +1746,21 @@ async function pageTarget() {
         c.innerHTML = '<div class="h-60px flex items-center rd-8px bg-bg-2"><span class="text-14px truncate">' + ${JSON.stringify(name)} + '</span></div>'; p.insertBefore(c, p.firstChild); return 0; })()`);
       check(sc, 'with nothing attached and nothing typed, the box stays empty', (await val()) === '');
       await chip('report.pdf');
-      await sleep(900);
-      const sel = await js(`(() => { const t = document.querySelector('${ta}'); return [t.value, t.selectionStart, t.selectionEnd]; })()`);
-      check(sc, 'a file attached to an empty box fills it with "Attached: report.pdf", all of it selected, so Send works', JSON.stringify(sel) === JSON.stringify(['Attached: report.pdf', 0, 20]), JSON.stringify(sel));
-      await clogShot('0.28.8', 'Send a file with no words', '#solo .sendbox-panel');
+      await sleep(1500);
+      check(sc, 'a file attached to an empty box leaves the box empty: no text is written for it', (await val()) === '', await val());
+      await clogShot('0.28.9', 'Send a file with no words', '#solo .sendbox-panel');
       await humanClick(ta);
-      await js(`(() => { const t = document.querySelector('${ta}'); t.focus(); t.setSelectionRange(0, t.value.length); return 0; })()`);
       await send('Input.insertText', { text: 'what is in it?' });
       await sleep(500);
-      check(sc, 'typing replaces it', (await val()) === 'what is in it?', await val());
+      check(sc, 'what you type goes in as typed', (await val()) === 'what is in it?', await val());
       await js(`(() => { document.querySelector('[data-test-chip]').remove(); return 0; })()`);
       await sleep(900);
-      check(sc, 'and what you typed stays when the file goes', (await val()) === 'what is in it?', await val());
+      check(sc, 'and stays when the file goes', (await val()) === 'what is in it?', await val());
       await js(`(() => { const t = document.querySelector('${ta}'); t.value = ''; t.dispatchEvent(new Event('input', { bubbles: true })); return 0; })()`);
       await chip('a.png'); await chip('b.pdf');
-      await sleep(900);
-      check(sc, 'two files are named in the line', /^Attached: (a\.png, b\.pdf|b\.pdf, a\.png)$/.test(await val()), await val());
+      await sleep(1500);
+      check(sc, 'two files attached still leave the box empty', (await val()) === '', await val());
       await js(`(() => { document.querySelectorAll('[data-test-chip]').forEach((c) => c.remove()); return 0; })()`);
-      await sleep(900);
-      check(sc, 'when the files go and the box still holds only that line, the line goes too', (await val()) === '', await val());
     }
 
     // ---- every notice has a close button (2026-12-03) ----
@@ -4390,27 +4388,28 @@ async function pageTarget() {
           hows: [...c.querySelectorAll('.aiondx-whatsnew-how')].map((e) => e.textContent) }; })()`);
       await load('theme=light');
       await sleep(2600);
-      check(sc, 'a brand-new install (nothing saved yet) shows no card, and marks this release seen', !(await card()) && (await js(`localStorage.getItem('aionui.dx.whatsnew.seen')`)) === '0.28.8');
+      check(sc, 'a brand-new install (nothing saved yet) shows no card, and marks this release seen', !(await card()) && (await js(`localStorage.getItem('aionui.dx.whatsnew.seen')`)) === '0.28.9');
       await js(`(() => { localStorage.removeItem('aionui.dx.whatsnew.seen'); localStorage.setItem('aionui.dx.someSetting', '1'); return 0; })()`);
       await load('theme=light&keepls=1');
       await sleep(2600);
       const c = await card();
       const NEW28 = ['Tabs in your docs', 'Comments, the Claude Docs way', 'Suggest edits yourself', 'Questions, approvals, dates and statuses', 'Richer writing and tables', 'More charts, and drawings', 'Docs you can find', '@@ and @@@ in every chat', 'Chats where you choose', 'Skills in every chat', 'One set of skills for every agent', 'DX Skills', 'Skills that improve themselves', 'Agents plan before they build'];
       const NEW281 = ['Install Claude Code from AionDX', 'Docs stay as you left them', 'Skill changes your way', 'Projects are optional', 'Your messages go out as you type them', 'Fixes'];
-      const NEW288 = ['A lane\u2019s model from its own button', 'Right-click a tab', 'Notices you can close', 'Send a file with no words', 'A usage limit no longer restarts a Loop', 'Fixes'];
+      const NEW289 = ['Send a file with no words', 'A chat becomes the team', 'Fixes'];
+      const NEW288 = ['A lane\u2019s model from its own button', 'Right-click a tab', 'Notices you can close', 'A usage limit no longer restarts a Loop', 'Fixes'];
       const NEW287 = ['Stop means stop', 'Keep some lanes, leave the rest', 'Ctrl+Z as in other programs', 'The context ring after a compaction', 'Your accent under every theme', 'Answer now in a team lane', 'A lane\u2019s model before it starts', 'Run a missed task'];
       const NEW286 = ['Any colour for a lane', 'Write your own answer', 'Answer a message now', 'More than one Claude account', 'A chat becomes a team, and back', 'New Chat keeps your draft', 'Fixes'];
       const NEW285 = ['Lane colours', 'Pictures of any size', 'What changed in your docs', 'Big files go in as links', 'Folders go in as links', 'Archived chats stay where they are kept', 'Chats on a drive work on another PC', 'Usage alerts go off once', 'Claude Code installs with a meter', 'Fixes'];
       const NEW284 = ['Settings, made over', 'The Changelog', 'Tab colours in your docs', 'Pictures full screen', 'Fixes'];
       const NEW283 = ['AionDX settings', 'Chats that share a folder move together', 'Docs go where the chat goes', 'Request notes you can check', 'Ask-first chats are guarded', 'Fixes'];
-      check(sc, 'after an update the card names each new thing and says how to use it', c && c.title === 'New in AionDX 0.28.8' && JSON.stringify(c.names) === JSON.stringify(NEW288) &&
-        /click Select Model in its header/.test(c.hows[0]) && /right-click a tab/.test(c.hows[1]) && /× that closes it/.test(c.hows[2]) && /Attached: its name/.test(c.hows[3]) && /switches off and says so/.test(c.hows[4]) && /failed to start/.test(c.hows[5]), JSON.stringify(c));
+      check(sc, 'after an update the card names each new thing and says how to use it', c && c.title === 'New in AionDX 0.28.9' && JSON.stringify(c.names) === JSON.stringify(NEW289) &&
+        /the file goes by itself\. The box stays empty/.test(c.hows[0]) && /chat itself becomes the team’s lead/.test(c.hows[1]) && /resume time/.test(c.hows[2]) && /usage meter with its figures/.test(c.hows[2]), JSON.stringify(c));
       await js(`(() => { localStorage.setItem('aionui.dx.whatsnew.seen', '0.28.5'); return 0; })()`);
       await load('theme=light&keepls=1');
       await sleep(3600);
       const c6 = await card();
-      check(sc, 'someone updating from 0.28.5 sees 0.28.8’s, 0.28.7’s and 0.28.6’s, each saying how to use it', c6 && JSON.stringify(c6.names) === JSON.stringify(NEW288.concat(NEW287).concat(NEW286)) &&
-        c6.hows.some((h) => /Ctrl\+Z takes back/.test(h)) &&/^Right-click a team member/.test(c6.hows[NEW288.length + NEW287.length]) && /More colours/.test(c6.hows[NEW288.length + NEW287.length]) && /your own answer/.test(c6.hows[NEW288.length + NEW287.length + 1]) && /lightning bolt/.test(c6.hows[NEW288.length + NEW287.length + 2]) && /\+ Add account/.test(c6.hows[NEW288.length + NEW287.length + 3]) && /Make this a team/.test(c6.hows[NEW288.length + NEW287.length + 4]) && /New Chat page/.test(c6.hows[NEW288.length + NEW287.length + 5]) && /asleep/.test(c6.hows[NEW288.length + NEW287.length + 6]), JSON.stringify(c6));
+      check(sc, 'someone updating from 0.28.5 sees 0.28.9’s, 0.28.8’s, 0.28.7’s and 0.28.6’s, each saying how to use it', c6 && JSON.stringify(c6.names) === JSON.stringify(NEW289.concat(NEW288).concat(NEW287).concat(NEW286)) &&
+        c6.hows.some((h) => /Ctrl\+Z takes back/.test(h)) && !c6.hows.some((h) => /Attached: its name/.test(h)) &&/^Right-click a team member/.test(c6.hows[NEW289.length + NEW288.length + NEW287.length]) && /More colours/.test(c6.hows[NEW289.length + NEW288.length + NEW287.length]) && /your own answer/.test(c6.hows[NEW289.length + NEW288.length + NEW287.length + 1]) && /lightning bolt/.test(c6.hows[NEW289.length + NEW288.length + NEW287.length + 2]) && /\+ Add account/.test(c6.hows[NEW289.length + NEW288.length + NEW287.length + 3]) && /Make this a team/.test(c6.hows[NEW289.length + NEW288.length + NEW287.length + 4]) && /New Chat page/.test(c6.hows[NEW289.length + NEW288.length + NEW287.length + 5]) && /asleep/.test(c6.hows[NEW289.length + NEW288.length + NEW287.length + 6]), JSON.stringify(c6));
       await clogShot('0.28.6', 'Fixes', '[data-testid="aiondx-whatsnew"]');
       await clogShot('0.28.8', 'Fixes', '[data-testid="aiondx-whatsnew"]');
       await clogShot('0.28.7', 'Answer now in a team lane', '[data-testid="aiondx-whatsnew"]');   // a fix in AionCore, with no control of its own
@@ -4418,7 +4417,7 @@ async function pageTarget() {
       await load('theme=light&keepls=1');
       await sleep(3600);
       const c4 = await card();
-      check(sc, 'someone updating from 0.27.4 sees everything new since, newest first', c4 && JSON.stringify(c4.names) === JSON.stringify(NEW288.concat(NEW287).concat(NEW286).concat(NEW285).concat(NEW284).concat(NEW283).concat(NEW281).concat(NEW28).concat(['Type in your docs', 'Suggestions', 'Export to Word', 'Charts and diagrams', 'Ask for a DX Doc', 'Compaction by itself', 'DX Docs', 'More Claude accounts'])), JSON.stringify(c4));
+      check(sc, 'someone updating from 0.27.4 sees everything new since, newest first', c4 && JSON.stringify(c4.names) === JSON.stringify(NEW289.concat(NEW288).concat(NEW287).concat(NEW286).concat(NEW285).concat(NEW284).concat(NEW283).concat(NEW281).concat(NEW28).concat(['Type in your docs', 'Suggestions', 'Export to Word', 'Charts and diagrams', 'Ask for a DX Doc', 'Compaction by itself', 'DX Docs', 'More Claude accounts'])), JSON.stringify(c4));
       const box = await js(`(() => { const r = document.querySelector('[data-testid="aiondx-whatsnew"]').getBoundingClientRect(); return { right: Math.round(innerWidth - r.right), bottom: Math.round(innerHeight - r.bottom), w: Math.round(r.width) }; })()`);
       check(sc, 'it sits in the bottom right corner, small', box.right === 16 && box.bottom === 16 && box.w === 360, JSON.stringify(box));
       // November 16th: with 0.28.0's list the card ran off the top of the window ("CAN'T EVEN SEE THE WHOLE THING"). The whole card must
@@ -4456,7 +4455,7 @@ async function pageTarget() {
       await load('theme=dark&keepls=1');
       await sleep(3600);
       const fd = await js(`(() => { const c = document.querySelector('[data-testid="aiondx-whatsnew"]'); if (!c) return null; const r = c.getBoundingClientRect(); return { top: Math.round(r.top), h: Math.round(r.height), n: c.querySelectorAll('.aiondx-whatsnew-item').length }; })()`);
-      check(sc, 'at 1720 x 1392, dark: the 0.28.8 card (with 0.28.7\'s, 0.28.6\'s, 0.28.5\'s, 0.28.4\'s, 0.28.3\'s, 0.28.2\'s and 0.28.0\'s) is on screen, at most 520 high', fd && fd.top >= 16 && fd.h <= 520 && fd.n === 62, JSON.stringify(fd));
+      check(sc, 'at 1720 x 1392, dark: the 0.28.9 card (with 0.28.8\'s, 0.28.7\'s, 0.28.6\'s, 0.28.5\'s, 0.28.4\'s, 0.28.3\'s, 0.28.2\'s and 0.28.0\'s) is on screen, at most 520 high', fd && fd.top >= 16 && fd.h <= 520 && fd.n === 64, JSON.stringify(fd));
       await shot('whatsnew-dark');
       await send('Emulation.clearDeviceMetricsOverride', {});
     }
@@ -6657,7 +6656,7 @@ async function pageTarget() {
           date: c ? (c.querySelector('.aiondx-clog-date') || {}).textContent : '', hidAgents: getComputedStyle(document.getElementById('aionui-agents')).display }; })()`);
       check(sc, 'Settings > About > Changelog: the group renamed About, Changelog after About and marked, every release newest first with all its items, each asking for its picture',
         cl.group === 'About' && cl.next && cl.on && cl.page && JSON.stringify(cl.rels) === JSON.stringify(cl.want) && cl.items === cl.wantItems && cl.items >= 30 &&
-        cl.firstName === 'A lane\u2019s model from its own button' && /^\.\/aiondx-changelog\/v0-28-8-a-lanes-model-from-its-own-button-(light|dark)\.png$/.test(cl.pic) && /^(January|February|March|April|May|June|July|August|September|October|November|December) \d+(st|nd|rd|th), 20\d\d$/.test(cl.date), JSON.stringify(cl));
+        cl.firstName === 'Send a file with no words' && /^\.\/aiondx-changelog\/v0-28-9-send-a-file-with-no-words-(light|dark)\.png$/.test(cl.pic) && /^(January|February|March|April|May|June|July|August|September|October|November|December) \d+(st|nd|rd|th), 20\d\d$/.test(cl.date), JSON.stringify(cl));
       await shot('changelog-light');
       await clogShot("0.28.4", "The Changelog", '[data-testid="aiondx-setnav-changelog"]');
       await page('agents');

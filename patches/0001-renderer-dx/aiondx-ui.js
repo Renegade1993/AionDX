@@ -256,7 +256,7 @@
     '"Delivery retry limit reached" notice; those can be stale.';
 
   // Shared with agents; see the header.
-  var BUILD = '2026-12-03.1';
+  var BUILD = '2026-12-04.1';
   var PAGE_LOADED_AT = /[?&]dxopen=0(&|$)/.test(String(location.search || '')) ? 0 : Date.now();   // (the test harness passes dxopen=0) 2026-10-31: nothing the Loop does starts within a minute of the page opening, and a resume time that passed before it opened is dropped
   var SHARED_PREFIX = 'aiondx.loop.';
   var STATUS_PREFIX = 'aiondx.loopstatus.';
@@ -6412,58 +6412,8 @@
       });
     }, true);
   }
-  // An attachment can be sent with nothing typed (a request of 2026-12-03). AionUi's Send stays off while the box is empty, whatever is
-  // attached. So when files are attached and the box is empty, the box is filled with "Attached: <names>" and every character of it
-  // selected: Send and Enter work at once, and typing replaces it. When the files go and the box still holds only that text, it
-  // goes too. The text is in the box, where you see and change it, before it is sent.
-  function attachedChips(panel) {
-    var out = [], all = panel.querySelectorAll('.relative.inline-block');
-    for (var i = 0; i < all.length; i++) {
-      var c = all[i];
-      if (!c.querySelector('.rd-8px') && !c.querySelector('img')) continue;
-      if (c.closest('[data-testid="sendbox-input"]')) continue;
-      var nm = c.querySelector('span.truncate');
-      out.push(nm ? (nm.textContent || '').trim() : '');
-    }
-    return out;
-  }
-  function attachedLine(names) {
-    var shown = names.map(function (n, i) { return n || (names.length > 1 ? 'picture ' + (i + 1) : 'picture'); });
-    if (shown.length > 3) return 'Attached: ' + shown.length + ' files';
-    return 'Attached: ' + shown.join(', ');
-  }
-  function syncAttachedText() {
-    if (disabled()) return;
-    var panels = document.querySelectorAll('.sendbox-panel');
-    for (var i = 0; i < panels.length; i++) {
-      var panel = panels[i];
-      var box = panel.querySelector('[data-testid="sendbox-input"]');
-      var ta = box && (/^(TEXTAREA|INPUT)$/.test(box.tagName) ? box : box.querySelector('textarea, input'));
-      if (!ta) continue;
-      var names = attachedChips(panel);
-      if (names.length && !ta.value.trim() && !ta._dxAttached) {
-        var line = attachedLine(names);
-        ta._dxAttached = line;
-        setComposerValue(ta, line);
-        try { ta.setSelectionRange(0, line.length); } catch (e) { /* not selectable now */ }
-      } else if (ta._dxAttached) {
-        if (ta.value !== ta._dxAttached) ta._dxAttached = null;                                      // you typed: it is yours now
-        else if (!names.length) { ta._dxAttached = null; setComposerValue(ta, ''); }               // the files went
-        else { var again = attachedLine(names); if (again !== ta._dxAttached) { ta._dxAttached = again; setComposerValue(ta, again); try { ta.setSelectionRange(0, again.length); } catch (e) {} } }
-      }
-    }
-  }
-  function watchAttachedText() {
-    setInterval(function () { try { syncAttachedText(); } catch (e) { /* next tick */ } }, 400);
-    // typing, pasting or deleting while the box holds only the line starts from an empty box
-    document.addEventListener('beforeinput', function (ev) {
-      var ta = ev.target;
-      if (!ta || !ta._dxAttached || ta.value !== ta._dxAttached) return;
-      ta._dxAttached = null;
-      if (/^delete/.test(ev.inputType || '')) { ev.preventDefault(); setComposerValue(ta, ''); return; }
-      setComposerValue(ta, '');
-    }, true);
-  }
+  // An attachment can be sent with nothing typed (R-164). Nothing is written into the message box for it: Send, Enter and Save to Draft
+  // box count an attached file as something to send (bundle patch 0021), and AionCore takes a message that is files alone (core-0027).
   function watchLanePill() {
     document.addEventListener('click', function (ev) {
       try {
@@ -7544,7 +7494,6 @@
       if (!box) return;
       var scope = draftScope(t);
       var text = box.value || '';
-      if (box._dxAttached && text === box._dxAttached) text = '';   // the "Attached: ..." line is not a draft: the files it names are not kept
       if (!draftRestored[scope]) {
         // Give AionUi's own in-memory draft a moment to fill the box first.
         var first = draftSeen ? draftSeen.get(box) : 0;
@@ -14927,17 +14876,20 @@
   // opens on the Welcome screen, marks it seen without showing it.
   var WHATS_NEW = {
     // the release being built: its date is set the day it is released (the Changelog shows it)
-    release: '0.28.8', date: '2026-12-01',
+    release: '0.28.9', date: '',
     items: [
+      ['Send a file with no words', 'Attach a file or a picture and press Send or Enter with the message box empty: the file goes by itself. The box stays empty; 0.28.8’s “Attached:” line is gone.'],
+      ['A chat becomes the team', 'Right-click a chat and choose Make this a team: the name you type is the team’s name, and the chat itself becomes the team’s lead. It leaves the chat list and opens as the team, with Add member. Its menu has Open its team page and Dissolve.'],
+      ['Fixes', 'A team stopped after 30 idle minutes starts again at its Loop’s resume time. A wide team lane shows the usage meter with its figures, not only the bars.'],
+    ],
+    // earlier releases' items, shown to anyone who has not seen them (someone updating from 0.27.4 sees 0.27.5's too)
+    earlier: [{ release: '0.28.8', date: '2026-12-01', items: [
       ['A lane\u2019s model from its own button', 'In a team lane that is not running, click Select Model in its header: it lists the models (Default, Fable, Opus, Sonnet, Haiku). A pick is saved and starts nothing; Start it now at the bottom wakes the lane. The separate model list in the agent menu is gone.'],
       ['Right-click a tab', 'In a DX Doc, right-click a tab to rename it, add a sub-tab, move it, colour it or delete it. The \u25be button after the tabs is gone.'],
       ['Notices you can close', 'Every notice at the top of the window has an × that closes it, and closing one never opens the page it is about. Each goes by itself (after 9 seconds, or a minute for the ones that matter), and the time stops while the pointer is on it. A usage limit is announced once for the account, not once per lane or after a reload, and stays in the chat’s bell until it resets. A compaction AionDX asks for shows in the chat as just /compact.'],
-      ['Send a file with no words', 'Attach a file or a picture to an empty message box and the box fills with “Attached: its name”, all of it selected: press Send or Enter, or type over it.'],
       ['A usage limit no longer restarts a Loop', 'When the usage limit a Loop was waiting out resets, the Loop switches off and says so, and nothing starts until you switch it on. For a run you leave overnight, turn on “Carry on after a usage limit resets” in Settings > AionDX > Agents.'],
       ['Fixes', 'After you stop a whole team, your next message to its lead starts the members that Stop held, so the lead can give them work. A stopped lead or member stays asleep: it no longer shows \u201cfailed to start\u201d over the whole team. A picture pasted from a program that hands it over late is attached in full, or a notice says it came through empty. Pictures an agent shows you go into the chat\u2019s own folder, so they draw.'],
-    ],
-    // earlier releases' items, shown to anyone who has not seen them (someone updating from 0.27.4 sees 0.27.5's too)
-    earlier: [{ release: '0.28.7', date: '2026-11-28', items: [
+    ] }, { release: '0.28.7', date: '2026-11-28', items: [
       ['Stop means stop', 'When you press Stop, that chat or team member stays stopped: the Loop goes off, and nothing wakes it again but you. Not its team lead, another chat, a scheduled message, a resume after a limit or the automatic compaction. Send it a message from its box and it starts as usual.'],
       ['Keep some lanes, leave the rest', 'In a team’s menu, Turn back into separate chats has a Keep box for every lane, the lead’s too. Ticked lanes become chats of their own; the ones you untick are left behind with the team, archived (Settings > Archived brings one back) or, if you choose, deleted. Agents can do it for you on your word.'],
       ['Ctrl+Z as in other programs', 'In the message box, Ctrl+Z takes back the last word you typed, a paste, or text put in by voice or an @@ name, and brings deleted text back selected; Ctrl+Y or Ctrl+Shift+Z puts it back. Right-click the box for Undo and Redo too. Each chat keeps its own history until you send.'],
@@ -19080,7 +19032,6 @@
     watchPickerPress();
     watchLanePill();
     watchEmptyPaste();
-    watchAttachedText();
     setInterval(function () { try { teamLeadRedirect(); } catch (e) { /* next time */ } }, 1500);
     // Bubble phase: AionUi's own right-click menus run first and mark the event handled.
     document.addEventListener('contextmenu', onContextMenu);
