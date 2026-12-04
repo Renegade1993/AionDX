@@ -80,6 +80,18 @@ const TYPED = 'Typed By The User';
     check('the team is named what was typed', !!mine && mine.name === TYPED, JSON.stringify(mine && mine.name));
     check('the chat leads it, with no one else yet', !!mine && (mine.assistants || mine.agents || []).length === 1, '');
     log('hash ' + await app.js('location.hash'));
+    // the chat list after the conversion: the chat must not stay as a separate chat entry beside its team (2026-12-04, K: "LEAVES BEHIND A
+    // ORPHAN SINGLE-AGENT CONVERSATION")
+    const orphan = async () => app.js(`[...document.querySelectorAll('.chat-history__item')].filter((e) => /TEP Team Leader/.test(e.textContent || '')).length`);
+    const teamRows = async () => app.js(`[...document.querySelectorAll('[data-testid^="team-icon-"], [data-testid^="team-item-"], .team-history__item')].map((e) => (e.textContent || '').trim().slice(0, 40)).filter((s) => s)`);
+    await sleep(2500);
+    const o1 = await orphan();
+    log('chat entries still named for the chat, 2.5 s after: ' + o1 + '; team rows: ' + JSON.stringify(await teamRows()));
+    await sleep(8000);
+    const o2 = await orphan();
+    log('and 10.5 s after: ' + o2);
+    check('no separate chat entry is left beside the new team', o2 === 0, String(o2));
+    await shot('maketeam-sidebar.png');
     await sleep(5000);
     const ui = await app.js(`(() => ({ hash: location.hash, buttons: [...document.querySelectorAll('button,[role=button],[data-testid]')].map((b) => (b.getAttribute('data-testid') || '') + '|' + (b.getAttribute('aria-label') || '') + '|' + (b.textContent || '').trim().slice(0, 30)).filter((s) => /add|member|agent|plus|team|lead/i.test(s)).slice(0, 40), svgPlus: !!document.querySelector('.i-icon-plus, [class*="plus"]') }))()`);
     log('team page: ' + JSON.stringify(ui));

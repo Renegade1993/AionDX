@@ -158,7 +158,7 @@ index 1ccd15e4..980b25f4 100644
      InterruptTeamAgentRequest, SetConfigOptionRequest, SetConfigOptionResponse, SteerTeamAgentRequest, TeamActivityCursor,
      TeamActivityPageResponse, TeamAgentResponse, TeamAgentRuntimeStatus, TeamContextResetAvailability,
      TeamContextResetResponse, TeamContextResetRuntimeStatus, TeamContextResetStatus, TeamInterruptAgentResponse,
-@@ -841,6 +842,160 @@ impl TeamSessionService {
+@@ -841,6 +842,174 @@ impl TeamSessionService {
          self.build_team_response(user_id, &team).await
      }
  
@@ -281,6 +281,8 @@ index 1ccd15e4..980b25f4 100644
 +        };
 +        info!(team_id = %team.id, conversation_id = %conversation_id, "Team created from a conversation (core-0025)");
 +        self.broadcast_team_created(user_id, &team.id, &team.name);
++        // the chat list refetches and folds this chat into its team (without it the chat stayed in the list as a separate chat)
++        self.broadcast_conversation_list_changed(user_id, &conversation_id);
 +        self.build_team_response(user_id, &team).await
 +    }
 +
@@ -313,13 +315,25 @@ index 1ccd15e4..980b25f4 100644
 +        self.add_agent_locks.remove(team_id);
 +        info!(team_id = %team_id, members = members.len(), "Team dissolved into plain conversations (core-0025)");
 +        self.broadcast_team_removed(user_id, team_id);
++        for m in &members {
++            self.broadcast_conversation_list_changed(user_id, &m.conversation_id);
++        }
 +        Ok(DissolveTeamResponse { team_id: team_id.to_owned(), members })
++    }
++
++    /// AionDX core-0025: tell the clients a conversation's team marker changed, so their chat list refetches: a chat that
++    /// now leads a team leaves the list (it is shown as its team), and one handed back by a dissolve joins it.
++    fn broadcast_conversation_list_changed(&self, user_id: &str, conversation_id: &str) {
++        self.broadcaster.broadcast(WebSocketMessage::new(
++            "conversation.listChanged",
++            serde_json::json!({ "user_id": user_id, "conversation_id": conversation_id, "action": "updated" }),
++        ));
 +    }
 +
      pub async fn list_teams(&self, user_id: &str) -> Result<Vec<TeamResponse>, TeamError> {
          let rows = self.repo.list_teams_by_user(user_id).await?;
          let mut teams = Vec::with_capacity(rows.len());
-@@ -3347,7 +3502,7 @@ mod tests {
+@@ -3347,7 +3516,7 @@ mod tests {
          IWorkerTaskManager, IdleCleanupCoordinator,
      };
      use aionui_api_types::{
@@ -328,7 +342,7 @@ index 1ccd15e4..980b25f4 100644
          TeamContextResetAvailability, TeamContextResetRuntimeStatus, TeamContextResetStatus, TeamRunTargetRole,
      };
      use aionui_common::{AgentKillReason, AgentType, ConversationStatus, TimestampMs, now_ms};
-@@ -3665,6 +3820,61 @@ mod tests {
+@@ -3665,6 +3834,61 @@ mod tests {
          }
      }
  
