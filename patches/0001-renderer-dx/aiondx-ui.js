@@ -256,7 +256,7 @@
     '"Delivery retry limit reached" notice; those can be stale.';
 
   // Shared with agents; see the header.
-  var BUILD = '2026-12-04.1';
+  var BUILD = '2026-12-04.2';
   var PAGE_LOADED_AT = /[?&]dxopen=0(&|$)/.test(String(location.search || '')) ? 0 : Date.now();   // (the test harness passes dxopen=0) 2026-10-31: nothing the Loop does starts within a minute of the page opening, and a resume time that passed before it opened is dropped
   var SHARED_PREFIX = 'aiondx.loop.';
   var STATUS_PREFIX = 'aiondx.loopstatus.';
@@ -9397,6 +9397,12 @@
     // the button for 10 minutes, with a notice at the top of the window when it happens.
     '.aiondx-loop--agent .aiondx-loop-btn::before{content:"";position:absolute;bottom:-2px;right:-2px;width:9px;height:9px;',
     '  border-radius:50%;background:rgb(var(--purple-6,114,46,209));box-shadow:0 0 0 2px var(--color-bg-2)}',
+    // AionUi's title bar (the top 42 px) is a window drag area: Windows takes a click there as the start of a drag, so a notice, menu or
+    // dialog of ours drawn over it got no clicks (December 4th: a notice's × did nothing). Each opts out; the empty space around
+    // the notices (pointer-events:none) stays draggable.
+    '.aiondx-toasts .aiondx-toast,.aiondx-bell-pop,.aiondx-coach,.aiondx-colour-menu,.aiondx-cpanel,.aiondx-ctxmenu,.aiondx-docs,.aiondx-gdlg,',
+    '.aiondx-gmenu,.aiondx-lightbox,.aiondx-mention-menu,.aiondx-menu,.aiondx-place-missing,.aiondx-places-ask,.aiondx-places-menu,.aiondx-signin,',
+    '.aiondx-skills-pop,.aiondx-tip,.aiondx-uspanel,.aiondx-viewer,.aiondx-welcome-backdrop,.aiondx-whatsnew,.dx-linkbox,.dx-comment-btn,.dx-menu,.aiondx-mobile-overlay{-webkit-app-region:no-drag}',
     '.aiondx-toasts{position:fixed;top:16px;left:50%;transform:translateX(-50%);z-index:10060;display:flex;',
     '  flex-direction:column;align-items:center;gap:8px;pointer-events:none}',
     '.aiondx-toasts .aiondx-toast{display:flex;align-items:flex-start;gap:8px;max-width:440px;margin:0;text-align:left;',

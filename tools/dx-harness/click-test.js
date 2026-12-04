@@ -1772,6 +1772,15 @@ async function pageTarget() {
         window.__aionDx.toastNow('A plain notice.', 'with a note'); window.__aionDx.toastNow('A notice that opens a page.', '', { where: 'Team · Lead', href: '#/team/team1' }); return 0; })()`);
       await sleep(200);
       check(sc, 'every notice has a close button, a plain one and one that opens a page', (await js(`document.querySelectorAll('.aiondx-toast .aiondx-toast-close').length`)) === 2);
+      // AionUi's title bar is a window drag area (-webkit-app-region:drag, 42 px); in the app a click there starts a drag, so a notice over it
+      // took no clicks (December 4th). A browser has no drag areas, so the check is the style the app obeys, on a notice and on each popup.
+      const reg = await js(`(() => { const bar = document.createElement('div'); bar.className = 'app-titlebar app-titlebar--desktop'; bar.style.cssText = 'position:fixed;top:0;left:0;right:0;height:42px;-webkit-app-region:drag';
+        document.body.appendChild(bar); const rg = (e) => getComputedStyle(e).getPropertyValue('-webkit-app-region') || getComputedStyle(e).getPropertyValue('app-region');
+        const t = document.querySelector('.aiondx-toast'); const x = t.querySelector('.aiondx-toast-close').getBoundingClientRect();
+        const pops = ['aiondx-ctxmenu', 'aiondx-menu', 'aiondx-gdlg', 'aiondx-bell-pop', 'aiondx-tip', 'aiondx-whatsnew', 'dx-menu'].map((c) => { const e = document.createElement('div'); e.className = c; document.body.appendChild(e); const v = rg(e); e.remove(); return c + ':' + v; });
+        const out = { bar: rg(bar), toast: rg(t), xTop: Math.round(x.top), wrap: rg(document.querySelector('.aiondx-toasts')), pops }; bar.remove(); return out; })()`);
+      check(sc, 'a notice over the title bar opts out of its drag area, so its × and its text take clicks in the app; so does every AionDX popup',
+        !!reg && reg.bar === 'drag' && reg.toast === 'no-drag' && reg.xTop < 42 && reg.pops.every((p) => /:no-drag$/.test(p)), JSON.stringify(reg));
       await humanClick('.aiondx-toast:not(.aiondx-toast--link) .aiondx-toast-close');
       await sleep(150);
       check(sc, 'the button closes the plain notice and only that one', (await js(`document.querySelectorAll('.aiondx-toast').length`)) === 1 && (await js(`document.querySelectorAll('.aiondx-toast--link').length`)) === 1);
