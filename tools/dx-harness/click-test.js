@@ -7297,6 +7297,16 @@ async function pageTarget() {
       await js(`window.__aionDx.makeTeam('harness1', 'Harness team')`);
       await sleep(200);
       check(sc, 'an AionCore without the route says it cannot yet', /^This AionCore cannot make a chat into a team yet\./.test((await toasts())[0] || ''), JSON.stringify(await toasts()));
+      // a chat that already leads a team (2026-12-04: its menu still offered Make this a team, refused the second time; its own page had
+      // no Add member): not offered again, the team's page and the way back instead, and its own page opens the team's
+      await load('theme=light');
+      await js(`(() => { const d = window.__stub.routes['GET /api/conversations/harness1'].data; d.extra = Object.assign({}, d.extra || {}, { teamId: 'teamL', role: 'lead' }); return 0; })()`);
+      await js("window.__aionDx.forgetChatInfo('harness1'); location.hash = '#/conversation/harness1'; 0");
+      let hashNow = '';
+      for (let i = 0; i < 12 && hashNow !== '#/team/teamL'; i++) { await sleep(500); hashNow = await js('location.hash'); }
+      check(sc, 'the page of a chat that leads a team opens the team’s page', hashNow === '#/team/teamL', hashNow);
+      const leadIds = await js(`window.__aionDx.menuActionIds('c:harness1')`);
+      check(sc, 'its menu has Open its team page and Turn back into separate chats, and no Make this a team', leadIds.includes('openteam') && leadIds.includes('dissolve') && !leadIds.includes('maketeam'), JSON.stringify(leadIds));
       // back into chats: one dialog, a choice per member, the lead always kept; what was in flight goes to a DX Doc first
       await load('team=1&theme=light');
       await sleep(600);

@@ -6042,7 +6042,8 @@
       if (!g.err && g.data) {
         var x = g.data.extra || {};
         convInfo[convId] = { at: Date.now(), backend: String(x.backend || (g.data.assistant && g.data.assistant.backend) || ''),
-          agentId: String(x.agent_id || ''), workspace: String(x.workspace || ''), name: String(g.data.name || '') };
+          agentId: String(x.agent_id || ''), workspace: String(x.workspace || ''), name: String(g.data.name || ''),
+          teamId: String(x.teamId || ''), teamRole: String(x.role || '') };
       }
     }, function () { convInfoFailed[convId] = Date.now(); }).then(function () {
       delete convInfoLoading[convId];
@@ -12671,10 +12672,15 @@
         toast(ok === ts.length ? 'Restarted.' : 'Restarted ' + ok + ' of ' + ts.length + '.', 'Whatever was running ended. The session and its context carry on.');
       } });
     // R-134 (0.28.6): a chat becomes a team's lead in place, and a team goes back to separate chats (AionCore patch core-0025)
-    if (!team && ts.length) out.push({ id: 'maketeam', icon: SVG_X_RESTART, label: 'Make this a team\u2026',
+    // A chat that already leads a team is not offered "Make this a team" again (2026-12-04: the menu still did, and the second try
+    // was refused with "already belongs to a team"); it gets the team's page and the way back instead.
+    var leadTeam = !team && key.charAt(0) === 'c' && convInfo[key.slice(2)] && convInfo[key.slice(2)].teamId ? convInfo[key.slice(2)].teamId : '';
+    if (leadTeam) out.push({ id: 'openteam', icon: SVG_X_RESTART, label: 'Open its team page',
+      run: function () { location.hash = '#/team/' + leadTeam; } });
+    if (!team && !leadTeam && ts.length) out.push({ id: 'maketeam', icon: SVG_X_RESTART, label: 'Make this a team\u2026',
       run: function () { var c = key.slice(2); askGroupName('Make this chat a team', ((groupCache[key] && groupCache[key].name) || 'New') + ' team', 'Make the team', function (name) { makeTeamFromChat(c, name).catch(function (e) { toast('Not made into a team.', String(e && e.message || e)); }); }, '__rename__'); } });
-    if (team) out.push({ id: 'dissolve', icon: SVG_X_ARCHIVE, danger: true, label: 'Turn back into separate chats\u2026',
-      run: function () { openDissolveDialog(key.slice(2)).catch(function (e) { toast('Not changed.', String(e && e.message || e)); }); } });
+    if (team || leadTeam) out.push({ id: 'dissolve', icon: SVG_X_ARCHIVE, danger: true, label: 'Turn back into separate chats\u2026',
+      run: function () { openDissolveDialog(team ? key.slice(2) : leadTeam).catch(function (e) { toast('Not changed.', String(e && e.message || e)); }); } });
     if (cacheBridge()) out.push({ id: 'disk', icon: SVG_X_DISK, label: 'Clear disk caches\u2026',
       run: function () {
         var c = key.charAt(0) === 'c' ? key.slice(2) : (ts[0] && ts[0].convId);
@@ -12763,9 +12769,24 @@
     var t = j ? unwrap(j) : null;
     if (!t || !t.id) { toast('The team was made, but AionDX could not read its id.', 'It is in the Teams list.'); return; }
     if (groupsState.items['c:' + convId]) { var gid = groupsState.items['c:' + convId]; assignGroup('c:' + convId, null); assignGroup('t:' + t.id, gid); }
+    delete convInfo[convId];   // what was read of this chat before it led a team is out of date
     location.hash = '#/team/' + t.id;
     toast('This chat now leads "' + name + '".', 'Same history and folder. Its agent starts as the lead with your next message. Add members with + on the team page, or ask the lead to.');
     schedule();
+  }
+  // The page of a chat that leads a team is the team's page: on its own page there is no Add member and no team (2026-12-04: a chat made
+  // into a team and then opened from the sidebar had neither, and its menu offered Make this a team again). Once per visit, to the lead only.
+  var leadRedirected = {};
+  function teamLeadRedirect() {
+    if (disabled()) return;
+    var r = route();
+    if (!r || r.kind !== 'conv') return;
+    var info = convInfo[r.id];
+    if (!info) { loadConvInfo(r.id); return; }
+    if (!info.teamId || info.teamRole !== 'lead') return;
+    if (leadRedirected[r.id] && Date.now() - leadRedirected[r.id] < 60000) return;
+    leadRedirected[r.id] = Date.now();
+    location.hash = '#/team/' + info.teamId;
   }
   var dissolveDlg = null;
   async function openDissolveDialog(teamId) {
@@ -12879,6 +12900,7 @@
     var j = null;
     try { j = await r.json(); } catch (e) { j = null; }
     if (!r.ok) throw new Error((j && (j.error || j.message)) || ('HTTP ' + r.status));
+    rows.forEach(function (m) { if (m && m.conversation_id) delete convInfo[m.conversation_id]; });   // they carry no team now
     var done = 0, missed = 0;
     for (var i = 0; i < left.length; i++) {
       var a = await (del
@@ -19047,6 +19069,7 @@
     watchLanePill();
     watchEmptyPaste();
     watchAttachedText();
+    setInterval(function () { try { teamLeadRedirect(); } catch (e) { /* next time */ } }, 1500);
     // Bubble phase: AionUi's own right-click menus run first and mark the event handled.
     document.addEventListener('contextmenu', onContextMenu);
     render();
@@ -19115,6 +19138,9 @@
     moveRefusal: function (status, body) { return moveRefusal(status, body); },
     menuActionIds: function (key) { return menuActions(key).map(function (x) { return x.id; }); },
     makeTeam: function (conv, name) { return makeTeamFromChat(conv, name); },
+    // the menu line's own action (what its click runs), so a test can go through the real dialog
+    forgetChatInfo: function (id) { delete convInfo[id]; },
+    menuRun: function (key, id) { var a = menuActions(key).filter(function (x) { return x.id === id; })[0]; return a ? a.run() : null; },
     dissolveDialog: function (teamId) { return openDissolveDialog(teamId); },
     acctAnswer: function (q) { return acctAnswer(q); },
     // the right-click menu (patch 0009): the message box's own Undo and Redo

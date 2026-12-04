@@ -237,7 +237,7 @@ index 1ccd15e4..980b25f4 100644
 +        self.conversation_port
 +            .patch_runtime_config(
 +                &conversation_id,
-+                serde_json::json!({ "teamId": team_id, "slot_id": slot_id, "role": TeammateRole::Lead.to_string() }),
++                serde_json::json!({ "teamId": team_id, "slot_id": slot_id, "role": TeammateRole::Lead.to_string(), "team_mcp_stdio_config": null }),
 +            )
 +            .await?;
 +        let agents = vec![lead];
@@ -260,7 +260,7 @@ index 1ccd15e4..980b25f4 100644
 +        if let Err(e) = self.repo.create_team(&row).await {
 +            let _ = self
 +                .conversation_port
-+                .patch_runtime_config(&conversation_id, serde_json::json!({ "teamId": null, "slot_id": null, "role": null }))
++                .patch_runtime_config(&conversation_id, serde_json::json!({ "teamId": null, "slot_id": null, "role": null, "team_mcp_stdio_config": null }))
 +                .await;
 +            return Err(e.into());
 +        }
@@ -296,7 +296,7 @@ index 1ccd15e4..980b25f4 100644
 +            self.conversation_port
 +                .patch_runtime_config(
 +                    &agent.conversation_id,
-+                    serde_json::json!({ "teamId": null, "slot_id": null, "role": null }),
++                    serde_json::json!({ "teamId": null, "slot_id": null, "role": null, "team_mcp_stdio_config": null }),
 +                )
 +                .await?;
 +            members.push(DissolvedTeamMember {
