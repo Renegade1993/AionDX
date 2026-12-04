@@ -4152,9 +4152,17 @@
     // was the send that started it (any send runs ensure_session_inner, which also drains the
     // lead's mailbox; see P-011). The team starts when someone sends it a message, and the Loop
     // carries on from there.
+    // A resume time someone set is the exception (2026-12-04: AionCore stops an idle team session after 30 minutes, and a night plan's
+    // 22:11 resume never went out, because this line returned for every stopped team). The resume time is a request to start work
+    // then, so it starts the session; a Loop with no resume time still waits for you. A time that passed while AionDX was closed is
+    // dropped by fireIfDue, as before.
     if (rs.data.session_generation == null) {
-      why(t, s, 'Waiting: the team is not started. It starts when you send it a message.');
-      return;
+      if (!(s.on && s.wakeAt && Date.now() >= s.wakeAt)) {
+        why(t, s, s.on && s.wakeAt
+          ? 'Waiting for the resume time, ' + hhmm(s.wakeAt) + '. The team is stopped (idle for 30 minutes); the resume starts it.'
+          : 'Waiting: the team is not started. It starts when you send it a message.');
+        return;
+      }
     }
     var work = null;
     var list = rs.data.slot_work || [];

@@ -6469,6 +6469,26 @@ async function pageTarget() {
       await js("(() => { window.__stub.routes['GET /api/teams/team1/run-state'].data.session_generation = 'g2'; return 0; })()");
       await js('window.__aionDx.tickNow()');
       check(sc, 'and nudges it once the session is running', (await posts('/api/teams/team1/agents/slotB/messages')).length === 1);
+
+      // A resume time someone set starts a stopped team (2026-12-04: AionCore stops an idle team session after 30 minutes, and a
+      // night plan's resume at 22:11 never went out). Before the time the status says so; at the time one nudge goes.
+      await load('team=1&theme=light');
+      await armVia('[data-slot-id="slotB"]');
+      await js("(() => { window.__stub.routes['GET /api/teams/team1/run-state'].data.session_generation = null; return 0; })()");
+      await js(`(() => { const s = JSON.parse(localStorage.getItem('${KEY_B}')); s.wakeAt = Date.now() + 3600000; s.wakeBy = 'Team Lead'; localStorage.setItem('${KEY_B}', JSON.stringify(s)); return 0; })()`);
+      await js('window.__calls.length = 0; 0');
+      await js('window.__aionDx.tickNow()');
+      let rst = await saved(KEY_B);
+      check(sc, 'a resume time ahead on a stopped team: nothing sent, and the status says the resume will start it',
+        (await posts('/api/teams/team1/agents/slotB/messages')).length === 0 && !!rst && /^Waiting for the resume time, \d\d:\d\d\. The team is stopped .*the resume starts it\.$/.test(rst.why || ''), rst && rst.why);
+      await js(`(() => { const s = JSON.parse(localStorage.getItem('${KEY_B}')); s.wakeAt = Date.now() - 5000; localStorage.setItem('${KEY_B}', JSON.stringify(s)); return 0; })()`);
+      await js('window.__calls.length = 0; 0');
+      await js('window.__aionDx.tickNow()');
+      await sleep(300);
+      const wakePosts = await posts('/api/teams/team1/agents/slotB/messages');
+      check(sc, 'at the resume time a stopped team is sent the resume nudge, which starts it', wakePosts.length === 1 && /the resume time/.test(JSON.stringify(wakePosts[0])), JSON.stringify(wakePosts).slice(0, 300));
+      rst = await saved(KEY_B);
+      check(sc, 'once only: the resume time is cleared after it goes', !!rst && !rst.wakeAt, JSON.stringify(rst && rst.wakeAt));
     }
 
     // ---- options, links, pictures, quotes in drafts, cache buttons on agent entries (2026-10-20, requests) ----

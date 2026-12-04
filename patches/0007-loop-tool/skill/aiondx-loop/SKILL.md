@@ -71,6 +71,14 @@ time it sends one nudge ("It is 12:10, the resume time you set.") with your resu
 the continue message. It switches the Loop on; switching the Loop off clears it; the user sees
 it on the button and can set or clear the same from the Loop menu. A lead can set a teammate's.
 
+What the resume time depends on. The Loop runs inside the AionDX window, so the PC must be on, awake and AionDX open
+(hidden or minimized is fine). A resume time that passes while AionDX is closed is dropped, not sent late. AionCore stops
+a team session that has had no activity for 30 minutes (solo chats: 10). In AionDX up to 0.28.8 a stopped team session
+ignored its members' resume times, so a night plan went quiet until the user wrote to the team (December 3rd, 2026: a 22:11
+resume went out at 03:33). From the next build a resume time starts a stopped team session when it comes, and
+`loop status` says "The team is stopped; the resume starts it" while it waits. A Loop with no resume time still does not
+start a stopped team: that waits for the user.
+
 ## Priority messages (team lead)
 
 A team lead can send one teammate a message that goes ahead of everything queued for it, without
