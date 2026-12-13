@@ -80,8 +80,8 @@ const TYPED = 'Typed By The User';
     check('the team is named what was typed', !!mine && mine.name === TYPED, JSON.stringify(mine && mine.name));
     check('the chat leads it, with no one else yet', !!mine && (mine.assistants || mine.agents || []).length === 1, '');
     log('hash ' + await app.js('location.hash'));
-    // the chat list after the conversion: the chat must not stay as a separate chat entry beside its team (2026-12-04, K: "LEAVES BEHIND A
-    // ORPHAN SINGLE-AGENT CONVERSATION")
+    // the chat list after the conversion: the chat must not stay as a separate chat entry beside its team (a request of 2026-12-04:
+    // an orphan single-agent chat was left behind)
     const orphan = async () => app.js(`[...document.querySelectorAll('.chat-history__item')].filter((e) => /TEP Team Leader/.test(e.textContent || '')).length`);
     const teamRows = async () => app.js(`[...document.querySelectorAll('[data-testid^="team-icon-"], [data-testid^="team-item-"], .team-history__item')].map((e) => (e.textContent || '').trim().slice(0, 40)).filter((s) => s)`);
     await sleep(2500);

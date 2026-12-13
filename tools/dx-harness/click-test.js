@@ -7311,7 +7311,7 @@ async function pageTarget() {
       const mk = await posts('/api/teams/from-conversation');
       check(sc, 'Make this a team asks AionCore to make this chat the lead, by its id, with the name given', mk.length === 1 && mk[0].body.conversation_id === 'harness1' && mk[0].body.name === 'Harness team', JSON.stringify(mk));
       check(sc, 'then opens the new team and says the chat keeps its history and folder', (await js('location.hash')) === '#/team/teamN' && /^This chat now leads "Harness team"\./.test((await toasts())[0] || '') && /Same history and folder/.test((await toasts())[0] || ''), JSON.stringify([await js('location.hash'), await toasts()]));
-      // the name typed is the team's name even when AionCore stored another (2026-12-04, K: "it names them whatever it wants")
+      // the name typed is the team's name even when AionCore stored another (a request of 2026-12-04: the team took a name of its own)
       await load('theme=light');
       await js(`(() => { const R = window.__stub.routes; R['POST /api/teams/from-conversation'] = { __status: 201, success: true, data: { id: 'teamM', name: 'Suggested team' } };
         R['GET /api/teams/teamM'] = { success: true, data: { id: 'teamM', name: 'Suggested team', agents: [] } }; R['PATCH /api/teams/teamM/name'] = { success: true };

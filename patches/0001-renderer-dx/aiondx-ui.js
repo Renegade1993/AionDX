@@ -12778,7 +12778,7 @@
     if (!r.ok) { toast('Not made into a team.', (j && (j.error || j.message)) || ('HTTP ' + r.status)); return; }
     var t = j ? unwrap(j) : null;
     if (!t || !t.id) { toast('The team was made, but AionDX could not read its id.', 'It is in the Teams list.'); return; }
-    // The name typed in the box is the team's name, whatever answered (2026-12-04, K: "it names them whatever it wants"): read back, set again if not.
+    // The name typed in the box is the team's name, whatever answered (a request of 2026-12-04: the team took a name of its own): read back, set again if not.
     var back = await getJson('/api/teams/' + encodeURIComponent(t.id));
     var stored = (back && back.data && back.data.name) || t.name || '';
     if (stored !== name) {
