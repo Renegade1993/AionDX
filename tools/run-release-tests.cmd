@@ -47,6 +47,9 @@ type .tmp\test-live-maketeam.out >> "%OUT%"
 echo ==== file with no words (Haiku) >> "%OUT%"
 node tools\test-live-attach.js >> "%OUT%" 2>&1
 type .tmp\test-live-attach.out >> "%OUT%"
+echo ==== model and effort on a chat that is not running (Haiku) >> "%OUT%"
+node tools\test-live-model-pick.js >> "%OUT%" 2>&1
+type .tmp\test-live-model-pick.out >> "%OUT%"
 echo ==== team lane bolts (Haiku) >> "%OUT%"
 node tools\test-live-lane-bolt.js >> "%OUT%" 2>&1
 type .tmp\test-live-lane-bolt.out >> "%OUT%"

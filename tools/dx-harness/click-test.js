@@ -254,6 +254,12 @@ async function pageTarget() {
       await js('document.querySelectorAll(".aiondx-toast").forEach((t) => t.remove()); 0');
       await humanClick(`${scope} .aiondx-loop button`);
       for (let i = 0; i < 10 && !(await js('!!document.querySelector(".aiondx-menu .arco-dropdown-menu-item")')); i++) await sleep(100);
+      if (!(await js('!!document.querySelector(".aiondx-menu .arco-dropdown-menu-item")'))) {
+        console.log('ARMVIA ' + scope + ' ' + await js(`(() => { const b = document.querySelector('${scope} .aiondx-loop button'); if (!b) return 'no button';
+          const r = b.getBoundingClientRect(); const e = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+          return JSON.stringify({ rect: [r.left, r.top, r.width, r.height], at: e ? (e.className && e.className.baseVal !== undefined ? e.className.baseVal : e.className) + ' <' + e.tagName + '>' : null,
+            mine: !!e && b.contains(e), menus: document.querySelectorAll('.aiondx-menu').length, h: innerHeight, w: innerWidth }); })()`));
+      }
       await humanClick('.aiondx-menu .arco-dropdown-menu-item');   // first item is "On"
     };
 
@@ -4404,7 +4410,7 @@ async function pageTarget() {
       const c = await card();
       const NEW28 = ['Tabs in your docs', 'Comments, the Claude Docs way', 'Suggest edits yourself', 'Questions, approvals, dates and statuses', 'Richer writing and tables', 'More charts, and drawings', 'Docs you can find', '@@ and @@@ in every chat', 'Chats where you choose', 'Skills in every chat', 'One set of skills for every agent', 'DX Skills', 'Skills that improve themselves', 'Agents plan before they build'];
       const NEW281 = ['Install Claude Code from AionDX', 'Docs stay as you left them', 'Skill changes your way', 'Projects are optional', 'Your messages go out as you type them', 'Fixes'];
-      const NEW289 = ['Send a file with no words', 'A chat becomes the team', 'Fixes'];
+      const NEW289 = ['Send a file with no words', 'Pick a model any time', 'A chat becomes the team', 'Fixes'];
       const NEW288 = ['A lane\u2019s model from its own button', 'Right-click a tab', 'Notices you can close', 'A usage limit no longer restarts a Loop', 'Fixes'];
       const NEW287 = ['Stop means stop', 'Keep some lanes, leave the rest', 'Ctrl+Z as in other programs', 'The context ring after a compaction', 'Your accent under every theme', 'Answer now in a team lane', 'A lane\u2019s model before it starts', 'Run a missed task'];
       const NEW286 = ['Any colour for a lane', 'Write your own answer', 'Answer a message now', 'More than one Claude account', 'A chat becomes a team, and back', 'New Chat keeps your draft', 'Fixes'];
@@ -4412,7 +4418,8 @@ async function pageTarget() {
       const NEW284 = ['Settings, made over', 'The Changelog', 'Tab colours in your docs', 'Pictures full screen', 'Fixes'];
       const NEW283 = ['AionDX settings', 'Chats that share a folder move together', 'Docs go where the chat goes', 'Request notes you can check', 'Ask-first chats are guarded', 'Fixes'];
       check(sc, 'after an update the card names each new thing and says how to use it', c && c.title === 'New in AionDX 0.28.9' && JSON.stringify(c.names) === JSON.stringify(NEW289) &&
-        /the file goes by itself\. The box stays empty/.test(c.hows[0]) && /chat itself becomes the team’s lead/.test(c.hows[1]) && /resume time/.test(c.hows[2]) && /usage meter with its figures/.test(c.hows[2]), JSON.stringify(c));
+        /the file goes by itself\. Nothing is ever written into the box/.test(c.hows[0]) && /no longer spins until you send a message/.test(c.hows[1]) && /aiondx model/.test(c.hows[1]) &&
+        /chat itself becomes the team’s lead/.test(c.hows[2]) && /resume time/.test(c.hows[3]) && /usage meter with its figures/.test(c.hows[3]) && /never take your words out of the box/.test(c.hows[3]), JSON.stringify(c));
       await js(`(() => { localStorage.setItem('aionui.dx.whatsnew.seen', '0.28.5'); return 0; })()`);
       await load('theme=light&keepls=1');
       await sleep(3600);
@@ -4464,7 +4471,7 @@ async function pageTarget() {
       await load('theme=dark&keepls=1');
       await sleep(3600);
       const fd = await js(`(() => { const c = document.querySelector('[data-testid="aiondx-whatsnew"]'); if (!c) return null; const r = c.getBoundingClientRect(); return { top: Math.round(r.top), h: Math.round(r.height), n: c.querySelectorAll('.aiondx-whatsnew-item').length }; })()`);
-      check(sc, 'at 1720 x 1392, dark: the 0.28.9 card (with 0.28.8\'s, 0.28.7\'s, 0.28.6\'s, 0.28.5\'s, 0.28.4\'s, 0.28.3\'s, 0.28.2\'s and 0.28.0\'s) is on screen, at most 520 high', fd && fd.top >= 16 && fd.h <= 520 && fd.n === 64, JSON.stringify(fd));
+      check(sc, 'at 1720 x 1392, dark: the 0.28.9 card (with 0.28.8\'s, 0.28.7\'s, 0.28.6\'s, 0.28.5\'s, 0.28.4\'s, 0.28.3\'s, 0.28.2\'s and 0.28.0\'s) is on screen, at most 520 high', fd && fd.top >= 16 && fd.h <= 520 && fd.n === 65, JSON.stringify(fd));
       await shot('whatsnew-dark');
       await send('Emulation.clearDeviceMetricsOverride', {});
     }
@@ -6391,7 +6398,7 @@ async function pageTarget() {
         const conv = (id, type, hasTask) => ({ success: true, data: { id, name: id, type, status: 'finished', extra: { backend: type === 'acp' ? 'claude' : type },
           runtime: { has_task: hasTask, state: hasTask ? 'idle' : 'none', can_send_message: true, is_processing: false } } });
         const ensured = { success: true, data: { recovered: false, config_options: [{ id: 'model', current_value: 'sonnet' }] } };
-        for (const [id, type, hasTask] of [['cold1', 'acp', false], ['cold2', 'acp', false], ['cold3', 'acp', false], ['warm1', 'acp', true], ['agy1', 'antigravity', false], ['cold4', 'acp', false]]) {
+        for (const [id, type, hasTask] of [['cold1', 'acp', false], ['cold2', 'acp', false], ['cold3', 'acp', false], ['warm1', 'acp', true], ['agy1', 'antigravity', false], ['cold4', 'acp', false], ['cold5', 'acp', false]]) {
           R['GET /api/conversations/' + id] = conv(id, type, hasTask);
           R['POST /api/conversations/' + id + '/runtime/ensure'] = ensured;
           R['POST /api/conversations/' + id + '/messages'] = { success: true, data: { msg_id: 'm-' + id } };
@@ -6438,6 +6445,12 @@ async function pageTarget() {
       await sleep(300);
       check(sc, 'pressing its model pill starts it, so its models load', (await ensures('cold3')) === 1 && (await state('cold3')) === '["answered"]' &&
         !(await js("document.documentElement.getAttribute('data-aiondx-held')")), await state('cold3'));
+      // 2026-12-13: a model or effort picked on a stopped chat waits on a start call made after the press; it was held, and the picker spun
+      // until the next message. A start asked for just after a press on a picker goes through at once.
+      await js("window.__startEnsure('cold5'); 0");
+      for (let i = 0; i < 20 && (await state('cold5')) !== '["answered"]'; i++) await sleep(100);
+      check(sc, 'a start asked for just after a picker press (a pick on a stopped chat) goes through at once, not held', (await ensures('cold5')) === 1 &&
+        (await state('cold5')) === '["answered"]' && !(await js('window.__aionDx.heldStarts().cold5')), await state('cold5'));
       await js("location.hash = ''; localStorage.setItem('aionui.dx.disabled', '1'); window.__startEnsure('cold4'); 0");
       await sleep(400);
       check(sc, 'with the kill switch on, the call goes through as stock', (await ensures('cold4')) === 1, await state('cold4'));

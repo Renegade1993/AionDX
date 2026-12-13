@@ -107,7 +107,7 @@ namespace AionDx
             return dx;
         }
 
-        const string Version = "1.16.3";
+        const string Version = "1.17.0";
         const long HoldDefault = 45;   // minutes of short replies the Loop keeps the cache warm through (aiondx-ui.js HOLD_MIN)
         const long HoldMax = 240;      // aiondx-ui.js HOLD_MIN_MAX
         const long ResumeWarmMaxMs = 50 * 60000;   // aiondx-ui.js RESUME_WARM_MAX_MS
@@ -725,7 +725,8 @@ namespace AionDx
             "  aiondx usage [--all]        your Claude account's 5-hour and weekly usage, resets, and whether a limit is reached\n" +
             "  aiondx accounts [add | move --to NAME [--member NAME]]   the user's Claude accounts: which are signed in, add one, move a chat to one\n" +
             "  aiondx usage alert --at 80  alert the team lead (or all, or you) the moment usage crosses 80% (see aiondx usage help)\n" +
-            "  aiondx member list|set|replace|assistants   (team lead) read and change what each member runs on: agent, model, effort, mode (aiondx member help)\n" +
+            "  aiondx member list|set|replace|assistants   read and change what each team member runs on, yourself included: agent, model, effort, mode (aiondx member help)\n" +
+            "  aiondx model [--chat CHAT_ID] [--model ID] [--effort LEVEL] [--mode MODE]   read or change the model, effort and mode of this chat or any other (aiondx model help)\n" +
             "  aiondx config list|get|set|reset   every AionDX option and how to change it (aiondx config help): links, spelling, Stop timing, voice, long chats\n" +
             "  aiondx team show ID|NAME | team list   a team's layout, lead first, with each member's chat id (a @@ team mention is an invitation to read it)\n" +
             "  aiondx chat read CHAT_ID [--last N] [--before CURSOR] [--all]   read any of the user's chats: its newest messages, oldest first\n" +
@@ -1485,13 +1486,15 @@ namespace AionDx
         // ---- aiondx member (a request of 2026-10-16, R-054, and 2026-10-20): the team lead reads and sets each member's agent, model, effort and mode, and
         // swaps the agent in a slot. The routes are AionCore's own (PATCH .../model, PUT .../config-options/{id}) and core-0006's replace.
         const string MemberHelp =
-            "Usage (team lead):\n" +
+            "Usage (any agent on a team):\n" +
             "  aiondx member list                                       every member: name, agent, model, effort, mode, and its slot id\n" +
             "  aiondx member assistants                                 the agents a slot can be given: id, name, backend\n" +
-            "  aiondx member set --member NAME [--model ID] [--effort LEVEL] [--mode MODE]   change what a member runs on\n" +
-            "  aiondx member replace --member NAME --assistant ID [--name NAME] [--model ID]   put another agent in the member's slot\n" +
-            "NAME is the member's name, slot id or conversation id. Effort and mode are options of the running agent: a member that has not started shows none, " +
-            "and a set for it says so (message it, or wake it, then set). Model changes are saved with the roster and apply from the member's next turn. " +
+            "  aiondx member set [--member NAME] [--model ID] [--effort LEVEL] [--mode MODE]   change what a member runs on; no --member is you\n" +
+            "  aiondx member replace --member NAME --assistant ID [--name NAME] [--model ID]   (team lead) put another agent in the member's slot\n" +
+            "NAME is the member's name, slot id or conversation id. Effort and mode are options of the running agent: for a member that is not running, " +
+            "member set starts its agent first (its process only; no message is sent and no turn is taken), then sets them. " +
+            "A model change is saved with the roster and switched in the member's running agent at once (or from its next turn; the answer says which); " +
+            "a member that is not running starts on it. member list shows the model in use, and the saved one beside it when they differ. For a chat that is not on a team, use aiondx model. " +
             "replace keeps the slot id, name and role (the mailbox and task owners still point at it), gives the slot a new conversation on the new agent, " +
             "and stops the team's running agents: do it between turns, and expect every member to start again on the next message. " +
             "The user sees each change and can change it back from the member's pickers.";
@@ -1506,6 +1509,42 @@ namespace AionDx
                 return d;
             }
             catch (ToolError) { return null; }
+        }
+
+        /** The member's options; a member whose agent is not running is started first (its process only: no turn, nothing sent), the way
+         *  pressing its model pill does, and read again for up to a minute. done gets a note when it was started. */
+        static Dictionary<string, object> MemberOptionsStarted(Target t, List<string> done)
+        {
+            var opts = MemberOptions(t);
+            if (FindOption(opts, EffortIds) != null || FindOption(opts, "mode") != null) return opts;
+            try { Api("POST", "/api/teams/" + Uri.EscapeDataString(t.TeamId) + "/agents/" + Uri.EscapeDataString(t.SlotId) + "/attach", "{}", 60000); }
+            catch (ToolError) { /* it may still be starting: read again below */ }
+            for (int i = 0; i < 30; i++)
+            {
+                opts = MemberOptions(t);
+                if (FindOption(opts, EffortIds) != null || FindOption(opts, "mode") != null) { done.Add("its agent was started to take it (no message was sent)"); return opts; }
+                Thread.Sleep(2000);
+            }
+            return null;
+        }
+
+        /** A member's model: saved with the roster (its next start), and, when its agent is running, switched in the agent itself through its
+         *  model option, the route AionUi's own picker uses. The roster alone left a running member on its old model until its process was
+         *  restarted (2026-12-10). */
+        static void SetMemberModel(Target t, string model, List<string> done)
+        {
+            string tm = Uri.EscapeDataString(t.TeamId), sl = Uri.EscapeDataString(t.SlotId);
+            var opts = MemberOptions(t);
+            var arr = opts != null && opts.ContainsKey("config_options") ? opts["config_options"] as object[] : null;
+            var mo = FindOptionOf(arr, "model", "model");
+            string exact = mo != null ? PickChoice(mo, model.Trim()) : null;
+            if (mo != null && exact == null) throw new ToolError("model for " + (t.Name ?? t.SlotId) + " must be one of: " + OptionChoices(mo) + ".");
+            Api("PATCH", "/api/teams/" + tm + "/agents/" + sl + "/model", Json.Serialize(new Dictionary<string, object> { { "model_id", exact ?? model.Trim() } }));
+            if (mo == null) { done.Add("model " + model.Trim() + " (its agent is not running: it starts on it)"); return; }
+            var r = Api("PUT", "/api/teams/" + tm + "/conversations/" + Uri.EscapeDataString(t.ConvId) + "/config-options/" + Uri.EscapeDataString(Str(mo, "id")),
+                Json.Serialize(new Dictionary<string, object> { { "value", exact } }), 60000) as Dictionary<string, object>;
+            string conf = r != null ? Str(r, "confirmation") ?? "" : "";
+            done.Add("model " + exact + (conf == "pending_next_turn" ? " (from its next turn)" : " (switched in its running agent)"));
         }
 
         static Dictionary<string, object> FindOption(Dictionary<string, object> opts, params string[] ids)
@@ -2199,7 +2238,9 @@ namespace AionDx
                 }
                 var ctx = LoadContext();
                 if (ctx.Self.Kind != "team") throw new ToolError("This is for teams, and this chat is not on one.");
-                if (ctx.Self.Role != "lead") throw new ToolError("Only the team lead can read and change the members.");
+                // Every agent on the team can read and change what any member runs on, itself included (2026-12-13: a member was refused its
+                // own effort). Swapping the agent in a slot (replace) stays with the lead.
+                if (sub == "replace" && ctx.Self.Role != "lead") throw new ToolError("Only the team lead can put another agent in a slot. You can change any member's model, effort and mode with member set.");
                 var team = TeamRow(ctx.Self.TeamId);
                 var rows = team != null && team.ContainsKey("assistants") ? team["assistants"] as object[] : (team != null && team.ContainsKey("agents") ? team["agents"] as object[] : null);
                 var bySlot = new Dictionary<string, Dictionary<string, object>>();
@@ -2213,8 +2254,15 @@ namespace AionDx
                         var opts = MemberOptions(m);
                         var eff = FindOption(opts, EffortIds);
                         var mode = FindOption(opts, "mode");
+                        // The model in use is the running agent's own (its model option); the roster's is what it starts on. They are shown
+                        // apart when they differ (2026-12-10: the roster said opus while the member ran Fable all day).
+                        var runM = FindOptionOf(opts != null && opts.ContainsKey("config_options") ? opts["config_options"] as object[] : null, "model", "model");
+                        string saved = row != null ? (Str(row, "model") ?? "default") : "?";
+                        string inUse = runM != null ? Str(runM, "current_value") : null;
+                        string modelText = inUse == null ? saved + (opts == null ? " (saved; not running)" : "") :
+                            (string.Equals(inUse, saved, StringComparison.OrdinalIgnoreCase) ? inUse : inUse + " (saved for its next start: " + saved + ")");
                         string line = (m.Name ?? m.SlotId) + (m.Role == "lead" ? " (lead)" : "") + ": agent " + (row != null ? (Str(row, "assistant_name") ?? Str(row, "backend") ?? "?") : "?") + " [" + (row != null ? Str(row, "assistant_id") ?? "" : "") + "]" +
-                            ", model " + (row != null ? (Str(row, "model") ?? "default") : "?") +
+                            ", model " + modelText +
                             ", effort " + (eff != null ? Str(eff, "current_value") ?? "?" : "not available (agent not running)") +
                             ", mode " + (mode != null ? Str(mode, "current_value") ?? "?" : "not available") + ", slot " + m.SlotId;
                         o.WriteLine(line);
@@ -2240,8 +2288,8 @@ namespace AionDx
                             default: throw new ToolError("Unknown option " + args[i] + ".\n" + MemberHelp);
                         }
                     }
-                    if (string.IsNullOrWhiteSpace(member)) throw new ToolError("--member is required.\n" + MemberHelp);
-                    var t = Resolve(ctx, member, true)[0];
+                    if (string.IsNullOrWhiteSpace(member) && sub == "replace") throw new ToolError("--member is required.\n" + MemberHelp);
+                    var t = string.IsNullOrWhiteSpace(member) ? ctx.Self : Resolve(ctx, member, false)[0];
                     string who = t.Name ?? t.SlotId;
                     string tm = Uri.EscapeDataString(t.TeamId), sl = Uri.EscapeDataString(t.SlotId);
                     var done = new List<string>();
@@ -2260,15 +2308,11 @@ namespace AionDx
                         return 0;
                     }
                     if (model == null && effort == null && mode == null) throw new ToolError("Give --model, --effort or --mode.\n" + MemberHelp);
-                    if (model != null)
-                    {
-                        Api("PATCH", "/api/teams/" + tm + "/agents/" + sl + "/model", Json.Serialize(new Dictionary<string, object> { { "model_id", model.Trim() } }));
-                        done.Add("model " + model.Trim());
-                    }
+                    if (model != null) SetMemberModel(t, model, done);
                     if (effort != null || mode != null)
                     {
-                        var opts = MemberOptions(t);
-                        if (opts == null) throw new ToolError((done.Count > 0 ? "Saved " + string.Join(", ", done.ToArray()) + ". " : "") + who + "'s agent is not running, so its effort and mode cannot be set yet: message it or wake it, then set them.");
+                        var opts = MemberOptionsStarted(t, done);
+                        if (opts == null) throw new ToolError((done.Count > 0 ? "Saved " + string.Join(", ", done.ToArray()) + ". " : "") + who + "'s agent did not start within a minute, so its effort and mode were not set. Try again in a moment.");
                         Action<string, Dictionary<string, object>, string> put = (label, opt, val) =>
                         {
                             if (opt == null) throw new ToolError(who + "'s agent has no " + label + " option.");
@@ -2290,6 +2334,160 @@ namespace AionDx
             }
             catch (ToolError e) { o.WriteLine(e.Message); return 1; }
             catch (Exception e) { o.WriteLine("The member command failed: " + e.Message); return 1; }
+        }
+
+        // ---- aiondx model (2026-12-13): an agent reads and changes the model, effort and mode of its own chat or of any of the user's chats,
+        // a solo chat included (member set covers team members, and this hands a team member's chat to it). A chat whose agent is not running
+        // is started first through runtime/ensure (its process only: no message, no turn), the same call AionUi's own picker makes.
+        const string ModelHelp =
+            "Usage:\n" +
+            "  aiondx model                                  this chat's model, effort and mode, with the choices for each\n" +
+            "  aiondx model --chat CHAT_ID                   the same for another chat (aiondx team show lists a team's chat ids)\n" +
+            "  aiondx model [--chat CHAT_ID] [--model ID] [--effort LEVEL] [--mode MODE]   change them\n" +
+            "A chat whose agent is not running is started first (its process only: no message is sent and no turn is taken). A change made " +
+            "during the chat's own turn may apply from its next turn; the answer says which. The user sees each change in the chat's pickers.";
+
+        static Tuple<string, string> FindMemberOf(string convId)
+        {
+            var teams = Api("GET", "/api/teams", null) as object[];
+            if (teams == null) return null;
+            foreach (var to in teams)
+            {
+                var team = to as Dictionary<string, object>;
+                var members = team != null && team.ContainsKey("assistants") ? team["assistants"] as object[] : null;
+                if (members == null) continue;
+                foreach (var mo in members)
+                {
+                    var mm = mo as Dictionary<string, object>;
+                    if (mm != null && Str(mm, "conversation_id") == convId) return Tuple.Create(Str(team, "id"), Str(mm, "slot_id"));
+                }
+            }
+            return null;
+        }
+
+        static Dictionary<string, object> FindOptionOf(object[] arr, string category, params string[] ids)
+        {
+            if (arr == null) return null;
+            foreach (var x in arr) { var d = x as Dictionary<string, object>; if (d != null && string.Equals(Str(d, "category"), category, StringComparison.OrdinalIgnoreCase)) return d; }
+            foreach (var id in ids)
+                foreach (var x in arr) { var d = x as Dictionary<string, object>; if (d != null && string.Equals(Str(d, "id"), id, StringComparison.OrdinalIgnoreCase)) return d; }
+            return null;
+        }
+
+        /** The choice a user's word names: its value or its label, any case. */
+        static string PickChoice(Dictionary<string, object> opt, string want)
+        {
+            var list = opt != null && opt.ContainsKey("options") ? opt["options"] as object[] : null;
+            if (list == null || list.Length == 0) return want;
+            foreach (var c in list) { var d = c as Dictionary<string, object>; if (d != null && string.Equals(Str(d, "value"), want, StringComparison.OrdinalIgnoreCase)) return Str(d, "value"); }
+            foreach (var c in list) { var d = c as Dictionary<string, object>; if (d != null && (string.Equals(Str(d, "name"), want, StringComparison.OrdinalIgnoreCase) || string.Equals(Str(d, "label"), want, StringComparison.OrdinalIgnoreCase))) return Str(d, "value"); }
+            return null;
+        }
+
+        static int ModelCli(string[] args, StreamWriter o)
+        {
+            if (args.Length >= 2 && (args[1] == "help" || args[1] == "--help" || args[1] == "-h")) { o.WriteLine(ModelHelp); return 0; }
+            try
+            {
+                string chat = null, model = null, effort = null, mode = null;
+                for (int i = 1; i < args.Length; i++)
+                {
+                    string x = args[i], inline = null;
+                    int eq = x.IndexOf('=');
+                    if (x.StartsWith("--", StringComparison.Ordinal) && eq > 0) { inline = x.Substring(eq + 1); x = x.Substring(0, eq); }
+                    switch (x)
+                    {
+                        case "--chat": chat = inline ?? Next(args, ref i, x); break;
+                        case "--model": model = inline ?? Next(args, ref i, x); break;
+                        case "--effort": effort = inline ?? Next(args, ref i, x); break;
+                        case "--mode": mode = inline ?? Next(args, ref i, x); break;
+                        default: throw new ToolError("Unknown option " + args[i] + ".\n" + ModelHelp);
+                    }
+                }
+                string convId = string.IsNullOrWhiteSpace(chat) ? Id(false).ConvId : chat.Trim();
+                var mem = FindMemberOf(convId);
+                if (mem != null && (model != null || effort != null || mode != null))
+                {
+                    // A team member's chat: the team's own routes (the roster keeps its model), through member set.
+                    var a = new List<string> { "member", "set", "--member", convId };
+                    if (model != null) { a.Add("--model"); a.Add(model); }
+                    if (effort != null) { a.Add("--effort"); a.Add(effort); }
+                    if (mode != null) { a.Add("--mode"); a.Add(mode); }
+                    var ctx = LoadContext();
+                    if (ctx.Self.Kind == "team" && ctx.Self.TeamId == mem.Item1) return MemberCli(a.ToArray(), o);
+                    return ModelForMember(mem.Item1, mem.Item2, convId, model, effort, mode, o);
+                }
+                string cid = Uri.EscapeDataString(convId);
+                object[] arr = null;
+                if (mem != null)
+                {
+                    var d0 = Api("GET", "/api/teams/" + Uri.EscapeDataString(mem.Item1) + "/conversations/" + cid + "/config-options", null) as Dictionary<string, object>;
+                    arr = d0 != null && d0.ContainsKey("config_options") ? d0["config_options"] as object[] : null;
+                    if (arr == null || arr.Length == 0) { o.WriteLine("That chat is a team member whose agent is not running; aiondx member list shows its saved model."); return 0; }
+                }
+                else
+                {
+                    var ens = Api("POST", "/api/conversations/" + cid + "/runtime/ensure", "{}", 90000) as Dictionary<string, object>;
+                    arr = ens != null && ens.ContainsKey("config_options") ? ens["config_options"] as object[] : null;
+                }
+                if (arr == null || arr.Length == 0) throw new ToolError("That chat's agent offers no model, effort or mode to change (an agent that takes none, or one that did not start).");
+                var mOpt = FindOptionOf(arr, "model", "model");
+                var eOpt = FindOptionOf(arr, "thought_level", EffortIds);
+                var dOpt = FindOptionOf(arr, "mode", "mode");
+                if (model == null && effort == null && mode == null)
+                {
+                    Action<string, Dictionary<string, object>> show = (label, opt) =>
+                        o.WriteLine(label + ": " + (opt == null ? "not offered" : (Str(opt, "current_value") ?? "?") + "  (choices: " + OptionChoices(opt) + ")"));
+                    show("model", mOpt); show("effort", eOpt); show("mode", dOpt);
+                    return 0;
+                }
+                var done = new List<string>();
+                Action<string, Dictionary<string, object>, string> put = (label, opt, want) =>
+                {
+                    if (opt == null) throw new ToolError("That chat's agent has no " + label + " option." + (done.Count > 0 ? " Done so far: " + string.Join(", ", done.ToArray()) + "." : ""));
+                    string exact = PickChoice(opt, want.Trim());
+                    if (exact == null) throw new ToolError(label + " must be one of: " + OptionChoices(opt) + "." + (done.Count > 0 ? " Done so far: " + string.Join(", ", done.ToArray()) + "." : ""));
+                    var r = Api("PUT", "/api/conversations/" + cid + "/config-options/" + Uri.EscapeDataString(Str(opt, "id")),
+                        Json.Serialize(new Dictionary<string, object> { { "value", exact } }), 60000) as Dictionary<string, object>;
+                    string conf = r != null ? Str(r, "confirmation") ?? "" : "";
+                    done.Add(label + " " + exact + (conf == "pending_next_turn" ? " (from its next turn)" : ""));
+                };
+                if (model != null) put("model", mOpt, model);
+                if (effort != null) put("effort", eOpt, effort);
+                if (mode != null) put("mode", dOpt, mode);
+                o.WriteLine((string.IsNullOrWhiteSpace(chat) ? "This chat" : "Chat " + convId) + ": " + string.Join(", ", done.ToArray()) + ". The user sees it in the chat's pickers.");
+                Log((Ident != null ? "conv=" + Ident.ConvId + " " : "") + "cli model ok " + convId + " " + string.Join(" ", done.ToArray()));
+                return 0;
+            }
+            catch (ToolError e) { o.WriteLine(e.Message); Log((Ident != null ? "conv=" + Ident.ConvId + " " : "") + "cli model error: " + OneLine(e.Message)); return 1; }
+            catch (Exception e) { o.WriteLine("The model command failed: " + e.Message); return 1; }
+        }
+
+        /** A member of another team than the caller's: the same routes member set uses. */
+        static int ModelForMember(string teamId, string slotId, string convId, string model, string effort, string mode, StreamWriter o)
+        {
+            var t = new Target { Kind = "team", TeamId = teamId, SlotId = slotId, ConvId = convId, Name = convId };
+            string tm = Uri.EscapeDataString(teamId), sl = Uri.EscapeDataString(slotId);
+            var done = new List<string>();
+            if (model != null) SetMemberModel(t, model, done);
+            if (effort != null || mode != null)
+            {
+                var opts = MemberOptionsStarted(t, done);
+                if (opts == null) throw new ToolError((done.Count > 0 ? "Saved " + string.Join(", ", done.ToArray()) + ". " : "") + "Its agent did not start within a minute, so effort and mode were not set.");
+                var arr = opts.ContainsKey("config_options") ? opts["config_options"] as object[] : null;
+                Action<string, Dictionary<string, object>, string> put = (label, opt, want) =>
+                {
+                    if (opt == null) throw new ToolError("That member's agent has no " + label + " option.");
+                    string exact = PickChoice(opt, want.Trim());
+                    if (exact == null) throw new ToolError(label + " must be one of: " + OptionChoices(opt) + ".");
+                    Api("PUT", "/api/teams/" + tm + "/conversations/" + Uri.EscapeDataString(convId) + "/config-options/" + Uri.EscapeDataString(Str(opt, "id")), Json.Serialize(new Dictionary<string, object> { { "value", exact } }));
+                    done.Add(label + " " + exact);
+                };
+                if (effort != null) put("effort", FindOptionOf(arr, "thought_level", EffortIds), effort);
+                if (mode != null) put("mode", FindOptionOf(arr, "mode", "mode"), mode);
+            }
+            o.WriteLine("Chat " + convId + ": " + string.Join(", ", done.ToArray()) + ". The user sees it in its pickers.");
+            return 0;
         }
 
         static int ConfigCli(string[] args, StreamWriter o)
@@ -2893,6 +3091,7 @@ namespace AionDx
             if (args[0] == "accounts" || args[0] == "account") return AccountsCli(args, o);
             if (args[0] == "config") return ConfigCli(args, o);
             if (args[0] == "member") return MemberCli(args, o);
+            if (args[0] == "model") return ModelCli(args, o);
             if (args[0] == "team") return TeamCli(args, o);
             if (args[0] == "chat") return ChatCli(args, o);
             if (args[0] == "doc") return DocCli(args, o);
@@ -6926,14 +7125,14 @@ namespace AionDx
 
         // ------------------------------------------------------------------ AionUi's API
 
-        static object Api(string method, string path, string body)
+        static object Api(string method, string path, string body, int timeoutMs = 10000)
         {
-            var r = Http(method, path, body);
+            var r = Http(method, path, body, timeoutMs);
             if (r.Item1 == 401)
             {
                 // A token belongs to the agent process that was started with it. Look again once.
                 Id(true);
-                r = Http(method, path, body);
+                r = Http(method, path, body, timeoutMs);
             }
             if (r.Item1 < 200 || r.Item1 >= 300)
             {
@@ -6954,14 +7153,14 @@ namespace AionDx
             return wrapper != null && wrapper.ContainsKey("data") ? wrapper["data"] : parsed;
         }
 
-        static Tuple<int, string> Http(string method, string path, string body)
+        static Tuple<int, string> Http(string method, string path, string body, int timeoutMs = 10000)
         {
             var id = Id(false);
             var req = (HttpWebRequest)WebRequest.Create(id.BaseUrl.TrimEnd('/') + path);
             req.Method = method;
             req.Proxy = null;             // a system proxy lookup can cost seconds, and this is 127.0.0.1
-            req.Timeout = 10000;
-            req.ReadWriteTimeout = 10000;
+            req.Timeout = timeoutMs;
+            req.ReadWriteTimeout = timeoutMs;
             req.Accept = "application/json";
             req.Headers["x-aiondx-runtime-token"] = id.Token;
             req.Headers["x-aiondx-user-id"] = id.UserId;

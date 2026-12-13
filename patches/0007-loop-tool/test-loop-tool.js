@@ -61,7 +61,9 @@ const slash = {
 };
 let down = false;
 const memberModels = {};
-const memberOpts = { mode: 'default', effort: 'medium' };
+const memberOpts = { mode: 'default', effort: 'medium', model: 'default' };
+let viewerStarted = false;   // Viewer's agent runs once it is attached (aiondx member set starts it, 2026-12-13)
+const soloOpts = { model: 'opus', thought_level: 'high', mode: 'default', ensured: 0 };   // convS's agent options (aiondx model)
 const stub = { pause: 'ok', restart: 'ok' };
 let showWorkspace = null;   // the chat folder GET /api/conversations/convShow reports (aiondx show, 2026-12-01)   // what the pause and restart routes answer
 // Each member's queue, as GET /api/teams/{id}/run-state reports it (aionui-api-types team.rs TeamSlotWorkPayload).
@@ -127,14 +129,27 @@ server = http.createServer((req, res) => {
       return reply(res, 200, { success: true, data: { id: 'team1', name: 'Team One', assistants: teams[0].assistants.map((a) => ({ ...a, assistant_name: a.name + ' agent', assistant_id: 'bare:' + a.slot_id, model: memberModels[a.slot_id] || 'default' })) } });
     }
     if (req.method === 'GET' && (m = url.pathname.match(/^\/api\/teams\/team1\/conversations\/([^/]+)\/config-options$/))) {
-      if (m[1] === 'convV') return reply(res, 409, { success: false, error_code: 'TEAM_RUNTIME_NOT_READY', message: 'Team agent runtime is not ready' });
+      if (m[1] === 'convV' && !viewerStarted) return reply(res, 409, { success: false, error_code: 'TEAM_RUNTIME_NOT_READY', message: 'Team agent runtime is not ready' });
       return reply(res, 200, { success: true, data: { config_options: [
+        { id: 'model', category: 'model', type: 'select', current_value: memberOpts.model, options: [{ value: 'default' }, { value: 'haiku', name: 'Haiku' }, { value: 'sonnet' }, { value: 'opus' }] },
         { id: 'mode', type: 'select', current_value: memberOpts.mode, options: [{ value: 'default' }, { value: 'acceptEdits' }, { value: 'bypassPermissions' }] },
         { id: 'reasoning_effort', type: 'select', current_value: memberOpts.effort, options: [{ value: 'low' }, { value: 'medium' }, { value: 'high' }] }] } });
     }
     if (req.method === 'PUT' && (m = url.pathname.match(/^\/api\/teams\/team1\/conversations\/([^/]+)\/config-options\/([^/]+)$/))) {
-      if (m[2] === 'mode') memberOpts.mode = entry.body.value; else memberOpts.effort = entry.body.value;
+      if (m[2] === 'mode') memberOpts.mode = entry.body.value; else if (m[2] === 'model') memberOpts.model = entry.body.value; else memberOpts.effort = entry.body.value;
       return reply(res, 200, { success: true, data: { confirmation: 'applied' } });
+    }
+    if (req.method === 'POST' && url.pathname === '/api/teams/team1/agents/slotV/attach') { viewerStarted = true; return reply(res, 200, { success: true }); }
+    if (req.method === 'POST' && url.pathname === '/api/conversations/convS/runtime/ensure') {
+      soloOpts.ensured++;
+      return reply(res, 200, { success: true, data: { recovered: false, runtime: { has_task: true }, config_options: [
+        { id: 'model', category: 'model', type: 'select', current_value: soloOpts.model, options: [{ value: 'default', name: 'Default' }, { value: 'opus', name: 'Opus' }, { value: 'sonnet', name: 'Sonnet' }] },
+        { id: 'effort', category: 'thought_level', type: 'select', current_value: soloOpts.thought_level, options: [{ value: 'low' }, { value: 'high' }, { value: 'xhigh' }] },
+        { id: 'mode', category: 'mode', type: 'select', current_value: soloOpts.mode, options: [{ value: 'default' }, { value: 'plan' }] }] } });
+    }
+    if (req.method === 'PUT' && (m = url.pathname.match(/^\/api\/conversations\/convS\/config-options\/([^/]+)$/))) {
+      if (m[1] === 'model') soloOpts.model = entry.body.value; else if (m[1] === 'effort') soloOpts.thought_level = entry.body.value; else soloOpts.mode = entry.body.value;
+      return reply(res, 200, { success: true, data: { confirmation: m[1] === 'mode' ? 'pending_next_turn' : 'observed', config_options: [] } });
     }
     if (req.method === 'PATCH' && (m = url.pathname.match(/^\/api\/teams\/team1\/agents\/([^/]+)\/model$/))) {
       memberModels[m[1]] = entry.body.model_id;
@@ -1200,14 +1215,23 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   // ---- aiondx member (R-054, 2026-10-16; the swap, 2026-10-20): the lead reads and sets what each member runs on ----
   let mb = await cli(['member', 'list'], 'convL');
   check('member list shows every member: agent, model, effort, mode and slot (effort and mode only where its agent runs)', mb.status === 0 && /Worker: agent Worker agent \[bare:slotW\], model default, effort medium, mode default, slot slotW/.test(mb.stdout) &&
-    /Viewer: agent Viewer agent \[bare:slotV\], model default, effort not available \(agent not running\), mode not available, slot slotV/.test(mb.stdout) && /Lead \(lead\):/.test(mb.stdout), mb.stdout);
+    /Viewer: agent Viewer agent \[bare:slotV\], model default \(saved; not running\), effort not available \(agent not running\), mode not available, slot slotV/.test(mb.stdout) && /Lead \(lead\):/.test(mb.stdout), mb.stdout);
   mb = await cli(['member', 'set', '--member', 'Worker', '--model', 'haiku', '--effort', 'LOW', '--mode', 'acceptEdits'], 'convL');
-  check('member set changes the model (the roster route), the effort and the mode (the agent\'s options), matching the listed spelling', mb.status === 0 && memberModels.slotW === 'haiku' && memberOpts.effort === 'low' && memberOpts.mode === 'acceptEdits' &&
-    /Worker: model haiku, effort low, mode acceptEdits/.test(mb.stdout), mb.stdout + JSON.stringify([memberModels, memberOpts]));
+  check('member set saves the model with the roster and switches it in the running agent (2026-12-10: the roster alone did not take), then effort and mode', mb.status === 0 && memberModels.slotW === 'haiku' && memberOpts.model === 'haiku' && memberOpts.effort === 'low' && memberOpts.mode === 'acceptEdits' &&
+    /Worker: model haiku \(switched in its running agent\), effort low, mode acceptEdits/.test(mb.stdout), mb.stdout + JSON.stringify([memberModels, memberOpts]));
+  memberModels.slotW = 'opus';
+  mb = await cli(['member', 'list'], 'convL');
+  check('member list shows the model in use, and the saved one beside it when they differ', mb.status === 0 && /Worker: agent Worker agent \[bare:slotW\], model haiku \(saved for its next start: opus\),/.test(mb.stdout), mb.stdout);
+  memberModels.slotW = 'haiku';
+  mb = await cli(['member', 'set', '--member', 'Worker', '--model', 'gpt'], 'convL');
+  check('a model the running agent does not offer is refused with the choices, and nothing is saved', mb.status === 1 && /model for Worker must be one of: default, haiku, sonnet, opus\./.test(mb.stdout) && memberModels.slotW === 'haiku', mb.stdout);
   mb = await cli(['member', 'set', '--member', 'Worker', '--effort', 'max'], 'convL');
   check('an effort the agent does not offer is refused with the choices', mb.status === 1 && /effort for Worker must be one of: low, medium, high\./.test(mb.stdout) && memberOpts.effort === 'low', mb.stdout);
   mb = await cli(['member', 'set', '--member', 'Viewer', '--model', 'sonnet', '--effort', 'high'], 'convL');
-  check('a member that has not started keeps its model change and is told effort needs it running', mb.status === 1 && memberModels.slotV === 'sonnet' && /Saved model sonnet\./.test(mb.stdout) && /not running/.test(mb.stdout), mb.stdout);
+  check('a member that is not running is started (attach, no message), then its effort is set', mb.status === 0 && memberModels.slotV === 'sonnet' && viewerStarted && memberOpts.effort === 'high' &&
+    /Viewer: model sonnet \(its agent is not running: it starts on it\), its agent was started to take it \(no message was sent\), effort high/.test(mb.stdout) &&
+    !requests.some((q) => q.method === 'POST' && /\/messages$/.test(q.path) && /slotV|convV/.test(q.path)), mb.stdout);
+  viewerStarted = false;
   mb = await cli(['member', 'set', '--member', 'Worker'], 'convL');
   check('set with nothing to set says so', mb.status === 1 && /Give --model, --effort or --mode/.test(mb.stdout), mb.stdout);
   mb = await cli(['member', 'replace', '--member', 'Worker', '--assistant', 'bare:codex', '--name', 'Coder'], 'convL');
@@ -1220,7 +1244,25 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   mb = await cli(['member', 'assistants'], 'convL');
   check('member assistants lists the agents a slot can be given', mb.status === 0 && /bare:claude {2}Claude Code {2}\(acp\)/.test(mb.stdout) && /bare:codex {2}Codex {2}\(acp, off\)/.test(mb.stdout), mb.stdout);
   mb = await cli(['member', 'list'], 'convW');
-  check('a teammate cannot read or change the members', mb.status === 1 && /Only the team lead/.test(mb.stdout), mb.stdout);
+  check('a teammate reads the members', mb.status === 0 && /Worker: agent/.test(mb.stdout), mb.stdout);
+  mb = await cli(['member', 'set', '--effort', 'medium'], 'convW');
+  check('a teammate sets its own effort with no --member (2026-12-13: it was refused)', mb.status === 0 && memberOpts.effort === 'medium' && /Worker: effort medium/.test(mb.stdout), mb.stdout);
+  mb = await cli(['member', 'set', '--member', 'Lead', '--model', 'opus'], 'convW');
+  check('a teammate changes another member\'s model', mb.status === 0 && memberModels.slotL === 'opus', mb.stdout);
+  mb = await cli(['member', 'replace', '--member', 'Viewer', '--assistant', 'bare:codex'], 'convW');
+  check('only the lead swaps the agent in a slot', mb.status === 1 && /Only the team lead can put another agent in a slot/.test(mb.stdout), mb.stdout);
+
+  // ---- aiondx model (2026-12-13): any chat's model, effort and mode, a solo chat included ----
+  let md = await cli(['model'], 'convS');
+  check('model reads this chat\'s model, effort and mode with their choices', md.status === 0 && /^model: opus {2}\(choices: default, opus, sonnet\)/m.test(md.stdout) &&
+    /^effort: high {2}\(choices: low, high, xhigh\)/m.test(md.stdout) && /^mode: default/m.test(md.stdout) && soloOpts.ensured === 1, md.stdout);
+  md = await cli(['model', '--model', 'Sonnet', '--effort', 'XHIGH', '--mode', 'plan'], 'convS');
+  check('model sets the model by its name, the effort and the mode; a change taken for the next turn says so', md.status === 0 && soloOpts.model === 'sonnet' && soloOpts.thought_level === 'xhigh' && soloOpts.mode === 'plan' &&
+    /This chat: model sonnet, effort xhigh, mode plan \(from its next turn\)\./.test(md.stdout), md.stdout);
+  md = await cli(['model', '--effort', 'turbo'], 'convS');
+  check('an effort the agent does not offer is refused with the choices', md.status === 1 && /effort must be one of: low, high, xhigh\./.test(md.stdout) && soloOpts.thought_level === 'xhigh', md.stdout);
+  md = await cli(['model', '--chat', 'convW', '--effort', 'low'], 'convS');
+  check('model --chat on a team member\'s chat goes through the team\'s routes', md.status === 0 && memberOpts.effort === 'low' && /Chat convW: effort low/.test(md.stdout), md.stdout);
   mb = await cli(['member', 'list'], 'convS');
   check('a solo chat is told this is for teams', mb.status === 1 && /not on one/.test(mb.stdout), mb.stdout);
   ua = await cli(['usage', 'alert', '--at', '60', '--notify', 'lead'], 'convW');

@@ -256,7 +256,7 @@
     '"Delivery retry limit reached" notice; those can be stale.';
 
   // Shared with agents; see the header.
-  var BUILD = '2026-12-04.2';
+  var BUILD = '2026-12-13.1';
   var PAGE_LOADED_AT = /[?&]dxopen=0(&|$)/.test(String(location.search || '')) ? 0 : Date.now();   // (the test harness passes dxopen=0) 2026-10-31: nothing the Loop does starts within a minute of the page opening, and a resume time that passed before it opened is dropped
   var SHARED_PREFIX = 'aiondx.loop.';
   var STATUS_PREFIX = 'aiondx.loopstatus.';
@@ -8598,6 +8598,29 @@
   var steerGone = false;     // this AionCore has no steer route: a ticked send goes as usual
 
   function panelOf(node) { return node && node.closest ? node.closest('.sendbox-panel') : null; }
+  /** How many files and pictures are attached in this message box's panel (AionUi's chips above the box). AionDX's own sends (Respond
+   *  now, the bolt, Send later) carry text only, so with a file attached they leave the message to AionUi's own send, which takes both:
+   *  nothing in the box is taken out and sent without the rest (2026-12-13). */
+  function filesAttached(node) {
+    var panel = node && node.classList && node.classList.contains('sendbox-panel') ? node : panelOf(node);
+    if (!panel) return 0;
+    var n = 0, all = panel.querySelectorAll('.relative.inline-block');
+    for (var i = 0; i < all.length; i++) {
+      var c = all[i];
+      if (!c.querySelector('.rd-8px') && !c.querySelector('img')) continue;
+      if (c.closest('[data-testid="sendbox-input"]')) continue;
+      n++;
+    }
+    return n;
+  }
+  /** AionUi's own Send button for this box: it sends the text and the attached files together. */
+  function nativeSend(box) {
+    var panel = panelOf(box);
+    var b = panel && panel.querySelector('[data-testid="sendbox-send-btn"]');
+    if (!b || b.disabled) return false;
+    b.click();
+    return true;
+  }
   function boxIn(panel) {
     var box = panel && panel.querySelector('[data-testid="sendbox-input"]');
     return box ? (/^(TEXTAREA|INPUT)$/.test(box.tagName) ? box : box.querySelector('textarea, input')) : null;
@@ -8636,6 +8659,7 @@
     var ta = boxIn(panel);
     var text = ta ? (ta.value || '') : '';
     if (!text.trim() || /^\s*\//.test(text)) return;
+    if (filesAttached(panel)) return;                            // AionUi sends the words and the files together
     var t = targetOf(node);
     if (!t || t.kind !== 'team') return;
     var a = agentLive[t.key];
@@ -11320,6 +11344,7 @@
     var box = draftBox(t);
     var text = box ? String(box.value || '') : '';
     if (!text.trim()) { toast('Nothing to schedule.', 'Type the message first.'); return false; }
+    if (filesAttached(box)) { toast('Not scheduled: a file is attached.', 'A scheduled message carries words only. Your message and the file are still in the box: send them now, or take the file off and schedule the words.'); return false; }
     if (!(dueMs >= Date.now() + SCHED_MIN_MS)) { toast('That time has passed.', 'Pick a time that is still ahead.'); return false; }
     var rec = { v: 1, id: Date.now().toString(36) + Math.random().toString(36).slice(2, 6), scope: draftScope(t), text: text.slice(0, DRAFT_MAX_CHARS), due: dueMs, at: Date.now() };
     schedPut(rec);
@@ -11470,6 +11495,24 @@
   async function interruptAndSendSoloNow(t, box, text) {
     if (t.kind === 'team') { await interruptAndSendLane(t, box, text); return; }
     var convId = t.convId;
+    var withFiles = filesAttached(box) > 0;
+    if (withFiles) {
+      // The words and the files go together through AionUi's own Send once the turn has stopped; the box is not touched before that.
+      var g0 = await getJson('/api/conversations/' + convId);
+      var turn0 = g0.data && g0.data.runtime && convBusy(g0.data) ? g0.data.runtime.turn_id : null;
+      if (turn0) {
+        var c0 = await postJson('/api/conversations/' + convId + '/cancel', { turn_id: turn0 });
+        if (!c0 || !c0.ok) { toast('Could not interrupt the agent (HTTP ' + (c0 && c0.status) + ').', 'Your message and its files are still in the box.'); return; }
+        for (var j = 0; j < 20; j++) {
+          await new Promise(function (r) { setTimeout(r, 500); });
+          var s0 = await getJson('/api/conversations/' + convId);
+          if (!(s0.data && convBusy(s0.data))) break;
+        }
+      }
+      if (!nativeSend(box)) { toast('Interrupted. Press Send to send your message and its files.', 'They are still in the box.'); return; }
+      toast('Interrupted, and your message was sent first with its files.', '"' + quoteOf(text) + '"');
+      return;
+    }
     setComposerValue(box, '');
     var back = function (why) { setComposerValue(box, text); toast(why, 'Your message is back in the box.'); };
     var g = await getJson('/api/conversations/' + convId);
@@ -11499,6 +11542,14 @@
     userActAt = Date.now();
     var convId = laneConv(t);
     if (!convId) { toast('This lane\u2019s chat is not known yet; try again in a moment.', ''); return; }
+    if (filesAttached(box)) {
+      // The words and the files go together through AionUi's own Send (handed into the running turn), then the step is stopped.
+      if (!nativeSend(box)) { toast('Press Send to send your message and its files.', 'They are still in the box.'); return; }
+      await new Promise(function (r) { setTimeout(r, 1500); });
+      var stopped0 = await stopLaneStep(convId);
+      notify(t, stopped0 ? '{who} stopped its step and is reading your message now.' : '{who} has your message and reads it at its next step.', '"' + quoteOf(text) + '"');
+      return;
+    }
     setComposerValue(box, '');
     var r = await sendAsUsual(t, text);
     if (!r || !r.ok) { setComposerValue(box, text); toast('Could not send it (HTTP ' + (r && r.status) + ').', 'Your message is back in the box.'); return; }
@@ -14160,7 +14211,10 @@
       .then(function (j) {
         var d = j && j.data !== undefined ? j.data : j;
         var cold = !!(d && typeof d === 'object' && d.type === 'acp' && d.runtime && d.runtime.has_task === false);
-        if (!cold || disabled()) return nativeFetch.apply(window, args).then(tapModels);
+        // A model, effort or mode the user is picking needs the agent: AionUi's picker asks for it first and waits on the answer, so a
+        // held call left the picker spinning until the next message (2026-12-13, a chat that had been stopped). The user's own press on a
+        // picker or its menu lets the call through.
+        if (!cold || disabled() || Date.now() - pickerPressAt < PICKER_PRESS_MS) return nativeFetch.apply(window, args).then(tapModels);
         return new Promise(function (resolve, reject) {
           (heldStarts[convId] = heldStarts[convId] || []).push({ args: args, resolve: resolve, reject: reject, at: Date.now() });
           console.log('[dx] chat ' + convId + ': its agent is not running, and opening the chat did not start it (the first message does)');
@@ -14182,16 +14236,24 @@
       return true;
     }, function (e) { held.forEach(function (h) { h.reject(e); }); return false; });
   }
-  /** Pressing the model or mode pill of a chat whose start is held starts it, so its models are there for the next press. */
+  /** Pressing the model, effort or mode pill of a chat, or a row of a menu, starts its agent if its start is held, so the picker has
+   *  its options and a pick goes through at once. A press also lets the next start call through for PICKER_PRESS_MS (see holdStart). */
+  var PICKER_SEL = '[data-testid^="acp-model-selector"], [data-testid="mode-selector"], .sendbox-model-btn, .header-model-btn, .arco-dropdown-menu, .arco-dropdown, .arco-menu, .arco-trigger-popup';
+  var PICKER_PRESS_MS = 20000;
+  var pickerPressAt = 0;
   function watchPickerPress() {
-    document.addEventListener('pointerdown', function (ev) {
+    var press = function (ev) {
       try {
+        var t = ev.target && ev.target.closest ? ev.target.closest(PICKER_SEL) : null;
+        if (!t) return;
+        if (ev.type === 'keydown' && !/^(Enter| |Spacebar|ArrowDown|ArrowUp)$/.test(ev.key || '')) return;
+        pickerPressAt = Date.now();
         var r = route();
-        if (!r || r.kind !== 'conv' || !heldStarts[r.id]) return;
-        var t = ev.target && ev.target.closest ? ev.target.closest('[data-testid^="acp-model-selector"], [data-testid="mode-selector"]') : null;
-        if (t) releaseStarts(r.id, 'the model pill was pressed');
+        if (r && r.kind === 'conv' && heldStarts[r.id]) releaseStarts(r.id, 'a picker was pressed');
       } catch (e) { /* nothing to release */ }
-    }, true);
+    };
+    document.addEventListener('pointerdown', press, true);
+    document.addEventListener('keydown', press, true);
   }
   /** The open chat's start is held: its model pill loses the endless spinner and shows it can be pressed. */
   function markHeldStart() {
@@ -14882,11 +14944,12 @@
   // opens on the Welcome screen, marks it seen without showing it.
   var WHATS_NEW = {
     // the release being built: its date is set the day it is released (the Changelog shows it)
-    release: '0.28.9', date: '',
+    release: '0.28.9', date: '2026-12-13',
     items: [
-      ['Send a file with no words', 'Attach a file or a picture and press Send or Enter with the message box empty: the file goes by itself. The box stays empty; 0.28.8’s “Attached:” line is gone.'],
+      ['Send a file with no words', 'Attach a file or a picture and press Send or Enter with the message box empty: the file goes by itself. Nothing is ever written into the box for it, and what you type stays as you typed it; 0.28.8’s “Attached:” line is gone.'],
+      ['Pick a model any time', 'A chat that is stopped, or has not started yet, takes a new model or effort from its picker straight away: the picker no longer spins until you send a message. Agents can change a chat’s model, effort and mode with aiondx model, and any team member’s, their own included, with aiondx member set.'],
       ['A chat becomes the team', 'Right-click a chat and choose Make this a team: the name you type is the team’s name, and the chat itself becomes the team’s lead. It leaves the chat list and opens as the team, with Add member. Its menu has Open its team page and Dissolve.'],
-      ['Fixes', 'A team stopped after 30 idle minutes starts again at its Loop’s resume time. A wide team lane shows the usage meter with its figures, not only the bars.'],
+      ['Fixes', 'A team stopped after 30 idle minutes starts again at its Loop’s resume time. A wide team lane shows the usage meter with its figures, not only the bars. With a file attached, Respond now, the lightning bolt and Send later never take your words out of the box without the file. The × on a notice over the title bar closes it.'],
     ],
     // earlier releases' items, shown to anyone who has not seen them (someone updating from 0.27.4 sees 0.27.5's too)
     earlier: [{ release: '0.28.8', date: '2026-12-01', items: [
