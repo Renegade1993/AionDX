@@ -6098,6 +6098,32 @@
     return out;
   }
 
+  var codexPlan = null, codexPlanAsked = 0;
+  function loadCodexPlan() {
+    if (!window.aiondxCodexUsage || Date.now() - codexPlanAsked < 15000) return;
+    codexPlanAsked = Date.now();
+    window.aiondxCodexUsage.plan().then(function (plan) {
+      if (JSON.stringify(codexPlan) === JSON.stringify(plan)) return;
+      codexPlan = plan;
+      schedule();
+    }).catch(function () { if (codexPlan) { codexPlan = null; schedule(); } });
+  }
+  function renderCodexTabUsage(liveUsage) {
+    var r = route(), team = r && r.kind === 'team' && teamCache[r.id];
+    if (!team || disabled()) return;
+    document.querySelectorAll('[data-team-tab-role]').forEach(function (tab) {
+      var slot = (tab.getAttribute('data-testid') || '').slice('team-tab-'.length);
+      var cid = team.map[slot], info = cid && convInfo[cid];
+      if (!cid) return;
+      if (!info || Date.now() - info.at > CONV_INFO_MS) loadConvInfo(cid);
+      if (!info || info.backend !== 'codex') return;
+      var name = tab.querySelector('[data-testid^="team-tab-name-"]');
+      if (!name) return;
+      var t = { kind: 'team', key: 'codex-tab:' + r.id + ':' + slot, usageTab: true };
+      liveUsage[t.key] = true;
+      placeUsage(t, name, cid, true);
+    });
+  }
   function renderAccounts() {
     var live = {}, liveUsage = {};
     var list = acctTargets();
@@ -6112,7 +6138,9 @@
       // A team column offers only Claude-to-Claude switches; a solo chat always has new-chat picks. A Claude member that is
       // offered no switch (one Claude agent only, or the lists not read yet) still gets its usage bar, before the model picker.
       if (!info.agentId || !agentList.at) {
-        if (info.backend === 'claude') { liveUsage[t.key] = true; placeUsage(t, t.anchor, convId); }
+        if (info.backend === 'claude' || (info.backend === 'codex' && !t.single)) {
+          liveUsage[t.key] = true; placeUsage(t, t.anchor, convId, info.backend === 'codex');
+        }
         return;
       }
       live[t.key] = true;
@@ -6123,8 +6151,10 @@
       el.classList.toggle('aiondx-acct--compact', t.kind === 'team' && !t.single);
       if (el.parentNode !== t.anchor.parentNode || el.nextSibling !== t.anchor) t.anchor.parentNode.insertBefore(el, t.anchor);
       paintAcct(el, t, convId, info);
-      placeUsage(t, el, convId);
+      if (info.backend !== 'codex' || !t.single) placeUsage(t, el, convId, info.backend === 'codex');
+      else dropUsage(t.key);
     });
+    renderCodexTabUsage(liveUsage);
     Object.keys(acctEls).forEach(function (k) {
       if (live[k]) return;
       var el = acctEls[k];
@@ -7167,8 +7197,15 @@
     return (label ? ', ' + label : '') + (plan ? (label ? ' · ' : ', ') + plan : '');
   }
   var USAGE_FULL_MIN_PX = 620;   // a team lane's header at least this wide shows the whole usage meter
-  function placeUsage(t, beforeEl, convId) {
-    var a = usageOf(convId);
+  function placeUsage(t, beforeEl, convId, codex) {
+    if (codex) loadCodexPlan();
+    var a = codex ? codexPlan : usageOf(convId);
+    var fiveRaw = a && a.five_hour, weekRaw = a && a.seven_day;
+    if (codex) {
+      if (fiveRaw && fiveRaw.reset * 1000 <= Date.now()) fiveRaw = null;
+      if (weekRaw && weekRaw.reset * 1000 <= Date.now()) weekRaw = null;
+      if (!fiveRaw && !weekRaw) a = null;
+    }
     var el = usageEls[t.key];
     if (!a) { if (el && el.parentNode) el.parentNode.removeChild(el); delete usageEls[t.key]; return; }
     if (!el) {
@@ -7177,18 +7214,24 @@
       el.setAttribute('data-testid', 'aiondx-usage');
       el.innerHTML = '<span class="aiondx-usage-bars"><span class="aiondx-usage-bar" data-w="5h"><i></i></span>' +
         '<span class="aiondx-usage-bar" data-w="wk"><i></i></span></span><span class="aiondx-usage-text"></span>';
-      el.addEventListener('click', function (ev) { ev.preventDefault(); ev.stopPropagation(); if (el._t) openUsagePanel(el._t); });
+      el.addEventListener('click', function (ev) {
+        if (!el._t) return;
+        ev.preventDefault(); ev.stopPropagation(); openUsagePanel(el._t);
+      });
       usageEls[t.key] = el;
     }
-    el._t = t;
+    el._t = codex ? null : t;
+    if (codex) el.dataset.provider = 'codex';
+    else delete el.dataset.provider;
     // A team lane shows the bars alone only where its header is narrow (2026-12-04: a one-member team, its header the window's whole width,
     // showed two 36 px bars and no figures); a wide lane shows the whole meter, as a chat does.
     var hdrW = beforeEl.parentNode && beforeEl.parentNode.getBoundingClientRect ? beforeEl.parentNode.getBoundingClientRect().width : 0;
-    el.classList.toggle('aiondx-usage--compact', t.kind === 'team' && !t.single && !(hdrW >= USAGE_FULL_MIN_PX));
+    el.classList.toggle('aiondx-usage--compact', t.usageTab || (t.kind === 'team' && !t.single && !(hdrW >= USAGE_FULL_MIN_PX)));
     if (el.parentNode !== beforeEl.parentNode || el.nextSibling !== beforeEl) beforeEl.parentNode.insertBefore(el, beforeEl);
     // An account with no 5-hour window (Ultra, from 2026-10-30) has no 5-hour figure in its readings: the meter then shows the week alone.
-    var has5 = !!windowNow(a.five_hour);
-    var five = windowNow(a.five_hour) || { u: 0 }, week = windowNow(a.seven_day) || { u: 0 };
+    var has5 = !!windowNow(fiveRaw), hasWeek = !codex || !!windowNow(weekRaw);
+    var five = windowNow(fiveRaw) || { u: 0 }, week = windowNow(weekRaw) || { u: 0 };
+    el.querySelector('[data-w="wk"]').hidden = !hasWeek;
     if ((el.getAttribute('data-no5h') === '1') === has5) { if (has5) el.removeAttribute('data-no5h'); else el.setAttribute('data-no5h', '1'); }
     var stale = Date.now() - (Number(a.at) || 0) > USAGE_STALE_MS;
     if ((el.getAttribute('data-stale') === '1') !== stale) { if (stale) el.setAttribute('data-stale', '1'); else el.removeAttribute('data-stale'); }
@@ -7198,10 +7241,12 @@
       bars[i].style.width = (u * 100).toFixed(1) + '%';
       bars[i].style.backgroundColor = usageColour(u);
     });
-    var text = (has5 ? '5h ' + pct(five.u) + ' \u00b7 ' : '') + 'wk ' + pct(week.u);
+    var text = [has5 ? '5h ' + pct(five.u) : '', hasWeek ? 'wk ' + pct(week.u) : ''].filter(Boolean).join(' \u00b7 ');
     var tx = el.querySelector('.aiondx-usage-text');
     if (tx.textContent !== text) tx.textContent = text;
-    var tip = 'Claude usage' + acctName(a) + ': ' + [windowText('5-hour window', a.five_hour), windowText('week', a.seven_day)].filter(Boolean).join('; ') + (has5 ? '' : ' (this plan has no 5-hour limit)') +
+    var tip = (codex ? 'ChatGPT / Codex usage' : 'Claude usage' + acctName(a)) + ': ' +
+      [windowText('5-hour window', fiveRaw), windowText('week', weekRaw)].filter(Boolean).join('; ') +
+      (!codex && !has5 ? ' (this plan has no 5-hour limit)' : '') +
       '. Read at ' + new Date(Number(a.at) || Date.now()).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }) +
       (stale ? ' (' + ageText(Date.now() - (Number(a.at) || 0)) + '; it may be higher now)' : '') + '.';
     if (el.title !== tip) { el.title = tip; el.setAttribute('aria-label', tip); }
@@ -9733,6 +9778,8 @@
     '.aiondx-usage[data-stale="1"]{opacity:.55}',
     '.aiondx-usage--compact{margin-inline-end:4px}',
     '.aiondx-usage{cursor:pointer}',
+    '.aiondx-usage[data-provider="codex"]{cursor:default}',
+    '.aiondx-usage-bar[hidden]{display:none}',
     '.aiondx-uspanel{position:fixed;inset:0;z-index:10070;display:flex;align-items:center;justify-content:center;background:rgba(0,0,0,.4)}',
     '.aiondx-uspanel-box{width:min(560px,92vw);max-height:88vh;overflow:auto;padding:16px 18px;border-radius:10px;background:var(--color-bg-2);color:var(--color-text-1);',
     '  box-shadow:0 10px 40px rgba(0,0,0,.35);font-size:13px;line-height:20px}',
@@ -11689,8 +11736,14 @@
       // with the conversation (2026-11-11: a team lead idle for 22 minutes showed no cache state at all).
       var busy = convBusy(d);
       // a Claude chat's size: the launcher's measurement of its last call (AionCore's count stops after a compaction)
-      if (ctxProvider(d) === 'claude') { var cm = ctxMeasured(convId, used); if (!cm.est) used = cm.used; }
-      var info = { used: used, limit: limit, updatedAt: Number(d.modified_at) || old.updatedAt || 0, provider: ctxProvider(d), cost: cost || old.cost || null, busy: busy, convId: convId };
+      var provider = ctxProvider(d);
+      if (provider === 'claude') { var cm = ctxMeasured(convId, used); if (!cm.est) used = cm.used; }
+      if (provider === 'codex') {
+        var actual = window.aiondxCodexUsage && await window.aiondxCodexUsage.context(convId).catch(function () { return null; });
+        used = actual ? actual.used : Number(cu && cu.used) || 0;
+        limit = actual ? actual.size : Number(cu && cu.size) || 0;
+      }
+      var info = { used: used, limit: limit, updatedAt: Number(d.modified_at) || old.updatedAt || 0, provider: provider, cost: cost || old.cost || null, busy: busy, convId: convId };
       ctxInfo[k] = info;
       try { localStorage.setItem('aiondx.ctx.' + convId, JSON.stringify(info)); } catch (er) {}
       renderSched();
@@ -11704,7 +11757,7 @@
   /** This chat's prompt cache from its measured record: { warm, until, at, minutes, rebuilt } (until: when it runs out or ran out); null
    *  while a turn runs or when there is no record. */
   function ctxCache(t, info) {
-    if (info.busy) return null;
+    if (info.busy || info.provider === 'codex') return null;
     var r = cacheRecord(info.convId);
     if (!r) return null;
     var until = Number(r.until), tail = tailOf(r);
@@ -11749,12 +11802,14 @@
     var stock = t.actions && t.actions.querySelector('.context-usage-indicator:not(.aiondx-ctx)');
     var el = ctxEls[t.key];
     var cold = info ? ctxCold(t, info) : null;
-    var cmp = compactView(info);
-    if (stock && !cmp) {
+    var codex = info && info.provider === 'codex';
+    var cmp = codex ? null : compactView(info);
+    var customCodex = codex && (info.used > 0 || info.limit > 0);
+    if (stock && !cmp && !customCodex) {
       if (stock.getAttribute('data-aiondx-hidden')) { stock.style.display = ''; stock.removeAttribute('data-aiondx-hidden'); }
       if (el && el.parentNode) el.parentNode.removeChild(el); ctxSnow(stock, cold, info ? ctxReading(info, null) : ''); return;
     }
-    if (stock && cmp && !stock.getAttribute('data-aiondx-hidden')) { stock.style.display = 'none'; stock.setAttribute('data-aiondx-hidden', '1'); }
+    if (stock && (cmp || customCodex) && !stock.getAttribute('data-aiondx-hidden')) { stock.style.display = 'none'; stock.setAttribute('data-aiondx-hidden', '1'); }
     var send = t.actions && t.actions.querySelector('.sendbox-send-tooltip-anchor');
     if (!info || !send || !send.parentNode) { if (el && el.parentNode) el.parentNode.removeChild(el); return; }
     if (!el) {
@@ -11765,6 +11820,8 @@
         '<circle cx="10" cy="10" r="9" fill="none" stroke="rgb(var(--primary-6))" stroke-width="2" stroke-linecap="round"></circle></svg>';
       ctxEls[t.key] = el;
     }
+    if (codex) el.dataset.provider = 'codex';
+    else delete el.dataset.provider;
     var circ = 2 * Math.PI * 9;
     var usedNow = cmp ? Number(cmp.tokens) : info.used;
     var pct = info.limit > 0 ? Math.max(0, Math.min(100, usedNow / info.limit * 100)) : 0;
@@ -15620,7 +15677,7 @@
   document.addEventListener('click', function (ev) {
     if (disabled()) return;
     var ring = ev.target && ev.target.closest ? ev.target.closest('.context-usage-indicator') : null;
-    if (!ring) return;
+    if (!ring || ring.dataset.provider === 'codex') return;
     ev.preventDefault();
     ev.stopPropagation();
     openCtxMenu(ring);
