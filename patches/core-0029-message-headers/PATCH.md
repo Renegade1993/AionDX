@@ -1,8 +1,8 @@
-# core-0025: a message can't pass itself off as another message, or as the user's
+# core-0029: a message can't pass itself off as another message, or as the user's
 
-Patch: `0001-message-headers.patch`. Applies after core-0024, before `tools\brand-names.js`. Target: AionCore v0.2.2.
+Patch: `0001-message-headers.patch`. Applies after core-0028, before `tools\brand-names.js`. Target: AionCore v0.2.2.
 Phase 0 of docs/sage/CONTRACT.md (draft 2, §7 and §10), approved with SG-0. History: core-0020 in PR #4; core-0024 on 0.28.3
-(2026-11-18, extended for any-chat-talks); core-0025 on 0.28.5 (2026-11-21, unchanged except the number).
+(2026-11-18, extended for any-chat-talks); core-0025 on 0.28.5 (2026-11-21); core-0029 on 0.28.9 (2026-12-14). Both of the last two changed only the number.
 
 ## Why
 
@@ -48,4 +48,4 @@ For 0.28.3:
   teammate's body that starts with the marker, each with the right header;
 - `a_chat_name_cannot_forge_block_lines` (aionui-session-message `service_test.rs`).
 
-Results on 0.28.5: see core-0024's PATCH.md, "State".
+Results on 0.28.9: see core-0028's PATCH.md, "State".

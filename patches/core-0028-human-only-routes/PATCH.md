@@ -1,9 +1,10 @@
-# core-0024: routes only a human may call (SG-0, Phase 0 of docs/sage/CONTRACT.md)
+# core-0028: routes only a human may call (SG-0, Phase 0 of docs/sage/CONTRACT.md)
 
-Patch: `0001-human-only-routes.patch`. Applies after core-0023, before `tools\brand-names.js`. Target: AionCore v0.2.2.
+Patch: `0001-human-only-routes.patch`. Applies after core-0027, before `tools\brand-names.js`. Target: AionCore v0.2.2.
 Approved by Nathan ("yes do it", relayed by the lead on 2026-11-13; Phase 0 of the sage contract, draft 2).
 History: core-0019 in PR #4. It became core-0023 when 0.28.3 took core-0019..0022 (2026-11-18), then core-0024 when 0.28.5
-took core-0023 (2026-11-21). See "0.28.3" and "0.28.5" below.
+took core-0023 (2026-11-21), then core-0028 when 0.28.9 took core-0024..0027 (2026-12-14). See "0.28.3", "0.28.5" and "0.28.9"
+below.
 
 ## Why
 
@@ -60,14 +61,14 @@ of the new upstream features against these protections. Findings, with what was 
 
   Consequence: `aiondx member set --mode` is now human-only for agents (a lead can no longer change a member's
   permission mode). An ACP agent whose mode option has another id isn't covered.
-- **F2, any-chat-talks (core-0019) (hardened in core-0025).**
+- **F2, any-chat-talks (core-0019) (hardened in core-0029).**
   - A chat can now send to a team's chats. The `sender_is_team` refusal is gone, so team agents can send too.
   - The message goes in through the user's own team-message path (`send_message_to_conversation`, then
     `send_message` / `send_message_to_agent`), so the mailbox stores it as from `user`.
   - It adds no route that sends as the user beyond that, and no way around `cross_session_message_enabled`: the send
     still checks it, and only a human can switch it (`PATCH /api/settings` rule above).
   - Its body starts with the session-message block, which names the sending chat.
-  - core-0025 now heads it in the wake payload as `another chat (relayed, not the user)`, not as `user`. The body is
+  - core-0029 now heads it in the wake payload as `another chat (relayed, not the user)`, not as `user`. The body is
     quoted like any other.
   - It also replaces control characters in the sending chat's name, which goes into the block. An agent can rename its
     own chat, and a line break in the name could otherwise add a forged `from:` / `reply_to:` line.
@@ -106,27 +107,53 @@ Audit of core-0023:
   - There's no new route: the message send routes already took `local` attachments. The path must exist and is
     canonicalized (`aionui-project/src/chat_files.rs`); a folder is now accepted as well as a regular file.
   - The canonical path goes into the message after the files marker, as a file's always did. In a team chat that text is
-    a message body, so core-0025's quoting covers it. A Windows path can't hold a line break anyway.
+    a message body, so core-0029's quoting covers it. A Windows path can't hold a line break anyway.
   - An agent learns nothing new: it reads the folder with its own tools, and it could already name any path in its text.
   - It doesn't touch the gates: no prompt answering, no mode, no settings.
 - **G2, the CLI reads JSON piped from Windows PowerShell (no change needed).** `aioncore` commands now drop a leading byte
   order mark (or decode UTF-16) on stdin (`commands/stdin_text.rs`). This is client-side only; no route or server check
   changed. Agents on a PC without Git Bash can now use the config CLI from PowerShell, and its calls still go through the
   gate.
+
+## 0.28.9: rebase and audit (2026-12-14)
+
+0.28.9 changed none of core-0001..0023 and added core-0024..0027. Ours applied on top without conflicts. Audit:
+- **H1, core-0024 resume-after-sleep (no change needed).**
+  - `POST /api/cron/internal/system-resume` moves outside the auth layer and is CSRF-exempt. It needs only
+    `x-aionui-internal: 1`, so anything local, an agent included, can call it.
+  - All a call does is make the scheduler re-check runs that are already due. It doesn't act as the user, inserts no text, and
+    is out of the gate's reach by design, since it's outside auth.
+- **H2, core-0025 chat-team (gated).**
+  - `POST /api/teams/from-conversation` turns any of the user's chats into a team's lead: its process is ended and it comes back
+    with team tools. `POST /api/teams/{id}/dissolve` ends every member and drops the team's mailbox, tasks and row.
+  - core-0015's lifecycle guard covers neither. One route has no team id in its path, and dissolve isn't in its list. So any
+    runtime token, an agent outside the team included, could dissolve any team.
+  - The agent command `aiondx team create|dissolve` (app patch 0007) doesn't call them: it asks the window (`AskWindow`), and
+    the window calls them through the session after the user agrees.
+  - Both now refuse runtime tokens with `403 HUMAN_ONLY_ROUTE`, the same least-privilege call as F3.
+- **H3, core-0026 held-member-dormant (no change needed; consistent with F3).**
+  - A held member stays dormant and its mail waits unread. Only the user's own message releases the hold, through the
+    renderer's `releaseDead` and the hold route, which F3 gates for agents.
+  - An agent's message to a held member queues and doesn't release it.
+  - No new route.
+- **H4, core-0027 files-only-message (no change needed).** A message may now be files with no words; its content becomes the
+  `[[AION_FILES]]` block with the paths. No new route. In team chats that text is a body that core-0029 quotes, and the paths
+  are canonical Windows paths with no line breaks.
+
 ## Tests
 
 - `human_only.rs` unit tests (6):
   - prompts and the mode options are refused; model and every effort id stay open (F1);
   - a conversation PATCH is refused only for the mode keys;
   - settings are refused only for cross-session;
-  - credentials, bots, extension grants and chat-hold are refused (F3);
+  - credentials, bots, extension grants, chat-hold (F3), and chat-team's from-conversation and dissolve (H2) are refused;
   - agent tools keep their routes (`runtime/restart` included);
   - the voice config is stripped from client-settings reads.
 - `middleware_tests.rs`, through the real `auth_middleware`:
   - `an_agent_cannot_call_a_human_only_route_but_the_user_can`: 403 `HUMAN_ONLY_ROUTE` on confirm, a PATCH with
     `extra.session_mode`, a settings PATCH with cross-session, a bot pairing approval, the `mode` /
-    `session_mode` config options (chat and team), and a chat-hold with `stop`; a session JWT answers the same confirm and
-    holds a chat, both 200.
+    `session_mode` config options (chat and team), a chat-hold with `stop`, and chat-team's from-conversation and dissolve
+    (H2). A session JWT answers the same confirm, dissolves a team and holds a chat, all 200.
   - `agent_tools_keep_their_routes_and_bodies_pass_through_intact`: the config CLI's rename, a non-mode `extra`, a
     language setting, a provider create, and `config-options/model` and team `config-options/reasoning_effort` all
     pass, with bodies byte-identical.
@@ -134,49 +161,48 @@ Audit of core-0023:
     read both lack the key, and the secret appears nowhere in the body; its write is 403 while other keys are
     written; the session reads and writes the key.
 - `agent_env.rs` `the_bootstrap_secret_never_reaches_an_agent`.
-- Results on 0.28.5: see "State".
+- Results on 0.28.9: see "State".
 - Built and tested with `CARGO_BUILD_JOBS=6` and `--test-threads=4` (the lead's rule after a full-parallel build froze
   the PC). `tools/build-aioncore.ps1` has `-Jobs` (default 6).
 
 ## State
 
-(2026-11-21, on 0.28.5. The lead OK'd a force-push of p0-human-routes once the tests are green and the series tree is
-re-verified.)
+(2026-12-14, on 0.28.9 (origin/main 777cfa7). The lead pre-approved a force-push of p0-human-routes once the tests are green
+and the series tree is re-verified.)
 
-- Dev core tree: `AionDX-impl\work-p028`, branch `p0285-dev`.
-  - Base `bee92fe1` is core-0001..0023 (origin/main 7912efd).
-  - Ours cherry-picked without conflicts (`95ce2531`, `a0c0f20b`, `fde9d08f`).
-  - HEAD `68057889`: the renumbering plus the F3 gate.
+- Dev core tree: `AionDX-impl\work-p028`, branch `p289-dev`.
+  - Base `6301702e` is core-0001..0027 (origin/main 777cfa7).
+  - Ours cherry-picked without conflicts.
+  - HEAD `b3fb666a`: the renumbering plus the H2 gate.
 - Exports:
-  - core-0024 = `git diff bee92fe1 HEAD -- Cargo.lock crates/aionui-auth crates/aionui-runtime`;
-  - core-0025 = `git diff bee92fe1 HEAD -- crates/aionui-team crates/aionui-session-message`.
-- Every `patches\core-*\*.patch` (26 files) applied to v0.2.2 in name order gives tree `df991165`, the same tree as the
+  - core-0028 = `git diff 6301702e HEAD -- Cargo.lock crates/aionui-auth crates/aionui-runtime`;
+  - core-0029 = `git diff 6301702e HEAD -- crates/aionui-team crates/aionui-session-message`.
+- Every `patches\core-*\*.patch` (30 files) applied to v0.2.2 gives tree `bb0d0b41`, the same tree as the
   dev HEAD.
-- Release core: `tools\build-aioncore.ps1 -Patched -Jobs 6` built with all 25 core patches. `aioncore.exe` sha256
-  `1fbbc9968c5b5066675cfa7fb47bad83f3028f079a2738796da4d22b2795a653`.
-- Tests on the dev tree vs the plain 0.28.5 baseline (`bee92fe1`), same machine, `CARGO_BUILD_JOBS=6`, `--test-threads=4`:
+- Release core: `tools\build-aioncore.ps1 -Patched -Jobs 6` built with all 29 core patches. `aioncore.exe` sha256
+  `d0b839935079d4826df9bbe8a518876fd15a7cc83468407c0c61246113d9622c`.
+- Tests on the dev tree vs the plain 0.28.9 baseline (`6301702e`), same machine, `CARGO_BUILD_JOBS=6`, `--test-threads=4`:
 
   | Suite | Ours: passed / failed | Baseline: passed / failed |
   |---|---|---|
   | aionui-auth | 287 / 0 | — |
   | aionui-session-message | 148 / 0 | 147 / 0 |
-  | aionui-team | 779 / 3 | 775 / 3 |
-  | aionui-conversation | 614 / 2 | 614 / 2 |
+  | aionui-team | 781 / 3 | 777 / 3 |
+  | aionui-conversation | 614 / 3 | 614 / 3 |
   | aionui-runtime | 86 / 8 | 86 / 8 |
-  | aionui-project (upstream core-0023's crate) | 377 / 26 | 377 / 26 |
-  | aionui-app e2e (12 suites)* | 141 / 1 | `session_skill` fails there too |
+  | aionui-project | 377 / 26 | 377 / 26 |
+  | aionui-app e2e (13 suites)* | 180 / 1 | `session_skill` fails there too |
 
   \* auth, config_cli, team, team_cli, team_model, acp_config_options, runtime_team_tools, session_skill,
-  system_settings, helper_runtime_auth, midturn, conversation_runtime_routes.
+  system_settings, helper_runtime_auth, midturn, conversation_runtime_routes, cron (core-0024's route).
 
-- The failing tests are the same, by name, on both trees:
-  - Windows path and separator tests in aionui-project (`canonical`, `containment`, `scm::git_provider`,
-    `tree_model`), in aionui-team (`session_service_integration`, workspace) and in aionui-conversation (workspace);
-  - aionui-runtime's eight `node_runtime` / `shell_env` / `spawn` tests;
+- The 41 failing tests are the same, by name, on both trees:
+  - Windows path tests in aionui-project, aionui-team and aionui-conversation;
+  - aionui-runtime's `node_runtime` / `shell_env` / `spawn` tests;
   - `session_skill`.
-- The first run of ours also failed `stream_relay_emits_feedback_runtime_terminal_log` (aionui-conversation, which no
-  patch of ours touches). It passed 5 of 5 times alone and in a full rerun of that suite, so it's a timing flake.
-- Clippy (`--no-deps -D warnings`) has nothing in our code. The lints it reports are in upstream files.
+- Clippy (`--no-deps -D warnings`) has nothing in our code.
+- Older tips are kept locally: `p0-human-routes-pre028` (11b5893), `p0-human-routes-028` (6abf224) and `p0-human-routes-0285`
+  (14a9770).
 - Earlier: QA's live check of PR #4's core (on 0.27.x). Nathan (2026-11-15): providers / MCP / skills / cron /
   assistants stay open to agents for now; D-4 yes.
 
@@ -206,6 +232,8 @@ The renderer and the main process use a session, so they're unaffected.
 | `POST /api/channel/pairings/{approve,reject}`, `/channel/users/revoke`, `/channel/plugins/{enable,disable}` | letting outside users in | none | **gated** |
 | `POST /api/extensions/{permissions,risk-level}` | extension grants | none | **gated** |
 | `POST /api/conversations/{id}/runtime/hold` (0.28.3, core-0020) | stop and hold a chat's agent | none (the renderer's folder move, session) | **gated** (F3, the lead 2026-11-21) |
+| `POST /api/teams/from-conversation`, `POST /api/teams/{id}/dissolve` (0.28.9, core-0025) | turn a chat into a team; dissolve a team | none (`aiondx team create/dissolve` asks the window, which uses the session) | **gated** (H2) |
+| `POST /api/cron/internal/system-resume` (0.28.9, core-0024) | re-check due scheduled runs | the desktop shell | outside auth by design; harmless (H1) |
 | `POST /api/session-messages/block` (0.28.3, core-0019) | build reference text | none | open (sends nothing) |
 | `/api/mobile/admin/*` | bridge pairing, devices | — | already Session/Local only (core-0016) |
 | team lifecycle | — | — | already lead-only for runtime tokens (core-0015) |
