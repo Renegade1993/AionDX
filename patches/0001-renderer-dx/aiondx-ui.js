@@ -256,7 +256,7 @@
     '"Delivery retry limit reached" notice; those can be stale.';
 
   // Shared with agents; see the header.
-  var BUILD = '2026-12-14.1';
+  var BUILD = '2026-12-14.3';
   var PAGE_LOADED_AT = /[?&]dxopen=0(&|$)/.test(String(location.search || '')) ? 0 : Date.now();   // (the test harness passes dxopen=0) 2026-10-31: nothing the Loop does starts within a minute of the page opening, and a resume time that passed before it opened is dropped
   var SHARED_PREFIX = 'aiondx.loop.';
   var STATUS_PREFIX = 'aiondx.loopstatus.';
@@ -924,6 +924,7 @@
     if (!host) return;
     var key = dxlPageKey() || '';
     try { renderClaudeAccounts(host, key); } catch (e) { console.log('[dx] claude accounts', e); }
+    try { renderChatgptAccounts(host, key); } catch (e) { console.log('[dx] chatgpt accounts', e); }
     if (host.getAttribute('data-aiondx-page') !== key) { host.setAttribute('data-aiondx-page', key); host.style.setProperty('--dxl-c', dxlColour(key)); }
     var head = host.querySelector(':scope > .aiondx-dxl-head--theirs');
     var want = DXL_HEAD[key] && !host.querySelector('h1') ? DXL_HEAD[key] : null;
@@ -3924,7 +3925,7 @@
     var lim = accountLimit(convId);
     if (lim) {
       if (s.limitUntil !== lim.until) { s.limitUntil = lim.until; s.limitDone = 0; save(t, s); }
-      why(t, s, 'Paused: your Claude account is at its ' + lim.name + ' limit. ' + (opt('loop.resumeAfterLimit') === true
+      why(t, s, 'Paused: your ' + (lim.provider || 'Claude') + ' account is at its ' + lim.name + ' limit. ' + (opt('loop.resumeAfterLimit') === true
         ? 'The Loop carries on at ' + hhmm(lim.until + LIMIT_MARGIN_MS) + ', when it resets.'
         : 'The Loop switches off at ' + hhmm(lim.until + LIMIT_MARGIN_MS) + ', when it resets; nothing starts without you.'));
       return;
@@ -5995,7 +5996,11 @@
     return any ? any.name : (agentId || 'its agent');
   }
   /** "Claude Code (Second)" -> "Work"; anything else as it is. */
-  function shortAgentName(name) { var m = /\(([^()]+)\)\s*$/.exec(name || ''); return m ? m[1] : (name || '?'); }
+  function shortAgentName(name) {
+    // an added account's name is shown whole, brackets and all (R-173: "Claude Code (Acme (Work))" shows "Acme (Work)")
+    var m = /^(?:Claude Code|ChatGPT) \((.*)\)\s*$/.exec(name || '') || /\(([^()]+)\)\s*$/.exec(name || '');
+    return m ? m[1] : (name || '?');
+  }
   /** Claude agents a Claude chat can switch to in place: one entry per agent, its generated assistant's name. */
   function claudeAgents() {
     var seen = {}, out = [];
@@ -6004,7 +6009,7 @@
       seen[a.agentId] = true;
       out.push({ agentId: a.agentId, name: agentName(a.agentId) });
     });
-    // R-119: the accounts added from "+ Add account" or Settings' sign-in; the launcher runs a chat moved to one on that account
+    // R-119: the accounts added from "+ Add agent" or Settings' sign-in; the launcher runs a chat moved to one on that account
     (typeof addedAccounts === 'function' ? addedAccounts() : []).forEach(function (a) {
       if (seen[a.id]) return;
       seen[a.id] = true;
@@ -6098,16 +6103,22 @@
     return out;
   }
 
-  var codexPlan = null, codexPlanAsked = 0;
-  function loadCodexPlan() {
-    if (!window.aiondxCodexUsage || Date.now() - codexPlanAsked < 15000) return;
-    codexPlanAsked = Date.now();
-    window.aiondxCodexUsage.plan().then(function (plan) {
-      if (JSON.stringify(codexPlan) === JSON.stringify(plan)) return;
-      codexPlan = plan;
+  // PR 5's plan readings, per ChatGPT account since 0.28.10: each chat reads the folder of the account it runs on
+  var codexPlans = {}, codexPlanAsked = {};
+  function codexPlanKey(convId) { return (typeof codexAccountOf === 'function' && codexAccts ? codexAccountOf(convId).id : '') || 'default'; }
+  function loadCodexPlan(convId) {
+    if (!window.aiondxCodexUsage) return;
+    if (chatgptOn()) loadCodexAccts(false);
+    var k = codexPlanKey(convId);
+    if (Date.now() - (codexPlanAsked[k] || 0) < 15000) return;
+    codexPlanAsked[k] = Date.now();
+    window.aiondxCodexUsage.plan(convId || null).then(function (plan) {
+      if (JSON.stringify(codexPlans[k]) === JSON.stringify(plan)) return;
+      codexPlans[k] = plan;
       schedule();
-    }).catch(function () { if (codexPlan) { codexPlan = null; schedule(); } });
+    }).catch(function () { if (codexPlans[k]) { codexPlans[k] = null; schedule(); } });
   }
+  function codexPlanOf(convId) { return codexPlans[codexPlanKey(convId)] || null; }
   function renderCodexTabUsage(liveUsage) {
     var r = route(), team = r && r.kind === 'team' && teamCache[r.id];
     if (!team || disabled()) return;
@@ -6185,6 +6196,11 @@
   function paintAcct(el, t, convId, info) {
     var cur = chatAgent(convId, info);
     var name = agentName(cur.id);
+    if (info.backend === 'codex' && chatgptOn()) {
+      loadCodexAccts(false);
+      var ca = codexAccountOf(convId);
+      if (ca.id !== 'default') { name = 'ChatGPT (' + ca.label + ')'; cur = { id: cur.id, chosen: true }; }
+    }
     var label = t.kind === 'team' && !t.single ? '' : shortAgentName(name);
     var lab = el.querySelector('.aiondx-acct-label');
     if (lab.textContent !== label) lab.textContent = label;
@@ -6250,6 +6266,7 @@
     m.className = 'aiondx-menu aiondx-acct-menu';
     m.setAttribute('role', 'menu');
     m._key = t.key;
+    m._pill = pill;
     m.addEventListener('keydown', function (ev) { ev.stopPropagation(); if (ev.key === 'Escape') closeAcctMenu(); });
     document.body.appendChild(m);
     acctMenu = m;
@@ -6263,7 +6280,9 @@
       '<div class="aiondx-acct-items" data-group="here"></div><div class="aiondx-acct-more"></div><div class="aiondx-note aiondx-acct-note"></div></div>';
     var here = m.querySelector('[data-group="here"]');
     var inPlace = info.backend === 'claude' ? claudeAgents() : [];
-    if (!inPlace.some(function (a) { return a.agentId === cur.id; })) inPlace.unshift({ agentId: cur.id, name: agentName(cur.id) });
+    var codexMenu = info.backend === 'codex' && chatgptOn();
+    if (codexMenu) fillCodexAccounts(m, here, t, convId, info);
+    else if (!inPlace.some(function (a) { return a.agentId === cur.id; })) inPlace.unshift({ agentId: cur.id, name: agentName(cur.id) });
     var stOf = {};
     (acctStatus.list || []).forEach(function (x) { stOf[x.id] = x; });
     if (info.backend === 'claude') loadAcctStatus(false);
@@ -6285,8 +6304,8 @@
       here.appendChild(it);
     });
     // 0.28.6 item 12: another account can be added from here, so nobody has to know it lives on the new-chat page
-    if (info.backend === 'claude' && window.aiondxAccounts) {
-      var addIt = menuItem('+ Add account', 'Sign in another Claude account; then move this chat to it here', 'data-add-account', '1');
+    if ((info.backend === 'claude' || codexMenu) && window.aiondxAccounts) {
+      var addIt = menuItem('+ Add agent', 'Sign in another Claude or ChatGPT account; then move this chat to it here', 'data-add-account', '1');
       addIt.setAttribute('role', 'menuitem');
       addIt.setAttribute('data-testid', 'aiondx-acct-menu-add');
       addIt.addEventListener('click', function (ev) { ev.preventDefault(); ev.stopPropagation(); closeAcctMenu(); openAccDlg(); });
@@ -6313,7 +6332,7 @@
           box.appendChild(it);
         });
       }
-      note.textContent = info.backend === 'claude'
+      note.textContent = info.backend === 'claude' || codexMenu
         ? 'A switch here restarts the agent between turns on the other account. A new chat starts fresh with the conversation so far.'
         : 'A new chat starts fresh with the conversation so far; this chat stays as it is.';
     } else {
@@ -6345,6 +6364,81 @@
       }
     }
     placeAcctMenu(pill);
+  }
+  /** A Codex chat's ChatGPT accounts in its agent menu: this PC's own sign-in and the ones added, the current one ticked; a signed-out
+   *  one offers Sign in again. Picking another moves the chat there at its next turn, its Codex session carried to that account's folder. */
+  function fillCodexAccounts(m, here, t, convId, info) {
+    var title = m.querySelector('.arco-dropdown-menu-group-title');
+    if (title) title.textContent = 'ChatGPT account for this chat';
+    loadCodexAccts(false).then(function () { if (acctMenu === m && !m._confirming && !m._codexFilled) { m._codexFilled = true; fillAcctMenu(m, acctEls[t.key] || m._pill); } });
+    var cur = codexAccountOf(convId);
+    var list = codexAccts.list || [{ id: 'default', label: 'ChatGPT', own: true, state: 'ok' }];
+    list.forEach(function (a) {
+      var out = a.state !== 'ok';
+      var name = a.id === 'default' ? 'ChatGPT (this PC\u2019s own sign-in)' : 'ChatGPT (' + a.label + ')';
+      var it = menuItem(name, out ? (a.id === 'default' ? 'Signed out: sign in with codex login' : 'Signed out: click to sign in again')
+        : a.id === cur.id ? 'This chat runs on it' : 'Switches here; the chat carries on with its memory', 'data-codex-account', a.id);
+      if (out) it.classList.add('aiondx-acct-out');
+      markCurrent(it, a.id === cur.id);
+      it.addEventListener('click', function (ev) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        if (out && a.id !== 'default') { closeAcctMenu(); openAccDlg({ provider: 'chatgpt', id: a.id, label: a.label }); return; }
+        if (out || a.id === cur.id) { closeAcctMenu(); return; }
+        confirmCodexAccount(m, t, convId, a, name);
+      });
+      here.appendChild(it);
+    });
+  }
+  function confirmCodexAccount(m, t, convId, a, name) {
+    m._confirming = true;
+    var box = m.querySelector('.arco-dropdown-menu');
+    box.innerHTML = '<div class="arco-dropdown-menu-group-title"></div><div class="aiondx-acct-confirm"><div class="aiondx-acct-warn"></div>' +
+      '<div class="aiondx-acct-btns"><button type="button" class="arco-btn arco-btn-secondary arco-btn-size-small aiondx-acct-cancel">Cancel</button>' +
+      '<button type="button" class="arco-btn arco-btn-primary arco-btn-size-small aiondx-acct-move">Move it</button></div></div>';
+    box.querySelector('.arco-dropdown-menu-group-title').textContent = 'Move this chat to ' + name + '?';
+    box.querySelector('.aiondx-acct-warn').textContent = 'Its Codex session is copied to that account\u2019s folder and carries on there, on that ChatGPT plan. ' +
+      'Its next turn re-reads the whole chat there, uncached. The agent restarts between turns.';
+    placeAcctMenu(acctEls[t.key]);
+    box.querySelector('.aiondx-acct-cancel').addEventListener('click', function (ev) { ev.preventDefault(); ev.stopPropagation(); closeAcctMenu(); });
+    box.querySelector('.aiondx-acct-move').addEventListener('click', function (ev) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      closeAcctMenu();
+      restartForMove(t, convId, name, false, codexBindPrep(t, convId, a, name)).catch(function (e) { console.log('[dx] chatgpt move error', e); });
+    });
+  }
+  /** The bind for a move between ChatGPT accounts. The session file moves only while Codex is not writing it, so it runs once the agent
+   *  is between turns, just before its restart (restartForMove's prep). */
+  function codexBindPrep(t, convId, a, name) {
+    return function () {
+      return window.aiondxAccounts.chatgpt({ op: 'bind', conversation: String(convId), account: a.id }).then(function (r) {
+        if (!r || !r.ok) { notify(t, 'Not moved to ' + name + ': ' + ((r && r.error) || 'no answer') + '.', ''); return false; }
+        codexAccts.chats[convId] = a.id;
+        if (a.id === 'default') delete codexAccts.chats[convId];
+        schedule();
+        return true;
+      }, function () { return false; });
+    };
+  }
+  /** aiondx accounts move in a Codex chat or member: the same move as its agent button, to a ChatGPT account named by id or label. */
+  async function codexMoveAsked(q, convId) {
+    if (!chatgptOn()) return 'Not moved: ChatGPT accounts are not available in this AionDX.';
+    var cl = await loadCodexAccts(true) || [];
+    var nameOf = function (a) { return a.id === 'default' ? 'ChatGPT (this PC\u2019s own sign-in)' : 'ChatGPT (' + a.label + ')'; };
+    var want = String(q.to || '').trim().toLowerCase();
+    var hit = cl.filter(function (a) { return a.id.toLowerCase() === want || String(a.label || '').toLowerCase() === want; });
+    if (!hit.length && want) hit = cl.filter(function (a) { return nameOf(a).toLowerCase().indexOf(want) >= 0; });
+    if (hit.length !== 1) return (hit.length ? 'More than one ChatGPT account matches "' + q.to + '": ' : 'No ChatGPT account matches "' + q.to + '". The accounts: ') +
+      (hit.length ? hit : cl).map(function (a) { return nameOf(a) + ' [' + a.id + ']'; }).join(', ') + '.';
+    var a = hit[0];
+    var name = nameOf(a);
+    if (codexAccountOf(convId).id === a.id) return 'Nothing to do: it already runs on ' + name + '.';
+    if (a.state !== 'ok') return 'Not moved: ' + name + ' is signed out. Ask the user to sign it in again (Settings > Account, Sign in again).';
+    var t = q.kind === 'team' ? { kind: 'team', key: 'team:' + q.team + ':' + q.slot, teamId: q.team, slotId: q.slot, convId: convId } : convTarget(convId);
+    await restartForMove(t, convId, name, false, codexBindPrep(t, convId, a, name));
+    if (q.self) return 'Saved: this chat moves to ' + name + ' when this turn ends, and carries on there with its memory of the chat. The user sees a notice.';
+    return 'Moving it to ' + name + ': it restarts between turns and carries on with its memory of the chat. The user sees a notice when it has moved.';
   }
   /** The second step for a switch in place: what it means, then Move or Cancel. */
   function confirmAgent(m, t, convId, info, a) {
@@ -6578,16 +6672,17 @@
    *        queued, retried each pulse once idle, with no further notice until it has moved (or gives up after an hour).
    *    failed (TEAM_MEMBER_RUNTIME_FAILED): the reason, with Try again.
    *  quiet: a retry from the queue, which says nothing unless the move is done or cannot be. */
-  async function restartForMove(t, convId, name, quiet) {
+  async function restartForMove(t, convId, name, quiet, prep) {
     var queue = function (why) {
       var had = !!pendingMoves[t.key];
-      pendingMoves[t.key] = { t: t, convId: convId, name: name, at: had ? pendingMoves[t.key].at : Date.now() };
+      pendingMoves[t.key] = { t: t, convId: convId, name: name, at: had ? pendingMoves[t.key].at : Date.now(), prep: prep || null };
       if (quiet || had) return;
       notify(t, why === 'starting'
         ? 'Saved: ' + name + '. {who} is starting; it moves once it is up.'
         : 'Saved: ' + name + '. {who} is working; it moves when this turn ends.', '');
     };
     if (await agentBusyNow(t, convId)) { queue('busy'); return; }
+    if (prep) { var ready = await prep(); if (ready === false) { delete pendingMoves[t.key]; return; } prep = null; }
     var r = t.kind === 'conv'
       ? await postJson('/api/conversations/' + convId + '/runtime/restart', {})
       : await postJson('/api/teams/' + t.teamId + '/agents/' + encodeURIComponent(t.slotId) + '/runtime/restart', {});
@@ -6645,7 +6740,7 @@
       if (!live || live.state !== 'idle' || m.running || Date.now() - (m.tried || 0) < 9000) return;
       m.running = true;
       m.tried = Date.now();
-      restartForMove(m.t, m.convId, m.name, true).catch(function () {}).then(function () { if (pendingMoves[k]) pendingMoves[k].running = false; });
+      restartForMove(m.t, m.convId, m.name, true, m.prep).catch(function () {}).then(function () { if (pendingMoves[k]) pendingMoves[k].running = false; });
     });
   }
 
@@ -6972,8 +7067,8 @@
         var key = rule.window === 'week' ? 'seven_day' : 'five_hour';
         var done = {};
         members.forEach(function (mem) {
-          var cr = usageConv[mem.convId];
-          var a = cr && usageAcct[cr.acct];
+          var cr = alertReading(mem.convId);
+          var a = cr && cr.a;
           var w = a && windowNow(a[key]);
           if (!w || done[cr.acct]) return;
           done[cr.acct] = true;
@@ -6996,10 +7091,26 @@
       }
     });
   }
+  /** A member's readings for the alerts: { acct, a } with its account's key and readings; a Codex member reads its ChatGPT account's plan. */
+  function alertReading(convId) {
+    var info = convInfo[convId];
+    if (!info) { loadConvInfo(convId); }
+    if (info && info.backend === 'codex') {
+      loadCodexPlan(convId);
+      var p = codexPlanOf(convId);
+      if (!p) return null;
+      var ca = chatgptOn() ? codexAccountOf(convId) : { id: 'default', label: '' };
+      return { acct: 'chatgpt:' + (ca.id || 'default'), a: Object.assign({}, p, { label: ca.id === 'default' ? '' : ca.label, provider: 'ChatGPT' }) };
+    }
+    var cr = usageConv[convId];
+    var a = cr && usageAcct[cr.acct];
+    return a ? { acct: cr.acct, a: a } : null;
+  }
   function alertText(rule, a, w) {
     var win = rule.window === 'week' ? 'weekly' : '5-hour';
+    var prov = a.provider || 'Claude';
     var other = windowNow(rule.window === 'week' ? a.five_hour : a.seven_day);
-    return '[AionDX usage alert] ' + (a.label ? 'The Claude account ' + a.label : 'Your Claude account') + ' is at ' + pct(w.u) + ' of its ' + win + ' window' +
+    return '[AionDX usage alert] ' + (a.label ? 'The ' + prov + ' account ' + a.label : 'Your ' + prov + ' account') + ' is at ' + pct(w.u) + ' of its ' + win + ' window' +
       ' (an alert at ' + Math.round(Number(rule.at) * 100) + '% was set' + (rule.who ? ' by ' + rule.who : rule.by === 'user' ? ' by the user' : '') + ')' +
       (w.reset ? ', resets ' + resetText(w.reset) : '') + (other ? '; ' + (rule.window === 'week' ? '5-hour' : 'week') + ' ' + pct(other.u) : '') + '. ' +
       (rule.message ? String(rule.message) : 'Finish or checkpoint what you are doing now, hand off anything that needs a long run, and tell the user if the rest of the work will not fit.');
@@ -7030,7 +7141,7 @@
     var text = alertText(rule, a, w);
     var to = [];
     if (scope.indexOf('conv.') === 0) to = members;
-    else if (rule.notify === 'all') to = members.filter(function (m) { var c = usageConv[m.convId]; return c && c.acct === acct; });
+    else if (rule.notify === 'all') to = members.filter(function (m) { var c = alertReading(m.convId); return c && c.acct === acct; });
     else if (rule.notify === 'self') to = members.filter(function (m) { return m.slotId === rule.slot || m.convId === rule.conv; });
     else to = members.filter(function (m) { return isLeadRole(m.role); });
     if (!to.length) { console.log('[dx] usage alert ' + scope + ': nobody to tell (' + rule.notify + ')'); return; }
@@ -7123,40 +7234,46 @@
     var convId = t.convId || (t.kind === 'team' && teamCache[t.teamId] ? teamCache[t.teamId].map[t.slotId] : null);
     if (!convId) return;
     var info = convInfo[convId];
-    if (!info || info.backend !== 'claude') return;
+    if (!info || (info.backend !== 'claude' && info.backend !== 'codex')) return;
     var lim = accountLimit(convId);
     if (!lim) { delete limitNoticed[t.key]; return; }
+    var codexLim = info.backend === 'codex';
     if (limitNoticed[t.key] === lim.until) return;
     limitNoticed[t.key] = lim.until;
     // once per account per limit, whatever chat or lane is on screen, and not again after a reload (a request of 2026-11-25: a team whose lanes
     // share one account got one notice per lane)
     var acctKey = 'aionui.dx.limitnotice', seen = {};
     try { seen = JSON.parse(localStorage.getItem(acctKey)) || {}; } catch (e) { seen = {}; }
-    var uc = usageConv[convId], who = (uc && uc.acct) || convId, nkey = who + ':' + lim.name + ':' + lim.until;
+    var uc = usageConv[convId], who = lim.acct || (uc && uc.acct) || convId, nkey = who + ':' + lim.name + ':' + lim.until;
     Object.keys(seen).forEach(function (k) { if (Number(seen[k]) < Date.now() - 8 * 86400000) delete seen[k]; });
     if (seen[nkey]) return;
     seen[nkey] = Date.now();
     try { localStorage.setItem(acctKey, JSON.stringify(seen)); } catch (e) { /* not kept */ }
     var acts = [];
-    var others = claudeAgents().filter(function (a) { return a.agentId !== chatAgent(convId, info).id; });
+    var others = codexLim ? (codexAccts.list || []).filter(function (a) { return a.id !== codexAccountOf(convId).id && a.state === 'ok'; })
+      : claudeAgents().filter(function (a) { return a.agentId !== chatAgent(convId, info).id; });
     if (others.length) acts.push({ label: 'Move to another account', run: function () { var el = acctEls[t.key]; if (el && document.body.contains(el)) openAcctMenu(el); else toast('Open the chat and use its agent button, just left of the model picker.', ''); } });
     if (window.aiondxAccounts) acts.push({ label: 'Add another account', run: function () { openAccDlg(); } });
-    notify(t, '{who}\u2019s Claude account is at its ' + lim.name + ' limit until ' + hhmm(lim.until) + '.',
-      others.length ? 'Another of your accounts can carry on now.' : 'Another Claude account could carry on now.', { stay: true, action: acts });
+    notify(t, '{who}\u2019s ' + lim.provider + ' account is at its ' + lim.name + ' limit until ' + hhmm(lim.until) + '.',
+      others.length ? 'Another of your accounts can carry on now.' : 'Another ' + lim.provider + ' account could carry on now.', { stay: true, action: acts });
   }
   /** The window that has hit its limit and when it resets ({ name, until } in ms), or null. A rejected window stays rejected
    *  until its reset, so an old reading is as good as a new one here. */
   function accountLimit(convId) {
-    var a = usageRecord(convId);
+    var ci = convInfo[convId];
+    var codex = !!(ci && ci.backend === 'codex');
+    if (codex) loadCodexPlan(convId);
+    var a = codex ? codexPlanOf(convId) : usageRecord(convId);
     if (!a) return null;
     var best = null;
     [['5-hour', a.five_hour], ['weekly', a.seven_day]].forEach(function (p) {
       var w = p[1];
       if (!w || !(Number(w.reset) > 0)) return;
-      var rejected = w.status === 'rejected' || (a.status === 'rejected' && !(a.five_hour && a.five_hour.status === 'rejected') && !(a.seven_day && a.seven_day.status === 'rejected'));
+      // Codex writes no rejected status; its readings say 100% used (Research\2026-12-14_codex-limit-and-login-strings-local.md)
+      var rejected = codex ? Number(w.u) >= 0.995 : w.status === 'rejected' || (a.status === 'rejected' && !(a.five_hour && a.five_hour.status === 'rejected') && !(a.seven_day && a.seven_day.status === 'rejected'));
       var until = Number(w.reset) * 1000;
       if (!rejected || until + LIMIT_MARGIN_MS <= Date.now()) return;
-      if (!best || until > best.until) best = { name: p[0], until: until };
+      if (!best || until > best.until) best = { name: p[0], until: until, provider: codex ? 'ChatGPT' : 'Claude', acct: codex ? 'chatgpt:' + codexPlanKey(convId) : '' };
     });
     return best;
   }
@@ -7200,8 +7317,8 @@
   }
   var USAGE_FULL_MIN_PX = 620;   // a team lane's header at least this wide shows the whole usage meter
   function placeUsage(t, beforeEl, convId, codex) {
-    if (codex) loadCodexPlan();
-    var a = codex ? codexPlan : usageOf(convId);
+    if (codex) loadCodexPlan(convId);
+    var a = codex ? codexPlanOf(convId) : usageOf(convId);
     var fiveRaw = a && a.five_hour, weekRaw = a && a.seven_day;
     if (codex) {
       if (fiveRaw && fiveRaw.reset * 1000 <= Date.now()) fiveRaw = null;
@@ -7246,7 +7363,7 @@
     var text = [has5 ? '5h ' + pct(five.u) : '', hasWeek ? 'wk ' + pct(week.u) : ''].filter(Boolean).join(' \u00b7 ');
     var tx = el.querySelector('.aiondx-usage-text');
     if (tx.textContent !== text) tx.textContent = text;
-    var tip = (codex ? 'ChatGPT / Codex usage' : 'Claude usage' + acctName(a)) + ': ' +
+    var tip = (codex ? 'ChatGPT / Codex usage' + (a.account && a.accountId && a.accountId !== 'default' ? ', ' + a.account : '') : 'Claude usage' + acctName(a)) + ': ' +
       [windowText('5-hour window', fiveRaw), windowText('week', weekRaw)].filter(Boolean).join('; ') +
       (!codex && !has5 ? ' (this plan has no 5-hour limit)' : '') +
       '. Read at ' + new Date(Number(a.at) || Date.now()).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }) +
@@ -9546,6 +9663,24 @@
     '.aiondx-accdlg-list{margin:0 0 12px;padding-left:18px;font-size:13px;line-height:1.55;color:var(--color-text-2)}',
     '.aiondx-accdlg-err{min-height:16px;margin-top:8px;font-size:12.5px;color:rgb(var(--danger-6))}',
     '.aiondx-accdlg-btns{position:sticky;bottom:0;display:flex;justify-content:flex-end;gap:8px;margin-top:12px;padding:12px 0 16px;background:inherit;border-top:1px solid var(--color-border-1,rgba(0,0,0,.08))}',
+    // the Add an agent list (R-173): a row per provider, its mark, its name, what it signs in to, Sign in with Browser
+    '.aiondx-addagent-list{display:flex;flex-direction:column;gap:8px;margin:14px 0 2px}',
+    '.aiondx-addagent-row{display:flex;align-items:center;gap:12px;padding:12px 14px;border:1px solid var(--color-border-2,rgba(0,0,0,.12));border-radius:10px;background:var(--color-bg-2)}',
+    '.aiondx-addagent-mark{flex:none;display:inline-flex;align-items:center;justify-content:center;width:36px;height:36px;border-radius:9px;background:var(--color-fill-2);color:var(--color-text-1);font-weight:600;font-size:16px}',
+    '.aiondx-addagent-mark img{width:22px;height:22px;display:block}',
+    '[data-theme="dark"] .aiondx-addagent-row[data-provider="chatgpt"] .aiondx-addagent-mark img,body[arco-theme="dark"] .aiondx-addagent-row[data-provider="chatgpt"] .aiondx-addagent-mark img{filter:invert(1)}',
+    '.aiondx-addagent-text{flex:1;min-width:0;display:flex;flex-direction:column;gap:2px}',
+    '.aiondx-addagent-name{font-size:15px;font-weight:600;color:var(--color-text-1);line-height:1.3}',
+    '.aiondx-addagent-word{height:24px;width:auto;display:block;margin:1px 0 3px}',
+    '.aiondx-addagent-row--logo .aiondx-addagent-mark{display:none}',
+    '.aiondx-addagent-sub{font-size:12.5px;color:var(--color-text-3);line-height:1.35}',
+    '.aiondx-addagent-go{flex:none}',
+    '.aiondx-accdlg-perms{margin:0 0 6px 26px;padding-left:16px;font-size:12.5px;line-height:1.5;color:var(--color-text-3)}',
+    '.aiondx-accdlg-more{margin:8px 0 0;font-size:13px;color:var(--color-text-2)}',
+    '.aiondx-accdlg-more summary{cursor:pointer;color:var(--color-text-2)}',
+    '.aiondx-accdlg-folder{margin-top:10px}',
+    '.aiondx-accdlg-devcode{margin:4px 0 12px;font:600 24px/1.2 ui-monospace,Consolas,monospace;letter-spacing:2px;color:var(--color-text-1)}',
+    '.aiondx-accdlg-log{max-height:110px;overflow:auto;margin:0 0 8px;padding:8px;border-radius:6px;background:var(--color-fill-2);font-size:11.5px;white-space:pre-wrap;color:var(--color-text-2)}',
     '.aiondx-acc-pending [data-testid^="preset-pill-"][data-assistant-selected="true"]{background:transparent!important;box-shadow:none!important;opacity:.75}',
     '.aiondx-welcome{box-sizing:border-box;width:min(580px,92vw);max-height:90vh;overflow-y:auto;padding:28px 32px;border-radius:12px;',
     '  border:1px solid var(--color-border-2);background:var(--color-bg-2);color:var(--color-text-1);box-shadow:0 12px 48px rgba(0,0,0,.35)}',
@@ -13218,10 +13353,10 @@
       chats.forEach(function (c) {
         var lim = accountLimit(c.conv);
         if (!lim) return;
-        var uc = usageConv[c.conv], id = 'limit:' + ((uc && uc.acct) || c.conv) + ':' + lim.until;
+        var uc = usageConv[c.conv], id = 'limit:' + (lim.acct || (uc && uc.acct) || c.conv) + ':' + lim.until;
         if (seenLim[id]) return;
         seenLim[id] = 1;
-        list.push({ id: id, kind: 'limit', conv: c.conv, who: '', slot: null, team: null, title: 'Claude account at its ' + lim.name + ' limit until ' + hhmm(lim.until),
+        list.push({ id: id, kind: 'limit', conv: c.conv, who: '', slot: null, team: null, title: (lim.provider || 'Claude') + ' account at its ' + lim.name + ' limit until ' + hhmm(lim.until),
           text: 'Nothing sent to an agent on this account is answered until then, so the Loop waits. The Loop switches off at the reset and nothing starts without you; another of your accounts can carry on now (the agent button).', action: null });
       });
       // skills waiting in a project are one thing, not one per team member (November 16th, 2026: a card per member)
@@ -15006,6 +15141,10 @@
     release: '0.28.10', date: '2026-12-14',
     items: [
       ['A lane keeps its chat', 'In a team lane, click the agent button beside the model picker and pick another agent under Swap this member for: the lane keeps every message so far, in order, and swapping back keeps them too. An agent that worked in that lane before picks up its own session, but it has not read what the other agent did there, so tell it. A swap made by an agent (aiondx team replace) works the same way.'],
+      ['Add an agent', 'Click + Add agent at the end of the new-chat page\u2019s agent row, in any chat\u2019s agent button, or in Settings > Account. Type a name at the top: it is the name everywhere, exactly as you typed it, brackets and all. Then press Sign in with Browser beside Claude or ChatGPT; Configure permissions opens set to the most that provider gives, and Continue in browser signs it in. The personal and work choice is gone: an agent added here works in every project. Each sign-in stays in its own folder on this PC.'],
+      ['ChatGPT accounts', 'Pick ChatGPT in + Add agent to sign in a ChatGPT account through Codex, in your browser, with a code, or with an API key. Each one gets a pill on the new-chat page, ChatGPT (its name), and a Codex chat\u2019s agent button lists them: picking another moves the chat there with its memory. Settings > Account lists them with Sign in again and Remove. The usage bars, usage alerts and the Loop\u2019s wait at a limit read the account the chat runs on. A PC without Codex gets an Install Codex button.'],
+      ['Usage for Codex teammates', 'A Codex (ChatGPT) member of a team shows its plan\u2019s use in its header, as a Claude member does: the 5-hour and weekly bars, with the percentage used and the reset time when you point at them. A window that has already reset is left out. A Codex chat\u2019s context ring shows how full its context is. Agents read the same with aiondx usage --codex. The figures come from Codex\u2019s own session records on this PC; no conversation is read.'],
+      ['Agents cannot act as you', 'An agent can no longer answer a permission prompt or a question meant for you, switch a chat or team to another permission mode, turn on messages between chats, make a team from a chat or dissolve one, or change your password or sign-in: it is refused, and you still can. A teammate\u2019s message can no longer pretend to be from you. Agents still set up providers, MCP servers, skills, scheduled tasks and assistants when you ask.'],
     ],
     // earlier releases' items, shown to anyone who has not seen them (someone updating from 0.27.4 sees 0.27.5's too)
     earlier: [{ release: '0.28.9', date: '2026-12-13', items: [
@@ -15318,7 +15457,7 @@
     { id: 'ctx3', sel: '.context-usage-indicator', title: 'How full this chat is',
       text: 'The ring fills as the chat\u2019s memory fills; a blue snowflake on it means its cache has expired. Click the ring to compact now, or to switch compaction by itself on or off.' },
     { id: 'account2', sel: '[data-testid="aiondx-account"]', title: 'Which Claude account',
-      text: 'This chat runs on the account named here. Click it to move the chat to another of your Claude accounts, or + Add account to sign in another.' },
+      text: 'This chat runs on the account named here. Click it to move the chat to another of your accounts, or + Add agent to sign in another.' },
     { id: 'answernow', sel: '[data-testid="aiondx-answer-now"]', title: 'Answer it now',
       text: 'The agent has this message but reads it only after the step it is on. Press the bolt to stop that step; your message starts its next turn.' },
     { id: 'sched', sel: '[data-testid="aiondx-sched-btn"]', title: 'Schedule send',
@@ -15363,8 +15502,8 @@
       text: '@@ names a chat or a team (a team goes to its lead); @@@ names one member of a team. The agent may read them, and writes to them only when you tell it to.' },
     { id: 'dxexport', sel: '[data-testid="aiondx-dx-more"]', title: 'Export and history',
       text: 'Export as Word or PDF, copy as Markdown, see earlier versions and who wrote them, or edit the raw Markdown.' },
-    { id: 'add-account', sel: '[data-testid="aiondx-add-account"]', title: 'Add another Claude account',
-      text: 'Click to sign in another Claude account; you choose what it may do before the sign-in page opens. It then gets its own pill here and shows in every chat\u2019s account button.' },
+    { id: 'add-account', sel: '[data-testid="aiondx-add-account"]', title: 'Add an agent',
+      text: 'Click to sign in another Claude or ChatGPT account in your browser, under the name you type; you choose what it may do before the sign-in page opens. It then gets its own pill here and shows in every chat\u2019s agent button.' },
     { id: 'groups', sel: '[data-testid="aiondx-group-new"]', title: 'Groups',
       text: 'Make a group to keep related chats and teams together in this list.' },
     { id: 'dxskills', sel: '[data-testid="aiondx-dxs-new"]', title: 'DX Skills',
@@ -18460,17 +18599,35 @@
     document.head.appendChild(st);
   })();
 
-  // ---------------------------------------------------------------- "+ Add account" on the new-chat page (R-119, a request of 2026-11-13)
+  // ---------------------------------------------------------------- "+ Add agent": the Add an agent window (R-119, R-173)
 
-  // At the end of the new-chat page's agent row: "+ Add account" opens a dialog that names the account and sets what it may do before
-  // the sign-in starts (everything, chats only, or Anthropic Console; personal or work; Claude Docs and connectors; SSO; the email). The
-  // main process (aiondx-accounts.js) signs it in to its own folder, checks the key it saved and adds it to the launcher's accounts; no key
-  // reaches this page. Each added account then has a pill in the row, "Claude Code (<name>)": picking it selects the row's Claude agent and
-  // marks the next chat for that account, written (aiondx.agent.conv.<id> = {agent: <account>}) when AionCore creates the chat and before
-  // its agent starts (AionDX holds a new chat's start until its first message). The account also shows in every Claude chat's account menu.
+  // R-119 (2026-11-13) put "+ Add account" at the end of the new-chat page's agent row, for Claude accounts. R-173 (December 14th, 2026),
+  // the user: an "add agent" window for the main sign-in providers, no personal or work question, the name typed at the top shown as it
+  // is beside the model picker, a neat list (Claude and ChatGPT to start) with each product's mark and name, "Sign in with Browser", then
+  // a "Configure permissions" screen set to the most the provider gives, the credentials kept on this PC. So: the name, then a row per
+  // provider; Sign in with Browser opens Configure permissions; Continue in browser starts the sign-in in the main process
+  // (aiondx-accounts.js for Claude, aiondx-codex-accounts.js for ChatGPT), into the account's own folder (.claude-<name>, .codex-<name>).
+  // No saved key reaches this page. Each added account then has a pill in the row, "Claude Code (<name>)" or "ChatGPT (<name>)": picking
+  // it selects the row's agent of that kind and marks the next chat for that account, written when AionCore creates the chat and before
+  // its agent starts (AionDX holds a new chat's start until its first message). The marks are the ones AionCore already serves for these
+  // agents; the providers' own lettering shows only where the user put their files in <data folder>\brand (none ship with AionDX).
   var ADDED_MARK = 'added';         // entries of aiondx.accounts that this flow (or Settings' sign-in) added; the first version's two have none
-  var pendingAccount = null;        // the account picked on the new-chat page for the next chat
+  var pendingAccount = null;        // { id, provider: 'claude' | 'chatgpt', at }: the account picked on the new-chat page for the next chat
   var accDlg = null;
+  var PROVIDERS = [
+    { id: 'claude', name: 'Claude', sub: 'Your Claude plan, through Claude Code', mark: '/api/assets/logos/ai-major/claude.svg', folder: '.claude-' },
+    { id: 'chatgpt', name: 'ChatGPT', sub: 'Your ChatGPT plan, through Codex', mark: '/api/assets/logos/ai-major/openai.svg', folder: '.codex-' },
+  ];
+  var CLAUDE_PERMS = ['model calls on your Claude plan', 'your profile (name, plan)', 'Claude Code sessions', 'connectors, Claude Docs among them', 'file upload', 'plugins'];
+  function isDarkTheme() { return document.documentElement.getAttribute('data-theme') === 'dark' || document.body.getAttribute('arco-theme') === 'dark'; }
+  function provOf(id) { return PROVIDERS.filter(function (p) { return p.id === id; })[0] || PROVIDERS[0]; }
+  var brandMarks = null;
+  function loadBrandMarks() {
+    // read at each opening (files dropped into the brand folder show the next time the window opens)
+    if (!window.aiondxAccounts || !window.aiondxAccounts.brand) return Promise.resolve(brandMarks);
+    return window.aiondxAccounts.brand().then(function (r) { brandMarks = (r && r.ok && r.marks) || {}; return brandMarks; }, function () { brandMarks = {}; return brandMarks; });
+  }
+  function chatgptOn() { return !!(window.aiondxAccounts && window.aiondxAccounts.chatgpt); }
   function addedAccounts() {
     var list = accountsRec && Array.isArray(accountsRec.accounts) ? accountsRec.accounts : [];
     return list.filter(function (a) { return a && a.id && a[ADDED_MARK]; });
@@ -18495,90 +18652,189 @@
     if (accDlg && accDlg.el && accDlg.el.parentNode) accDlg.el.parentNode.removeChild(accDlg.el);
     accDlg = null;
   }
+  /** The sign-in or install going in the main process, stopped (Cancel, Escape). */
+  function accCancelRun() {
+    if (!accDlg || !window.aiondxAccounts || (accDlg.step !== 'wait' && accDlg.step !== 'install')) return;
+    if (accDlg.provider === 'chatgpt' && chatgptOn()) window.aiondxAccounts.chatgpt({ op: 'cancel' }); else window.aiondxAccounts.cancel();
+  }
+  /** The Add an agent window; again = { provider, id, label, kind } opens Configure permissions for that account, its name fixed. */
   function openAccDlg(again) {
     closeAccDlg();
     var el = document.createElement('div');
     el.className = 'aiondx-welcome-backdrop aiondx-accdlg-backdrop';
     el.innerHTML = '<div class="aiondx-welcome aiondx-accdlg" role="dialog" aria-modal="true" aria-labelledby="aiondx-accdlg-title" data-testid="aiondx-accdlg"></div>';
-    el.addEventListener('keydown', function (ev) { ev.stopPropagation(); if (ev.key === 'Escape') { if (window.aiondxAccounts) window.aiondxAccounts.cancel(); closeAccDlg(); } });
-    el.addEventListener('mousedown', function (ev) { if (ev.target === el && accDlg && accDlg.step === 'form') closeAccDlg(); });
+    el.addEventListener('keydown', function (ev) { ev.stopPropagation(); if (ev.key === 'Escape') { accCancelRun(); closeAccDlg(); } });
+    el.addEventListener('mousedown', function (ev) { if (ev.target === el && accDlg && (accDlg.step === 'list' || accDlg.step === 'perms')) closeAccDlg(); });
     document.body.appendChild(el);
-    accDlg = { el: el, box: el.firstChild, step: 'form', again: again || null };
-    accForm();
+    accDlg = { el: el, box: el.firstChild, step: 'list', again: again || null, name: again ? again.label : '', provider: '' };
+    if (again) accPerms(again.provider === 'chatgpt' ? 'chatgpt' : 'claude'); else accList();
+    loadBrandMarks().then(function () { if (accDlg && accDlg.step === 'list') paintAddList(); });
+    if (chatgptOn()) loadCodexAccts(true).then(function () { if (accDlg && accDlg.step === 'list') paintAddList(); });
   }
-  function accForm() {
+  function accList() {
     var b = accDlg.box;
-    accDlg.step = 'form';
+    if (accDlg.timer) { clearInterval(accDlg.timer); accDlg.timer = null; }
+    accDlg.step = 'list';
+    accDlg.provider = '';
     b.innerHTML =
-      '<h2 id="aiondx-accdlg-title" class="aiondx-accdlg-h">Add a Claude account</h2>' +
-      '<label class="aiondx-accdlg-row"><span class="aiondx-accdlg-lab">Name it</span>' +
+      '<h2 id="aiondx-accdlg-title" class="aiondx-accdlg-h">Add an agent</h2>' +
+      '<label class="aiondx-accdlg-row"><span class="aiondx-accdlg-lab">Name</span>' +
       '<input class="arco-input aiondx-accdlg-name" data-testid="aiondx-accdlg-name" maxlength="40" placeholder="For example Client B" autocomplete="off"></label>' +
-      '<div class="aiondx-accdlg-hint aiondx-accdlg-folder"></div>' +
-      '<div class="aiondx-accdlg-lab">What it can do</div>' +
-      '<label class="aiondx-accdlg-opt"><input type="radio" name="aiondx-acc-kind" value="full" checked> <span><b>Everything</b> (recommended): chats, Claude Docs and connectors, your claude.ai skills, file upload. A full Claude sign-in that renews itself.</span></label>' +
-      '<label class="aiondx-accdlg-opt"><input type="radio" name="aiondx-acc-kind" value="token"> <span><b>Chats only</b>: model calls, nothing else. A key that lasts a year; no Claude Docs or connectors.</span></label>' +
-      '<label class="aiondx-accdlg-opt"><input type="radio" name="aiondx-acc-kind" value="console"> <span><b>Anthropic Console</b>: API billing, paid per use instead of a Claude plan.</span></label>' +
-      '<div class="aiondx-accdlg-lab">It is for</div>' +
-      '<div class="aiondx-accdlg-inline"><label><input type="radio" name="aiondx-acc-dom" value="personal" checked> Personal</label>' +
-      '<label><input type="radio" name="aiondx-acc-dom" value="work"> Work</label>' +
-      '<span class="aiondx-accdlg-hint">which projects it may run</span></div>' +
-      '<label class="aiondx-accdlg-check"><input type="checkbox" class="aiondx-accdlg-docs" checked> Claude Docs and connectors in its chats</label>' +
-      '<label class="aiondx-accdlg-check"><input type="checkbox" class="aiondx-accdlg-sso"> My organisation signs in with single sign-on (SSO)</label>' +
-      '<label class="aiondx-accdlg-row"><span class="aiondx-accdlg-lab">Email (optional)</span>' +
-      '<input class="arco-input aiondx-accdlg-email" maxlength="200" placeholder="Filled in on the sign-in page" autocomplete="off"></label>' +
+      '<div class="aiondx-accdlg-hint">Shown exactly as you type it, beside the model picker and in the new-chat row.</div>' +
+      '<div class="aiondx-addagent-list" role="list" data-testid="aiondx-addagent-list"></div>' +
       '<div class="aiondx-accdlg-err" role="alert"></div>' +
-      '<div class="aiondx-accdlg-btns"><button type="button" class="arco-btn arco-btn-secondary aiondx-accdlg-cancel">Cancel</button>' +
-      '<button type="button" class="arco-btn arco-btn-primary aiondx-accdlg-go" data-testid="aiondx-accdlg-go">Sign in</button></div>';
+      '<div class="aiondx-accdlg-btns"><button type="button" class="arco-btn arco-btn-secondary aiondx-accdlg-cancel">Cancel</button></div>';
     var name = b.querySelector('.aiondx-accdlg-name');
-    var folder = b.querySelector('.aiondx-accdlg-folder');
-    if (accDlg.again) {
-      b.querySelector('.aiondx-accdlg-h').textContent = 'Sign in again: ' + accDlg.again.label;
-      name.value = accDlg.again.label;
-      name.readOnly = true;
-      var kr = b.querySelector('input[name="aiondx-acc-kind"][value="' + (accDlg.again.kind === 'token' ? 'token' : 'full') + '"]');
-      if (kr) kr.checked = true;
-      if (/work/i.test(accDlg.again.label)) { var wr = b.querySelector('input[name="aiondx-acc-dom"][value="work"]'); if (wr) wr.checked = true; }
+    name.value = accDlg.name || '';
+    name.addEventListener('input', function () { accDlg.name = name.value; accErr(''); });
+    var list = b.querySelector('.aiondx-addagent-list');
+    PROVIDERS.forEach(function (p) {
+      if (p.id === 'chatgpt' && !chatgptOn()) return;
+      var row = gEl('div', 'aiondx-addagent-row');
+      row.setAttribute('role', 'listitem');
+      row.setAttribute('data-provider', p.id);
+      var mark = gEl('span', 'aiondx-addagent-mark');
+      mark.setAttribute('data-mark', p.mark);
+      var img = document.createElement('img');
+      img.alt = '';
+      img.onerror = function () { mark.textContent = p.name.charAt(0); };
+      img.src = apiUrl(p.mark);
+      mark.appendChild(img);
+      row.appendChild(mark);
+      var txt = gEl('span', 'aiondx-addagent-text');
+      txt.appendChild(gEl('span', 'aiondx-addagent-name aiondx-addagent-name--' + p.id, p.name));
+      txt.appendChild(gEl('span', 'aiondx-addagent-sub', p.sub));
+      row.appendChild(txt);
+      var go = gEl('button', 'arco-btn arco-btn-primary arco-btn-size-small aiondx-addagent-go', 'Sign in with Browser');
+      go.type = 'button';
+      go.setAttribute('data-testid', 'aiondx-addagent-' + p.id);
+      go.addEventListener('click', function () { accPick(p.id); });
+      row.appendChild(go);
+      list.appendChild(row);
+    });
+    paintAddList();
+    b.querySelector('.aiondx-accdlg-cancel').addEventListener('click', closeAccDlg);
+    setTimeout(function () { name.focus(); }, 0);
+  }
+  /** The list's rows once the main process has answered: a provider's own logo (its mark and its name in its own lettering) where the
+   *  user has its file, in place of the mark and the plain name; and Install Codex in place of Sign in with Browser on a PC without Codex. */
+  function paintAddList() {
+    if (!accDlg || accDlg.step !== 'list') return;
+    var dark = isDarkTheme();
+    accDlg.box.querySelectorAll('.aiondx-addagent-row').forEach(function (row) {
+      var p = provOf(row.getAttribute('data-provider'));
+      var nm = row.querySelector('.aiondx-addagent-name');
+      var logo = brandMarks && ((dark && brandMarks[p.id + '-dark']) || brandMarks[p.id]);
+      var img = nm.querySelector('img');
+      if (logo && (!img || img.getAttribute('src') !== logo)) {
+        nm.textContent = '';
+        var w = document.createElement('img');
+        w.className = 'aiondx-addagent-word';
+        w.alt = p.name;
+        w.src = logo;
+        nm.appendChild(w);
+        row.classList.add('aiondx-addagent-row--logo');
+      }
+      if (p.id === 'chatgpt') {
+        var none = !!(codexAccts.list && codexAccts.codex === false);
+        var go = row.querySelector('.aiondx-addagent-go'), sub = row.querySelector('.aiondx-addagent-sub');
+        var want = none ? 'Install Codex' : 'Sign in with Browser';
+        if (go.textContent !== want) go.textContent = want;
+        var s = none ? 'Codex, which ChatGPT runs through here, is not installed on this PC. Install it, then sign in.' : p.sub;
+        if (sub.textContent !== s) sub.textContent = s;
+      }
+    });
+  }
+  function accIdTaken(pid, id) {
+    if (pid === 'chatgpt') return id === 'default' || (codexAccts.list || []).some(function (a) { return a && a.id === id; });
+    return (accountsRec && accountsRec.accounts || []).some(function (a) { return a && a.id === id; });
+  }
+  function accPick(pid) {
+    var label = String(accDlg.name || '').trim();
+    var nameBox = accDlg.box.querySelector('.aiondx-accdlg-name');
+    if (!label) { accErr('Type a name first: it is what this agent is called in AionDX.'); if (nameBox) nameBox.focus(); return; }
+    var id = accountSlug(label);
+    if (!id) { accErr('Put at least one letter or digit in the name.'); if (nameBox) nameBox.focus(); return; }
+    if (accIdTaken(pid, id)) { accErr('There is already ' + (pid === 'chatgpt' ? 'a ChatGPT' : 'a Claude') + ' agent called "' + id + '". Pick another name.'); return; }
+    if (pid === 'chatgpt' && codexAccts.list && codexAccts.codex === false) { accInstall(); return; }
+    accPerms(pid);
+  }
+  /** Configure permissions: set to the most the provider gives, each permission in words; Continue in browser starts the sign-in. */
+  function accPerms(pid) {
+    var b = accDlg.box, p = provOf(pid), again = accDlg.again;
+    if (accDlg.timer) { clearInterval(accDlg.timer); accDlg.timer = null; }
+    accDlg.step = 'perms';
+    accDlg.provider = pid;
+    var label = again ? again.label : String(accDlg.name || '').trim();
+    var id = again ? again.id : accountSlug(label);
+    accDlg.o = { name: id, label: label, provider: pid };
+    var h = '<h2 id="aiondx-accdlg-title" class="aiondx-accdlg-h"></h2><p class="aiondx-accdlg-p aiondx-accdlg-for"></p>';
+    if (pid === 'claude') {
+      h += '<label class="aiondx-accdlg-opt"><input type="radio" name="aiondx-acc-kind" value="full" checked> <span><b>Everything</b>, the most a Claude sign-in gives. It renews itself, so it stays signed in with no end date while it is used:</span></label>' +
+        '<ul class="aiondx-accdlg-perms" data-testid="aiondx-accdlg-perms"></ul>' +
+        '<label class="aiondx-accdlg-opt"><input type="radio" name="aiondx-acc-kind" value="token"> <span><b>Model calls only</b>, with a key that lasts one year. No Claude Docs, connectors or skills: Anthropic gives the one-year key for model calls alone.</span></label>' +
+        '<label class="aiondx-accdlg-opt"><input type="radio" name="aiondx-acc-kind" value="console"> <span><b>Anthropic Console</b>: API billing, paid per use instead of a Claude plan.</span></label>' +
+        '<label class="aiondx-accdlg-check"><input type="checkbox" class="aiondx-accdlg-docs" checked> Claude Docs and connectors in its chats</label>' +
+        '<details class="aiondx-accdlg-more"><summary>More options</summary>' +
+        '<label class="aiondx-accdlg-check"><input type="checkbox" class="aiondx-accdlg-sso"> My organisation signs in with single sign-on (SSO)</label>' +
+        '<label class="aiondx-accdlg-row"><span class="aiondx-accdlg-lab">Email (optional)</span>' +
+        '<input class="arco-input aiondx-accdlg-email" maxlength="200" placeholder="Filled in on the sign-in page" autocomplete="off"></label></details>';
+    } else {
+      h += '<label class="aiondx-accdlg-opt"><input type="radio" name="aiondx-acc-how" value="browser" checked> <span><b>Your ChatGPT plan</b>, the most a ChatGPT sign-in gives: Codex signs in with your ChatGPT account and works on your plan’s limits. It renews itself.</span></label>' +
+        '<label class="aiondx-accdlg-opt"><input type="radio" name="aiondx-acc-how" value="device"> <span><b>A code to type in</b>: for when this PC’s browser cannot finish the sign-in. AionDX shows a code; you type it at OpenAI’s page on any device.</span></label>' +
+        '<label class="aiondx-accdlg-opt"><input type="radio" name="aiondx-acc-how" value="apikey"> <span><b>An OpenAI API key</b>: paid per use on the OpenAI platform instead of your plan.</span></label>' +
+        '<label class="aiondx-accdlg-row aiondx-accdlg-keyrow" hidden><span class="aiondx-accdlg-lab">API key</span>' +
+        '<input type="password" class="arco-input aiondx-accdlg-key" data-testid="aiondx-accdlg-key" autocomplete="off" placeholder="sk-..."></label>';
     }
-    var docs = b.querySelector('.aiondx-accdlg-docs');
+    h += '<div class="aiondx-accdlg-hint aiondx-accdlg-folder"></div><div class="aiondx-accdlg-err" role="alert"></div>' +
+      '<div class="aiondx-accdlg-btns"><button type="button" class="arco-btn arco-btn-secondary aiondx-accdlg-back">' + (again ? 'Cancel' : 'Back') + '</button>' +
+      '<button type="button" class="arco-btn arco-btn-primary aiondx-accdlg-go" data-testid="aiondx-accdlg-go">Continue in browser</button></div>';
+    b.innerHTML = h;
+    b.querySelector('.aiondx-accdlg-h').textContent = again ? 'Sign in again: ' + label : 'Configure permissions: ' + p.name;
+    b.querySelector('.aiondx-accdlg-for').textContent = again
+      ? 'The ' + p.name + ' account "' + label + '". Set to the most ' + p.name + ' gives; change it here, then sign in in your browser.'
+      : 'For "' + label + '". Set to the most ' + p.name + ' gives; change it here, then sign in in your browser.';
+    b.querySelector('.aiondx-accdlg-folder').textContent = 'It signs in to its own folder on this PC, ' + p.folder + id + ', and its key stays there. Your other sign-ins stay as they are.';
+    var ul = b.querySelector('.aiondx-accdlg-perms');
+    if (ul) CLAUDE_PERMS.forEach(function (w) { ul.appendChild(gEl('li', '', w)); });
+    if (again && pid === 'claude') {
+      var kr = b.querySelector('input[name="aiondx-acc-kind"][value="' + (again.kind === 'token' ? 'token' : 'full') + '"]');
+      if (kr) kr.checked = true;
+    }
+    var go = b.querySelector('.aiondx-accdlg-go');
     var sync = function () {
-      var slug = accountSlug(name.value);
-      folder.textContent = slug ? 'Signs in to its own folder, .claude-' + slug + ', so your other sign-ins stay as they are.' : '';
-      var kind = (b.querySelector('input[name="aiondx-acc-kind"]:checked') || {}).value;
-      docs.disabled = kind === 'token';
-      if (kind === 'token') docs.checked = false;
-      b.querySelector('.aiondx-accdlg-sso').disabled = kind === 'token';
-      b.querySelector('.aiondx-accdlg-email').disabled = kind === 'token';
+      if (pid === 'claude') {
+        var kind = (b.querySelector('input[name="aiondx-acc-kind"]:checked') || {}).value;
+        var docs = b.querySelector('.aiondx-accdlg-docs');
+        docs.disabled = kind === 'token';
+        if (kind === 'token') docs.checked = false;
+        b.querySelector('.aiondx-accdlg-sso').disabled = kind === 'token';
+        b.querySelector('.aiondx-accdlg-email').disabled = kind === 'token';
+      } else {
+        var how = (b.querySelector('input[name="aiondx-acc-how"]:checked') || {}).value;
+        b.querySelector('.aiondx-accdlg-keyrow').hidden = how !== 'apikey';
+        var t = how === 'apikey' ? 'Sign in with the key' : 'Continue in browser';
+        if (go.textContent !== t) go.textContent = t;
+      }
     };
-    b.addEventListener('input', sync);
     b.addEventListener('change', sync);
     sync();
-    b.querySelector('.aiondx-accdlg-cancel').addEventListener('click', closeAccDlg);
-    b.querySelector('.aiondx-accdlg-go').addEventListener('click', function () { accStart(); });
-    setTimeout(function () { name.focus(); }, 0);
+    b.querySelector('.aiondx-accdlg-back').addEventListener('click', function () { if (again) closeAccDlg(); else accList(); });
+    go.addEventListener('click', function () { if (pid === 'chatgpt') codexStart(); else accStart(); });
   }
   function accErr(text) { var e = accDlg && accDlg.box.querySelector('.aiondx-accdlg-err'); if (e) e.textContent = text || ''; }
   async function accStart() {
-    var b = accDlg.box;
-    var label = b.querySelector('.aiondx-accdlg-name').value.trim();
-    var id = accDlg.again ? accDlg.again.id : accountSlug(label);
-    if (!id) { accErr('Give the account a name first.'); return; }
-    var taken = !accDlg.again && (accountsRec && accountsRec.accounts || []).some(function (a) { return a && a.id === id; });
-    if (taken) { accErr('There is already an account called "' + id + '". Pick another name.'); return; }
-    var o = {
-      name: id, label: label,
-      kind: (b.querySelector('input[name="aiondx-acc-kind"]:checked') || {}).value || 'full',
-      domain: (b.querySelector('input[name="aiondx-acc-dom"]:checked') || {}).value || 'personal',
-      docs: b.querySelector('.aiondx-accdlg-docs').checked,
-      sso: b.querySelector('.aiondx-accdlg-sso').checked,
-      email: b.querySelector('.aiondx-accdlg-email').value.trim(),
-    };
-    if (o.domain === 'personal' && /work/i.test(label)) { accErr('A personal account’s name cannot contain "work"; AionDX would treat it as a work account.'); return; }
-    accDlg.o = o;
+    var b = accDlg.box, o = accDlg.o;
+    o.kind = (b.querySelector('input[name="aiondx-acc-kind"]:checked') || {}).value || 'full';
+    o.docs = b.querySelector('.aiondx-accdlg-docs').checked;
+    o.sso = b.querySelector('.aiondx-accdlg-sso').checked;
+    o.email = b.querySelector('.aiondx-accdlg-email').value.trim();
     accErr('');
-    b.querySelector('.aiondx-accdlg-go').disabled = true;
-    var r = await window.aiondxAccounts.start(o);
+    var go = b.querySelector('.aiondx-accdlg-go');
+    go.disabled = true;
+    var r = await window.aiondxAccounts.start({ name: o.name, label: o.label, kind: o.kind, docs: o.docs, sso: o.sso, email: o.email });
     if (!accDlg) return;
-    if (!r || !r.ok) { b.querySelector('.aiondx-accdlg-go').disabled = false; accErr('The sign-in did not start: ' + ((r && r.error) || 'no answer') + '.'); return; }
+    if (!r || !r.ok) { go.disabled = false; accErr('The sign-in did not start: ' + ((r && r.error) || 'no answer') + '.'); return; }
     accWaiting(r.url);
   }
   function accWaiting(url) {
@@ -18615,39 +18871,200 @@
       }, function () {});
     }, 1500);
   }
+  function accFailed(title, text, retryPid) {
+    var b = accDlg.box;
+    accDlg.step = 'failed';
+    b.innerHTML = '<h2 id="aiondx-accdlg-title" class="aiondx-accdlg-h"></h2><p class="aiondx-accdlg-p"></p>' +
+      '<div class="aiondx-accdlg-btns"><button type="button" class="arco-btn arco-btn-secondary aiondx-accdlg-cancel">Close</button>' +
+      '<button type="button" class="arco-btn arco-btn-primary aiondx-accdlg-retry">Try again</button></div>';
+    b.querySelector('.aiondx-accdlg-h').textContent = title;
+    b.querySelector('.aiondx-accdlg-p').textContent = text;
+    b.querySelector('.aiondx-accdlg-cancel').addEventListener('click', closeAccDlg);
+    b.querySelector('.aiondx-accdlg-retry').addEventListener('click', function () { accPerms(retryPid); });
+  }
+  function accDone(title, lines, pick) {
+    var b = accDlg.box;
+    accDlg.step = 'done';
+    b.innerHTML = '<h2 id="aiondx-accdlg-title" class="aiondx-accdlg-h"></h2>' +
+      '<ul class="aiondx-accdlg-list" data-testid="aiondx-accdlg-result"></ul><p class="aiondx-accdlg-p aiondx-accdlg-pick"></p>' +
+      '<div class="aiondx-accdlg-btns"><button type="button" class="arco-btn arco-btn-primary aiondx-accdlg-done">Done</button></div>';
+    b.querySelector('.aiondx-accdlg-h').textContent = title;
+    var ul = b.querySelector('.aiondx-accdlg-list');
+    lines.forEach(function (t) { ul.appendChild(gEl('li', '', t)); });
+    var pp = b.querySelector('.aiondx-accdlg-pick');
+    pp.appendChild(document.createTextNode('Pick '));
+    pp.appendChild(gEl('b', '', pick[0]));
+    pp.appendChild(document.createTextNode(pick[1]));
+    b.querySelector('.aiondx-accdlg-done').addEventListener('click', closeAccDlg);
+  }
   async function accVerify() {
     var b = accDlg.box, o = accDlg.o;
     accDlg.step = 'check';
     b.innerHTML = '<h2 id="aiondx-accdlg-title" class="aiondx-accdlg-h">Checking the key</h2><p class="aiondx-accdlg-p">Reading what the sign-in saved and asking Claude Code to accept it...</p>';
     var v = await window.aiondxAccounts.verify(o.name, o.kind);
     if (!accDlg) return;
-    if (!v || !v.ok) {
-      b.innerHTML = '<h2 id="aiondx-accdlg-title" class="aiondx-accdlg-h">The account was not added</h2><p class="aiondx-accdlg-p"></p>' +
-        '<div class="aiondx-accdlg-btns"><button type="button" class="arco-btn arco-btn-secondary aiondx-accdlg-cancel">Close</button>' +
-        '<button type="button" class="arco-btn arco-btn-primary aiondx-accdlg-retry">Try again</button></div>';
-      b.querySelector('.aiondx-accdlg-p').textContent = (v && v.error) || 'The key could not be checked.';
-      b.querySelector('.aiondx-accdlg-cancel').addEventListener('click', closeAccDlg);
-      b.querySelector('.aiondx-accdlg-retry').addEventListener('click', accForm);
-      return;
-    }
-    var s = await window.aiondxAccounts.save({ name: o.name, label: o.label, kind: o.kind, domain: o.domain, docs: o.docs });
+    if (!v || !v.ok) { accFailed('The account was not added', (v && v.error) || 'The key could not be checked.', 'claude'); return; }
+    var s = await window.aiondxAccounts.save({ name: o.name, label: o.label, kind: o.kind, docs: o.docs });
     if (!accDlg) return;
-    if (!s || !s.ok) { b.innerHTML = '<h2 class="aiondx-accdlg-h">Signed in, but not added</h2><p class="aiondx-accdlg-p"></p>'; b.querySelector('p').textContent = (s && s.error) || 'no answer'; return; }
+    if (!s || !s.ok) { accFailed('Signed in, but not added', (s && s.error) || 'no answer', 'claude'); return; }
     try { await rememberAccount(o.name, o.label, o.kind); } catch (e) { /* the launcher has it; the pill shows after the next read */ }
-    accDlg.step = 'done';
+    if (typeof loadAcctStatus === 'function') loadAcctStatus(true);
     var lines = [];
     lines.push('Signed in' + (v.email ? ' as ' + v.email : '') + (v.plan ? ' (' + v.plan + ')' : '') + '.');
     lines.push('Key saved and checked: ' + v.key + (v.renewsUntil ? '; it renews itself until ' + longDate(v.renewsUntil) : '') + '.');
     if (v.scopeWords && v.scopeWords.length) lines.push('It may use: ' + v.scopeWords.join(', ') + '.');
     if (v.missing && v.missing.length) lines.push('Not granted: ' + v.missing.join(', ') + '.');
-    lines.push('Claude Docs and connectors: ' + (s.docs ? 'on' : 'off') + '. It counts as ' + (s.domain === 'work' ? 'work' : 'personal') + '.');
-    b.innerHTML = '<h2 id="aiondx-accdlg-title" class="aiondx-accdlg-h">"' + escapeHtml(o.label) + '" is added</h2>' +
-      '<ul class="aiondx-accdlg-list" data-testid="aiondx-accdlg-result"></ul>' +
-      '<p class="aiondx-accdlg-p">Pick <b>Claude Code (' + escapeHtml(o.label) + ')</b> in the agent row to start a chat on it. Every Claude chat’s account button offers it too.</p>' +
-      '<div class="aiondx-accdlg-btns"><button type="button" class="arco-btn arco-btn-primary aiondx-accdlg-done">Done</button></div>';
-    var ul = b.querySelector('.aiondx-accdlg-list');
-    lines.forEach(function (t) { var li = document.createElement('li'); li.textContent = t; ul.appendChild(li); });
-    b.querySelector('.aiondx-accdlg-done').addEventListener('click', closeAccDlg);
+    lines.push('Claude Docs and connectors: ' + (s.docs ? 'on' : 'off') + '. It may work in every project.');
+    accDone('"' + o.label + '" is added', lines, ['Claude Code (' + o.label + ')', ' in the agent row to start a chat on it. Every Claude chat’s agent button offers it too.']);
+  }
+  // ChatGPT: Codex signs in to the account's own folder (CODEX_HOME); AionDX's codex.exe starts each chat with the folder of its account.
+  async function codexStart() {
+    var b = accDlg.box, o = accDlg.o;
+    o.how = (b.querySelector('input[name="aiondx-acc-how"]:checked') || {}).value || 'browser';
+    var keyBox = b.querySelector('.aiondx-accdlg-key');
+    var key = o.how === 'apikey' ? keyBox.value.trim() : '';
+    if (o.how === 'apikey' && !key) { accErr('Paste the API key first.'); keyBox.focus(); return; }
+    accErr('');
+    var go = b.querySelector('.aiondx-accdlg-go');
+    go.disabled = true;
+    var req = { op: 'start', name: o.name, how: o.how };
+    if (key) req.apiKey = key;
+    var r = await window.aiondxAccounts.chatgpt(req);
+    req = null; key = '';
+    if (keyBox) keyBox.value = '';
+    if (!accDlg) return;
+    if (r && r.install) { accInstall(); return; }
+    if (!r || !r.ok) { go.disabled = false; accErr('The sign-in did not start: ' + ((r && r.error) || 'no answer') + '.'); return; }
+    codexWaiting(r);
+  }
+  function codexWaiting(r) {
+    var b = accDlg.box, o = accDlg.o;
+    accDlg.step = 'wait';
+    var dev = o.how === 'device', key = o.how === 'apikey';
+    b.innerHTML = '<h2 id="aiondx-accdlg-title" class="aiondx-accdlg-h">' + (key ? 'Saving the key' : 'Sign in to ChatGPT') + '</h2>' +
+      '<p class="aiondx-accdlg-p aiondx-accdlg-say"></p>' +
+      '<div class="aiondx-accdlg-devcode" data-testid="aiondx-accdlg-devcode" hidden></div>' +
+      '<p class="aiondx-accdlg-p aiondx-accdlg-again"></p>' +
+      '<div class="aiondx-accdlg-err" role="alert"></div>' +
+      '<div class="aiondx-accdlg-btns"><button type="button" class="arco-btn arco-btn-secondary aiondx-accdlg-cancel">Cancel</button></div>';
+    b.querySelector('.aiondx-accdlg-say').textContent = key ? 'Codex is saving the key in the folder of "' + o.label + '"...'
+      : dev ? 'Open the link below in a browser on any device, sign in as the ChatGPT account you want for "' + o.label + '", and type the code shown here. This window updates by itself.'
+      : 'The ChatGPT sign-in page is open in your browser. Sign in there as the account you want for "' + o.label + '"; this window updates by itself.';
+    var setLink = function (url) {
+      var p = b.querySelector('.aiondx-accdlg-again');
+      if (!url || !p || p.getAttribute('data-url') === url) return;
+      p.setAttribute('data-url', url);
+      p.textContent = '';
+      var a = document.createElement('a');
+      a.href = url;
+      a.textContent = dev ? url : 'Open the sign-in page again';
+      p.appendChild(a);
+    };
+    setLink(r.url);
+    b.querySelector('.aiondx-accdlg-cancel').addEventListener('click', function () { window.aiondxAccounts.chatgpt({ op: 'cancel' }); closeAccDlg(); });
+    var started = Date.now();
+    accDlg.timer = setInterval(function () {
+      if (!accDlg) return;
+      if (Date.now() - started > 15 * 60000) { clearInterval(accDlg.timer); accErr('The sign-in took too long and was stopped. Cancel and try again.'); return; }
+      window.aiondxAccounts.chatgpt({ op: 'poll' }).then(function (p) {
+        if (!accDlg || !p || accDlg.step !== 'wait') return;
+        if (p.state === 'running') {
+          setLink(p.url);
+          var dc = b.querySelector('.aiondx-accdlg-devcode');
+          if (p.code && dc.textContent !== p.code) { dc.textContent = p.code; dc.hidden = false; }
+          return;
+        }
+        clearInterval(accDlg.timer);
+        accDlg.timer = null;
+        if (p.state === 'done') codexVerify();
+        else accErr('The sign-in did not finish. ' + (p.text ? p.text.split('\n').filter(Boolean).slice(-1)[0] : ''));
+      }, function () {});
+    }, 1500);
+  }
+  async function codexVerify() {
+    var b = accDlg.box, o = accDlg.o;
+    accDlg.step = 'check';
+    b.innerHTML = '<h2 id="aiondx-accdlg-title" class="aiondx-accdlg-h">Checking the sign-in</h2><p class="aiondx-accdlg-p">Asking Codex whether it is signed in...</p>';
+    var v = await window.aiondxAccounts.chatgpt({ op: 'verify', name: o.name });
+    if (!accDlg) return;
+    if (!v || !v.ok) { accFailed('The account was not added', (v && v.error) || 'Codex could not be asked.', 'chatgpt'); return; }
+    var s = await window.aiondxAccounts.chatgpt({ op: 'save', name: o.name, label: o.label });
+    if (!accDlg) return;
+    if (!s || !s.ok) { accFailed('Signed in, but not added', (s && s.error) || 'no answer', 'chatgpt'); return; }
+    await loadCodexAccts(true);
+    if (!accDlg) return;
+    var lines = [];
+    lines.push('Signed in' + (v.email ? ' as ' + v.email : '') + (v.plan ? ' (' + v.plan + ')' : '') + '.');
+    if (v.status) lines.push('Codex says: ' + v.status + '.');
+    lines.push(v.kind === 'apikey' ? 'An API key, paid per use; Codex keeps it in the account’s own folder.' : 'A sign-in that renews itself, kept in the account’s own folder.');
+    if (accDlg.installed) lines.push('Codex was installed just now: restart AionDX once so it lists Codex, and its pill shows on the new-chat page.');
+    accDone('"' + o.label + '" is added', lines, ['ChatGPT (' + o.label + ')', ' in the agent row to start a chat on it. Every ChatGPT chat’s agent button offers it too.']);
+  }
+  /** Codex is missing: install it with npm (the way OpenAI's README says), then on to Configure permissions. */
+  function accInstall() {
+    var b = accDlg.box;
+    accDlg.step = 'install';
+    accDlg.provider = 'chatgpt';
+    b.innerHTML = '<h2 id="aiondx-accdlg-title" class="aiondx-accdlg-h">Install Codex</h2>' +
+      '<p class="aiondx-accdlg-p">ChatGPT works in AionDX through Codex, OpenAI’s coding agent, which is not installed on this PC. AionDX installs it with npm (npm install -g @openai/codex), then comes back here.</p>' +
+      '<pre class="aiondx-accdlg-log" hidden></pre><div class="aiondx-accdlg-err" role="alert"></div>' +
+      '<div class="aiondx-accdlg-btns"><button type="button" class="arco-btn arco-btn-secondary aiondx-accdlg-back">Back</button>' +
+      '<button type="button" class="arco-btn arco-btn-primary aiondx-accdlg-go" data-testid="aiondx-accdlg-install">Install Codex</button></div>';
+    var go = b.querySelector('.aiondx-accdlg-go'), log = b.querySelector('.aiondx-accdlg-log');
+    b.querySelector('.aiondx-accdlg-back').addEventListener('click', function () { accCancelRun(); accList(); });
+    go.addEventListener('click', function () {
+      go.disabled = true;
+      accErr('');
+      window.aiondxAccounts.chatgpt({ op: 'install' }).then(function (r) {
+        if (!accDlg || accDlg.step !== 'install') return;
+        if (!r || !r.ok) { go.disabled = false; accErr('Not installed: ' + ((r && r.error) || 'no answer') + '.'); return; }
+        log.hidden = false;
+        log.textContent = 'Installing...';
+        var started = Date.now();
+        accDlg.timer = setInterval(function () {
+          if (!accDlg || accDlg.step !== 'install') return;
+          if (Date.now() - started > 11 * 60000) { clearInterval(accDlg.timer); accDlg.timer = null; accErr('The install took too long and was stopped.'); return; }
+          window.aiondxAccounts.chatgpt({ op: 'poll' }).then(function (p) {
+            if (!accDlg || !p || accDlg.step !== 'install') return;
+            if (p.text) log.textContent = p.text.split('\n').filter(Boolean).slice(-6).join('\n');
+            if (p.state === 'running') return;
+            clearInterval(accDlg.timer);
+            accDlg.timer = null;
+            if (p.state !== 'done') { go.disabled = false; accErr('The install did not finish. ' + (p.text ? p.text.split('\n').filter(Boolean).slice(-1)[0] : '')); return; }
+            loadCodexAccts(true).then(function () {
+              if (!accDlg || accDlg.step !== 'install') return;
+              if (codexAccts.codex === false) { go.disabled = false; accErr('npm finished, but Codex was not found where npm puts programs. Restart AionDX and try again.'); return; }
+              accDlg.installed = true;
+              accPerms('chatgpt');
+            });
+          }, function () {});
+        }, 1500);
+      });
+    });
+  }
+  // ChatGPT accounts: this PC's own sign-in (.codex, id "default") and the ones added here, with which chat runs on which.
+  var codexAccts = { list: null, chats: {}, codex: true, at: 0, loading: null };
+  function loadCodexAccts(force) {
+    if (!chatgptOn()) return Promise.resolve(null);
+    if (!force && codexAccts.list && Date.now() - codexAccts.at < 60000) return Promise.resolve(codexAccts.list);
+    if (codexAccts.loading) return codexAccts.loading;
+    codexAccts.loading = window.aiondxAccounts.chatgpt({ op: 'status' }).then(function (r) {
+      codexAccts.loading = null;
+      codexAccts.at = Date.now();
+      var was = JSON.stringify([codexAccts.list, codexAccts.chats]);
+      if (r && r.ok) { codexAccts.list = r.accounts || []; codexAccts.chats = r.chats || {}; codexAccts.codex = r.codex !== false; }
+      else if (!codexAccts.list) codexAccts.list = [];
+      if (JSON.stringify([codexAccts.list, codexAccts.chats]) !== was) schedule();
+      return codexAccts.list;
+    }, function () { codexAccts.loading = null; codexAccts.at = Date.now(); if (!codexAccts.list) codexAccts.list = []; return codexAccts.list; });
+    return codexAccts.loading;
+  }
+  function addedCodexAccounts() { return (codexAccts.list || []).filter(function (a) { return a && a.id && a.id !== 'default'; }); }
+  /** The ChatGPT account a Codex chat runs on: { id, label } ('default' is this PC's own sign-in). */
+  function codexAccountOf(convId) {
+    var id = (convId && codexAccts.chats[convId]) || 'default';
+    var hit = (codexAccts.list || []).filter(function (a) { return a.id === id; })[0];
+    return hit || { id: 'default', label: 'ChatGPT', own: true, state: 'ok' };
   }
   function escapeHtml(s) { return String(s || '').replace(/[&<>"']/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]; }); }
 
@@ -18686,7 +19103,7 @@
       card._sig = '';
       host.appendChild(card);
       loadAcctStatus(true).then(function () { card._sig = ''; renderClaudeAccounts(host, key); });
-    } else if (host.lastElementChild !== card) {
+    } else if (host.lastElementChild !== card && !(card.nextElementSibling && card.nextElementSibling.classList.contains('aiondx-chatgpt-accts') && !card.nextElementSibling.nextElementSibling)) {
       host.appendChild(card);
     }
     loadAcctStatus(false);
@@ -18730,12 +19147,83 @@
       body.appendChild(row);
     });
     var foot = gEl('div', 'aiondx-acct-foot');
-    var add = gEl('button', 'arco-btn arco-btn-primary arco-btn-size-small', '+ Add account');
+    var add = gEl('button', 'arco-btn arco-btn-primary arco-btn-size-small', '+ Add agent');
     add.type = 'button';
     add.setAttribute('data-testid', 'aiondx-acct-add');
     add.addEventListener('click', function () { openAccDlg(); });
     foot.appendChild(add);
-    foot.appendChild(gEl('span', 'aiondx-dxl-card-desc', 'Signs in another Claude account in your browser. Your other sign-ins stay as they are.'));
+    foot.appendChild(gEl('span', 'aiondx-dxl-card-desc', 'Signs in another Claude or ChatGPT account in your browser. Your other sign-ins stay as they are.'));
+    body.appendChild(foot);
+  }
+  // ChatGPT accounts in Settings > Account (0.28.10): this PC's own Codex sign-in and the ones added, whether each still signs in (read
+  // from its auth.json; no key reaches the page), Sign in again and Remove for the added ones.
+  var codexRemoving = {};
+  function renderChatgptAccounts(host, key) {
+    var card = host.querySelector(':scope > .aiondx-chatgpt-accts');
+    if (key !== 'account' || !chatgptOn()) { if (card) card.parentNode.removeChild(card); return; }
+    if (!card) {
+      card = dxlCard('key', 'ChatGPT accounts', 'Each ChatGPT account signs in to its own folder through Codex. A Codex chat or team member moves to another from its agent button, just left of the model picker.', 'aiondx-chatgpt-accts');
+      card.setAttribute('data-testid', 'aiondx-chatgpt-accounts');
+      card._sig = '';
+      host.appendChild(card);
+      loadCodexAccts(true).then(function () { card._sig = ''; renderChatgptAccounts(host, key); });
+    } else if (host.lastElementChild !== card) {
+      host.appendChild(card);
+    }
+    loadCodexAccts(false);
+    var list = codexAccts.list;
+    var sig = JSON.stringify([list, codexRemoving, codexAccts.codex]);
+    if (card._sig === sig) return;
+    card._sig = sig;
+    var body = card.__body;
+    body.innerHTML = '';
+    if (!list) { body.appendChild(gEl('div', 'aiondx-dxl-card-desc', 'Reading the accounts...')); return; }
+    if (codexAccts.codex === false) body.appendChild(gEl('div', 'aiondx-dxl-card-desc', 'Codex is not installed on this PC. + Add agent installs it when you pick ChatGPT.'));
+    list.forEach(function (a) {
+      var row = gEl('div', 'aiondx-acct-row');
+      row.setAttribute('data-codex-account', a.id);
+      var txt = gEl('div', 'aiondx-acct-row-text');
+      txt.appendChild(gEl('div', 'aiondx-acct-row-name', a.id === 'default' ? 'ChatGPT' : a.label));
+      var sub = (a.own ? 'This PC\u2019s own ChatGPT sign-in (Codex\u2019s .codex folder). ' : a.added ? 'Added in AionDX. ' : 'Set up outside AionDX. ') +
+        (a.state !== 'ok' ? (a.own ? 'Signed out. Sign it in with codex login, or add an account here.' : 'Its sign-in is gone. Chats on it cannot start until it is signed in again.')
+          : (a.email ? a.email + (a.plan ? ', ' + a.plan : '') + '. ' : '') + (a.key === 'apikey' ? 'An API key, paid per use.' : 'Renews itself.'));
+      txt.appendChild(gEl('div', 'aiondx-acct-row-sub', sub));
+      row.appendChild(txt);
+      var pill = gEl('span', 'aiondx-acct-state aiondx-acct-state--' + a.state, a.state === 'ok' ? 'Signed in' : 'Signed out');
+      pill.setAttribute('data-testid', 'aiondx-acct-state');
+      row.appendChild(pill);
+      if (a.added) {
+        if (a.state !== 'ok') {
+          var again = gEl('button', 'arco-btn arco-btn-primary arco-btn-size-small', 'Sign in again');
+          again.type = 'button';
+          again.setAttribute('data-testid', 'aiondx-acct-again');
+          again.addEventListener('click', function () { openAccDlg({ provider: 'chatgpt', id: a.id, label: a.label }); });
+          row.appendChild(again);
+        }
+        var rm = gEl('button', 'arco-btn arco-btn-secondary arco-btn-size-small aiondx-acct-remove', codexRemoving[a.id] ? 'Remove it? Yes' : 'Remove');
+        rm.type = 'button';
+        rm.setAttribute('data-testid', 'aiondx-acct-remove');
+        rm.title = 'Signs it out and takes it out of AionDX. Its chats go back to this PC\u2019s own ChatGPT sign-in; their session records stay in its folder.';
+        rm.addEventListener('click', function () {
+          if (!codexRemoving[a.id]) { codexRemoving[a.id] = true; card._sig = ''; renderChatgptAccounts(host, key); return; }
+          delete codexRemoving[a.id];
+          window.aiondxAccounts.chatgpt({ op: 'remove', name: a.id }).then(function (r) {
+            if (!r || !r.ok) toast('Not removed: ' + ((r && r.error) || 'no answer') + '.', '');
+            else toast('Removed "' + a.label + '" from AionDX.', r.chats ? r.chats + ' chat' + (r.chats === 1 ? '' : 's') + ' on it went back to this PC\u2019s own ChatGPT sign-in.' : '');
+            return loadCodexAccts(true);
+          }).then(function () { card._sig = ''; renderChatgptAccounts(host, key); });
+        });
+        row.appendChild(rm);
+      }
+      body.appendChild(row);
+    });
+    var foot = gEl('div', 'aiondx-acct-foot');
+    var add = gEl('button', 'arco-btn arco-btn-primary arco-btn-size-small', '+ Add agent');
+    add.type = 'button';
+    add.setAttribute('data-testid', 'aiondx-chatgpt-add');
+    add.addEventListener('click', function () { openAccDlg(); });
+    foot.appendChild(add);
+    foot.appendChild(gEl('span', 'aiondx-dxl-card-desc', 'Signs in another ChatGPT or Claude account in your browser.'));
     body.appendChild(foot);
   }
   // `aiondx accounts` (the aiondx tool, 0.28.6 item 12): an agent asks through the settings store (aiondx.accounts.req.<id>), and this
@@ -18772,7 +19260,7 @@
     var convId = String(q.conv || '');
     if (q.op === 'add') {
       openAccDlg();
-      return 'The Add account window is open in AionDX. The user names the account, picks what it may do, and signs in in their browser; no key reaches you. Once added, it is in every Claude chat’s agent button and in Settings > Account.';
+      return 'The Add an agent window is open in AionDX. The user names the agent, picks Claude or ChatGPT and what it may do, and signs in in their browser; no key reaches you. Once added, it is in the agent button of every chat of that kind and in Settings > Account.';
     }
     var list = await loadAcctStatus(true) || [];
     var info = convInfo[convId];
@@ -18791,15 +19279,23 @@
         out.push((q.member ? 'That member' : 'This chat') + ' runs on: ' + (cur ? agentName(cur.id) : 'its own agent') + '.');
         out.push('It can move to (aiondx accounts move --to NAME' + (q.kind === 'team' ? ' [--member NAME]' : '') + '):');
         agents.forEach(function (a) { out.push('- ' + a.name + ' [' + a.agentId + ']' + (cur && a.agentId === cur.id ? ' (current)' : '')); });
-      } else if (info) {
+      } else if (info && info.backend !== 'codex') {
         out.push('This chat is not a Claude chat, so it cannot move between Claude accounts.');
       }
       out.push('');
-      out.push('To add another account: aiondx accounts add (opens the Add account window for the user), or the user clicks "+ Add account" in any Claude chat’s agent button or in Settings > Account.');
+      if (chatgptOn()) {
+        var cl = await loadCodexAccts(true) || [];
+        out.push('ChatGPT accounts on this PC (Codex):');
+        cl.forEach(function (a) { out.push('- ' + (a.id === 'default' ? 'ChatGPT, this PC’s own sign-in' : a.label) + ' (' + a.id + '): ' + (a.state === 'ok' ? 'signed in' : 'signed out') + (a.plan ? ', ' + a.plan : '') + '.'); });
+        if (info && info.backend === 'codex') out.push((q.member ? 'That member' : 'This chat') + ' runs on: ' + (codexAccountOf(convId).id === 'default' ? 'ChatGPT, this PC’s own sign-in' : codexAccountOf(convId).label) + '. To move it: aiondx accounts move --to NAME' + (q.kind === 'team' ? ' [--member NAME]' : '') + ', with the user\u2019s yes, or the user does it from its agent button.');
+        out.push('');
+      }
+      out.push('To add another account: aiondx accounts add (opens the Add an agent window for the user), or the user clicks "+ Add agent" in any chat’s agent button or in Settings > Account.');
       return out.join('\n');
     }
     if (q.op === 'move') {
-      if (!info || info.backend !== 'claude') return 'Not moved: that chat is not a Claude chat.';
+      if (info && info.backend === 'codex') return codexMoveAsked(q, convId);
+      if (!info || info.backend !== 'claude') return 'Not moved: that chat is neither a Claude nor a ChatGPT (Codex) chat.';
       var want = String(q.to || '').trim().toLowerCase();
       var hit = agents.filter(function (a) { return a.agentId.toLowerCase() === want || a.name.toLowerCase() === want; });
       if (!hit.length) hit = agents.filter(function (a) { return a.name.toLowerCase().indexOf(want) >= 0; });
@@ -18873,49 +19369,63 @@
     toast('Removed "' + a.label + '" from AionDX.', 'Its folder and sign-in are still on this PC' + (r.folder ? ' (' + r.folder + ')' : '') + '.');
   }
 
-  // The pills: one per added account, then "+ Add account", at the end of the row of AionUi's own pills.
+  // The pills: one per added account, Claude's then ChatGPT's, then "+ Add agent", at the end of the row of AionUi's own pills.
   function renderAccountPills() {
     var r = location.hash || '';
     var first = /^#\/guid/.test(r) && !disabled() ? document.querySelector('[data-testid^="preset-pill-"]') : null;
     var row = first ? first.parentNode : null;
     document.querySelectorAll('.aiondx-acc-pill, .aiondx-add-acc').forEach(function (e) { if (!row || e.parentNode !== row) e.parentNode.removeChild(e); });
     if (!row) { if (!/^#\/guid/.test(r)) pendingAccount = pendingAccount && pendingAccount.at > Date.now() - 15000 ? pendingAccount : null; return; }
-    var base = row.querySelector('[data-testid^="preset-pill-"][data-assistant-backend="claude"]');
+    var bases = {
+      claude: row.querySelector('[data-testid^="preset-pill-"][data-assistant-backend="claude"]'),
+      chatgpt: row.querySelector('[data-testid^="preset-pill-"][data-assistant-backend="codex"]'),
+    };
     var plainPill = row.querySelector('[data-testid^="preset-pill-"][data-assistant-selected="false"]') || first;
     var onPill = row.querySelector('[data-testid^="preset-pill-"][data-assistant-selected="true"]') || first;
     var more = row.querySelector('[data-testid="assistant-more-btn"]');
-    if (pendingAccount && (!base || base.getAttribute('data-assistant-selected') !== 'true')) pendingAccount = null;
-    var have = {};
-    row.querySelectorAll('.aiondx-acc-pill').forEach(function (e) { have[e.getAttribute('data-account')] = e; });
-    if (window.aiondxAccounts && base) {
-      addedAccounts().forEach(function (a) {
-        var p = have[a.id];
-        if (!p) {
-          p = document.createElement('button');
-          p.type = 'button';
-          p.setAttribute('data-account', a.id);
-          p.setAttribute('data-testid', 'aiondx-acc-pill-' + a.id);
-          p.addEventListener('click', function (ev) {
-            ev.preventDefault();
-            ev.stopPropagation();
-            var b = document.querySelector('[data-testid^="preset-pill-"][data-assistant-backend="claude"]');
-            if (b && b.getAttribute('data-assistant-selected') !== 'true') b.click();
-            pendingAccount = { id: a.id, at: Date.now() };
-            renderAccountPills();
-          });
-        }
-        var on = !!(pendingAccount && pendingAccount.id === a.id);
-        // only what changed is touched: a pill rebuilt between press and release gets no click
-        var cls = (on ? onPill : plainPill).className.replace(/\s*aiondx-acc-pill(--on)?\b/g, '') + ' aiondx-acc-pill' + (on ? ' aiondx-acc-pill--on' : '');
-        if (p.className !== cls) p.className = cls;
-        if (p.getAttribute('aria-pressed') !== (on ? 'true' : 'false')) p.setAttribute('aria-pressed', on ? 'true' : 'false');
-        var logo = base.querySelector('img, svg');
-        var html = '<span class="inline-flex h-20px w-20px items-center justify-center overflow-hidden rounded-999px bg-fill-2">' + (logo ? logo.outerHTML : '') + '</span>' +
-          '<span class="min-w-0 max-w-180px truncate whitespace-nowrap">Claude Code (' + escapeHtml(a.label) + ')</span>';
-        if (p._html !== html) { p.innerHTML = html; p._html = html; }
-        if (p.parentNode !== row) row.insertBefore(p, more || null);
-      });
+    if (pendingAccount) {
+      var pb = bases[pendingAccount.provider || 'claude'];
+      if (!pb || pb.getAttribute('data-assistant-selected') !== 'true') pendingAccount = null;
     }
+    var have = {}, keep = {};
+    row.querySelectorAll('.aiondx-acc-pill').forEach(function (e) { have[e.getAttribute('data-account')] = e; });
+    var place = function (provider, a, prefix) {
+      var base = bases[provider];
+      var key = (provider === 'claude' ? '' : provider + ':') + a.id;
+      keep[key] = true;
+      var p = have[key];
+      if (!p) {
+        p = document.createElement('button');
+        p.type = 'button';
+        p.setAttribute('data-account', key);
+        p.setAttribute('data-provider', provider);
+        p.setAttribute('data-testid', 'aiondx-acc-pill-' + (provider === 'claude' ? '' : provider + '-') + a.id);
+        p.addEventListener('click', function (ev) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          var b = document.querySelector('[data-testid^="preset-pill-"][data-assistant-backend="' + (provider === 'chatgpt' ? 'codex' : 'claude') + '"]');
+          if (b && b.getAttribute('data-assistant-selected') !== 'true') b.click();
+          pendingAccount = { id: a.id, provider: provider, at: Date.now() };
+          renderAccountPills();
+        });
+      }
+      var on = !!(pendingAccount && pendingAccount.id === a.id && (pendingAccount.provider || 'claude') === provider);
+      // only what changed is touched: a pill rebuilt between press and release gets no click
+      var cls = (on ? onPill : plainPill).className.replace(/\s*aiondx-acc-pill(--on)?\b/g, '') + ' aiondx-acc-pill' + (on ? ' aiondx-acc-pill--on' : '');
+      if (p.className !== cls) p.className = cls;
+      if (p.getAttribute('aria-pressed') !== (on ? 'true' : 'false')) p.setAttribute('aria-pressed', on ? 'true' : 'false');
+      var logo = base.querySelector('img, svg');
+      var html = '<span class="inline-flex h-20px w-20px items-center justify-center overflow-hidden rounded-999px bg-fill-2">' + (logo ? logo.outerHTML : '') + '</span>' +
+        '<span class="min-w-0 max-w-180px truncate whitespace-nowrap">' + prefix + ' (' + escapeHtml(a.label) + ')</span>';
+      if (p._html !== html) { p.innerHTML = html; p._html = html; }
+      if (p.parentNode !== row) row.insertBefore(p, more || row.querySelector('.aiondx-add-acc') || null);
+    };
+    if (window.aiondxAccounts && bases.claude) addedAccounts().forEach(function (a) { place('claude', a, 'Claude Code'); });
+    if (chatgptOn() && bases.chatgpt) {
+      loadCodexAccts(false);
+      addedCodexAccounts().forEach(function (a) { place('chatgpt', a, 'ChatGPT'); });
+    }
+    Object.keys(have).forEach(function (k) { if (!keep[k] && have[k].parentNode) have[k].parentNode.removeChild(have[k]); });
     row.classList.toggle('aiondx-acc-pending', !!pendingAccount);
     if (window.aiondxAccounts) {
       var add = row.querySelector('.aiondx-add-acc');
@@ -18923,8 +19433,8 @@
         add = document.createElement('button');
         add.type = 'button';
         add.setAttribute('data-testid', 'aiondx-add-account');
-        add.title = 'Sign in another Claude account';
-        add.textContent = '+ Add account';
+        add.title = 'Sign in another Claude or ChatGPT account';
+        add.textContent = '+ Add agent';
         add.addEventListener('click', function (ev) { ev.preventDefault(); ev.stopPropagation(); openAccDlg(); });
       }
       var addCls = (more ? more.className : plainPill.className).replace(/\s*aiondx-acc-pill(--on)?\b/g, '') + ' aiondx-add-acc';
@@ -18937,7 +19447,8 @@
     var p = ev.target && ev.target.closest ? ev.target.closest('[data-testid^="preset-pill-"]') : null;
     if (p && pendingAccount && ev.isTrusted) { pendingAccount = null; setTimeout(renderAccountPills, 0); }
   }, true);
-  // The new chat AionCore creates gets the account picked for it, before its agent can start.
+  // The new chat AionCore creates gets the account picked for it, before its agent can start: a Claude account in the settings store
+  // (the Claude launcher reads it), a ChatGPT account in aiondx-codex-accounts.json (AionDX's codex.exe reads it).
   var CREATE_RE = /\/api\/conversations(?:[?#]|$)/;
   function tagNewChat(r) {
     var pick = pendingAccount;
@@ -18947,6 +19458,11 @@
       var id = d && (d.id || (d.conversation && d.conversation.id));
       if (!id) return r;
       pendingAccount = null;
+      if (pick.provider === 'chatgpt') {
+        if (!chatgptOn()) return r;
+        codexAccts.chats[id] = pick.id;
+        return window.aiondxAccounts.chatgpt({ op: 'bind', conversation: String(id), account: pick.id }).then(function () { return r; }, function () { return r; });
+      }
       var body = {};
       body[AGENT_PREFIX + id] = { agent: pick.id, at: Date.now(), by: 'user' };
       agentPrefs[id] = pick.id;

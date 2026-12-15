@@ -124,7 +124,7 @@ function threadContext(threadId, home = codexHome(), now = Date.now()) {
   return null;
 }
 
-function contextForConversation(userData, conversationId) {
+function contextForConversation(userData, conversationId, home) {
   if (typeof conversationId !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(conversationId)) return null;
   const dbPaths = ['aiondx-backend.db', 'aionui-backend.db'].map(name => path.join(userData, 'aionui', name));
   const dbPath = dbPaths.find(file => fs.existsSync(file));
@@ -135,7 +135,7 @@ function contextForConversation(userData, conversationId) {
     db = new DatabaseSync(dbPath, { readOnly: true });
     const thread = db.prepare('SELECT s.session_id FROM acp_session s JOIN agent_metadata a ON a.agent_id = s.agent_id AND a.agent_source = s.agent_source WHERE s.conversation_id = ? AND a.backend = ?')
       .get(conversationId, 'codex')?.session_id;
-    return threadContext(thread);
+    return threadContext(thread, home || undefined);
   } catch { return null; }
   finally { if (db) db.close(); }
 }

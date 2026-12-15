@@ -873,7 +873,9 @@ else {
     '  save: (o) => electron.ipcRenderer.invoke("aiondx:accounts", Object.assign({}, o, { op: "save" })),\n' +
     '  list: () => electron.ipcRenderer.invoke("aiondx:accounts", { op: "list" }),\n' +
     '  status: () => electron.ipcRenderer.invoke("aiondx:accounts", { op: "status" }),\n' +
-    '  remove: (name) => electron.ipcRenderer.invoke("aiondx:accounts", { op: "remove", name })\n' +
+    '  remove: (name) => electron.ipcRenderer.invoke("aiondx:accounts", { op: "remove", name }),\n' +
+    '  brand: () => electron.ipcRenderer.invoke("aiondx:accounts", { op: "brand" }),\n' +
+    '  chatgpt: (o) => electron.ipcRenderer.invoke("aiondx:accounts", Object.assign({}, o, { provider: "chatgpt" }))\n' +
     '});\n' + anchor);
   notes.push('preload: aiondxAccounts');
 }
@@ -1012,6 +1014,8 @@ fs.copyFileSync(path.join(__dirname, 'aiondx-notices.js'), path.join(ext, 'out',
 notes.push('out/aiondx/aiondx-notices.js');
 fs.copyFileSync(path.join(__dirname, 'aiondx-accounts.js'), path.join(ext, 'out', 'aiondx', 'aiondx-accounts.js'));
 notes.push('out/aiondx/aiondx-accounts.js');
+fs.copyFileSync(path.join(__dirname, 'aiondx-codex-accounts.js'), path.join(ext, 'out', 'aiondx', 'aiondx-codex-accounts.js'));   // ChatGPT accounts (0.28.10)
+notes.push('out/aiondx/aiondx-codex-accounts.js');
 for (const f of ['dxdocs.js', 'dxcharts.js', 'dxdocs-md.js', 'dxdocs-word.js', 'aiondx-dxdocs-main.js', 'aiondx-places-main.js', 'aiondx-skills-main.js', 'aiondx-skillhub.js']) { fs.copyFileSync(path.join(__dirname, f), path.join(ext, 'out', 'aiondx', f)); notes.push('out/aiondx/' + f); }
 // DX Docs' Markdown renderer, loaded in the page before aiondx-ui.js
 fs.copyFileSync(path.join(__dirname, 'dxdocs-md.js'), path.join(ext, 'out', 'renderer', 'aiondx-dxdocs-md.js'));

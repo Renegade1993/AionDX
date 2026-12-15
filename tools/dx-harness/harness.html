@@ -183,6 +183,21 @@
     // ?claude=1: both team members are Claude agents (their spacing is 20 s, not 2 min). Set before the page
     // reads the team, which it does as soon as it is up.
     if (q.get('claude') === '1') routes['GET /api/teams/team1'].data.assistants.forEach(function (a) { a.backend = 'claude'; });
+    // ?codexb=1: the team's Worker (slotB) is a Codex agent, and the main process's patch 0024 bridge (window.aiondxCodexUsage)
+    // answers with a made-up ChatGPT plan reading (5 h 42 %, week 17 %) and a context of 64,000 of 256,000 tokens.
+    // ?codexb=old: the plan's 5-hour window has already reset, so only the week is known.
+    if (q.get('codexb')) {
+      routes['GET /api/conversations/convB'].data.extra.backend = 'codex';
+      window.__codexAsked = 0;
+      window.aiondxCodexUsage = {
+        plan: function () {
+          window.__codexAsked++;
+          var s = Math.floor(Date.now() / 1000);
+          return Promise.resolve({ at: Date.now(), five_hour: { u: 0.42, reset: q.get('codexb') === 'old' ? s - 60 : s + 3 * 3600 }, seven_day: { u: 0.17, reset: s + 4 * 86400 } });
+        },
+        context: function () { return Promise.resolve({ used: 64000, size: 256000 }); },
+      };
+    }
     // ?setup=1: the main process's one-click setup (patch 0009's window.aiondxSetup), with a made-up survey of two apps.
     // Calls are kept in window.__setupCalls; window.__setupScanAnswer and __setupApplyAnswer replace the answers.
     if (q.get('setup') === '1') {

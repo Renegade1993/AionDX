@@ -249,6 +249,8 @@ Run $csc @('/nologo', '/optimize+', '/target:winexe', '/platform:x64', '/r:Syste
 Run $csc @('/nologo', '/optimize+', '/target:exe', '/platform:x64', "/out:$bin\aiondx-guard.exe", "$root\patches\0002-claude-model-currency\aiondx-guard.cs") 'csc aiondx-guard'   # the guard for chats that ask before acting
 Run $csc @('/nologo', '/optimize+', '/target:exe', '/platform:x64', "/out:$bin\agy.exe", "$root\patches\0008-agy-signin\agy-shim.cs") 'build agy.exe'
 Run $csc @('/nologo', '/optimize+', '/target:exe', '/platform:x64', "/out:$bin\claude.exe", "$root\patches\0005-claude-exe-shim\claude-shim.cs") 'build claude.exe'
+# The Codex launcher (patch 0025): a chat's ChatGPT account and no cmd.exe between AionCore and Codex. aiondx activate puts it in bin only where Codex is installed.
+Run $csc @('/nologo', '/optimize+', '/target:exe', '/platform:x64', '/r:System.Web.Extensions.dll', "/out:$bin\codex.exe", "$root\patches\0025-chatgpt\aiondx-codex.cs") 'build codex.exe (the Codex launcher)'
 Copy-Item "$root\patches\0002-claude-model-currency\claude-account-router.js" $bin
 Copy-Item "$root\patches\0009-identity\aiondx-plan-hooks.js" $bin   # R-127: the planning hooks the launcher passes to Claude chats
 Copy-Item "$root\patches\0002-claude-model-currency\claude-stream-proxy.js" $bin
@@ -324,7 +326,7 @@ $release = [ordered]@{
   files = [ordered]@{ 'AionDX.exe' = $exeSha; 'resources/app.asar' = $asarSha; 'resources/bundled-aioncore/win32-x64/aioncore.exe' = $coreSha }
   appBytes = $stageBytes
   patches = @('0001-renderer-dx', '0002-claude-model-currency', '0003-local-account', '0004-setup-butler', '0005-claude-exe-shim',
-    '0006-butler-to-antigravity', '0007-loop-tool', '0008-agy-signin', '0009-identity', '0010-official-identity', '0011-voice', '0020-mobile-settings', '0024-codex-usage') + @($(if ($coreRec) { @($coreRec.patches) } else { @() }))
+    '0006-butler-to-antigravity', '0007-loop-tool', '0008-agy-signin', '0009-identity', '0010-official-identity', '0011-voice', '0020-mobile-settings', '0024-codex-usage', '0025-chatgpt') + @($(if ($coreRec) { @($coreRec.patches) } else { @() }))
   userFiles = @($userFiles)
 }
 [IO.File]::WriteAllText("$payload\release.json", ($release | ConvertTo-Json -Depth 6), $utf8)

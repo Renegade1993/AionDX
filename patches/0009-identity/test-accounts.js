@@ -68,6 +68,12 @@ const waitDone = async () => { for (let i = 0; i < 100; i++) { const p = await H
       fs.existsSync(path.join(router, 'claude-account-router.config.json.bak-accounts')), JSON.stringify(cfg));
     check('save: Claude Docs on for this account alone (accountDocs.work2), the others unchanged', reg.accountDocs.work2 === 'on' && reg.accountDocs.work === 'off' && reg.accountDocs.personal === 'on', JSON.stringify(reg.accountDocs));
     check('a personal account whose name says work is refused (AionDX would treat it as work)', (await H({ op: 'save', name: 'x1', label: 'my work', kind: 'full', domain: 'personal' })).ok === false);
+    // the Add an agent window sends no domain: the name stays exactly as typed (brackets and "work" included) and the account is allowed everywhere
+    r = await H({ op: 'save', name: 'any1', label: 'Acme (Work stuff)', kind: 'full', docs: false });
+    const cfgA = JSON.parse(fs.readFileSync(path.join(router, 'claude-account-router.config.json'), 'utf8'));
+    check('save with no domain: the label exactly as typed, domain "any", nothing refused', r.ok && r.domain === 'any' && cfgA.accounts.any1.label === 'Acme (Work stuff)' &&
+      cfgA.accounts.any1.domain === 'any', JSON.stringify([r, cfgA.accounts.any1]));
+    delete cfgA.accounts.any1; fs.writeFileSync(path.join(router, 'claude-account-router.config.json'), JSON.stringify(cfgA, null, 2));
     // model calls only: setup-token prints the key; it is saved in the folder, never returned, and checked under that key
     plan = (ch) => { ch.stdout.emit('data', '\nYour OAuth token (valid for 1 year):\n\n' + TOKEN + '\n\nStore this token securely.\n'); ch.emit('exit', 0); };
     r = await H({ op: 'start', name: 'calls', kind: 'token', sso: true, email: 'x@example.com' });
@@ -127,6 +133,16 @@ const waitDone = async () => { for (let i = 0; i < 100; i++) { const p = await H
     check('no key or token is in the answer', !/sk-ant|accessToken|refreshToken/.test(JSON.stringify(st)));
     const rmOwn = await H({ op: 'remove', name: 'personal' });
     check('remove leaves an account set up outside AionDX alone', rmOwn.ok === false && /outside AionDX/.test(rmOwn.error), JSON.stringify(rmOwn));
+    // the Add an agent list's lettering: only from files the user put in the data folder's brand folder; none ship with AionDX
+    let b = await H({ op: 'brand' });
+    check('brand: no files, no logos (the list shows AionCore\'s marks and the names in AionDX\'s type)', b.ok && b.marks.claude === '' && b.marks.chatgpt === '' && b.marks['claude-dark'] === '', JSON.stringify(b));
+    fs.mkdirSync(path.join(data, 'brand'), { recursive: true });
+    fs.writeFileSync(path.join(data, 'brand', 'claude-logo.svg'), '<svg xmlns="http://www.w3.org/2000/svg"/>');
+    fs.writeFileSync(path.join(data, 'brand', 'claude-logo-dark.png'), Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+    fs.writeFileSync(path.join(data, 'brand', 'chatgpt-logo.png'), Buffer.alloc(400 * 1024));
+    b = await H({ op: 'brand' });
+    check('brand: a file there is handed to the page as a picture, a dark-theme one apart; one over 300 KB is left out', /^data:image\/svg\+xml;base64,/.test(b.marks.claude) &&
+      /^data:image\/png;base64,/.test(b.marks['claude-dark']) && b.marks.chatgpt === '', JSON.stringify(b).slice(0, 300));
     const rm = await H({ op: 'remove', name: 'old' });
     const after = JSON.parse(fs.readFileSync(cfgF, 'utf8'));
     check('remove takes an added account out of the launcher, keeps its folder, and leaves a backup', rm.ok && !after.accounts.old && fs.existsSync(path.join(home, '.claude-old', '.credentials.json')) && fs.existsSync(cfgF + '.bak-accounts'), JSON.stringify(rm));

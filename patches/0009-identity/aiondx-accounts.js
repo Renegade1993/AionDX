@@ -17,7 +17,7 @@
 // (accountDocs.<name>: Claude Docs and connectors on or off for chats on this account). Nothing here prints or returns a key.
 //
 // Requests (ipc "aiondx:accounts"): start {name, kind, sso, email} | poll | code {code} | cancel | verify {name} |
-//   save {name, label, kind, docs, domain} | list.
+//   save {name, label, kind, docs, domain?} | list (no domain: the label as typed, allowed in every project).
 
 const fs = require('fs');
 const os = require('os');
@@ -186,12 +186,15 @@ function create(opts) {
     let cfg = {};
     if (fs.existsSync(file)) { cfg = readJson(file); if (!cfg) return { ok: false, error: 'The launcher’s settings file is not readable, so nothing was changed.' }; }
     if (!cfg.accounts || typeof cfg.accounts !== 'object') cfg.accounts = {};
-    const domain = req.domain === 'work' ? 'work' : 'personal';
+    // The Add an agent window (December 14th, 2026) sends no domain: the name stays exactly as typed and the account is "any", so it is
+    // allowed in every project (the launcher reads the entry's domain before its old /work/i label rule). The older form's personal and
+    // work choice still works for a caller that sends one.
+    const legacy = req.domain === 'work' || req.domain === 'personal';
+    const domain = legacy ? req.domain : 'any';
     let label = String(req.label || name).trim().slice(0, 40) || name;
-    // the launcher tells a work account from a personal one by its label (projectSetup: /work/i)
     if (domain === 'work' && !/work/i.test(label)) label += ' (work)';
     if (domain === 'personal' && /work/i.test(label)) return { ok: false, error: 'A personal account’s name cannot contain "work"; AionDX would treat it as a work account.' };
-    const entry = { label, configDir: folderOf(name), addedBy: 'aiondx', addedAt: Date.now() };
+    const entry = { label, domain, configDir: folderOf(name), addedBy: 'aiondx', addedAt: Date.now() };
     if (req.kind === 'token') { entry.signIn = 'token'; entry.tokenFile = tokenFileOf(name); }
     cfg.accounts[name] = Object.assign({}, cfg.accounts[name] || {}, entry);
     if (fs.existsSync(file)) fs.copyFileSync(file, file + '.bak-accounts');
@@ -290,15 +293,49 @@ function create(opts) {
     if (op === 'list') return list();
     if (op === 'status') return status();
     if (op === 'remove') return remove(req);
+    if (op === 'brand') return brand();
     return { ok: false, error: 'unknown request' };
+  }
+
+  /** The providers' own logos (their mark and their name in their own lettering) for the Add an agent list, from files the user put in
+   *  <data folder>\brand: claude-logo.svg or .png, and claude-logo-dark.svg or .png for a dark theme; the same for chatgpt. AionDX
+   *  ships none: the companies allow their logo files only where they approve them, so without these files each row shows the mark
+   *  AionCore serves and the name in AionDX's own type. */
+  function brand() {
+    const dd = dataDir();
+    const out = {};
+    for (const id of ['claude', 'claude-dark', 'chatgpt', 'chatgpt-dark']) {
+      out[id] = '';
+      if (!dd) continue;
+      const base = id.replace(/-dark$/, '') + '-logo' + (/-dark$/.test(id) ? '-dark' : '');
+      for (const [ext, mime] of [['svg', 'image/svg+xml'], ['png', 'image/png']]) {
+        const f = path.join(dd, 'brand', base + '.' + ext);
+        try {
+          const st = fs.statSync(f);
+          if (!st.isFile() || st.size > 300 * 1024) continue;
+          out[id] = 'data:' + mime + ';base64,' + fs.readFileSync(f).toString('base64');
+          break;
+        } catch { /* next */ }
+      }
+    }
+    return { ok: true, marks: out };
   }
   return { handle, folderOf, tokenFileOf };
 }
 
 function install(electron) {
   const svc = create({ dataDir: () => electron.app.getPath('userData') });
+  // ChatGPT accounts (0.28.10): the same channel with provider "chatgpt" (aiondx-codex-accounts.js, beside this file)
+  let codex = null;
+  try {
+    codex = require('./aiondx-codex-accounts.js').create({ dataDir: () => electron.app.getPath('userData'),
+      launcher: () => (process.resourcesPath && process.env.LOCALAPPDATA ? { src: path.join(process.resourcesPath, 'aiondx', 'bin', 'codex.exe'), dst: path.join(process.env.LOCALAPPDATA, 'AionDX', 'bin', 'codex.exe') } : null) });
+  } catch { /* Claude only */ }
   electron.ipcMain.handle('aiondx:accounts', async (_e, req) => {
-    try { return await svc.handle(req || {}); } catch (e) { return { ok: false, error: String(e && e.message || e) }; }
+    try {
+      if (req && req.provider === 'chatgpt') return codex ? await codex.handle(req) : { ok: false, error: 'ChatGPT accounts are not in this build.' };
+      return await svc.handle(req || {});
+    } catch (e) { return { ok: false, error: String(e && e.message || e) }; }
   });
 }
 

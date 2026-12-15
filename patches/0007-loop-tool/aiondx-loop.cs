@@ -107,7 +107,7 @@ namespace AionDx
             return dx;
         }
 
-        const string Version = "1.17.1";
+        const string Version = "1.18.0";
         const long HoldDefault = 45;   // minutes of short replies the Loop keeps the cache warm through (aiondx-ui.js HOLD_MIN)
         const long HoldMax = 240;      // aiondx-ui.js HOLD_MIN_MAX
         const long ResumeWarmMaxMs = 50 * 60000;   // aiondx-ui.js RESUME_WARM_MAX_MS
@@ -723,8 +723,8 @@ namespace AionDx
             "  aiondx setup scan | apply --all ...   bring the other AI apps' setup into AionDX (aiondx setup help)\n" +
             "  aiondx github [status | repos | create NAME [--public]]   the user's GitHub, through git's own sign-in (aiondx github help)\n" +
             "  aiondx usage [--all]        Claude usage, plus Codex plan usage with --all\n" +
-            "  aiondx usage --codex        local ChatGPT / Codex plan windows and resets\n" +
-            "  aiondx accounts [add | move --to NAME [--member NAME]]   the user's Claude accounts: which are signed in, add one, move a chat to one\n" +
+            "  aiondx usage --codex [--account NAME]   local ChatGPT / Codex plan windows and resets (yours, or that ChatGPT account's)\n" +
+            "  aiondx accounts [add | move --to NAME [--member NAME]]   the user's Claude and ChatGPT accounts: which are signed in, add one, move a chat to one\n" +
             "  aiondx usage alert --at 80  alert the team lead (or all, or you) the moment usage crosses 80% (see aiondx usage help)\n" +
             "  aiondx member list|set|replace|assistants   read and change what each team member runs on, yourself included: agent, model, effort, mode (aiondx member help)\n" +
             "  aiondx model [--chat CHAT_ID] [--model ID] [--effort LEVEL] [--mode MODE]   read or change the model, effort and mode of this chat or any other (aiondx model help)\n" +
@@ -1002,7 +1002,9 @@ namespace AionDx
             "Usage:\n" +
             "  aiondx usage [--all]     your Claude account's usage: the 5-hour and weekly windows, how much is used, when each resets,\n" +
             "                           and whether a limit is reached. --all adds every account AionDX has a reading for.\n" +
-            "  aiondx usage --codex     local ChatGPT / Codex plan windows and resets\n" +
+            "  aiondx usage --codex [--account NAME]\n" +
+            "                           local ChatGPT / Codex plan windows and resets: the account this agent runs on, or the named ChatGPT\n" +
+            "                           account (an id from aiondx accounts; default is the PC's own sign-in)\n" +
             "  aiondx usage alert --at PERCENT [--window 5h|week] [--notify lead|all|self] [--message TEXT]\n" +
             "                           a usage alert: the moment the account's usage crosses PERCENT, AionDX sends a message at once (into the\n" +
             "                           running turn, the way Respond now does) to the team lead, to every member on that account, or to you.\n" +
@@ -1065,14 +1067,17 @@ namespace AionDx
                     sb.Append("  This account cannot make requests until ").Append(Hhmm(r * 1000)).Append(" (").Append(Until(r)).Append("). Do not retry before then; tell the user.\n");
                 // AionDX 0.28.6 item 12: another Claude account can carry on in the meantime
                 sb.Append("  Another Claude account can carry on until then: aiondx accounts lists the user's accounts and moves this chat to one\n" +
-                          "  (aiondx accounts move --to NAME, with the user's yes); with only one account, aiondx accounts add opens Add account for them.\n");
+                          "  (aiondx accounts move --to NAME, with the user's yes); with only one account, aiondx accounts add opens Add an agent for them.\n");
             }
             return sb.ToString();
         }
 
         // Run the same local, usage-only reader as the desktop. A standalone
         // Codex query works without an AionCore session or a renderer.
-        static string CodexUsageText()
+        static string CodexUsageText() { return CodexUsageText(null, null); }
+        /** home: the Codex folder to read (null: CODEX_HOME as this process has it, which a Codex agent on an added account gets from
+         *  AionDX's codex.exe); label: the account's name for the heading. */
+        static string CodexUsageText(string home, string label)
         {
             try
             {
@@ -1083,6 +1088,7 @@ namespace AionDx
                     UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true
                 };
                 start.EnvironmentVariables.Remove("NODE_OPTIONS");
+                if (home != null) start.EnvironmentVariables["CODEX_HOME"] = home;
                 using (var process = System.Diagnostics.Process.Start(start))
                 {
                     if (process == null) return "";
@@ -1090,7 +1096,7 @@ namespace AionDx
                     if (!process.WaitForExit(5000) || process.ExitCode != 0) return "";
                     var record = Json.DeserializeObject(output.GetAwaiter().GetResult()) as Dictionary<string, object>;
                     if (record == null) return "";
-                    var sb = new StringBuilder("ChatGPT / Codex plan usage (local snapshot):\n");
+                    var sb = new StringBuilder("ChatGPT / Codex plan usage" + (string.IsNullOrEmpty(label) ? "" : ", " + label) + " (local snapshot):\n");
                     foreach (var window in new[] {
                         WindowLine("  5-hour window", Sub(record, "five_hour")),
                         WindowLine("  Weekly window", Sub(record, "seven_day"))
@@ -1099,6 +1105,27 @@ namespace AionDx
                 }
             }
             catch (Exception) { return ""; }
+        }
+
+        /** A ChatGPT account's Codex folder, from aiondx-codex-accounts.json in AionDX's data folder ("default": the PC's own, .codex).
+         *  Returns an error to show, or null. */
+        static string CodexAccountHome(string name, out string home, out string label)
+        {
+            home = null; label = null;
+            string profile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            if (string.Equals(name, "default", StringComparison.OrdinalIgnoreCase)) { home = Path.Combine(profile, ".codex"); label = "this PC's own sign-in"; return null; }
+            try
+            {
+                var j = Json.DeserializeObject(File.ReadAllText(Path.Combine(DxDataDir(), "aiondx-codex-accounts.json"))) as Dictionary<string, object>;
+                var accts = Sub(j, "accounts");
+                var a = accts != null && accts.ContainsKey(name) ? accts[name] as Dictionary<string, object> : null;
+                if (a == null) return "There is no ChatGPT account called \"" + name + "\". aiondx accounts lists them.";
+                home = Str(a, "home");
+                if (string.IsNullOrEmpty(home)) home = Path.Combine(profile, ".codex-" + name);
+                label = Str(a, "label") ?? name;
+                return null;
+            }
+            catch (Exception) { return "AionDX has no ChatGPT accounts on this PC (none were added). aiondx usage --codex reads the PC's own."; }
         }
 
         /** usage_status and aiondx usage. */
@@ -2637,10 +2664,17 @@ namespace AionDx
 
         static int UsageCli(string[] args, StreamWriter o)
         {
-            if (args.Length == 2 && args[1] == "--codex")
+            if (args.Length >= 2 && args[1] == "--codex")
             {
-                string codex = CodexUsageText();
-                o.WriteLine(codex.Length > 0 ? codex.TrimEnd() : "No current ChatGPT / Codex plan usage reading.");
+                string home = null, label = null;
+                if (args.Length == 4 && args[2] == "--account")
+                {
+                    string err = CodexAccountHome(args[3], out home, out label);
+                    if (err != null) { o.WriteLine(err); return 1; }
+                }
+                else if (args.Length != 2) { o.WriteLine(UsageHelp); return 1; }
+                string codex = CodexUsageText(home, label);
+                o.WriteLine(codex.Length > 0 ? codex.TrimEnd() : "No current ChatGPT / Codex plan usage reading" + (label != null ? " for " + label : "") + ".");
                 return 0;
             }
             if (args.Length > 1 && (args[1] == "help" || args[1] == "--help" || args[1] == "-h")) { o.WriteLine(UsageHelp); return 0; }
@@ -2691,15 +2725,16 @@ namespace AionDx
 
         const string AccountsHelp =
             "Usage:\n" +
-            "  aiondx accounts                 every Claude account on this PC, whether it is signed in, which one this chat runs on,\n" +
-            "                                  and the names it can move to\n" +
-            "  aiondx accounts add             opens AionDX's Add account window for the user: they name the account, pick what it may do,\n" +
-            "                                  and sign in in their browser. No key reaches you.\n" +
+            "  aiondx accounts                 every Claude and ChatGPT account on this PC, whether it is signed in, which one this chat\n" +
+            "                                  runs on, and the names it can move to\n" +
+            "  aiondx accounts add             opens AionDX's Add an agent window for the user: they name it, pick Claude or ChatGPT and\n" +
+            "                                  what it may do, and sign in in their browser. No key reaches you.\n" +
             "  aiondx accounts move --to NAME [--member NAME]\n" +
-            "                                  moves this chat (or, as team lead, a member) to that account, as its agent button does. Ask the\n" +
-            "                                  user first. A chat that moves itself moves when its turn ends; it keeps its memory of the chat.\n" +
-            "Users can do all of this themselves: the agent button just left of the model picker in any Claude chat or team member\n" +
-            "(\"+ Add account\" at the end of its list), and Settings > Account.";
+            "                                  moves this chat (or, as team lead, a member) to that account, as its agent button does: a\n" +
+            "                                  Claude chat to another Claude account, a ChatGPT (Codex) chat to another ChatGPT account.\n" +
+            "                                  Ask the user first. A chat that moves itself moves when its turn ends; it keeps its memory.\n" +
+            "Users can do all of this themselves: the agent button just left of the model picker in any Claude or Codex chat or team\n" +
+            "member (\"+ Add agent\" at the end of its list), and Settings > Account.";
 
         /** Asks AionDX's window to do something (aiondx.accounts.req.<id>) and returns its answer (aiondx.accounts.res.<id>). */
         static string AskWindow(string id, Dictionary<string, object> req, string instead)
@@ -3580,7 +3615,7 @@ namespace AionDx
         // Each run stops at 60 s (a deadline checked between steps; AionUi's start call also kills it at 90).
         const string ManifestSchema = "aiondx.manifest/1";
         static readonly string[] ClaudeParts = { "claude.exe", "claude-account-router.js", "claude-stream-proxy.js", "claude-model-catalog.js", "aiondx-model-refresh.js" };
-        static readonly string[] OwnPrograms = { "aiondx.exe", "aiondx-loop.exe", "aiondx-guard.exe", "agy.exe", "claude.exe", "claude-account-router.js", "claude-stream-proxy.js", "claude-model-catalog.js", "aiondx-model-refresh.js",
+        static readonly string[] OwnPrograms = { "aiondx.exe", "aiondx-loop.exe", "aiondx-guard.exe", "agy.exe", "codex.exe", "codex-usage.js", "claude.exe", "claude-account-router.js", "claude-stream-proxy.js", "claude-model-catalog.js", "aiondx-model-refresh.js",
             "claude-account-router.log", "claude-account-router.exe-cache.json", "claude-account-router.config.json" };
         static StreamWriter ActLog;
         static bool ActQuiet;
@@ -3692,6 +3727,28 @@ namespace AionDx
             string roaming = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
             var d = new DirectoryInfo(roaming);
             return d.Parent != null && d.Parent.Parent != null ? d.Parent.Parent.FullName : Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        }
+        /** Codex itself (0.28.10): npm's codex.cmd in %APPDATA%\npm, or a codex.exe or codex.cmd on PATH that is not in an AionDX bin
+         *  folder (one holding aiondx.exe, where the launcher is codex.exe). Null when Codex is not installed. */
+        static string RealCodex(string ownBin, string roaming)
+        {
+            if (!string.IsNullOrEmpty(roaming))
+            {
+                string npm = Path.Combine(roaming, "npm", "codex.cmd");
+                if (File.Exists(npm)) return npm;
+            }
+            foreach (string d in (Environment.GetEnvironmentVariable("PATH") ?? "").Split(';'))
+            {
+                try
+                {
+                    string t = d.Trim().Trim('"');
+                    if (t.Length == 0 || string.Equals(Path.GetFullPath(t).TrimEnd('\\'), Path.GetFullPath(ownBin).TrimEnd('\\'), StringComparison.OrdinalIgnoreCase)) continue;
+                    if (File.Exists(Path.Combine(t, "aiondx.exe"))) continue;
+                    foreach (var n in new[] { "codex.exe", "codex.cmd" }) { string p = Path.Combine(t, n); if (File.Exists(p)) return p; }
+                }
+                catch (Exception) { }
+            }
+            return null;
         }
         /** Claude Code itself: the native build, the npm one, or a claude on PATH that is not an AionDX launcher. */
         static string RealClaude(string ownBin)
@@ -3934,6 +3991,10 @@ namespace AionDx
                     bool devLayout = IsAionDxRouter(Path.Combine(roaming, "npm", "claude-account-router.js"));
                     string claude = RealClaude(bin);
                     Say("Claude Code: " + (claude ?? "not installed") + (devLayout ? "; AionDX's Claude launcher already in %APPDATA%\\npm" : ""));
+                    // The Codex launcher (codex.exe, patch 0025) only where Codex itself is installed: on PATH ahead of it, it would
+                    // otherwise make AionCore show Codex as installed on a PC without it.
+                    string codexReal = RealCodex(bin, roaming);
+                    Say("Codex: " + (codexReal ?? "not installed"));
                     if (claude != null && !devLayout)
                     {
                         string own = Path.Combine(bin, "claude-account-router.config.json");
@@ -3957,6 +4018,12 @@ namespace AionDx
                         if (Array.IndexOf(ClaudeParts, name.ToLowerInvariant()) >= 0 && (devLayout || claude == null))
                         {
                             Say("skipped " + name + ": " + (devLayout ? "the developer layout has its own" : "Claude Code is not installed; the next start adds it once it is"));
+                            components.Add(FileComponent("bin/" + name, dst, "skipped"));
+                            continue;
+                        }
+                        if (name.ToLowerInvariant() == "codex.exe" && codexReal == null)
+                        {
+                            Say("skipped codex.exe: Codex is not installed; the next start adds the launcher once it is");
                             components.Add(FileComponent("bin/" + name, dst, "skipped"));
                             continue;
                         }

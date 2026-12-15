@@ -22,18 +22,29 @@ function apply(root) {
     '  const { app, ipcMain } = require("electron");',
     '  const path = require("node:path");',
     '  const usage = require(path.join(process.resourcesPath, "aiondx", "bin", "codex-usage.js"));',
-    '  let sampledAt = 0, plan;',
-    '  ipcMain.handle(' + JSON.stringify(channel) + ', (event, conversationId) => {',
+    // 0.28.10: each chat's own ChatGPT account (aiondx-codex-accounts.js, patch 0009): its folder's readings, named for the account
+    '  let accts = null;',
+    '  try { accts = require(path.join(__dirname, "..", "aiondx", "aiondx-codex-accounts.js")).create({ dataDir: () => app.getPath("userData") }); } catch {}',
+    '  const homeFor = (conv) => { try { return accts ? accts.homeFor(conv) : null; } catch { return null; } };',
+    '  const plans = {};',
+    '  const planOf = (conv) => {',
+    '    const h = homeFor(conv) || { id: "default", label: "ChatGPT", home: undefined };',
+    '    const c = plans[h.id];',
+    '    if (!c || Date.now() - c.at >= 15000) plans[h.id] = { at: Date.now(), plan: usage.latestPlan(h.home || undefined) };',
+    '    const p = plans[h.id].plan;',
+    '    return p ? Object.assign({}, p, { account: h.label, accountId: h.id }) : null;',
+    '  };',
+    '  ipcMain.handle(' + JSON.stringify(channel) + ', (event, arg) => {',
     '    if (event.senderFrame !== event.sender.mainFrame || !event.senderFrame.url.startsWith("file:")) return null;',
-    '    if (conversationId != null) return usage.contextForConversation(app.getPath("userData"), conversationId);',
-    '    if (Date.now() - sampledAt >= 15000) { plan = usage.latestPlan(); sampledAt = Date.now(); }',
-    '    return plan || null;',
+    '    if (arg && typeof arg === "object") return planOf(typeof arg.plan === "string" ? arg.plan : null);',
+    '    if (arg != null) { const h = homeFor(arg); return usage.contextForConversation(app.getPath("userData"), arg, h && h.home); }',
+    '    return planOf(null);',
     '  });',
     '})();',
     '',
   ].join('\n');
   const bridge = marker + '\nelectron.contextBridge.exposeInMainWorld("aiondxCodexUsage", {' +
-    ' plan: () => electron.ipcRenderer.invoke(' + JSON.stringify(channel) + '),' +
+    ' plan: (conversationId) => electron.ipcRenderer.invoke(' + JSON.stringify(channel) + ', { plan: conversationId || null }),' +
     ' context: (conversationId) => electron.ipcRenderer.invoke(' + JSON.stringify(channel) + ', conversationId)' +
     ' });\n';
   if (!main.includes(marker)) fs.writeFileSync(mainPath, main + '\n' + hook);

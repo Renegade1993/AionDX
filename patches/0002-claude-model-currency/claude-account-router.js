@@ -537,6 +537,7 @@ function hasFullSignIn(dir) {
 let fullSignIn = false;
 let signInFolder = '';   // the folder whose sign-in this launch used (R-112: the launch record)
 let accountKey = '';     // the launcher config's key of the account this launch runs on (R-119: Claude Docs per added account)
+let CFG_ACCOUNTS = null;   // the launcher config's accounts, for projectSetup's domain check
 function proxyOff(env, convId, dbPath, usage, cfg) {
   let proxy;
   try {
@@ -630,10 +631,13 @@ function projectSetup(env, dbPath, convId, facts, label) {
   if (isClaude && dataDir) SKILL_PLAN = { dataDir, convId };
   if (isClaude) pinnedSkills(dataDir, convId, facts.teamId, roots, proj);
   if (isClaude) planHooks(env, dataDir, convId, facts.teamId);
-  // which account this is, by its label, against the project's domain and allowed accounts
-  const acct = /work/i.test(String(label || '')) ? 'work' : 'personal';
+  // which account this is, against the project's domain and allowed accounts: the account's own "domain" when it has one (an account added
+  // in the Add an agent window is "any", allowed in every project and owning its domain), else the old rule, "work" in its label
+  const own = (() => { try { const a = accountKey && CFG_ACCOUNTS ? CFG_ACCOUNTS[accountKey] : null; return a && typeof a.domain === 'string' ? a.domain : ''; } catch { return ''; } })();
+  const acct = own === 'any' ? ((proj && (proj.domain === 'work' || proj.domain === 'personal')) ? proj.domain : 'personal')
+    : (own === 'work' || own === 'personal') ? own : (/work/i.test(String(label || '')) ? 'work' : 'personal');
   const owns = proj && ((proj.domain === 'work' && acct === 'work') || (proj.domain === 'personal' && acct === 'personal'));
-  const allowed = proj && (!Array.isArray(proj.accounts) || proj.accounts.indexOf(acct) >= 0);
+  const allowed = proj && (own === 'any' || !Array.isArray(proj.accounts) || proj.accounts.indexOf(acct) >= 0 || (accountKey && proj.accounts.indexOf(accountKey) >= 0));
   // A chat bound to no project follows its account (registry accountDocs, 2026-11-12).
   // an account AionDX added has its own entry (accountDocs.<its key>, R-119); the others follow personal or work
   const docsMap = reg && reg.accountDocs && typeof reg.accountDocs === 'object' ? reg.accountDocs : null;
@@ -802,6 +806,7 @@ try {
   const dbPath = (cfg && cfg.database && fs.existsSync(cfg.database)) ? cfg.database : DEFAULT_DB;
   const facts = readChat(dbPath, convId);
   const accounts = (cfg && cfg.accounts) || {};
+  CFG_ACCOUNTS = accounts;
   const agentId = facts.agentId;
   const env = Object.assign({}, process.env);
   let chosen = facts.chosenAgent && facts.chosenAgent !== agentId ? facts.chosenAgent : null;

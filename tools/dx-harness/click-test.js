@@ -4410,7 +4410,7 @@ async function pageTarget() {
       const c = await card();
       const NEW28 = ['Tabs in your docs', 'Comments, the Claude Docs way', 'Suggest edits yourself', 'Questions, approvals, dates and statuses', 'Richer writing and tables', 'More charts, and drawings', 'Docs you can find', '@@ and @@@ in every chat', 'Chats where you choose', 'Skills in every chat', 'One set of skills for every agent', 'DX Skills', 'Skills that improve themselves', 'Agents plan before they build'];
       const NEW281 = ['Install Claude Code from AionDX', 'Docs stay as you left them', 'Skill changes your way', 'Projects are optional', 'Your messages go out as you type them', 'Fixes'];
-      const NEW2810 = ['A lane keeps its chat'];
+      const NEW2810 = ['A lane keeps its chat', 'Add an agent', 'ChatGPT accounts', 'Usage for Codex teammates', 'Agents cannot act as you'];
       const NEW289 = ['Send a file with no words', 'Pick a model any time', 'A chat becomes the team', 'Fixes'];
       const NEW288 = ['A lane\u2019s model from its own button', 'Right-click a tab', 'Notices you can close', 'A usage limit no longer restarts a Loop', 'Fixes'];
       const NEW287 = ['Stop means stop', 'Keep some lanes, leave the rest', 'Ctrl+Z as in other programs', 'The context ring after a compaction', 'Your accent under every theme', 'Answer now in a team lane', 'A lane\u2019s model before it starts', 'Run a missed task'];
@@ -4419,7 +4419,9 @@ async function pageTarget() {
       const NEW284 = ['Settings, made over', 'The Changelog', 'Tab colours in your docs', 'Pictures full screen', 'Fixes'];
       const NEW283 = ['AionDX settings', 'Chats that share a folder move together', 'Docs go where the chat goes', 'Request notes you can check', 'Ask-first chats are guarded', 'Fixes'];
       check(sc, 'after an update the card names each new thing and says how to use it', c && c.title === 'New in AionDX 0.28.10' && JSON.stringify(c.names) === JSON.stringify(NEW2810) &&
-        /Swap this member for/.test(c.hows[0]) && /every message so far, in order/.test(c.hows[0]) && /has not read what the other agent did/.test(c.hows[0]) && /aiondx team replace/.test(c.hows[0]), JSON.stringify(c));
+        /Swap this member for/.test(c.hows[0]) && /every message so far, in order/.test(c.hows[0]) && /has not read what the other agent did/.test(c.hows[0]) && /aiondx team replace/.test(c.hows[0]) &&
+        /\+ Add agent/.test(c.hows[1]) && /exactly as you typed it/.test(c.hows[1]) && /Configure permissions/.test(c.hows[1]) && /ChatGPT \(its name\)/.test(c.hows[2]) && /Install Codex/.test(c.hows[2]) &&
+        /5-hour and weekly bars/.test(c.hows[3]) && /aiondx usage --codex/.test(c.hows[3]) && /permission prompt/.test(c.hows[4]) && /pretend to be from you/.test(c.hows[4]), JSON.stringify(c));
       await js(`(() => { localStorage.setItem('aionui.dx.whatsnew.seen', '0.28.5'); return 0; })()`);
       await load('theme=light&keepls=1');
       await sleep(3600);
@@ -4471,7 +4473,7 @@ async function pageTarget() {
       await load('theme=dark&keepls=1');
       await sleep(3600);
       const fd = await js(`(() => { const c = document.querySelector('[data-testid="aiondx-whatsnew"]'); if (!c) return null; const r = c.getBoundingClientRect(); return { top: Math.round(r.top), h: Math.round(r.height), n: c.querySelectorAll('.aiondx-whatsnew-item').length }; })()`);
-      check(sc, 'at 1720 x 1392, dark: the 0.28.10 card (with 0.28.9\'s, 0.28.8\'s, 0.28.7\'s, 0.28.6\'s, 0.28.5\'s, 0.28.4\'s, 0.28.3\'s, 0.28.2\'s and 0.28.0\'s) is on screen, at most 520 high', fd && fd.top >= 16 && fd.h <= 520 && fd.n === 66, JSON.stringify(fd));
+      check(sc, 'at 1720 x 1392, dark: the 0.28.10 card (with 0.28.9\'s, 0.28.8\'s, 0.28.7\'s, 0.28.6\'s, 0.28.5\'s, 0.28.4\'s, 0.28.3\'s, 0.28.2\'s and 0.28.0\'s) is on screen, at most 520 high', fd && fd.top >= 16 && fd.h <= 520 && fd.n === 70, JSON.stringify(fd));
       await shot('whatsnew-dark');
       await send('Emulation.clearDeviceMetricsOverride', {});
     }
@@ -4535,7 +4537,7 @@ async function pageTarget() {
       await js("localStorage.removeItem('aionui.dx.options'); localStorage.removeItem('aionui.dx.tips.done'); 0");
     }
 
-    // ---- "+ Add account" on the new-chat page (R-119, 2026-11-13) ----
+    // ---- "+ Add agent": the Add an agent window (R-119, 2026-11-13; R-173, December 14th, 2026) ----
     {
       const sc = 'accounts';
       const row = () => js(`(() => { location.hash = '#/guid'; const old = document.getElementById('trow'); if (old) old.remove();
@@ -4546,21 +4548,39 @@ async function pageTarget() {
           b.className = 'arco-btn pill ' + (on ? 'pill-on' : 'pill-off'); b.innerHTML = '<span><svg width="20" height="20"></svg></span><span>' + id + '</span>';
           b.addEventListener('click', () => { r.querySelectorAll('[data-testid^="preset-pill-"]').forEach((x) => { x.setAttribute('data-assistant-selected', x === b ? 'true' : 'false'); x.className = 'arco-btn pill ' + (x === b ? 'pill-on' : 'pill-off'); }); });
           r.appendChild(b); return b; };
-        pill('bare:p1', 'gemini', true); pill('bare:c1', 'claude', false);
+        pill('bare:p1', 'gemini', true); pill('bare:c1', 'claude', false); pill('bare:x1', 'codex', false);
         document.body.appendChild(r); return 0; })()`);
-      const stub = (verifyAnswer) => js(`(() => {
-        window.__ac = [];
-        let polls = 0;
+      // Claude's sign-in and ChatGPT's (window.aiondxAccounts.chatgpt), both stood in; window.__ac and window.__cg record the calls
+      const stub = (verifyAnswer, codexInstalled = true) => js(`(() => {
+        window.__ac = []; window.__cg = [];
+        let polls = 0, cpolls = 0;
+        window.__cgState = { codex: ${codexInstalled ? 'true' : 'false'}, accounts: [{ id: 'default', label: 'ChatGPT', own: true, added: false, state: 'ok', key: 'chatgpt', email: 'me@example.com', plan: 'plus' }], chats: {}, how: '' };
         window.aiondxAccounts = {
           start: (o) => { window.__ac.push(['start', o]); return Promise.resolve({ ok: true, url: 'https://claude.ai/oauth/authorize?x=1' }); },
           poll: () => { window.__ac.push(['poll']); polls++; return Promise.resolve(polls < 2 ? { ok: true, state: 'running', asksCode: false } : { ok: true, state: 'done' }); },
           code: (c) => { window.__ac.push(['code', c]); return Promise.resolve({ ok: true }); },
           cancel: () => { window.__ac.push(['cancel']); return Promise.resolve({ ok: true }); },
           verify: (n, k) => { window.__ac.push(['verify', n, k]); return Promise.resolve(${JSON.stringify(verifyAnswer)}); },
-          save: (o) => { window.__ac.push(['save', o]); return Promise.resolve({ ok: true, name: o.name, label: o.label + (o.domain === 'work' ? ' (work)' : ''), domain: o.domain, docs: !!o.docs }); },
+          save: (o) => { window.__ac.push(['save', o]); return Promise.resolve({ ok: true, name: o.name, label: o.label, domain: 'any', docs: !!o.docs }); },
           list: () => Promise.resolve({ ok: true, accounts: [] }),
+          brand: () => Promise.resolve({ ok: true, marks: { claude: '', chatgpt: '' } }),
+          chatgpt: (o) => {
+            const S = window.__cgState; window.__cg.push([o.op, Object.assign({}, o, o.apiKey ? { apiKey: '(given)' } : {})]);
+            if (o.op === 'status') return Promise.resolve({ ok: true, accounts: S.accounts, chats: S.chats, codex: S.codex });
+            if (o.op === 'start') { S.how = o.how; cpolls = 0; return Promise.resolve(S.codex ? { ok: true, how: o.how, url: o.how === 'device' ? '' : 'https://auth.openai.com/oauth/authorize?x=1' } : { ok: false, install: true, error: 'Codex is not installed on this PC.' }); }
+            if (o.op === 'install') { S.how = 'install'; cpolls = 0; return Promise.resolve({ ok: true, how: 'install' }); }
+            if (o.op === 'poll') { cpolls++; if (S.how === 'install') { if (cpolls >= 2) S.codex = true; return Promise.resolve(cpolls < 2 ? { ok: true, state: 'running', text: 'npm install' } : { ok: true, state: 'done', text: 'added 1 package' }); }
+              return Promise.resolve(cpolls < 3 ? { ok: true, state: 'running', text: '', url: S.how === 'device' ? 'https://auth.openai.com/codex/device' : '', code: S.how === 'device' ? 'ABCD-EFGH2' : '' } : { ok: true, state: 'done', text: 'Successfully logged in' }); }
+            if (o.op === 'cancel') return Promise.resolve({ ok: true });
+            if (o.op === 'verify') return Promise.resolve({ ok: true, name: o.name, status: 'Logged in using ChatGPT', method: 'ChatGPT', email: 'b@example.com', plan: 'plus', kind: 'chatgpt' });
+            if (o.op === 'save') { S.accounts = S.accounts.filter((a) => a.id !== o.name).concat([{ id: o.name, label: o.label, own: false, added: true, state: 'ok', key: 'chatgpt', email: 'b@example.com', plan: 'plus' }]); return Promise.resolve({ ok: true, name: o.name, label: o.label }); }
+            if (o.op === 'bind') { if (o.account === 'default') delete S.chats[o.conversation]; else S.chats[o.conversation] = o.account; return Promise.resolve({ ok: true, conversation: o.conversation, account: o.account, carried: true }); }
+            if (o.op === 'remove') { S.accounts = S.accounts.filter((a) => a.id !== o.name); return Promise.resolve({ ok: true, name: o.name, chats: 0 }); }
+            return Promise.resolve({ ok: false, error: 'unknown' });
+          },
         };
         window.__calls.length = 0; return 0; })()`);
+      const dlgText = () => js(`(document.querySelector('[data-testid="aiondx-accdlg"]') || {}).textContent || ''`);
       const GOOD = { ok: true, kind: 'full', key: 'sign-in key with a renewal key', renewsUntil: new Date(2026, 11, 13, 9, 0).getTime(), email: 'b@example.com', plan: 'pro',
         scopeWords: ['model calls', 'your profile (name, plan)', 'Claude Code sessions', 'connectors, Claude Docs among them', 'file upload'], missing: ['plugins'], loggedIn: true };
       await load('theme=light');
@@ -4568,68 +4588,198 @@ async function pageTarget() {
       await row();
       await sleep(1600);
       const add = await js(`(() => { const r = document.getElementById('trow'); const a = r && r.querySelector('[data-testid="aiondx-add-account"]'); return a ? { last: r.lastElementChild === a, text: a.textContent, cls: a.className } : null; })()`);
-      check(sc, 'the new-chat row ends with "+ Add account", in the row\'s own pill style', add && add.last && add.text === '+ Add account' && /\bpill-off\b/.test(add.cls), JSON.stringify(add));
-      await clogShot("0.27.5", "More Claude accounts", "[data-testid=\"aiondx-add-account\"]");
+      check(sc, 'the new-chat row ends with "+ Add agent", in the row\'s own pill style', add && add.last && add.text === '+ Add agent' && /\bpill-off\b/.test(add.cls), JSON.stringify(add));
       await humanClick('[data-testid="aiondx-add-account"]');
-      await sleep(400);
-      check(sc, 'it opens the dialog, which asks for a name and what the account may do before any sign-in', await js(`!!document.querySelector('[data-testid="aiondx-accdlg"] .aiondx-accdlg-name')`) &&
-        (await js(`document.querySelectorAll('[data-testid="aiondx-accdlg"] input[name="aiondx-acc-kind"]').length`)) === 3 && (await js('window.__ac.length')) === 0);
-      await humanClick('[data-testid="aiondx-accdlg-go"]');
+      await sleep(500);
+      const lst = await js(`(() => { const d = document.querySelector('[data-testid="aiondx-accdlg"]'); if (!d) return null;
+        return { h: d.querySelector('.aiondx-accdlg-h').textContent, focus: document.activeElement === d.querySelector('[data-testid="aiondx-accdlg-name"]'),
+          rows: [...d.querySelectorAll('.aiondx-addagent-row')].map((r) => ({ p: r.getAttribute('data-provider'), name: r.querySelector('.aiondx-addagent-name').textContent, sub: r.querySelector('.aiondx-addagent-sub').textContent,
+            mark: r.querySelector('.aiondx-addagent-mark').getAttribute('data-mark'), go: r.querySelector('.aiondx-addagent-go').textContent })),
+          dom: d.querySelectorAll('input[name="aiondx-acc-dom"]').length, kinds: d.querySelectorAll('input[name="aiondx-acc-kind"]').length }; })()`);
+      check(sc, 'it opens Add an agent: the name at the top (focused), then a row each for Claude and ChatGPT with its mark, name, what it signs in to and Sign in with Browser',
+        lst && lst.h === 'Add an agent' && lst.focus && lst.rows.length === 2 && lst.rows[0].p === 'claude' && lst.rows[0].name === 'Claude' && /ai-major\/claude\.svg$/.test(lst.rows[0].mark) &&
+        lst.rows[0].sub === 'Your Claude plan, through Claude Code' && lst.rows[1].p === 'chatgpt' && lst.rows[1].name === 'ChatGPT' && /ai-major\/openai\.svg$/.test(lst.rows[1].mark) &&
+        lst.rows[1].sub === 'Your ChatGPT plan, through Codex' && lst.rows.every((r) => r.go === 'Sign in with Browser'), JSON.stringify(lst));
+      check(sc, 'no personal or work question anywhere, and no permission choice before Sign in with Browser', lst && lst.dom === 0 && lst.kinds === 0, JSON.stringify(lst));
+      // the harness has no AionCore to serve the marks: for the picture, the same files from AionCore's source
+      await js(`(() => { document.querySelectorAll('.aiondx-addagent-mark').forEach((m) => { m.innerHTML = '<img alt="" src="file:///C:/AI%20Projects/AionDX/upstream-aioncore/crates/aionui-assets/assets/logos' + m.getAttribute('data-mark').replace('/api/assets/logos', '') + '">'; }); return 0; })()`);
       await sleep(200);
-      check(sc, 'Sign in with no name says so and starts nothing', /^Give the account a name first\.$/.test(await js(`document.querySelector('.aiondx-accdlg-err').textContent`)) && (await js('window.__ac.length')) === 0);
-      await typeInto('[data-testid="aiondx-accdlg-name"]', 'Client B');
+      await shot('click-test-addagent-light');
+      await js(`(() => { document.documentElement.setAttribute('data-theme', 'dark'); document.body.setAttribute('arco-theme', 'dark'); return 0; })()`);
+      await sleep(250);
+      await shot('click-test-addagent-dark');
+      await js(`(() => { document.documentElement.setAttribute('data-theme', 'light'); document.body.setAttribute('arco-theme', 'light'); return 0; })()`);
+      await humanClick('[data-testid="aiondx-addagent-claude"]');
       await sleep(200);
-      check(sc, 'the dialog says which folder it signs in to, so the other sign-ins stay as they are', /\.claude-client-b, so your other sign-ins stay as they are\.$/.test(await js(`document.querySelector('.aiondx-accdlg-folder').textContent`)));
-      await js(`(() => { const d = document.querySelector('[data-testid="aiondx-accdlg"]'); d.querySelector('input[name="aiondx-acc-kind"][value="token"]').click(); return 0; })()`);
+      check(sc, 'Sign in with Browser with no name says so and starts nothing', /^Type a name first/.test(await js(`document.querySelector('.aiondx-accdlg-err').textContent`)) && (await js('window.__ac.length')) === 0);
+      await typeInto('[data-testid="aiondx-accdlg-name"]', 'Acme (Work stuff)');
+      await humanClick('[data-testid="aiondx-addagent-claude"]');
+      await sleep(300);
+      const pm = await js(`(() => { const d = document.querySelector('[data-testid="aiondx-accdlg"]'); return { h: d.querySelector('.aiondx-accdlg-h').textContent, full: d.querySelector('input[name="aiondx-acc-kind"][value="full"]').checked,
+        kinds: [...d.querySelectorAll('input[name="aiondx-acc-kind"]')].map((x) => x.value), perms: [...d.querySelectorAll('[data-testid="aiondx-accdlg-perms"] li')].map((li) => li.textContent),
+        docs: d.querySelector('.aiondx-accdlg-docs').checked, folder: d.querySelector('.aiondx-accdlg-folder').textContent, go: d.querySelector('[data-testid="aiondx-accdlg-go"]').textContent,
+        back: d.querySelector('.aiondx-accdlg-back').textContent, dom: d.querySelectorAll('input[name="aiondx-acc-dom"]').length }; })()`);
+      check(sc, 'Configure permissions opens on the press, set to the most Claude gives, each permission in words', pm.h === 'Configure permissions: Claude' && pm.full &&
+        JSON.stringify(pm.kinds) === '["full","token","console"]' && pm.perms.length === 6 && pm.perms[0] === 'model calls on your Claude plan' && pm.perms.indexOf('plugins') >= 0 && pm.docs &&
+        pm.go === 'Continue in browser' && pm.back === 'Back' && pm.dom === 0, JSON.stringify(pm));
+      check(sc, 'it says which folder it signs in to on this PC, and that the key stays there', /^It signs in to its own folder on this PC, \.claude-acme-work-stuff, and its key stays there\./.test(pm.folder), pm.folder);
+      await shot('click-test-addagent-perms-light');
+      await js(`(() => { document.documentElement.setAttribute('data-theme', 'dark'); document.body.setAttribute('arco-theme', 'dark'); return 0; })()`);
+      await sleep(250);
+      await shot('click-test-addagent-perms-dark');
+      await js(`(() => { document.documentElement.setAttribute('data-theme', 'light'); document.body.setAttribute('arco-theme', 'light'); return 0; })()`);
+      await humanClick('[data-testid="aiondx-accdlg"] input[name="aiondx-acc-kind"][value="token"]');
       await sleep(150);
-      check(sc, '"Chats only" turns Claude Docs off and greys it, and the SSO and email options too (a model-calls key takes none)',
+      check(sc, '"Model calls only" turns Claude Docs off and greys it, and the SSO and email options too (a one-year key takes none)',
         await js(`(() => { const d = document.querySelector('[data-testid="aiondx-accdlg"]'); return d.querySelector('.aiondx-accdlg-docs').disabled && !d.querySelector('.aiondx-accdlg-docs').checked && d.querySelector('.aiondx-accdlg-sso').disabled && d.querySelector('.aiondx-accdlg-email').disabled; })()`));
-      await js(`(() => { const d = document.querySelector('[data-testid="aiondx-accdlg"]'); d.querySelector('input[name="aiondx-acc-kind"][value="full"]').click();
-        d.querySelector('.aiondx-accdlg-docs').checked = true; d.querySelector('input[name="aiondx-acc-dom"][value="work"]').click(); d.querySelector('.aiondx-accdlg-sso').click(); return 0; })()`);
+      await humanClick('[data-testid="aiondx-accdlg"] input[name="aiondx-acc-kind"][value="full"]');
+      await js(`(() => { const d = document.querySelector('[data-testid="aiondx-accdlg"]'); d.querySelector('.aiondx-accdlg-docs').checked = true; d.querySelector('.aiondx-accdlg-more').open = true; return 0; })()`);
+      await sleep(150);
+      await humanClick('[data-testid="aiondx-accdlg"] .aiondx-accdlg-sso');
       await humanClick('[data-testid="aiondx-accdlg-go"]');
       await sleep(400);
       const st = await js('window.__ac[0]');
-      check(sc, 'Sign in starts the chosen sign-in: the name as a folder word, everything, work, Docs on, SSO', st && st[0] === 'start' && JSON.stringify(st[1]) ===
-        JSON.stringify({ name: 'client-b', label: 'Client B', kind: 'full', domain: 'work', docs: true, sso: true, email: '' }), JSON.stringify(st));
+      check(sc, 'Continue in browser starts the chosen sign-in: the name as typed, its folder word, everything, Docs on, SSO, and no personal or work', st && st[0] === 'start' && JSON.stringify(st[1]) ===
+        JSON.stringify({ name: 'acme-work-stuff', label: 'Acme (Work stuff)', kind: 'full', docs: true, sso: true, email: '' }), JSON.stringify(st));
       check(sc, 'then it says the page is open in the browser and updates by itself, with a link to open it again',
-        /The Claude sign-in page is open in your browser\./.test(await js(`document.querySelector('[data-testid="aiondx-accdlg"]').textContent`)) &&
-        (await js(`(document.querySelector('.aiondx-accdlg-again a') || {}).href`)) === 'https://claude.ai/oauth/authorize?x=1');
+        /The Claude sign-in page is open in your browser\./.test(await dlgText()) && (await js(`(document.querySelector('.aiondx-accdlg-again a') || {}).href`)) === 'https://claude.ai/oauth/authorize?x=1');
       await sleep(3800);
       const res = await js(`[...document.querySelectorAll('[data-testid="aiondx-accdlg-result"] li')].map((li) => li.textContent)`);
-      check(sc, 'when the sign-in finishes, the key is checked and the dialog says what it found, in words', JSON.stringify(res) === JSON.stringify([
+      check(sc, 'when the sign-in finishes, the key is checked and the window says what it found, in words', JSON.stringify(res) === JSON.stringify([
         'Signed in as b@example.com (pro).', 'Key saved and checked: sign-in key with a renewal key; it renews itself until December 13th.',
         'It may use: model calls, your profile (name, plan), Claude Code sessions, connectors, Claude Docs among them, file upload.', 'Not granted: plugins.',
-        'Claude Docs and connectors: on. It counts as work.']), JSON.stringify(res));
+        'Claude Docs and connectors: on. It may work in every project.']), JSON.stringify(res));
       const sv = (await js('window.__ac')).filter((x) => x[0] === 'verify' || x[0] === 'save');
-      check(sc, 'verify asked for that account and kind, then save with its settings', sv.length === 2 && JSON.stringify(sv[0]) === '["verify","client-b","full"]' &&
-        JSON.stringify(sv[1][1]) === JSON.stringify({ name: 'client-b', label: 'Client B', kind: 'full', domain: 'work', docs: true }), JSON.stringify(sv));
+      check(sc, 'verify asked for that account and kind, then save with the name exactly as typed and no personal or work', sv.length === 2 && JSON.stringify(sv[0]) === '["verify","acme-work-stuff","full"]' &&
+        JSON.stringify(sv[1][1]) === JSON.stringify({ name: 'acme-work-stuff', label: 'Acme (Work stuff)', kind: 'full', docs: true }), JSON.stringify(sv));
       const stored = await js(`fetch('/api/settings/client?keys=aiondx.accounts').then((r) => r.json()).then((j) => j.data['aiondx.accounts'])`);
-      check(sc, 'the account goes in the shared list, marked as added, under the name you typed', stored && stored.accounts.some((a) => a.id === 'client-b' && a.label === 'Client B' && a.added === true && a.kind === 'full'), JSON.stringify(stored));
+      check(sc, 'the account goes in the shared list, marked as added, under the name you typed', stored && stored.accounts.some((a) => a.id === 'acme-work-stuff' && a.label === 'Acme (Work stuff)' && a.added === true && a.kind === 'full'), JSON.stringify(stored));
       await humanClick('.aiondx-accdlg-done');
       await sleep(1400);
-      const pill = await js(`(() => { const r = document.getElementById('trow'); const p = r.querySelector('[data-testid="aiondx-acc-pill-client-b"]'); const kids = [...r.children].map((c) => c.getAttribute('data-testid'));
+      const pill = await js(`(() => { const r = document.getElementById('trow'); const p = r.querySelector('[data-testid="aiondx-acc-pill-acme-work-stuff"]'); const kids = [...r.children].map((c) => c.getAttribute('data-testid'));
         return p ? { text: p.textContent, pressed: p.getAttribute('aria-pressed'), kids } : { kids }; })()`);
-      check(sc, 'the row now has a pill for it, "Claude Code (Client B)", before "+ Add account"', pill && pill.text === 'Claude Code (Client B)' &&
-        JSON.stringify(pill.kids) === JSON.stringify(['preset-pill-bare:p1', 'preset-pill-bare:c1', 'aiondx-acc-pill-client-b', 'aiondx-add-account']), JSON.stringify(pill));
-      await humanClick('[data-testid="aiondx-acc-pill-client-b"]');
+      check(sc, 'the row now has a pill for it with the whole name, brackets and all, before "+ Add agent"', pill && pill.text === 'Claude Code (Acme (Work stuff))' &&
+        JSON.stringify(pill.kids) === JSON.stringify(['preset-pill-bare:p1', 'preset-pill-bare:c1', 'preset-pill-bare:x1', 'aiondx-acc-pill-acme-work-stuff', 'aiondx-add-account']), JSON.stringify(pill));
+      await humanClick('[data-testid="aiondx-acc-pill-acme-work-stuff"]');
       await sleep(600);
       const picked = await js(`(() => { const r = document.getElementById('trow'); return { claude: r.querySelector('[data-testid="preset-pill-bare:c1"]').getAttribute('data-assistant-selected'),
-        mine: r.querySelector('[data-testid="aiondx-acc-pill-client-b"]').getAttribute('aria-pressed'), pending: r.classList.contains('aiondx-acc-pending') }; })()`);
+        mine: r.querySelector('[data-testid="aiondx-acc-pill-acme-work-stuff"]').getAttribute('aria-pressed'), pending: r.classList.contains('aiondx-acc-pending') }; })()`);
       check(sc, 'picking it selects the row\'s Claude agent underneath and shows the account pill as the pick', picked.claude === 'true' && picked.mine === 'true' && picked.pending, JSON.stringify(picked));
       await js(`fetch('/api/conversations', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' }).then(() => 0)`);
       await sleep(300);
       const tag = await js(`fetch('/api/settings/client?keys=aiondx.agent.conv.newconv1').then((r) => r.json()).then((j) => j.data['aiondx.agent.conv.newconv1'])`);
       const order = await js(`window.__calls.filter((c) => c.path === '/api/conversations' || (c.method === 'PUT' && c.path === '/api/settings/client')).map((c) => c.method + ' ' + c.path)`);
-      check(sc, 'the chat AionCore creates next is marked for that account before the create call returns', tag && tag.agent === 'client-b' && tag.by === 'user' &&
+      check(sc, 'the chat AionCore creates next is marked for that account before the create call returns', tag && tag.agent === 'acme-work-stuff' && tag.by === 'user' &&
         JSON.stringify(order.slice(-2)) === JSON.stringify(['POST /api/conversations', 'PUT /api/settings/client']), JSON.stringify([tag, order]));
       await js(`fetch('/api/conversations', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' }).then(() => 0)`);
       check(sc, 'only that one chat: the pick is used up', (await js(`window.__calls.filter((c) => c.method === 'PUT' && c.path === '/api/settings/client').length`)) === 1 + (order.filter((o) => o.startsWith('PUT')).length - 1));
-      await humanClick('[data-testid="aiondx-acc-pill-client-b"]');
+      await humanClick('[data-testid="aiondx-acc-pill-acme-work-stuff"]');
       await sleep(300);
       await humanClick('[data-testid="preset-pill-bare:p1"]');
       await sleep(500);
-      check(sc, 'pressing one of the row\'s own pills takes the account pick back', (await js(`document.querySelector('[data-testid="aiondx-acc-pill-client-b"]').getAttribute('aria-pressed')`)) === 'false' &&
+      check(sc, 'pressing one of the row\'s own pills takes the account pick back', (await js(`document.querySelector('[data-testid="aiondx-acc-pill-acme-work-stuff"]').getAttribute('aria-pressed')`)) === 'false' &&
         !(await js(`document.getElementById('trow').classList.contains('aiondx-acc-pending')`)));
+
+      // the providers' own logos, where the user put them in the brand folder: they take the place of the mark and the plain name (on this PC,
+      // Anthropic's Claude logo from its press kit when it is there, so the picture shows it; else a made-up one)
+      {
+        const bdir = path.join(process.env.APPDATA || '', 'AionDX', 'brand');
+        const rd = (n) => { try { return 'data:image/svg+xml;base64,' + fs.readFileSync(path.join(bdir, n)).toString('base64'); } catch (e) { return ''; } };
+        const fake = 'data:image/svg+xml;base64,' + Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 26"><text x="0" y="20" font-size="20">Claude</text></svg>').toString('base64');
+        const logos = { claude: rd('claude-logo.svg') || fake, 'claude-dark': rd('claude-logo-dark.svg') || fake, chatgpt: '', 'chatgpt-dark': '' };
+        await js(`(() => { window.aiondxAccounts.brand = () => Promise.resolve({ ok: true, marks: ${JSON.stringify(logos)} }); return 0; })()`);
+        await humanClick('[data-testid="aiondx-add-account"]');
+        await sleep(500);
+        const lg = await js(`(() => { const r = document.querySelector('.aiondx-addagent-row[data-provider="claude"]'); const i = r && r.querySelector('.aiondx-addagent-name img');
+          return r ? { logo: r.classList.contains('aiondx-addagent-row--logo'), alt: i ? i.alt : '', markShown: getComputedStyle(r.querySelector('.aiondx-addagent-mark')).display !== 'none',
+            gpt: document.querySelector('.aiondx-addagent-row[data-provider="chatgpt"] .aiondx-addagent-name').textContent } : null; })()`);
+        check(sc, 'a provider\'s own logo in the brand folder takes the place of its mark and plain name; a provider without one keeps them', lg && lg.logo && lg.alt === 'Claude' && !lg.markShown && lg.gpt === 'ChatGPT', JSON.stringify(lg));
+        await js(`(() => { document.querySelectorAll('.aiondx-addagent-row[data-provider="chatgpt"] .aiondx-addagent-mark').forEach((m) => { m.innerHTML = '<img alt="" src="file:///C:/AI%20Projects/AionDX/upstream-aioncore/crates/aionui-assets/assets/logos/ai-major/openai.svg">'; }); return 0; })()`);
+        await sleep(200);
+        await shot('click-test-addagent-logo-light');
+        await js(`(() => { document.querySelector('.aiondx-accdlg-cancel').click(); document.documentElement.setAttribute('data-theme', 'dark'); document.body.setAttribute('arco-theme', 'dark'); return 0; })()`);
+        await humanClick('[data-testid="aiondx-add-account"]');
+        await sleep(500);
+        await js(`(() => { document.querySelectorAll('.aiondx-addagent-row[data-provider="chatgpt"] .aiondx-addagent-mark').forEach((m) => { m.innerHTML = '<img alt="" src="file:///C:/AI%20Projects/AionDX/upstream-aioncore/crates/aionui-assets/assets/logos/ai-major/openai.svg">'; }); return 0; })()`);
+        await sleep(200);
+        await shot('click-test-addagent-logo-dark');
+        await js(`(() => { document.querySelector('.aiondx-accdlg-cancel').click(); document.documentElement.setAttribute('data-theme', 'light'); document.body.setAttribute('arco-theme', 'light');
+          window.aiondxAccounts.brand = () => Promise.resolve({ ok: true, marks: {} }); return 0; })()`);
+        await sleep(200);
+      }
+      // ChatGPT: the same window, Codex signs in to the account's own folder
+      await humanClick('[data-testid="aiondx-add-account"]');
+      await sleep(400);
+      await typeInto('[data-testid="aiondx-accdlg-name"]', 'Client B');
+      await humanClick('[data-testid="aiondx-addagent-chatgpt"]');
+      await sleep(300);
+      const cp = await js(`(() => { const d = document.querySelector('[data-testid="aiondx-accdlg"]'); return { h: d.querySelector('.aiondx-accdlg-h').textContent, hows: [...d.querySelectorAll('input[name="aiondx-acc-how"]')].map((x) => x.value + (x.checked ? '*' : '')),
+        key: d.querySelector('.aiondx-accdlg-keyrow').hidden, folder: d.querySelector('.aiondx-accdlg-folder').textContent, go: d.querySelector('[data-testid="aiondx-accdlg-go"]').textContent }; })()`);
+      check(sc, 'ChatGPT\'s Configure permissions: your ChatGPT plan by default, a code to type in, or an API key; its own .codex- folder', cp.h === 'Configure permissions: ChatGPT' &&
+        JSON.stringify(cp.hows) === '["browser*","device","apikey"]' && cp.key && /\.codex-client-b, and its key stays there/.test(cp.folder) && cp.go === 'Continue in browser', JSON.stringify(cp));
+      await shot('click-test-addagent-chatgpt-light');
+      await humanClick('[data-testid="aiondx-accdlg"] input[name="aiondx-acc-how"][value="apikey"]');
+      await sleep(150);
+      check(sc, 'an API key shows a hidden key box, and the button says it signs in with the key', await js(`(() => { const d = document.querySelector('[data-testid="aiondx-accdlg"]'); return !d.querySelector('.aiondx-accdlg-keyrow').hidden && d.querySelector('.aiondx-accdlg-key').type === 'password' && d.querySelector('[data-testid="aiondx-accdlg-go"]').textContent === 'Sign in with the key'; })()`));
+      await humanClick('[data-testid="aiondx-accdlg-go"]');
+      await sleep(200);
+      check(sc, 'with no key pasted it says so and starts nothing', /^Paste the API key first\./.test(await js(`document.querySelector('.aiondx-accdlg-err').textContent`)) && !(await js('window.__cg')).some((x) => x[0] === 'start'));
+      await humanClick('[data-testid="aiondx-accdlg"] input[name="aiondx-acc-how"][value="device"]');
+      await humanClick('[data-testid="aiondx-accdlg-go"]');
+      await sleep(3300);
+      const cst = (await js('window.__cg')).filter((x) => x[0] === 'start');
+      check(sc, 'a code to type in starts Codex\'s device sign-in for that account', cst.length === 1 && cst[0][1].name === 'client-b' && cst[0][1].how === 'device', JSON.stringify(cst));
+      check(sc, 'the window shows the code and the link to type it at', (await js(`(document.querySelector('[data-testid="aiondx-accdlg-devcode"]') || {}).textContent`)) === 'ABCD-EFGH2' &&
+        (await js(`(document.querySelector('.aiondx-accdlg-again a') || {}).href`)) === 'https://auth.openai.com/codex/device', await dlgText());
+      await shot('click-test-addagent-devcode-light');
+      await sleep(2600);
+      const cres = await js(`[...document.querySelectorAll('[data-testid="aiondx-accdlg-result"] li')].map((li) => li.textContent)`);
+      check(sc, 'when it finishes, Codex is asked whether it is signed in and the account is saved under the name typed', JSON.stringify(cres) === JSON.stringify(['Signed in as b@example.com (plus).',
+        'Codex says: Logged in using ChatGPT.', 'A sign-in that renews itself, kept in the account\u2019s own folder.']) &&
+        (await js('window.__cg')).some((x) => x[0] === 'save' && x[1].name === 'client-b' && x[1].label === 'Client B'), JSON.stringify([cres, await js('window.__cg')]));
+      await humanClick('.aiondx-accdlg-done');
+      await sleep(1400);
+      const cpill = await js(`(() => { const r = document.getElementById('trow'); const p = r.querySelector('[data-testid="aiondx-acc-pill-chatgpt-client-b"]'); const kids = [...r.children].map((c) => c.getAttribute('data-testid'));
+        return p ? { text: p.textContent, kids } : { kids }; })()`);
+      check(sc, 'the row gets a "ChatGPT (Client B)" pill after the Claude ones', cpill && cpill.text === 'ChatGPT (Client B)' &&
+        JSON.stringify(cpill.kids) === JSON.stringify(['preset-pill-bare:p1', 'preset-pill-bare:c1', 'preset-pill-bare:x1', 'aiondx-acc-pill-acme-work-stuff', 'aiondx-acc-pill-chatgpt-client-b', 'aiondx-add-account']), JSON.stringify(cpill));
+      await humanClick('[data-testid="aiondx-acc-pill-chatgpt-client-b"]');
+      await sleep(500);
+      check(sc, 'picking it selects the row\'s Codex agent underneath', (await js(`document.querySelector('[data-testid="preset-pill-bare:x1"]').getAttribute('data-assistant-selected')`)) === 'true' &&
+        (await js(`document.querySelector('[data-testid="aiondx-acc-pill-chatgpt-client-b"]').getAttribute('aria-pressed')`)) === 'true');
+      await js(`fetch('/api/conversations', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' }).then(() => 0)`);
+      await sleep(300);
+      const bnd = (await js('window.__cg')).filter((x) => x[0] === 'bind');
+      check(sc, 'the chat AionCore creates next is put on that ChatGPT account before its agent starts', bnd.length === 1 && bnd[0][1].conversation === 'newconv1' && bnd[0][1].account === 'client-b', JSON.stringify(bnd));
+      await clogShot('0.28.10', 'ChatGPT accounts', '[data-testid="aiondx-acc-pill-chatgpt-client-b"]');
+      await humanClick('[data-testid="aiondx-add-account"]');
+      await sleep(400);
+      // the page cannot load AionCore's marks here (file:// harness): the picture gets the same svgs from the AionCore source
+      await js(`(() => { document.querySelectorAll('.aiondx-addagent-mark').forEach((m) => { m.innerHTML = '<img alt="" src="file:///C:/AI%20Projects/AionDX/upstream-aioncore/crates/aionui-assets/assets/logos' + m.getAttribute('data-mark').replace('/api/assets/logos', '') + '">'; }); return 0; })()`);
+      await sleep(300);
+      await clogShot('0.28.10', 'Add an agent', '[data-testid="aiondx-addagent-list"]');
+      await js(`(() => { const c = document.querySelector('.aiondx-accdlg-cancel'); if (c) c.click(); return 0; })()`);
+      await sleep(200);
+
+      // no Codex on the PC: the ChatGPT row installs it first
+      await js(`(() => { const r = document.getElementById('trow'); if (r) r.remove(); return 0; })()`);
+      await stub(GOOD, false);
+      await row();
+      await sleep(1200);
+      await humanClick('[data-testid="aiondx-add-account"]');
+      await sleep(500);
+      check(sc, 'without Codex the ChatGPT row offers Install Codex and says why', (await js(`document.querySelector('[data-testid="aiondx-addagent-chatgpt"]').textContent`)) === 'Install Codex' &&
+        /is not installed on this PC/.test(await js(`document.querySelector('.aiondx-addagent-row[data-provider="chatgpt"] .aiondx-addagent-sub').textContent`)));
+      await typeInto('[data-testid="aiondx-accdlg-name"]', 'Spare');
+      await humanClick('[data-testid="aiondx-addagent-chatgpt"]');
+      await sleep(300);
+      check(sc, 'it opens the install step, which names the npm command', /npm install -g @openai\/codex/.test(await dlgText()));
+      await humanClick('[data-testid="aiondx-accdlg-install"]');
+      await sleep(3800);
+      check(sc, 'once npm has installed Codex, it goes on to ChatGPT\'s Configure permissions', (await js('window.__cg')).some((x) => x[0] === 'install') &&
+        (await js(`(document.querySelector('[data-testid="aiondx-accdlg"] .aiondx-accdlg-h') || {}).textContent`)) === 'Configure permissions: ChatGPT', await dlgText());
+      await js(`(() => { const c = document.querySelector('.aiondx-accdlg-back'); if (c) c.click(); const x = document.querySelector('.aiondx-accdlg-cancel'); if (x) x.click(); return 0; })()`);
+
       // a key that does not check out: nothing is added
       await js(`(() => { const r = document.getElementById('trow'); if (r) r.remove(); return 0; })()`);
       await stub({ ok: false, error: 'Claude Code does not accept the saved key. Start the sign-in again.' });
@@ -4638,40 +4788,66 @@ async function pageTarget() {
       await humanClick('[data-testid="aiondx-add-account"]');
       await sleep(300);
       await typeInto('[data-testid="aiondx-accdlg-name"]', 'Spare');
+      await humanClick('[data-testid="aiondx-addagent-claude"]');
+      await sleep(250);
       await humanClick('[data-testid="aiondx-accdlg-go"]');
       await sleep(4200);
-      check(sc, 'a key that does not check out adds nothing and says why, with Try again', /The account was not added/.test(await js(`document.querySelector('[data-testid="aiondx-accdlg"]').textContent`)) &&
-        /does not accept the saved key/.test(await js(`document.querySelector('[data-testid="aiondx-accdlg"]').textContent`)) && !(await js('window.__ac')).some((x) => x[0] === 'save'));
-      await js(`(() => { document.querySelector('.aiondx-accdlg-cancel').click(); const r = document.getElementById('trow'); if (r) r.remove(); return 0; })()`);
+      check(sc, 'a key that does not check out adds nothing and says why, with Try again', /The account was not added/.test(await dlgText()) &&
+        /does not accept the saved key/.test(await dlgText()) && !(await js('window.__ac')).some((x) => x[0] === 'save'));
+      await humanClick('.aiondx-accdlg-retry');
+      await sleep(200);
+      check(sc, 'Try again goes back to Configure permissions with the same name', (await js(`document.querySelector('[data-testid="aiondx-accdlg"] .aiondx-accdlg-h').textContent`)) === 'Configure permissions: Claude' &&
+        /For "Spare"/.test(await dlgText()));
+      await js(`(() => { const x = document.querySelector('.aiondx-accdlg-back'); if (x) x.click(); const c = document.querySelector('.aiondx-accdlg-cancel'); if (c) c.click(); const r = document.getElementById('trow'); if (r) r.remove(); return 0; })()`);
 
-      // 0.28.6 item 12: Settings > Account lists every Claude account with whether it is signed in; the chats' account menu adds one too.
+      // 0.28.6 item 12: Settings > Account lists every Claude account with whether it is signed in; 0.28.10: the ChatGPT accounts too
       await js(`(() => {
         window.__acctList = [
           { id: 'personal', label: 'Personal (Pro)', folder: 'D:\\\\acct\\\\.claude', added: false, kind: 'full', own: true, state: 'ok', key: 'full', until: new Date(2026, 11, 13).getTime(), plan: 'pro' },
           { id: 'client-b', label: 'Client B', folder: 'D:\\\\acct\\\\.claude-client-b', added: true, kind: 'full', own: false, state: 'signed-out', key: 'full', until: 0, plan: '' }];
         window.aiondxAccounts.status = () => { window.__ac.push(['status']); return Promise.resolve({ ok: true, accounts: window.__acctList, launcher: true }); };
         window.aiondxAccounts.remove = (n) => { window.__ac.push(['remove', n]); window.__acctList = window.__acctList.filter((a) => a.id !== n); return Promise.resolve({ ok: true, name: n, folder: 'D:\\\\acct\\\\.claude-' + n }); };
-        window.__ac.length = 0;
+        window.__cgState.accounts = [{ id: 'default', label: 'ChatGPT', own: true, added: false, state: 'ok', key: 'chatgpt', email: 'me@example.com', plan: 'plus' },
+          { id: 'gpt-two', label: 'GPT Two', own: false, added: true, state: 'signed-out', key: '', email: '', plan: '' }];
+        window.__ac.length = 0; window.__cg.length = 0;
         const w = document.createElement('div'); w.id = 'acct-host'; w.className = 'settings-page-wrapper';
         const c = document.createElement('div'); c.className = 'settings-page-content'; const own = document.createElement('div'); own.textContent = 'AionUi account card'; c.appendChild(own);
         w.appendChild(c); document.body.appendChild(w); location.hash = '#/settings/account'; return 0; })()`);
       await sleep(900);
       await js('window.__aionDx.repaint()');
-      await sleep(400);
+      await sleep(500);
+      await js('window.__aionDx.repaint()');
+      await sleep(300);
       const rows = await js(`[...document.querySelectorAll('[data-testid="aiondx-claude-accounts"] .aiondx-acct-row')].map((r) => ({ id: r.getAttribute('data-account'),
         text: r.querySelector('.aiondx-acct-row-text').textContent, state: r.querySelector('[data-testid="aiondx-acct-state"]').textContent,
         again: !!r.querySelector('[data-testid="aiondx-acct-again"]'), remove: !!r.querySelector('[data-testid="aiondx-acct-remove"]') }))`);
       check(sc, "Settings > Account lists each Claude account under AionUi's card, with whether it is signed in",
         rows.length === 2 && rows[0].id === 'personal' && rows[0].state === 'Signed in' && /This PC\u2019s own Claude sign-in\. Renews itself until December 13th\./.test(rows[0].text) && !rows[0].remove &&
         rows[1].id === 'client-b' && rows[1].state === 'Signed out' && rows[1].again && rows[1].remove, JSON.stringify(rows));
-      check(sc, 'and "+ Add account" under the list', await js(`!!document.querySelector('[data-testid="aiondx-claude-accounts"] [data-testid="aiondx-acct-add"]')`) &&
-        (await js(`document.querySelector('#acct-host .settings-page-content').lastElementChild.getAttribute('data-testid')`)) === 'aiondx-claude-accounts');
+      const crow = await js(`[...document.querySelectorAll('[data-testid="aiondx-chatgpt-accounts"] .aiondx-acct-row')].map((r) => ({ id: r.getAttribute('data-codex-account'),
+        text: r.querySelector('.aiondx-acct-row-text').textContent, state: r.querySelector('[data-testid="aiondx-acct-state"]').textContent,
+        again: !!r.querySelector('[data-testid="aiondx-acct-again"]'), remove: !!r.querySelector('[data-testid="aiondx-acct-remove"]') }))`);
+      check(sc, 'and a ChatGPT accounts card after it: this PC\'s own Codex sign-in and the added ones, signed in or not',
+        crow.length === 2 && crow[0].id === 'default' && crow[0].state === 'Signed in' && /This PC\u2019s own ChatGPT sign-in/.test(crow[0].text) && /me@example\.com, plus/.test(crow[0].text) && !crow[0].remove &&
+        crow[1].id === 'gpt-two' && crow[1].state === 'Signed out' && crow[1].again && crow[1].remove &&
+        (await js(`document.querySelector('#acct-host .settings-page-content').lastElementChild.getAttribute('data-testid')`)) === 'aiondx-chatgpt-accounts', JSON.stringify(crow));
+      check(sc, 'and "+ Add agent" under each list', (await js(`(document.querySelector('[data-testid="aiondx-claude-accounts"] [data-testid="aiondx-acct-add"]') || {}).textContent`)) === '+ Add agent' &&
+        (await js(`!!document.querySelector('[data-testid="aiondx-chatgpt-accounts"] [data-testid="aiondx-chatgpt-add"]')`)));
       await shot('click-test-claude-accounts-light');
+      await js(`(() => { document.documentElement.setAttribute('data-theme', 'dark'); document.body.setAttribute('arco-theme', 'dark'); return 0; })()`);
+      await sleep(250);
+      await shot('click-test-accounts-settings-dark');
+      await js(`(() => { document.documentElement.setAttribute('data-theme', 'light'); document.body.setAttribute('arco-theme', 'light'); return 0; })()`);
       await clogShot('0.28.6', 'More than one Claude account', '[data-testid="aiondx-claude-accounts"]');
+      await humanClick('[data-codex-account="gpt-two"] [data-testid="aiondx-acct-again"]');
+      await sleep(300);
+      check(sc, 'Sign in again on a ChatGPT account opens its Configure permissions, its name fixed', (await js(`(document.querySelector('[data-testid="aiondx-accdlg"] .aiondx-accdlg-h') || {}).textContent`)) === 'Sign in again: GPT Two' &&
+        /The ChatGPT account "GPT Two"/.test(await dlgText()));
+      await js(`(() => { const c = document.querySelector('.aiondx-accdlg-back'); if (c) c.click(); return 0; })()`);
       await humanClick('[data-account="client-b"] [data-testid="aiondx-acct-again"]');
       await sleep(300);
-      const ag = await js(`(() => { const d = document.querySelector('[data-testid="aiondx-accdlg"]'); return d ? { h: d.querySelector('.aiondx-accdlg-h').textContent, name: d.querySelector('.aiondx-accdlg-name').value, ro: d.querySelector('.aiondx-accdlg-name').readOnly } : null; })()`);
-      check(sc, 'Sign in again opens the dialog for that account, its name fixed', ag && ag.h === 'Sign in again: Client B' && ag.name === 'Client B' && ag.ro, JSON.stringify(ag));
+      const ag = await js(`(() => { const d = document.querySelector('[data-testid="aiondx-accdlg"]'); return d ? { h: d.querySelector('.aiondx-accdlg-h').textContent, back: d.querySelector('.aiondx-accdlg-back').textContent } : null; })()`);
+      check(sc, 'Sign in again on a Claude account opens Configure permissions for it, its name fixed', ag && ag.h === 'Sign in again: Client B' && ag.back === 'Cancel', JSON.stringify(ag));
       await humanClick('[data-testid="aiondx-accdlg-go"]');
       await sleep(400);
       const st2 = (await js('window.__ac')).filter((x) => x[0] === 'start');
@@ -4687,8 +4863,14 @@ async function pageTarget() {
       const left = await js(`fetch('/api/settings/client?keys=aiondx.accounts').then((r) => r.json()).then((j) => j.data['aiondx.accounts'].accounts.map((a) => a.id))`);
       check(sc, 'then takes it out of the launcher and the shared list, and its row goes', (await js('window.__ac')).some((x) => x[0] === 'remove' && x[1] === 'client-b') && left.indexOf('client-b') < 0 &&
         !(await js(`!!document.querySelector('[data-account="client-b"]')`)), JSON.stringify(left));
+      await humanClick('[data-codex-account="gpt-two"] [data-testid="aiondx-acct-remove"]');
+      await sleep(150);
+      await humanClick('[data-codex-account="gpt-two"] [data-testid="aiondx-acct-remove"]');
+      await sleep(900);
+      check(sc, 'Remove on a ChatGPT account (asked twice) signs it out and its row goes', (await js('window.__cg')).some((x) => x[0] === 'remove' && x[1].name === 'gpt-two') &&
+        !(await js(`!!document.querySelector('[data-codex-account="gpt-two"]')`)));
       await js(`(() => { document.getElementById('acct-host').remove(); return 0; })()`);
-      // the chat's account menu: "+ Add account" at the end of its agents, and an added account that is signed out says so
+      // the chat's account menu: "+ Add agent" at the end of its agents, and an added account that is signed out says so
       await js(`(() => { window.__acctList.push({ id: 'client-c', label: 'Client C', folder: 'x', added: true, kind: 'full', own: false, state: 'signed-out', key: 'full', until: 0, plan: '' }); return 0; })()`);
       await load('theme=light');
       await putStore('aiondx.accounts', { v: 1, accounts: [{ id: 'client-c', label: 'Client C', kind: 'full', added: true }], at: Date.now() });
@@ -4705,13 +4887,61 @@ async function pageTarget() {
       await sleep(400);
       const mi = await js(`(() => { const m = document.querySelector('.aiondx-acct-menu'); if (!m) return null; const items = [...m.querySelectorAll('[data-group="here"] .arco-dropdown-menu-item')];
         return items.map((i) => i.querySelector('.aiondx-item-title').textContent + ' | ' + i.querySelector('.aiondx-item-desc').textContent); })()`);
-      check(sc, 'a Claude chat\'s account menu ends its agents with "+ Add account"', mi && mi[mi.length - 1] === '+ Add account | Sign in another Claude account; then move this chat to it here', JSON.stringify(mi));
+      check(sc, 'a Claude chat\'s account menu ends its agents with "+ Add agent"', mi && mi[mi.length - 1] === '+ Add agent | Sign in another Claude or ChatGPT account; then move this chat to it here', JSON.stringify(mi));
       check(sc, 'an added account that is signed out says so in the menu', mi && mi.some((x) => x === 'Claude Code (Client C) | Signed out: click to sign in again'), JSON.stringify(mi));
       await shot('click-test-acct-menu-add');
       await humanClick('.aiondx-acct-menu [data-testid="aiondx-acct-menu-add"]');
       await sleep(300);
-      check(sc, '"+ Add account" in the menu opens the add dialog', (await js(`(document.querySelector('[data-testid="aiondx-accdlg"] .aiondx-accdlg-h') || {}).textContent`)) === 'Add a Claude account');
+      check(sc, '"+ Add agent" in the menu opens the Add an agent window', (await js(`(document.querySelector('[data-testid="aiondx-accdlg"] .aiondx-accdlg-h') || {}).textContent`)) === 'Add an agent');
       await js(`(() => { const c = document.querySelector('.aiondx-accdlg-cancel'); if (c) c.click(); delete window.aiondxAccounts; location.hash = '#/conversation/harness1'; return 0; })()`);
+
+      // a Codex chat's agent button: its ChatGPT accounts, and a move carries its session to the other account's folder
+      await load('theme=light');
+      await stub(GOOD);
+      await js(`(() => { window.__cgState.accounts.push({ id: 'client-b', label: 'Client B', own: false, added: true, state: 'ok', key: 'chatgpt', email: 'b@example.com', plan: 'pro' });
+        const d = window.__stub.routes['GET /api/conversations/harness1'].data; d.extra = Object.assign({}, d.extra || {}, { backend: 'codex' });
+        window.__aionDx.forgetChatInfo('harness1'); location.hash = '#/conversation/harness1'; return 0; })()`);
+      await sleep(1400);
+      await js('window.__aionDx.repaint()');
+      await sleep(600);
+      await humanClick('[data-testid="aiondx-account"]');
+      await sleep(600);
+      const cm = await js(`(() => { const m = document.querySelector('.aiondx-acct-menu'); if (!m) return null; return { title: m.querySelector('.arco-dropdown-menu-group-title').textContent,
+        items: [...m.querySelectorAll('[data-group="here"] .arco-dropdown-menu-item')].map((i) => i.querySelector('.aiondx-item-title').textContent + ' | ' + i.querySelector('.aiondx-item-desc').textContent + (i.getAttribute('aria-checked') === 'true' ? ' *' : '')) }; })()`);
+      check(sc, 'a Codex chat\'s agent menu lists its ChatGPT accounts, the one it runs on ticked, then "+ Add agent"', cm && cm.title === 'ChatGPT account for this chat' &&
+        cm.items[0] === 'ChatGPT (this PC\u2019s own sign-in) | This chat runs on it *' && cm.items[1] === 'ChatGPT (Client B) | Switches here; the chat carries on with its memory' &&
+        /^\+ Add agent/.test(cm.items[cm.items.length - 1]), JSON.stringify(cm));
+      await shot('click-test-codex-acct-menu-light');
+      await humanClick('.aiondx-acct-menu [data-codex-account="client-b"]');
+      await sleep(300);
+      check(sc, 'picking another asks first, saying the session is copied to that account\'s folder', /^Move this chat to ChatGPT \(Client B\)\?/.test(await js(`document.querySelector('.aiondx-acct-menu').textContent`)) &&
+        /copied to that account\u2019s folder/.test(await js(`document.querySelector('.aiondx-acct-menu').textContent`)));
+      await js('window.__calls.length = 0; 0');
+      await humanClick('.aiondx-acct-menu .aiondx-acct-move');
+      await sleep(1500);
+      const mv = (await js('window.__cg')).filter((x) => x[0] === 'bind');
+      const rs = await posts('/api/conversations/harness1/runtime/restart');
+      check(sc, 'Move it puts the chat on that account (the session carried) and restarts the agent between turns', mv.length === 1 && mv[0][1].conversation === 'harness1' && mv[0][1].account === 'client-b' && rs.length === 1, JSON.stringify([mv, rs]));
+      await js('window.__aionDx.repaint()');
+      await sleep(500);
+      check(sc, 'the agent button then names the ChatGPT account', (await js(`(document.querySelector('[data-testid="aiondx-account"] .aiondx-acct-label') || {}).textContent`)) === 'Client B');
+      // an agent does the same with aiondx accounts move (the window answers): told the ChatGPT accounts, refused a name it lacks, then moved
+      const aask = (q) => js(`window.__aionDx.acctAnswer(${JSON.stringify(q)})`);
+      const al = await aask({ op: 'list', conv: 'harness1', kind: 'conv' });
+      check(sc, 'aiondx accounts in a Codex chat lists the ChatGPT accounts, the one it runs on, and how to move it', /ChatGPT accounts on this PC/.test(al) &&
+        /- Client B \(client-b\): signed in, pro\./.test(al) && /This chat runs on: Client B\. To move it: aiondx accounts move --to NAME, with the user\u2019s yes/.test(al), al);
+      const nm = await aask({ op: 'move', conv: 'harness1', kind: 'conv', to: 'Nobody', self: true });
+      check(sc, 'a ChatGPT account it does not have is answered with the ones there are', /^No ChatGPT account matches "Nobody"\. The accounts: ChatGPT \(this PC\u2019s own sign-in\) \[default\], ChatGPT \(Client B\) \[client-b\]\.$/.test(nm), nm);
+      const same = await aask({ op: 'move', conv: 'harness1', kind: 'conv', to: 'client b', self: true });
+      check(sc, 'the one it already runs on is nothing to do', same === 'Nothing to do: it already runs on ChatGPT (Client B).', same);
+      await js('window.__calls.length = 0; window.__cg.length = 0; 0');
+      const back = await aask({ op: 'move', conv: 'harness1', kind: 'conv', to: 'default', self: true });
+      await sleep(600);
+      const mv2 = (await js('window.__cg')).filter((x) => x[0] === 'bind');
+      const rs2 = await posts('/api/conversations/harness1/runtime/restart');
+      check(sc, 'an agent moving it back to the PC\'s own sign-in binds it and restarts it between turns, as the menu does',
+        /^Saved: this chat moves to ChatGPT \(this PC\u2019s own sign-in\)/.test(back) && mv2.length === 1 && mv2[0][1].account === 'default' && rs2.length === 1, JSON.stringify([back, mv2, rs2]));
+      await js(`(() => { const d = window.__stub.routes['GET /api/conversations/harness1'].data; d.extra.backend = 'claude'; window.__aionDx.forgetChatInfo('harness1'); delete window.aiondxAccounts; return 0; })()`);
     }
 
     // ---- DX Docs: a wide panel at the chat's right edge, like the Claude app's (R-121, 2026-11-13) ----
@@ -6867,6 +7097,37 @@ async function pageTarget() {
       const posted = await js(`window.__calls.filter(c => c.path.endsWith('/replace')).map(c => [c.method, c.path, c.body])`);
       await send('Emulation.clearDeviceMetricsOverride', {});
       check(sc, 'with the team idle, the swap is posted to that slot with the chosen assistant', posted.length === 1 && posted[0][0] === 'POST' && posted[0][1] === '/api/teams/team1/agents/slotB/replace' && posted[0][2].assistant_id === swaps[0].assistant, JSON.stringify(posted));
+    }
+    {
+      const sc = 'codexusage';
+      // Patch 0024 (PR 5): a Codex (ChatGPT) teammate shows its plan's 5-hour and weekly use, as a Claude member does. The numbers come
+      // from the main process's bridge (window.aiondxCodexUsage, made up here by ?codexb=1); the live check is patches\0024-codex-usage\test-live.js.
+      const meters = () => js(`[...document.querySelectorAll('[data-testid="aiondx-usage"]')].map((e) => ({ codex: e.getAttribute('data-provider') === 'codex',
+        text: (e.querySelector('.aiondx-usage-text') || {}).textContent || '', title: e.title, wk: !e.querySelector('[data-w="wk"]').hidden,
+        where: (() => { const c = e.closest('[data-slot-id]'); if (c) return c.getAttribute('data-slot-id'); const t = e.closest('[data-team-tab-role]'); return t ? t.getAttribute('data-testid') : ''; })() }))`);
+      const settle = async () => { await sleep(1200); for (let i = 0; i < 3; i++) { await js('window.__aionDx.repaint(); 0'); await sleep(700); } };
+      await load('team=1&codexb=1&theme=light');
+      await settle();
+      let m = await meters();
+      const cx = m.filter((x) => x.codex);
+      check(sc, 'a Codex member shows its ChatGPT plan: two bars, 5h 42% and wk 17%', cx.length >= 1 && cx.every((x) => x.text === '5h 42% \u00b7 wk 17%' && x.wk), JSON.stringify(m));
+      check(sc, 'only the Codex member\'s meters say Codex (the Claude lead\'s never)', cx.length >= 1 && cx.every((x) => /slotB/.test(x.where)) && !m.some((x) => x.codex && /slotA/.test(x.where)), JSON.stringify(m));
+      check(sc, 'its hover says ChatGPT / Codex usage, with both windows and when it was read', cx.length >= 1 && /^ChatGPT \/ Codex usage: /.test(cx[0].title) && /5-hour window/.test(cx[0].title) && /week/.test(cx[0].title) && /Read at /.test(cx[0].title), cx[0] && cx[0].title);
+      await humanClick('[data-testid="aiondx-usage"][data-provider="codex"]');
+      await sleep(400);
+      check(sc, 'clicking it opens nothing (the usage panel is Claude\'s)', !(await js(`!!document.querySelector('.aiondx-uspanel')`)));
+      await shot('codex-usage-light');
+      await clogShot('0.28.10', 'Usage for Codex teammates', '[data-testid="aiondx-usage"][data-provider="codex"]');
+      await js(`(() => { document.documentElement.setAttribute('data-theme', 'dark'); document.body.setAttribute('arco-theme', 'dark'); return 0; })()`);
+      await sleep(300);
+      await shot('codex-usage-dark');
+      await load('team=1&codexb=old&theme=light');
+      await settle();
+      m = (await meters()).filter((x) => x.codex);
+      check(sc, 'a 5-hour window that has already reset is left out: the week alone, never a made-up 0%', m.length >= 1 && m.every((x) => x.text === 'wk 17%' && x.wk), JSON.stringify(m));
+      await load('team=1&theme=light');
+      await settle();
+      check(sc, 'with no Codex member, no meter says Codex', !(await meters()).some((x) => x.codex));
     }
     {
       const sc = 'guiddraft';

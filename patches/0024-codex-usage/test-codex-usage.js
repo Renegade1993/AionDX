@@ -10,7 +10,7 @@ const { parseUsageLine, latestPlan, threadContext, contextForConversation } = re
 
 const at = Date.parse('2026-01-02T00:00:00.000Z');
 const fixture = fs.readFileSync(path.join(__dirname, 'fixture.jsonl'), 'utf8');
-const lines = fixture.trimEnd().split('\n');
+const lines = fixture.trimEnd().split(/\r?\n/);   // a Windows checkout gives the fixture CRLF line ends
 const stamp = at.toString(16).padStart(12, '0');
 const thread = stamp.slice(0, 8) + '-' + stamp.slice(8) + '-7000-8000-000000000001';
 const conv = 'c123abcd';

@@ -201,3 +201,12 @@ out of settings.json, the cache folders deleted). Test plugin changes only throu
   tabList). `dxdocs.js`: the tab operation `set_tab_color {tab, color}` ("none" takes it away), `color` on `add_tab`, a colour not on the
   list refused with the list; `read` gives each tab's colour. `aiondx-dxdocs-main.js` lets `set_tab_color` through from the panel.
 - Tests: `test-dxdocs.js` 73.
+
+## December 14th, 2026 (0.28.10): Add an agent and ChatGPT accounts
+
+- `aiondx-codex-accounts.js` (new, copied to `out\aiondx` beside `aiondx-accounts.js`): ChatGPT sign-ins through Codex, each in
+  `%USERPROFILE%\.codex-<name>`; reached on the `aiondx:accounts` channel with `provider: "chatgpt"` (preload `aiondxAccounts.chatgpt`).
+  Details and tests: `patches\0025-chatgpt\PATCH.md`.
+- `aiondx-accounts.js`: save with no domain keeps the name exactly as typed and saves `"domain": "any"`; op `brand` (preload
+  `aiondxAccounts.brand`) reads the providers' logos from `<data folder>\brand`.
+- Verify: `node patches\0009-identity\test-accounts.js` (29 checks), `node patches\0025-chatgpt\test-codex-accounts.js`.

@@ -404,3 +404,10 @@ fetch decompresses with zlib streams and printed a libuv assertion on exit.
   renamed counterpart (aionui- to aiondx-), the old row is marked deleted, an undo record is kept. Run on the developer's database: 234 chats.
 - A partial index for AionCore's scheduled-task message lookup (`aiondx_messages_cron`; 117 ms to 1 ms measured on a copy).
 - Tests: test-stream-proxy.js 67, test-account-switch.js 24, test-model-refresh.js 38, test-portable-history.js 4.
+
+## December 14th, 2026 (0.28.10): an account's own domain
+
+`projectSetup` reads the account's `domain` from the launcher config before the old rule ("work" in its label makes it a work account).
+`"any"`, which every account added in Add an agent gets, is allowed in every project and owns its domain; `"work"` and `"personal"` are
+taken as they are; an account without one keeps the old rule, so nothing changes for the accounts set up before. A project's `accounts`
+list may also name an account by its key. Verify: `node patches\0002-claude-model-currency\test-docs-strict.js` (5 checks).

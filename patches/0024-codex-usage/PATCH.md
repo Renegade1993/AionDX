@@ -13,3 +13,10 @@ Codex tabs use the existing compact usage meter. A missing or expired window is 
 Run the synthetic fixture tests with `node --test patches/0024-codex-usage/test-codex-usage.js`. Run `node patches/0024-codex-usage/test-live.js <isolated-stage> <screenshots-directory>` against a staged build containing this patch. The live test seeds an isolated Codex home and AionDX profile, asserts CLI and desktop IPC output and checks the renderer against a real team and composer. It checks the installed app's process IDs and protocol registration before and after the probe.
 
 Verified four fixture tests, 310 loop-tool checks, and the staged desktop with a Claude lead and Codex teammate. The broader renderer harness stopped at the same paused-Loop menu click on the patch and on its base commit. Running the existing context-ring and Claude-usage scenarios separately produced identical results on both trees (14 of 19 passed).
+
+## Since 0.28.10 (patch 0025, ChatGPT accounts)
+
+Each chat reads the plan of the ChatGPT account it runs on: the main process asks `aiondx-codex-accounts.js` (patch 0009) for the chat's
+folder, keeps one reading per account for 15 seconds, and adds the account's name, which the meter's hover shows. The context ring reads
+the chat's rollout in that folder. The renderer's usage alerts and the Loop's wait at a limit now use these readings for a Codex chat (a
+window at 100% is at its limit until its reset), kept apart from Claude's. `aiondx usage --codex --account NAME` reads a named account.

@@ -47,6 +47,16 @@ try {
   writeReg('off');
   a = run();
   check('Docs off: --strict-mcp-config stays', Array.isArray(a) && a.indexOf('--strict-mcp-config') >= 0, JSON.stringify(a));
+  // an account whose label says "work": the old rule makes it a work account, which a personal project shuts out
+  const setAcct = (extra) => fs.writeFileSync(path.join(cat, 'claude-account-router.config.json'), JSON.stringify({ claudeExe: process.execPath, streamProxy: false, modelCatalog: false,
+    database: dbFile, usageMeter: false, defaultAccount: 'ag1', accounts: { ag1: Object.assign({ label: 'Acme Work', configDir: path.join(profile, '.claude') }, extra) } }));
+  writeReg('on');
+  setAcct({});
+  a = run();
+  check('old rule: a label with "work" in it is a work account, kept out of a personal project (Docs stays off)', Array.isArray(a) && a.indexOf('--strict-mcp-config') >= 0, JSON.stringify(a));
+  setAcct({ domain: 'any' });
+  a = run();
+  check('an account added in the Add an agent window (domain "any") is allowed in every project, whatever its name says', Array.isArray(a) && a.indexOf('--strict-mcp-config') < 0, JSON.stringify(a));
 } catch (e) {
   check('no exception', false, e.stack);
 } finally {

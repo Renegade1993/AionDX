@@ -877,7 +877,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   ac = await cli(['accounts', 'move', '--to', 'Client B'], 'convS');
   check('accounts move --to names the account and this chat as moving itself', ac.status === 0 && ac.stdout.trim() === 'WINDOW move conv=convS kind=conv to=Client B self', ac.stdout);
   ac = await cli(['accounts', 'add'], 'convS');
-  check('accounts add asks the window to open Add account', ac.status === 0 && /^WINDOW add/.test(ac.stdout), ac.stdout);
+  check('accounts add asks the window to open Add an agent', ac.status === 0 && /^WINDOW add/.test(ac.stdout), ac.stdout);
   ac = await cli(['accounts', 'move'], 'convS');
   check('move without --to is refused, exit 1', ac.status === 1 && /--to is required/.test(ac.stdout), ac.stdout);
   ac = await cli(['accounts', 'move', '--to', 'x', '--member', 'Worker'], 'convL');
@@ -910,6 +910,19 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   acctWindow = true;
   uc = await cli(['usage', '--bogus'], 'convS');
   check('an unknown option is refused with the usage, exit 1', uc.status === 1 && /Unknown option --bogus/.test(uc.stdout) && /Usage:/.test(uc.stdout), uc.stdout);
+  // 1.18.0: a ChatGPT account's plan readings by name (aiondx-codex-accounts.json in the data folder)
+  {
+    const cd = fs.mkdtempSync(path.join(os.tmpdir(), 'aiondx-codex-acct-'));
+    fs.writeFileSync(path.join(cd, 'aiondx-codex-accounts.json'), JSON.stringify({ v: 1, accounts: { second: { label: 'Second', home: path.join(cd, 'home2'), addedBy: 'aiondx' } }, chats: {} }));
+    const cenv = Object.assign(cliEnv('convS'), { AIONDX_DATA_DIR: cd });
+    let cx = await run(CLI, ['usage', '--codex', '--account', 'nobody'], cenv);
+    check('usage --codex --account with a name AionDX does not have says so, exit 1', cx.status === 1 && /There is no ChatGPT account called "nobody"/.test(cx.stdout), cx.stdout);
+    cx = await run(CLI, ['usage', '--codex', '--account', 'second'], cenv);
+    check('usage --codex --account NAME reads that account (here it has no reading yet, and says so by its name)', cx.status === 0 && /Second/.test(cx.stdout), cx.stdout);
+    cx = await run(CLI, ['usage', '--codex', '--bogus'], cenv);
+    check('usage --codex with another option shows the usage, exit 1', cx.status === 1 && /--account NAME/.test(cx.stdout), cx.stdout);
+    fs.rmSync(cd, { recursive: true, force: true });
+  }
   kv['aiondx.usage.acct.acctA'] = Object.assign({}, kv['aiondx.usage.acct.acctA'], { status: 'rejected', five_hour: { u: 1.02, reset: nowS + 3900, status: 'rejected' } });
   uc = await cli(['usage'], 'convS');
   check('a reached limit says so, until when, and not to retry before then', /5-hour window: 102% used, resets \d\d:\d\d, in 1 h 5 min\. LIMIT REACHED\./.test(uc.stdout) &&
