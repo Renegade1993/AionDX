@@ -3,7 +3,7 @@
  * test-live-swap.js - AionCore patch core-0006 in the real built app, on a hidden desktop and in a throwaway profile: a team is made through the app's own API, a
  * member and then the lead are swapped for another assistant, and the roster is read back. No agent is started (the team has no session until a message is sent), so
  * nothing is spent and no agent runs. The staged app must carry AionDX's AionCore (tools\build-release.ps1 -AionDxCore).
- * core-0028: messages written into the lead's conversation (straight into the profile's database) follow the lane to the other assistant, and swapping back
+ * core-0030: messages written into the lead's conversation (straight into the profile's database) follow the lane to the other assistant, and swapping back
  * gives the lane its first conversation again, with every message, in time order.
  *   node tools\test-live-swap.js
  */
@@ -14,7 +14,7 @@ const path = require('path');
 const { spawnSync } = require('child_process');
 const { launch, sleep } = require('./live-app');
 
-// The profile's database, for core-0028: put messages in a conversation, and read a conversation's message ids in time order.
+// The profile's database, for core-0030: put messages in a conversation, and read a conversation's message ids in time order.
 const DBTOOL = `
 import json, sqlite3, sys, time
 db, op, cid = sys.argv[1], sys.argv[2], sys.argv[3]
@@ -98,14 +98,14 @@ const WORK = path.join(os.tmpdir(), 'aiondx-swap-work');
       (worker1.assistant_id === a2.id || worker1.assistant_id === undefined), JSON.stringify(worker1));
     check('the lead was not touched', (r1.find((m) => m.role === lead.role) || {}).conversation_id === lead.conversation_id);
 
-    // 2. Swap the lead (a removal is refused, a replacement is not). Three messages in its conversation first (core-0028).
+    // 2. Swap the lead (a removal is refused, a replacement is not). Three messages in its conversation first (core-0030).
     check('(setup) three messages put in the lead\'s conversation', dbTool(app.profile, ['seed', lead.conversation_id, 'first', '3']) === 'seeded');
     const lswap = await call('POST', '/api/teams/' + team.id + '/agents/' + lead.slot_id + '/replace', { assistant_id: a2.id });
     let r2 = await roster();
     const lead2 = r2.find((m) => m.slot_id === lead.slot_id);
     check('the lead can be swapped: same slot and name, a new conversation', lswap[0] === 200 && lead2 && lead2.name === lead.name && lead2.conversation_id !== lead.conversation_id && (lead2.role === 'lead' || lead2.role === 'leader'), lswap[0] + ' ' + JSON.stringify(lead2));
     const moved = idsIn(app.profile, lead2.conversation_id), left = idsIn(app.profile, lead.conversation_id);
-    check('core-0028: the lane\'s messages moved with it to the new agent\'s conversation', JSON.stringify(moved) === JSON.stringify(['first-0', 'first-1', 'first-2']) && left && left.length === 0, JSON.stringify([moved, left]));
+    check('core-0030: the lane\'s messages moved with it to the new agent\'s conversation', JSON.stringify(moved) === JSON.stringify(['first-0', 'first-1', 'first-2']) && left && left.length === 0, JSON.stringify([moved, left]));
 
     // 2b. The new agent works (two messages), then the lead goes back to the first assistant: its first conversation again, with all five.
     await sleep(20);
@@ -113,11 +113,11 @@ const WORK = path.join(os.tmpdir(), 'aiondx-swap-work');
     const back = await call('POST', '/api/teams/' + team.id + '/agents/' + lead.slot_id + '/replace', { assistant_id: a1.id });
     r2 = await roster();
     const lead3 = r2.find((m) => m.slot_id === lead.slot_id);
-    check('core-0028: swapped back, the lead has its first conversation again', back[0] === 200 && lead3 && lead3.conversation_id === lead.conversation_id && (lead3.assistant_id === a1.id || lead3.assistant_id === undefined), back[0] + ' ' + JSON.stringify(lead3));
+    check('core-0030: swapped back, the lead has its first conversation again', back[0] === 200 && lead3 && lead3.conversation_id === lead.conversation_id && (lead3.assistant_id === a1.id || lead3.assistant_id === undefined), back[0] + ' ' + JSON.stringify(lead3));
     const all = idsIn(app.profile, lead.conversation_id), gone = idsIn(app.profile, lead2.conversation_id);
-    check('core-0028: and every message of both agents, in time order', JSON.stringify(all) === JSON.stringify(['first-0', 'first-1', 'first-2', 'second-0', 'second-1']) && gone && gone.length === 0, JSON.stringify([all, gone]));
+    check('core-0030: and every message of both agents, in time order', JSON.stringify(all) === JSON.stringify(['first-0', 'first-1', 'first-2', 'second-0', 'second-1']) && gone && gone.length === 0, JSON.stringify([all, gone]));
     const showRead = await call('GET', '/api/conversations/' + lead.conversation_id + '/messages');
-    check('core-0028: the app reads the lane\'s whole transcript', showRead[0] === 200 && JSON.stringify(showRead[1]).includes('second 1') && JSON.stringify(showRead[1]).includes('first 0'), showRead[0] + ' ' + JSON.stringify(showRead[1]).slice(0, 300));
+    check('core-0030: the app reads the lane\'s whole transcript', showRead[0] === 200 && JSON.stringify(showRead[1]).includes('second 1') && JSON.stringify(showRead[1]).includes('first 0'), showRead[0] + ' ' + JSON.stringify(showRead[1]).slice(0, 300));
 
     // 3. Refusals.
     const noAssistant = await call('POST', '/api/teams/' + team.id + '/agents/' + worker.slot_id + '/replace', { assistant_id: '' });

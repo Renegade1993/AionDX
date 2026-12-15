@@ -6289,7 +6289,7 @@
     } else {
       note.textContent = 'The member restarts between turns and carries on with its memory of this chat, on the other account from its next turn.';
       // A request of 2026-10-20: any agent type in any slot, the lead's included. AionCore's replace route (patch core-0006) keeps the slot, the name and the
-      // role, and stops the team's running agents; they start again on the next message. Since core-0028 (R-170) the slot gets back the conversation it had
+      // role, and stops the team's running agents; they start again on the next message. Since core-0030 (R-170) the slot gets back the conversation it had
       // on that agent before, or a new one, and the lane's messages move into it, so the transcript stays whatever agent works in the lane.
       var cache = teamCache[t.teamId];
       var mine = cache && cache.assistants ? cache.assistants[t.slotId] : '';

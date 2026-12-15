@@ -6844,7 +6844,7 @@ async function pageTarget() {
       await js(`window.__stub.routes['POST /api/teams/team1/agents/slotB/replace'] = { success: true, data: { slot_id: 'slotB' } }; window.__calls.length = 0; 0`);
       await js(`document.querySelector('.aiondx-acct-menu [data-assistant="${swaps[0].assistant}"]').click(); 0`);   // the menu can run past a short page: a real press would miss it
       check(sc, 'a click asks first: what stays, what is new, and that the team stops', /Swap this member for/.test(await js(`(document.querySelector('.aiondx-acct-menu') || {}).textContent || ''`)) && /Every agent in this team stops now/.test(await js(`(document.querySelector('.aiondx-acct-menu') || {}).textContent || ''`)));
-      // R-170 (core-0028): the confirmation says the transcript stays; read light and dark, and it must fit in the window
+      // R-170 (core-0030): the confirmation says the transcript stays; read light and dark, and it must fit in the window
       const swapText = await js(`(document.querySelector('.aiondx-acct-menu') || {}).textContent || ''`);
       check(sc, 'the confirmation says the transcript stays and that the agent has not read the other agent\'s work', /its transcript stay/.test(swapText) && /has not read what the other agent did/.test(swapText), swapText.slice(0, 300));
       for (const theme of ['light', 'dark']) {

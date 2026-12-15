@@ -1,6 +1,6 @@
-# core-0028-lane-transcript: a team lane keeps its transcript whatever agent works in it (R-170, December 14th, 2026)
+# core-0030-lane-transcript: a team lane keeps its transcript whatever agent works in it (R-170, December 14th, 2026)
 
-Patch: `0001-lane-transcript.patch` in this folder. Applies after core-0001 to core-0027. Target: AionCore v0.2.2.
+Patch: `0001-lane-transcript.patch` in this folder. Applies after core-0001 to core-0029 (core-0028 and core-0029 are the human-only routes and message headers). Target: AionCore v0.2.2.
 
 ## The problem
 
@@ -23,8 +23,8 @@ Messages sort by `(created_at, id)`, so two agents' turns interleave in time ord
 (empty after the move), as core-0006 left it. The agent that comes back resumes its own session, which does not contain what the other
 agent did in between; the transcript on screen does.
 
-Work on it: `.tmp\core-base28.ps1` (a worktree `.tmp\core28` with core-0001..0027 committed), then
-`git -C .tmp\core28 diff HEAD --output=patches\core-0028-lane-transcript\0001-lane-transcript.patch`.
+Work on it: `.tmp\core-base28.ps1` (a worktree `.tmp\core28` with core-0001..0029 committed), then
+`git -C .tmp\core28 diff HEAD --output=patches\core-0030-lane-transcript\0001-lane-transcript.patch`.
 
 ## Verify
 
