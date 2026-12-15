@@ -722,7 +722,8 @@ namespace AionDx
             "  aiondx mcp list|tools|call|add|update|remove|test|enable|disable|status ...   the user's MCP servers (aiondx mcp help)\n" +
             "  aiondx setup scan | apply --all ...   bring the other AI apps' setup into AionDX (aiondx setup help)\n" +
             "  aiondx github [status | repos | create NAME [--public]]   the user's GitHub, through git's own sign-in (aiondx github help)\n" +
-            "  aiondx usage [--all]        your Claude account's 5-hour and weekly usage, resets, and whether a limit is reached\n" +
+            "  aiondx usage [--all]        Claude usage, plus Codex plan usage with --all\n" +
+            "  aiondx usage --codex        local ChatGPT / Codex plan windows and resets\n" +
             "  aiondx accounts [add | move --to NAME [--member NAME]]   the user's Claude accounts: which are signed in, add one, move a chat to one\n" +
             "  aiondx usage alert --at 80  alert the team lead (or all, or you) the moment usage crosses 80% (see aiondx usage help)\n" +
             "  aiondx member list|set|replace|assistants   read and change what each team member runs on, yourself included: agent, model, effort, mode (aiondx member help)\n" +
@@ -1001,6 +1002,7 @@ namespace AionDx
             "Usage:\n" +
             "  aiondx usage [--all]     your Claude account's usage: the 5-hour and weekly windows, how much is used, when each resets,\n" +
             "                           and whether a limit is reached. --all adds every account AionDX has a reading for.\n" +
+            "  aiondx usage --codex     local ChatGPT / Codex plan windows and resets\n" +
             "  aiondx usage alert --at PERCENT [--window 5h|week] [--notify lead|all|self] [--message TEXT]\n" +
             "                           a usage alert: the moment the account's usage crosses PERCENT, AionDX sends a message at once (into the\n" +
             "                           running turn, the way Respond now does) to the team lead, to every member on that account, or to you.\n" +
@@ -1068,6 +1070,37 @@ namespace AionDx
             return sb.ToString();
         }
 
+        // Run the same local, usage-only reader as the desktop. A standalone
+        // Codex query works without an AionCore session or a renderer.
+        static string CodexUsageText()
+        {
+            try
+            {
+                var engine = DxEngine("codex-usage.js");
+                if (engine == null) return "";
+                var start = new System.Diagnostics.ProcessStartInfo(engine.Item2, Q(engine.Item1))
+                {
+                    UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true
+                };
+                start.EnvironmentVariables.Remove("NODE_OPTIONS");
+                using (var process = System.Diagnostics.Process.Start(start))
+                {
+                    if (process == null) return "";
+                    var output = process.StandardOutput.ReadToEndAsync();
+                    if (!process.WaitForExit(5000) || process.ExitCode != 0) return "";
+                    var record = Json.DeserializeObject(output.GetAwaiter().GetResult()) as Dictionary<string, object>;
+                    if (record == null) return "";
+                    var sb = new StringBuilder("ChatGPT / Codex plan usage (local snapshot):\n");
+                    foreach (var window in new[] {
+                        WindowLine("  5-hour window", Sub(record, "five_hour")),
+                        WindowLine("  Weekly window", Sub(record, "seven_day"))
+                    }) if (window != null) sb.Append(window).Append('\n');
+                    return sb.ToString();
+                }
+            }
+            catch (Exception) { return ""; }
+        }
+
         /** usage_status and aiondx usage. */
         static string UsageText(bool all)
         {
@@ -1098,6 +1131,11 @@ namespace AionDx
                     if (others++ == 0) sb.Append('\n');
                     sb.Append(UsageRecordText(rec, "another account"));
                 }
+            }
+            if (all)
+            {
+                var codex = CodexUsageText();
+                if (codex.Length > 0) sb.Append('\n').Append(codex);
             }
             return sb.ToString();
         }
@@ -1909,23 +1947,36 @@ namespace AionDx
             "A block that cannot be drawn is refused with its line and the fix. Look (aiondx doc look) at every chart and drawing before saying done.";
 
         /** The engine (dxdocs.js) and something to run it with: AionDX's own runtime (AionDX.exe as Node), else node on PATH. */
-        static Tuple<string, string> DxEngine()
+        static Tuple<string, string> DxEngine(string script = "dxdocs.js")
         {
             var cands = new List<string>();
             var own = Path.GetDirectoryName(System.Reflection.Assembly.GetExecutingAssembly().Location);
-            cands.Add(Path.Combine(own, "dxdocs.js"));
+            cands.Add(Path.Combine(own, script));
             string payload = null;
             try { using (var k = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(@"Software\AionDX\AionDX")) payload = k == null ? null : k.GetValue("PayloadDir") as string; } catch (Exception) { }
-            if (!string.IsNullOrEmpty(payload)) cands.Add(Path.Combine(payload, "bin", "dxdocs.js"));
+            if (!string.IsNullOrEmpty(payload)) cands.Add(Path.Combine(payload, "bin", script));
             var env = Environment.GetEnvironmentVariable("AIONDX_DXDOCS");
-            if (!string.IsNullOrEmpty(env)) cands.Insert(0, env);
+            if (script == "dxdocs.js" && !string.IsNullOrEmpty(env)) cands.Insert(0, env);
             var engine = cands.FirstOrDefault(File.Exists);
+            if (engine == null && script != "dxdocs.js") return null;
             if (engine == null) throw new ToolError("DX Docs is not installed with this AionDX (no dxdocs.js beside the aiondx tool). Install AionDX 0.27.5 or later.");
             string runtime = null;
             if (!string.IsNullOrEmpty(payload))
             {
                 var app = Path.GetFullPath(Path.Combine(payload, "..", "..", "AionDX.exe"));
-                if (File.Exists(app)) runtime = app;
+                if (script == "dxdocs.js" && File.Exists(app)) runtime = app;
+            }
+            if (script != "dxdocs.js")
+            {
+                foreach (string bin in new[] { own, string.IsNullOrEmpty(payload) ? null : Path.Combine(payload, "bin") })
+                {
+                    if (bin == null) continue;
+                    string managed = Path.GetFullPath(Path.Combine(bin, "..", "..", "bundled-aioncore", "win32-x64", "managed-resources", "node"));
+                    if (!Directory.Exists(managed)) continue;
+                    runtime = Directory.GetDirectories(managed, "node-v*-win-x64").OrderByDescending(x => x)
+                        .Select(x => Path.Combine(x, "node.exe")).FirstOrDefault(File.Exists);
+                    if (runtime != null) break;
+                }
             }
             if (runtime == null)
             {
@@ -1934,6 +1985,7 @@ namespace AionDx
                     try { var f = Path.Combine(d.Trim('"'), "node.exe"); if (File.Exists(f)) { runtime = f; break; } } catch (Exception) { }
                 }
             }
+            if (runtime == null && script != "dxdocs.js") return null;
             if (runtime == null) throw new ToolError("Nothing to run DX Docs with: AionDX's own program was not found and node is not on PATH.");
             return Tuple.Create(engine, runtime);
         }
@@ -2585,6 +2637,12 @@ namespace AionDx
 
         static int UsageCli(string[] args, StreamWriter o)
         {
+            if (args.Length == 2 && args[1] == "--codex")
+            {
+                string codex = CodexUsageText();
+                o.WriteLine(codex.Length > 0 ? codex.TrimEnd() : "No current ChatGPT / Codex plan usage reading.");
+                return 0;
+            }
             if (args.Length > 1 && (args[1] == "help" || args[1] == "--help" || args[1] == "-h")) { o.WriteLine(UsageHelp); return 0; }
             try
             {

@@ -157,6 +157,7 @@ Say "patch 0010 applied (report: $work\0010-report.txt)"
 # Patch 0020's main-process side: one narrow IPC handler for the Windows Firewall rule (built in main, run through
 # resources\elevate.exe on the user's click) and window.aiondxMobile in the preload. After 0010, which edits the same preload line.
 Run $node @("$root\patches\0020-mobile-settings\apply.js", $ext) 'patch 0020 (main, preload)'
+Run $node @("$root\patches\0024-codex-usage\apply.js", $ext) 'patch 0024 (main, preload)'
 # The AionDX names (a request of 2026-11-01): AionUi is renamed to AionDX across the app, except the licence notices, web addresses and the stored values
 # tools\brand-names.js lists. Patch 0015 goes after it: it holds the old data folder's name, which must stay as written.
 # The two unpacked scripts stay stock here (the pack step refuses changes to unpacked files); they are renamed in the stage below.
@@ -264,6 +265,7 @@ Set-Content -Path (Join-Path $bin "aiondx-data-move.cmd") -Encoding Ascii -Value
 Copy-Item "$root\patches\0009-identity\icon\aiondx.ico" "$payload\icons\aiondx.ico"
 Copy-Item "$root\patches\0007-loop-tool\skill\aiondx-loop" "$payload\skills\aiondx-loop" -Recurse
 Copy-Item "$root\patches\0004-setup-butler\skill\aiondx-setup" "$payload\skills\aiondx-setup" -Recurse
+Copy-Item "$root\patches\0024-codex-usage\codex-usage.js" $bin
 Say "payload: $((Get-ChildItem $bin | ForEach-Object Name) -join ', '); skills aiondx-loop, aiondx-setup"
 
 # 5. Licences and the notice of changes (Apache-2.0, section 4).
@@ -322,7 +324,7 @@ $release = [ordered]@{
   files = [ordered]@{ 'AionDX.exe' = $exeSha; 'resources/app.asar' = $asarSha; 'resources/bundled-aioncore/win32-x64/aioncore.exe' = $coreSha }
   appBytes = $stageBytes
   patches = @('0001-renderer-dx', '0002-claude-model-currency', '0003-local-account', '0004-setup-butler', '0005-claude-exe-shim',
-    '0006-butler-to-antigravity', '0007-loop-tool', '0008-agy-signin', '0009-identity', '0010-official-identity', '0011-voice', '0020-mobile-settings') + @($(if ($coreRec) { @($coreRec.patches) } else { @() }))
+    '0006-butler-to-antigravity', '0007-loop-tool', '0008-agy-signin', '0009-identity', '0010-official-identity', '0011-voice', '0020-mobile-settings', '0024-codex-usage') + @($(if ($coreRec) { @($coreRec.patches) } else { @() }))
   userFiles = @($userFiles)
 }
 [IO.File]::WriteAllText("$payload\release.json", ($release | ConvertTo-Json -Depth 6), $utf8)
