@@ -101,6 +101,9 @@ const ask = async (req) => { const r = await svc.handle(req); answers.push(r); r
     check('status also gives which chat runs on which account, for the agent button', r.chats && r.chats['conv-1'] === 'second', JSON.stringify(r.chats));
     const h = svc.homeFor('conv-1'), h0 = svc.homeFor('conv-9');
     check('homeFor gives the chat\'s folder and the account\'s name; a chat on no account gets the PC\'s own', h.home === dir2 && h.label === 'Client B (work)' && h0.id === 'default' && h0.home === ownHome, JSON.stringify([h, h0]));
+    const own2 = path.join(home, 'elsewhere-codex');
+    const svcH = M.create({ home, dataDir: () => data, spawn: fakeSpawn, execFile: fakeExecFile, findCodex: () => null, env: { PATH: '', CODEX_HOME: own2 } });
+    check('with CODEX_HOME set, the PC\'s own sign-in is that folder, as Codex itself reads it; added accounts keep theirs', svcH.homeFor('conv-9').home === own2 && svcH.homeFor('conv-1').home === dir2, JSON.stringify([svcH.homeFor('conv-9'), svcH.homeFor('conv-1')]));
     r = await ask({ op: 'bind', conversation: 'conv-1', account: 'nobody' });
     check('bind to an account that does not exist is refused', !r.ok, JSON.stringify(r));
     r = await ask({ op: 'bind', conversation: 'conv-1', account: 'default' });

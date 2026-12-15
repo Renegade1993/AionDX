@@ -61,11 +61,31 @@ const WORK = path.join(os.tmpdir(), 'aiondx-swap-work');
       return [r.status, j]; })()`);
     const data = (r) => (r && r[1] && r[1].data !== undefined) ? r[1].data : (r && r[1]);
 
+    // A fresh profile's first-run setup (aiondx.provisioned) reloads the page once, and a request made across that reload is cut off: on
+    // December 14th, 2026 the team was provisioned and its answer never came back. Wait for the setup's record, then for the reload.
+    let prov = null;
+    for (let i = 0; i < 60; i++) {
+      const st = await call('GET', '/api/settings/client');
+      const d = st && st[1] ? (st[1].data !== undefined ? st[1].data : st[1]) : null;
+      prov = d && d['aiondx.provisioned'];
+      if (prov && Number(prov.v) >= 2) break;
+      await sleep(1000);
+    }
+    await app.js('window.__swapMark = 1; 0');
+    for (let i = 0; i < 20; i++) {
+      const st = await app.js('[!!window.__swapMark, !!window.__aionDx && !!window.__backendPort, sessionStorage.getItem("aionui.dx.provision-reloaded")]');
+      if (st && !st[0] && st[1]) break;          // reloaded and up again
+      if (st && st[0] && st[2] && i >= 2) break; // this window already reloaded once, before the mark
+      if (st && st[0] && i >= 8) break;          // no reload came
+      await sleep(500);
+    }
+    check('the first-run setup has finished before anything is made', prov && Number(prov.v) >= 2, JSON.stringify(prov));
+
     // asked until the app has its session and its agents (2026-12-03: the first answer was an empty list in two release runs)
     let as = null, list = [];
     for (let i = 0; i < 40; i++) {
       as = await call('GET', '/api/assistants');
-      list = (data(as) || []).filter((a) => a && a.id && a.enabled !== false);
+      list = (data(as) || []).filter((a) => a && a.id && a.enabled !== false && a.team_selectable !== false);   // AionCore refuses the rest for a team
       if (as && as[0] === 200 && list.length >= 2) break;
       await sleep(1000);
     }
@@ -74,19 +94,25 @@ const WORK = path.join(os.tmpdir(), 'aiondx-swap-work');
     // Prefer assistants of different kinds, so the swap changes the backend.
     const byBackend = {};
     list.forEach((a) => { const k = (a.agent && (a.agent.acp_backend || a.agent.type)) || '?'; if (!byBackend[k]) byBackend[k] = a; });
-    const kinds = Object.keys(byBackend);
+    // Claude to Codex and back is the swap a user reported losing a lane's history on (December 14th, 2026), so that pair comes first;
+    // AionCore's own agent (aionrs) needs a model provider this fresh profile does not have, and a team led by it fails to start.
+    const order = ['claude', 'codex'];
+    const kinds = Object.keys(byBackend).sort((x, y) => ((order.indexOf(x) + 1) || 99) - ((order.indexOf(y) + 1) || 99));
     const a1 = byBackend[kinds[0]], a2 = byBackend[kinds[1]] || list[1];
+    console.log('assistants:', list.map((a) => a.id + ':' + ((a.agent && (a.agent.acp_backend || a.agent.type)) || '?') + (a.team_selectable === undefined ? '' : ':team=' + a.team_selectable)).join(' '));
     console.log('using', a1.id, '(' + kinds[0] + ') and', a2.id, '(' + (kinds[1] || kinds[0]) + ')');
 
     const made = await call('POST', '/api/teams', { name: 'Swap test', workspace: WORK, agents: [
       { assistant_id: a1.id, name: 'Lead', role: 'lead', model: '' }, { assistant_id: a1.id, name: 'Worker', role: 'teammate', model: '' }] });
     const team = data(made);
-    check('a team is created with a lead and a worker', made[0] >= 200 && made[0] < 300 && team && team.id && (team.assistants || team.agents || []).length === 2, made[0] + ' ' + JSON.stringify(made[1]).slice(0, 300));
+    check('a team is created with a lead and a worker', made[0] >= 200 && made[0] < 300 && team && team.id && (team.assistants || team.agents || []).length === 2, made[0] + ' ' + String(JSON.stringify(made[1])).slice(0, 300));
     if (!team || !team.id) throw new Error('no team, nothing more to test');
-    const roster = async () => { const g = await call('GET', '/api/teams/' + team.id); const d = data(g) || {}; return d.assistants || d.agents || []; };
+    let lastTeam = null;
+    const roster = async () => { const g = await call('GET', '/api/teams/' + team.id); lastTeam = g; const d = data(g) || {}; return d.assistants || d.agents || []; };
     let r0 = await roster();
     const worker = r0.find((m) => m.name === 'Worker'), lead = r0.find((m) => m.role === 'lead' || m.role === 'leader');
-    check('the roster has both', worker && lead, JSON.stringify(r0).slice(0, 300));
+    check('the roster has both', worker && lead, JSON.stringify(lastTeam).slice(0, 500));
+    if (!worker || !lead) throw new Error('no roster, nothing more to test');
 
     // 1. Swap the worker.
     const swapped = await call('POST', '/api/teams/' + team.id + '/agents/' + worker.slot_id + '/replace', { assistant_id: a2.id, name: 'Coder' });

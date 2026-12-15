@@ -49,7 +49,9 @@ function create(opts) {
   const dataDir = o.dataDir || (() => null);
   const spawn = o.spawn || cp.spawn;
   const execFile = o.execFile || cp.execFile;
-  const ownHome = path.join(home, '.codex');
+  // the PC's own sign-in is where Codex itself looks when nothing is set for the chat: CODEX_HOME as AionDX (so AionCore, so Codex) has it,
+  // else %USERPROFILE%\.codex
+  const ownHome = (env0.CODEX_HOME && String(env0.CODEX_HOME).trim()) || path.join(home, '.codex');
   const folderOf = (name) => path.join(home, '.codex-' + name);
   const fileOf = () => { const d = dataDir(); return d ? path.join(d, 'aiondx-codex-accounts.json') : null; };
   const load = () => {
