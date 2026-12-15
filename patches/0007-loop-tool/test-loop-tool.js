@@ -200,6 +200,16 @@ server = http.createServer((req, res) => {
         { id: 'm4', type: 'text', position: 'left', hidden: false, created_at: 4000, content: { content: 'Map built.\nTwo files changed.' } }];
       return reply(res, 200, { success: true, data: { items, oldest_cursor: older ? null : 'cur1', newest_cursor: 'cur9', has_more_before: !older, has_more_after: false } });
     }
+    if (req.method === 'GET' && (m = url.pathname.match(/^\/api\/conversations\/([^/]+)\/messages\/search$/))) {
+      // core-0031: one chat's messages holding every word, newest first.
+      if (m[1] === 'convOld') return reply(res, 404, { success: false, message: 'Message search not found' });
+      if (!conversations[m[1]]) return reply(res, 404, { success: false, message: 'Conversation ' + m[1] + ' not found' });
+      const long = 'x'.repeat(600) + ' the HERON code word is here ' + 'y'.repeat(600);
+      const items = [
+        { id: 'h2', type: 'text', position: 'left', hidden: false, created_at: 6000, content: { content: long } },
+        { id: 'h1', type: 'text', position: 'right', hidden: false, created_at: 5000, content: { content: 'what is the heron code word?' } }];
+      return reply(res, 200, { success: true, data: { words: (url.searchParams.get('q') || '').split(' '), items: items.slice(0, Number(url.searchParams.get('limit')) || 20) } });
+    }
     if (req.method === 'GET' && (m = url.pathname.match(/^\/api\/conversations\/([^/]+)$/))) {
       // The solo chat was started with aiondx-loop, and (as AionDX's AionCore build keeps it) its agent reported it connected.
       const more = m[1] === 'convS' ? { extra: { mcp_server_ids: ['mcp-1'], mcp_servers: [{ id: 'mcp-1', name: 'aiondx-loop' }] },
@@ -1222,6 +1232,26 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   check('an unknown chat gives AionUi\'s answer', cr.status === 1 && /404 to GET \/api\/conversations\/convZZ\/messages/.test(cr.stdout), cr.stdout);
   cr = await cli(['chat', 'read', 'convL', '--last', 'x'], 'convS');
   check('a bad --last is refused', cr.status === 1 && /--last takes a number/.test(cr.stdout), cr.stdout);
+  // core-0031 (0.28.11): an agent that took over a lane searches its history and reads around a hit
+  let cs = await cli(['chat', 'search', 'convL', 'heron', 'code word'], 'convS');
+  const csq = requests.filter((q) => q.path === '/api/conversations/convL/messages/search').pop();
+  check('chat search asks for every word (a phrase quoted) and lists hits newest first with their ids and a snippet around the word',
+    cs.status === 0 && csq && new URLSearchParams(csq.query).get('q') === 'heron "code word"' && /limit=20/.test(csq.query) &&
+    /^Search of convL for heron "code word": 2 messages, newest first\./.test(cs.stdout) && /--- agent, [^\n]*, id h2\n\.\.\.x+ the HERON code word is here y+\.\.\./.test(cs.stdout) &&
+    /--- user, [^\n]*, id h1\nwhat is the heron code word\?/.test(cs.stdout) && /aiondx chat read convL --around MESSAGE_ID/.test(cs.stdout), cs.stdout);
+  cs = await cli(['chat', 'search', 'convL', 'heron', '--limit', '1', '--all'], 'convS');
+  check('chat search --limit and --all go to AionDX, and a full page offers the older matches', cs.status === 0 &&
+    /limit=1/.test(requests.filter((q) => q.path === '/api/conversations/convL/messages/search').pop().query) && /all=true/.test(requests.filter((q) => q.path === '/api/conversations/convL/messages/search').pop().query) &&
+    /Older matches: aiondx chat search convL heron --before-ms 6000/.test(cs.stdout), cs.stdout);
+  cs = await cli(['chat', 'search', 'convL'], 'convS');
+  check('chat search with no words says what it needs', cs.status === 1 && /Give the words to look for/.test(cs.stdout), cs.stdout);
+  cs = await cli(['chat', 'search', 'convOld', 'heron'], 'convS');
+  check('chat search on an AionCore without the route says so and how to page instead', cs.status === 1 && /older than 0\.28\.11/.test(cs.stdout) && /chat read convOld --last 200/.test(cs.stdout), cs.stdout);
+  cr = await cli(['chat', 'read', 'convL', '--around', 'm4', '--last', '6'], 'convS');
+  check('chat read --around asks for the window around one message and marks it', cr.status === 0 &&
+    /anchor_message_id=m4/.test(requests.filter((q) => q.path === '/api/conversations/convL/messages').pop().query) && /around m4:/.test(cr.stdout) && /--- agent, [^\n]*\(the message searched for\)\nMap built\./.test(cr.stdout), cr.stdout);
+  cr = await cli(['chat', 'read', 'convL', '--around', 'm4', '--before', 'cur1'], 'convS');
+  check('chat read takes one of --before, --after and --around', cr.status === 1 && /Use one of --before, --after and --around/.test(cr.stdout), cr.stdout);
   cr = await cli(['chat', 'read', 'convL'], 'convS');
   check('reading changes nothing: only GETs', requests.filter((q) => /\/api\/conversations\/convL\/messages$/.test(q.path)).every((q) => q.method === 'GET'), '');
 

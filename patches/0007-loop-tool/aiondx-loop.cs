@@ -107,7 +107,7 @@ namespace AionDx
             return dx;
         }
 
-        const string Version = "1.18.0";
+        const string Version = "1.18.1";
         const long HoldDefault = 45;   // minutes of short replies the Loop keeps the cache warm through (aiondx-ui.js HOLD_MIN)
         const long HoldMax = 240;      // aiondx-ui.js HOLD_MIN_MAX
         const long ResumeWarmMaxMs = 50 * 60000;   // aiondx-ui.js RESUME_WARM_MAX_MS
@@ -731,6 +731,7 @@ namespace AionDx
             "  aiondx config list|get|set|reset   every AionDX option and how to change it (aiondx config help): links, spelling, Stop timing, voice, long chats\n" +
             "  aiondx team show ID|NAME | team list   a team's layout, lead first, with each member's chat id (a @@ team mention is an invitation to read it)\n" +
             "  aiondx chat read CHAT_ID [--last N] [--before CURSOR] [--all]   read any of the user's chats: its newest messages, oldest first\n" +
+            "  aiondx chat search CHAT_ID WORDS [--limit N] [--all]   find the messages of a chat that hold all the words (a lane's history too)\n" +
             "  aiondx doc where|list|create|read|update|comments|reply ...   DX Docs, AionDX's own living documents in the chat's sidebar (aiondx doc help)\n" +
             "  aiondx context [--json]   how full this chat's context is, when its cache runs out, and whether AionDX compacts it automatically\n" +
             "  aiondx send --to CHAT_ID --message TEXT | --message-file FILE   tell another of the user's chats something (aiondx send help)\n" +
@@ -1655,10 +1656,15 @@ namespace AionDx
 
         const string ChatHelp =
             "Usage:\n" +
-            "  aiondx chat read CHAT_ID [--last N] [--before CURSOR] [--all]\n" +
-            "The chat's newest N messages (default 20, at most 200), oldest first: what the user wrote and what the agent answered.\n" +
-            "--before CURSOR reads the page before (the cursor is printed at the end); --all also lists tool calls and notices.\n" +
-            "Reading changes nothing in the chat and is not seen by its agent.";
+            "  aiondx chat read CHAT_ID [--last N] [--before CURSOR | --after CURSOR | --around MESSAGE_ID] [--all]\n" +
+            "  aiondx chat search CHAT_ID WORDS [--limit N] [--before-ms MS] [--all]\n" +
+            "read: the chat's newest N messages (default 20, at most 200), oldest first: what the user wrote and what the agent answered.\n" +
+            "  --before CURSOR reads the page before (the cursor is printed at the end), --after CURSOR the page after; --around MESSAGE_ID\n" +
+            "  reads the messages around one (an id from search); --all also lists tool calls and notices.\n" +
+            "search: the messages that hold every word (ASCII letters in either case; \"a phrase\" in double quotes is one word), newest\n" +
+            "  first, each with its id for read --around. Text messages only unless --all; at most --limit (default 20, at most 100).\n" +
+            "  An agent that took over a team lane finds the lane's whole history this way, in its own chat.\n" +
+            "Reading and searching change nothing in the chat and are not seen by its agent.";
 
         static object[] TeamMembers(Dictionary<string, object> team)
         {
@@ -1875,8 +1881,10 @@ namespace AionDx
             if (args.Length < 2 || args[1] == "help" || args[1] == "--help" || args[1] == "-h") { o.WriteLine(ChatHelp); return args.Length < 2 ? 2 : 0; }
             try
             {
-                if (args[1].ToLowerInvariant() != "read") throw new ToolError("Unknown chat command \"" + args[1] + "\".\n" + ChatHelp);
-                string chat = null, before = null;
+                string sub = args[1].ToLowerInvariant();
+                if (sub == "search") return ChatSearch(args, o);
+                if (sub != "read") throw new ToolError("Unknown chat command \"" + args[1] + "\".\n" + ChatHelp);
+                string chat = null, before = null, after = null, around = null;
                 int last = 20;
                 bool all = false;
                 for (int i = 2; i < args.Length; i++)
@@ -1886,20 +1894,26 @@ namespace AionDx
                     if (eq > 0) { inline = x.Substring(eq + 1); x = x.Substring(0, eq); }
                     if (x == "--last") { int n; if (!int.TryParse(inline ?? Next(args, ref i, x), out n) || n < 1) throw new ToolError("--last takes a number of messages."); last = Math.Min(n, 200); }
                     else if (x == "--before") before = inline ?? Next(args, ref i, x);
+                    else if (x == "--after") after = inline ?? Next(args, ref i, x);
+                    else if (x == "--around") around = (inline ?? Next(args, ref i, x)).Trim();
                     else if (x == "--all") all = true;
                     else if (x.StartsWith("--")) throw new ToolError("Unknown option " + x + ".\n" + ChatHelp);
                     else if (chat == null) chat = x.Trim();
                     else throw new ToolError("One chat id at a time.\n" + ChatHelp);
                 }
                 if (string.IsNullOrEmpty(chat)) throw new ToolError("Name the chat: aiondx chat read CHAT_ID.");
+                if ((before != null ? 1 : 0) + (after != null ? 1 : 0) + (around != null ? 1 : 0) > 1) throw new ToolError("Use one of --before, --after and --around.");
                 string name = null;
                 try { var c = Api("GET", "/api/conversations/" + Uri.EscapeDataString(chat), null) as Dictionary<string, object>; if (c != null) name = Str(c, "name"); }
                 catch (ToolError) { }
                 var page = Api("GET", "/api/conversations/" + Uri.EscapeDataString(chat) + "/messages?limit=" + last +
-                               (before != null ? "&before=" + Uri.EscapeDataString(before) : ""), null) as Dictionary<string, object>;
+                               (before != null ? "&before=" + Uri.EscapeDataString(before) : "") +
+                               (after != null ? "&after=" + Uri.EscapeDataString(after) : "") +
+                               (around != null ? "&anchor_message_id=" + Uri.EscapeDataString(around) : ""), null) as Dictionary<string, object>;
                 var items = page != null && page.ContainsKey("items") ? page["items"] as object[] : null;
                 if (items == null) throw new ToolError("AionDX did not list that chat's messages.");
-                o.WriteLine("Chat: " + (name ?? chat) + " (" + chat + "), " + items.Length + " message" + (items.Length == 1 ? "" : "s") + (before != null ? " before the cursor" : ", the newest") + ":");
+                string which = before != null ? " before the cursor" : after != null ? " after the cursor" : around != null ? " around " + around : ", the newest";
+                o.WriteLine("Chat: " + (name ?? chat) + " (" + chat + "), " + items.Length + " message" + (items.Length == 1 ? "" : "s") + which + ":");
                 int shown = 0;
                 foreach (var m in items.OfType<Dictionary<string, object>>())
                 {
@@ -1910,17 +1924,103 @@ namespace AionDx
                     string text = type == "text" ? MessageText(m) : null;
                     long at = Long(m, "created_at");
                     string when = at > 0 ? DateTimeOffset.FromUnixTimeMilliseconds(at).ToLocalTime().ToString("MMM d HH:mm") : "";
-                    if (text != null) { o.WriteLine("--- " + who + ", " + when); o.WriteLine(text.TrimEnd()); shown++; }
+                    string mark = around != null && Str(m, "id") == around ? " (the message searched for)" : "";
+                    if (text != null) { o.WriteLine("--- " + who + ", " + when + mark); o.WriteLine(text.TrimEnd()); shown++; }
                     else if (all) { o.WriteLine("--- " + who + ", " + when + " [" + type + "]" + (MessageText(m) != null ? " " + OneLine(MessageText(m)) : "")); shown++; }
                 }
                 if (shown == 0) o.WriteLine("(no text messages on this page" + (all ? "" : "; --all lists tool calls and notices") + ")");
                 bool more = page.ContainsKey("has_more_before") && page["has_more_before"] is bool && (bool)page["has_more_before"];
                 if (more && Str(page, "oldest_cursor") != null)
                     o.WriteLine("Older messages: aiondx chat read " + chat + " --last " + last + " --before " + Str(page, "oldest_cursor"));
+                bool newer = page.ContainsKey("has_more_after") && page["has_more_after"] is bool && (bool)page["has_more_after"];
+                if (newer && (before != null || around != null) && Str(page, "newest_cursor") != null)
+                    o.WriteLine("Newer messages: aiondx chat read " + chat + " --last " + last + " --after " + Str(page, "newest_cursor"));
                 return 0;
             }
             catch (ToolError e) { o.WriteLine(e.Message); return 1; }
             catch (Exception e) { o.WriteLine("Reading the chat failed: " + e.Message); return 1; }
+        }
+
+        /// <summary>aiondx chat search (core-0031): one chat's messages holding every word, newest first, each with its id for
+        /// read --around. An agent that took over a team lane searches the lane's history in its own chat this way.</summary>
+        static int ChatSearch(string[] args, StreamWriter o)
+        {
+            try
+            {
+                string chat = null;
+                var words = new List<string>();
+                int limit = 20;
+                long beforeMs = 0;
+                bool all = false;
+                for (int i = 2; i < args.Length; i++)
+                {
+                    string x = args[i], inline = null;
+                    int eq = x.StartsWith("--") ? x.IndexOf('=') : -1;
+                    if (eq > 0) { inline = x.Substring(eq + 1); x = x.Substring(0, eq); }
+                    if (x == "--limit") { int n; if (!int.TryParse(inline ?? Next(args, ref i, x), out n) || n < 1) throw new ToolError("--limit takes a number of messages."); limit = Math.Min(n, 100); }
+                    else if (x == "--before-ms") { if (!long.TryParse(inline ?? Next(args, ref i, x), out beforeMs) || beforeMs < 1) throw new ToolError("--before-ms takes a time in milliseconds."); }
+                    else if (x == "--all") all = true;
+                    else if (x.StartsWith("--")) throw new ToolError("Unknown option " + x + ".\n" + ChatHelp);
+                    else if (chat == null) chat = x.Trim();
+                    else words.Add(x.Contains(" ") ? "\"" + x.Trim().Trim('"') + "\"" : x);
+                }
+                if (string.IsNullOrEmpty(chat)) throw new ToolError("Name the chat: aiondx chat search CHAT_ID WORDS.");
+                string q = string.Join(" ", words).Trim();
+                if (q.Length == 0) throw new ToolError("Give the words to look for: aiondx chat search " + chat + " WORDS.");
+                Dictionary<string, object> res;
+                try
+                {
+                    res = Api("GET", "/api/conversations/" + Uri.EscapeDataString(chat) + "/messages/search?q=" + Uri.EscapeDataString(q) +
+                              "&limit=" + limit + (all ? "&all=true" : "") + (beforeMs > 0 ? "&before=" + beforeMs : ""), null) as Dictionary<string, object>;
+                }
+                catch (ToolError e)
+                {
+                    if (e.Message.Contains(" 404 ") && e.Message.Contains("/messages/search"))
+                        throw new ToolError("This AionDX cannot search a chat yet (its AionCore is older than 0.28.11). Page through it instead: aiondx chat read " + chat + " --last 200, then --before.");
+                    throw;
+                }
+                var items = res != null && res.ContainsKey("items") ? res["items"] as object[] : null;
+                if (items == null) throw new ToolError("This AionDX cannot search a chat yet (its AionCore is older than 0.28.11).");
+                var found = items.OfType<Dictionary<string, object>>().ToList();
+                o.WriteLine("Search of " + chat + " for " + q + ": " + (found.Count == 0 ? "nothing found" : found.Count + " message" + (found.Count == 1 ? "" : "s") + ", newest first" + (found.Count >= limit ? " (more may be older: --limit, or --before-ms with the oldest time below)" : "")) + ".");
+                long oldest = 0;
+                foreach (var m in found)
+                {
+                    string pos = Str(m, "position");
+                    string who = pos == "right" ? "user" : pos == "left" ? "agent" : "notice";
+                    long at = Long(m, "created_at");
+                    if (at > 0) oldest = at;
+                    string when = at > 0 ? DateTimeOffset.FromUnixTimeMilliseconds(at).ToLocalTime().ToString("yyyy-MM-dd HH:mm") : "";
+                    string type = Str(m, "type") ?? "?";
+                    string text = MessageText(m) ?? "";
+                    o.WriteLine("--- " + who + ", " + when + (type != "text" ? " [" + type + "]" : "") + ", id " + Str(m, "id"));
+                    o.WriteLine(SearchSnippet(text, words));
+                }
+                if (found.Count > 0)
+                {
+                    o.WriteLine("Read around one: aiondx chat read " + chat + " --around MESSAGE_ID [--last N]");
+                    if (found.Count >= limit && oldest > 0) o.WriteLine("Older matches: aiondx chat search " + chat + " " + q + " --before-ms " + oldest);
+                }
+                return 0;
+            }
+            catch (ToolError e) { o.WriteLine(e.Message); return 1; }
+            catch (Exception e) { o.WriteLine("Searching the chat failed: " + e.Message); return 1; }
+        }
+
+        /// <summary>Up to 400 characters of a found message, from a little before the first word found.</summary>
+        static string SearchSnippet(string text, List<string> words)
+        {
+            string t = System.Text.RegularExpressions.Regex.Replace(text ?? "", @"\s+", " ").Trim();
+            if (t.Length <= 400) return t;
+            int at = -1;
+            foreach (var w in words)
+            {
+                int k = t.IndexOf(w.Trim('"'), StringComparison.OrdinalIgnoreCase);
+                if (k >= 0 && (at < 0 || k < at)) at = k;
+            }
+            int start = Math.Max(0, (at < 0 ? 0 : at) - 120);
+            int len = Math.Min(400, t.Length - start);
+            return (start > 0 ? "..." : "") + t.Substring(start, len) + (start + len < t.Length ? "..." : "");
         }
 
         // ------------------------------------------------------------------ DX Docs (R-121): AionDX's own living documents

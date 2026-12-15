@@ -424,3 +424,14 @@ launcher, router and usage tap in place.
   a team lead, `! LLM Files\2026-11-17_skills-propose-moves-live-skill.md`). Written for C# 5 (the .NET Framework csc): no `when` filters.
 - `doc help` and the `dxdoc_update` description name `set_tab_color` and `color` on `add_tab`.
 - Tests: `test-loop-tool.js` 270 (three new: the live skill refused by folder, by SKILL.md and by a relative path; nothing moved).
+
+## December 14th, 2026: version 1.18.1, searching a chat (AionDX 0.28.11)
+
+- `chat search CHAT_ID WORDS [--limit N] [--all] [--before-ms MS]`: AionCore core-0031's `GET /api/conversations/{id}/messages/search`
+  (every word must appear; a word with a space is sent quoted, as one phrase). Prints each match newest first with who, when, its id and
+  up to 400 characters around the first word, then how to read around one and how to get older matches. An AionCore without the route
+  (404) is named with the way to page through instead.
+- `chat read` gains `--after CURSOR` and `--around MESSAGE_ID` (the messages route's `anchor_message_id`; the message is marked); only one
+  of `--before`, `--after` and `--around` at a time.
+- `skill\aiondx-loop\SKILL.md`: the new commands, and what an agent gets when it takes over a team lane (core-0031's handover).
+- Tests: `test-loop-tool.js` 319 (six new: search, its limit and `--all`, no words, an older AionCore, `--around`, and one cursor at a time).

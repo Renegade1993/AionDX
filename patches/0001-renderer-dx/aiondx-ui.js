@@ -256,7 +256,7 @@
     '"Delivery retry limit reached" notice; those can be stale.';
 
   // Shared with agents; see the header.
-  var BUILD = '2026-12-14.3';
+  var BUILD = '2026-12-14.4';
   var PAGE_LOADED_AT = /[?&]dxopen=0(&|$)/.test(String(location.search || '')) ? 0 : Date.now();   // (the test harness passes dxopen=0) 2026-10-31: nothing the Loop does starts within a minute of the page opening, and a resume time that passed before it opened is dropped
   var SHARED_PREFIX = 'aiondx.loop.';
   var STATUS_PREFIX = 'aiondx.loopstatus.';
@@ -792,7 +792,7 @@
   window.__aionDxVoiceSlot = true;   // patch 0011 puts its voice panel in the slot on Typing, links and voice only
   var DX_PAGES = [
     { id: 'agents', label: 'Agents', title: 'Agents', desc: 'Your agents: whether each is installed and answering, signing in, its cache, and how AionDX stops and keeps them working.' },
-    { id: 'chats', label: 'Chats and drives', title: 'Chats and drives', desc: 'Where your chats live, and how long chats are compacted and paged.' },
+    { id: 'chats', label: 'Chats and drives', title: 'Chats and drives', desc: 'Where your chats live, how long chats are compacted and paged, and what an agent gets when it takes over a team lane.' },
     { id: 'typing', label: 'Typing, links and voice', title: 'Typing, links and voice', desc: 'Spelling, reply quotes, where links open, the reading voice and the tips.' },
   ];
   var dxset = { page: null, el: {}, advanced: false };
@@ -1018,7 +1018,7 @@
       el.appendChild(adv);
     } else if (id === 'chats') {
       el.appendChild(buildDxCards(['places']));
-      addOpts(['Long chats']);
+      addOpts(['Long chats', 'Teams']);
     } else if (id === 'typing') {
       var o = addOpts(['Typing', 'Links', 'Voice', 'Help']);
       // the voice panel (patch 0011) goes in the Voice card, and only here (November 17th: it found the first AionDX card on any page)
@@ -1752,6 +1752,8 @@
       label: 'A long chat starts at', desc: 'Above this many message rows, AionDX does less work per change of the page, so typing stays quick.' },
     { id: 'lag.chainPages', group: 'Long chats', type: 'number', min: 1, max: 50, unit: 'pages', default: 3,
       label: 'Older pages loaded without scrolling', desc: 'A chat loads its older messages 50 at a time as you scroll up. When a page asks for more by itself, with no scrolling from you, only this many are fetched; the rest wait until you scroll.' },
+    { id: 'lanes.handover', group: 'Teams', type: 'number', min: 0, max: 400000, unit: 'characters', default: 60000,
+      label: 'History handed to an agent that takes over a lane', desc: 'When you swap the agent in a team lane, its next message starts with the lane\u2019s newest messages, up to this many characters (about 4 to a token), and how to search the rest; it can search the whole history any time with aiondx chat search. 0 sends only how to search.' },
     { id: 'via.loop', via: 'aiondx loop set --help', group: 'Other settings', type: 'command', label: 'The Loop', desc: 'Keeps an agent working: on or off, message, hold, compaction, per member.' },
     { id: 'via.usage', via: 'aiondx usage --help', group: 'Other settings', type: 'command', label: 'Usage meter and alerts', desc: 'Your Claude account’s usage, and alerts at a percentage.' },
     { id: 'via.mcp', via: 'aiondx mcp --help', group: 'Other settings', type: 'command', label: 'MCP servers', desc: 'Add, switch and call the MCP servers of a chat or of every chat.' },
@@ -1868,7 +1870,8 @@
     'Long chats': ['compact', 'Long chats', 'How a long chat is compacted and paged so it stays quick.'],
     'Skills': ['layers', 'Skills and compaction', 'What a compaction keeps for your skills.'],
     'Stop': ['stop', 'Stop', 'When AionDX offers its own Stop, and when it ends an agent that has not stopped.'],
-    'The Loop': ['loop', 'The Loop', 'What each Loop nudge says to an agent.']
+    'The Loop': ['loop', 'The Loop', 'What each Loop nudge says to an agent.'],
+    'Teams': ['robot', 'Team lanes', 'What an agent gets when it takes over a lane from another agent.']
   };
   /** The options of these groups (all when none named), for the Settings page that holds them. */
   function buildOptionsUi(groups) {
@@ -15138,16 +15141,18 @@
   // opens on the Welcome screen, marks it seen without showing it.
   var WHATS_NEW = {
     // the release being built: its date is set the day it is released (the Changelog shows it)
-    release: '0.28.10', date: '2026-12-14',
+    release: '0.28.11', date: '2026-12-14',
     items: [
+      ['A new agent in a lane knows its history', 'Swap the agent in a team lane and the one that takes over starts with the lane\u2019s newest messages (60,000 characters, about 15,000 tokens), and searches the rest whenever it needs to. An agent that comes back gets what was said while it was away. A line in the lane marks where it changed hands. Change the amount in Settings > AionDX > Chats and drives > Team lanes.']
+    ],
+    // earlier releases' items, shown to anyone who has not seen them (someone updating from 0.27.4 sees 0.27.5's too)
+    earlier: [{ release: '0.28.10', date: '2026-12-14', items: [
       ['A lane keeps its chat', 'In a team lane, click the agent button beside the model picker and pick another agent under Swap this member for: the lane keeps every message so far, in order, and swapping back keeps them too. An agent that worked in that lane before picks up its own session, but it has not read what the other agent did there, so tell it. A swap made by an agent (aiondx team replace) works the same way.'],
       ['Add an agent', 'Click + Add agent at the end of the new-chat page\u2019s agent row, in any chat\u2019s agent button, or in Settings > Account. Type a name at the top: it is the name everywhere, exactly as you typed it, brackets and all. Then press Sign in with Browser beside Claude or ChatGPT; Configure permissions opens set to the most that provider gives, and Continue in browser signs it in. The personal and work choice is gone: an agent added here works in every project. Each sign-in stays in its own folder on this PC.'],
       ['ChatGPT accounts', 'Pick ChatGPT in + Add agent to sign in a ChatGPT account through Codex, in your browser, with a code, or with an API key. Each one gets a pill on the new-chat page, ChatGPT (its name), and a Codex chat\u2019s agent button lists them: picking another moves the chat there with its memory. Settings > Account lists them with Sign in again and Remove. The usage bars, usage alerts and the Loop\u2019s wait at a limit read the account the chat runs on. A PC without Codex gets an Install Codex button.'],
       ['Usage for Codex teammates', 'A Codex (ChatGPT) member of a team shows its plan\u2019s use in its header, as a Claude member does: the 5-hour and weekly bars, with the percentage used and the reset time when you point at them. A window that has already reset is left out. A Codex chat\u2019s context ring shows how full its context is. Agents read the same with aiondx usage --codex. The figures come from Codex\u2019s own session records on this PC; no conversation is read.'],
       ['Agents cannot act as you', 'An agent can no longer answer a permission prompt or a question meant for you, switch a chat or team to another permission mode, turn on messages between chats, make a team from a chat or dissolve one, or change your password or sign-in: it is refused, and you still can. A teammate\u2019s message can no longer pretend to be from you. Agents still set up providers, MCP servers, skills, scheduled tasks and assistants when you ask.'],
-    ],
-    // earlier releases' items, shown to anyone who has not seen them (someone updating from 0.27.4 sees 0.27.5's too)
-    earlier: [{ release: '0.28.9', date: '2026-12-13', items: [
+    ] }, { release: '0.28.9', date: '2026-12-13', items: [
       ['Send a file with no words', 'Attach a file or a picture and press Send or Enter with the message box empty: the file goes by itself. Nothing is ever written into the box for it, and what you type stays as you typed it; 0.28.8’s “Attached:” line is gone.'],
       ['Pick a model any time', 'A chat that is stopped, or has not started yet, takes a new model or effort from its picker straight away: the picker no longer spins until you send a message. Agents can change a chat’s model, effort and mode with aiondx model, and any team member’s, their own included, with aiondx member set.'],
       ['A chat becomes the team', 'Right-click a chat and choose Make this a team: the name you type is the team’s name, and the chat itself becomes the team’s lead. It leaves the chat list and opens as the team, with Add member. Its menu has Open its team page and Dissolve.'],

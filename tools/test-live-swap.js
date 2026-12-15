@@ -5,7 +5,12 @@
  * nothing is spent and no agent runs. The staged app must carry AionDX's AionCore (tools\build-release.ps1 -AionDxCore).
  * core-0030: messages written into the lead's conversation (straight into the profile's database) follow the lane to the other assistant, and swapping back
  * gives the lane its first conversation again, with every message, in time order.
- *   node tools\test-live-swap.js
+ * core-0031: each swap marks a lane handover on the incoming conversation and a line in the lane, the search route finds the lane's words, and the first
+ * message to the lead after a swap delivers the handover (an agent coming back gets only what was said while it was away). That message starts the lead's agent
+ * for one turn on this PC's own sign-in; the session is stopped as soon as the handover is marked delivered. With --agent-turn the test waits for the agent's
+ * reply instead and checks that it names a code word that only the handed-over history contains.
+ * With --agent-turn=search the handover's budget is 0, so the agent has to search the lane for the word.
+ *   node tools\test-live-swap.js [--agent-turn | --agent-turn=search]
  */
 'use strict';
 const fs = require('fs');
@@ -30,8 +35,25 @@ if op == "seed":
         c.execute("insert into messages (%s) values (%s)" % (",".join(cols), ",".join("?" * len(cols))), [r[k] for k in cols])
     c.commit()
     print("seeded")
+elif op == "extra":
+    r = c.execute("select extra from conversations where id=?", (cid,)).fetchone()
+    print(r[0] if r else "null")
+elif op == "notices":
+    out = []
+    for (content,) in c.execute("select content from messages where conversation_id=? and type='tips' order by created_at, id", (cid,)):
+        try:
+            j = json.loads(content)
+        except Exception:
+            continue
+        if j.get("code") == "AIONDX_LANE_HANDOVER":
+            out.append(j.get("content"))
+    print(json.dumps(out))
+elif op == "replies":
+    since, skip = int(sys.argv[4]), sys.argv[5]
+    print(json.dumps([r[1] for r in c.execute("select id, content from messages where conversation_id=? and type='text' and position='left' and created_at>? order by created_at, id", (cid, since))
+                      if not r[0].startswith(skip)]))
 else:
-    print(json.dumps([r[0] for r in c.execute("select id from messages where conversation_id=? order by created_at, id", (cid,))]))
+    print(json.dumps([r[0] for r in c.execute("select id from messages where conversation_id=? and type='text' order by created_at, id", (cid,))]))
 `;
 function dbTool(profile, args) {
   const file = path.join(os.tmpdir(), 'aiondx-swap-db.py');
@@ -40,6 +62,13 @@ function dbTool(profile, args) {
   return (r.stdout || '').trim() + ((r.stderr || '').trim() ? ' ' + r.stderr.trim() : '');
 }
 const idsIn = (profile, cid) => { try { return JSON.parse(dbTool(profile, ['ids', cid])); } catch (e) { return null; } };
+const jsonOf = (profile, args) => { try { return JSON.parse(dbTool(profile, args)); } catch (e) { return null; } };
+const handoverOf = (profile, cid) => ((jsonOf(profile, ['extra', cid]) || {}).aiondx_lane_handover) || null;
+const leftAtOf = (profile, cid) => ((jsonOf(profile, ['extra', cid]) || {}).aiondx_lane_left_at) || null;
+// --agent-turn: the agent that comes back is asked for a code word that only the handed-over history contains. --agent-turn=search: the handover's
+// budget is set to 0 first, so it carries only how to search, and the agent has to search the lane to find the word.
+const AGENT_ARG = process.argv.find((a) => a === '--agent-turn' || a.startsWith('--agent-turn='));
+const AGENT_TURN = !!AGENT_ARG, AGENT_SEARCH = AGENT_ARG === '--agent-turn=search';
 
 let pass = 0, fail = 0;
 const check = (name, ok, detail) => { if (ok) pass++; else fail++; console.log((ok ? 'PASS  ' : 'FAIL  ') + name + (ok || detail === undefined ? '' : '   [' + String(detail).slice(0, 500) + ']')); };
@@ -50,7 +79,7 @@ const WORK = path.join(os.tmpdir(), 'aiondx-swap-work');
   let app = null;
   try {
     fs.mkdirSync(WORK, { recursive: true });   // a team's folder has to exist
-    app = await launch({ port: 9603, profile: path.join(os.tmpdir(), 'aiondx-swap-profile'), deadlineMs: 240000 });
+    app = await launch({ port: 9603, profile: path.join(os.tmpdir(), 'aiondx-swap-profile'), deadlineMs: AGENT_TURN ? 720000 : 300000 });   // an agent turn needs minutes
     for (let i = 0; i < 60; i++) { if ((await app.js('!!window.__aionDx && !!window.__backendPort')) === true) break; await sleep(1000); }
     // The page's own fetch, with its session: [status, body].
     const call = (method, url, body) => app.js(`(async () => {
@@ -132,6 +161,20 @@ const WORK = path.join(os.tmpdir(), 'aiondx-swap-work');
     check('the lead can be swapped: same slot and name, a new conversation', lswap[0] === 200 && lead2 && lead2.name === lead.name && lead2.conversation_id !== lead.conversation_id && (lead2.role === 'lead' || lead2.role === 'leader'), lswap[0] + ' ' + JSON.stringify(lead2));
     const moved = idsIn(app.profile, lead2.conversation_id), left = idsIn(app.profile, lead.conversation_id);
     check('core-0030: the lane\'s messages moved with it to the new agent\'s conversation', JSON.stringify(moved) === JSON.stringify(['first-0', 'first-1', 'first-2']) && left && left.length === 0, JSON.stringify([moved, left]));
+    const ho1 = handoverOf(app.profile, lead2.conversation_id), left1 = leftAtOf(app.profile, lead.conversation_id);
+    check('core-0031: the incoming agent\'s conversation has a lane handover waiting, from one agent to the other, with nothing to start from', ho1 && ho1.pending === true && !ho1.since &&
+      typeof ho1.from === 'string' && typeof ho1.to === 'string' && ho1.from !== '' && ho1.to !== '', JSON.stringify(ho1));
+    check('core-0031: the outgoing conversation records when its agent left the lane', typeof left1 === 'number' && left1 > 0, JSON.stringify(left1));
+    const n1 = jsonOf(app.profile, ['notices', lead2.conversation_id]);
+    check('core-0031: a line in the lane says who took it over', n1 && n1.length === 1 && /took over this lane from/.test(n1[0]), JSON.stringify(n1));
+    const found = await call('GET', '/api/conversations/' + lead2.conversation_id + '/messages/search?q=first%202');
+    const fd = data(found) || {};
+    check('core-0031: the lane\'s history can be searched', found[0] === 200 && Array.isArray(fd.items) && fd.items.length >= 1 && JSON.stringify(fd.items).includes('first 2') && Array.isArray(fd.words),
+      found[0] + ' ' + JSON.stringify(found[1]).slice(0, 300));
+    const noWords = await call('GET', '/api/conversations/' + lead2.conversation_id + '/messages/search?q=%20%20');
+    check('core-0031: a search with no words is refused', noWords[0] === 400, noWords[0] + ' ' + JSON.stringify(noWords[1]).slice(0, 200));
+    const notMine = await call('GET', '/api/conversations/not-a-conversation/messages/search?q=first');
+    check('core-0031: a search of a conversation that does not exist is refused', notMine[0] >= 400 && notMine[0] < 500, notMine[0]);
 
     // 2b. The new agent works (two messages), then the lead goes back to the first assistant: its first conversation again, with all five.
     await sleep(20);
@@ -142,6 +185,10 @@ const WORK = path.join(os.tmpdir(), 'aiondx-swap-work');
     check('core-0030: swapped back, the lead has its first conversation again', back[0] === 200 && lead3 && lead3.conversation_id === lead.conversation_id && (lead3.assistant_id === a1.id || lead3.assistant_id === undefined), back[0] + ' ' + JSON.stringify(lead3));
     const all = idsIn(app.profile, lead.conversation_id), gone = idsIn(app.profile, lead2.conversation_id);
     check('core-0030: and every message of both agents, in time order', JSON.stringify(all) === JSON.stringify(['first-0', 'first-1', 'first-2', 'second-0', 'second-1']) && gone && gone.length === 0, JSON.stringify([all, gone]));
+    const ho2 = handoverOf(app.profile, lead.conversation_id);
+    check('core-0031: swapped back, the first agent has a handover of what was said since it left', ho2 && ho2.pending === true && ho2.since === left1, JSON.stringify([ho2, left1]));
+    const n2 = jsonOf(app.profile, ['notices', lead.conversation_id]);
+    check('core-0031: the lane keeps a line for each change of hands', n2 && n2.length === 2, JSON.stringify(n2));
     const showRead = await call('GET', '/api/conversations/' + lead.conversation_id + '/messages');
     check('core-0030: the app reads the lane\'s whole transcript', showRead[0] === 200 && JSON.stringify(showRead[1]).includes('second 1') && JSON.stringify(showRead[1]).includes('first 0'), showRead[0] + ' ' + JSON.stringify(showRead[1]).slice(0, 300));
 
@@ -156,6 +203,68 @@ const WORK = path.join(os.tmpdir(), 'aiondx-swap-work');
     check('an assistant that does not exist is refused', unknownAssistant[0] >= 400, unknownAssistant[0] + ' ' + JSON.stringify(unknownAssistant[1]).slice(0, 200));
     const after = await roster();
     check('and the roster is unchanged by the refusals', JSON.stringify(after.map((m) => [m.slot_id, m.conversation_id])) === JSON.stringify(r2.map((m) => [m.slot_id, m.conversation_id])));
+
+    // 4. The handover reaches the agent. A code word is said in the lane while the first agent has it, the second comes back, and the lead gets a message.
+    const CODE = 'heron7731';
+    check('(setup) a code word said in the lane', dbTool(app.profile, ['seed', lead.conversation_id, CODE, '1']) === 'seeded');
+    if (AGENT_SEARCH) {
+      const put = await call('PUT', '/api/settings/client', { 'aiondx.options': { values: { 'lanes.handover': 0 }, at: Date.now(), by: 'test' } });
+      check('(setup) the handover budget set to 0, so the agent has to search', put[0] === 200, put[0] + ' ' + JSON.stringify(put[1]).slice(0, 200));
+    }
+    const again = await call('POST', '/api/teams/' + team.id + '/agents/' + lead.slot_id + '/replace', { assistant_id: a2.id });
+    const lead4 = (await roster()).find((m) => m.slot_id === lead.slot_id);
+    const ho3 = handoverOf(app.profile, lead2.conversation_id), left2 = leftAtOf(app.profile, lead2.conversation_id);
+    check('core-0031: the second agent comes back to its own conversation with a handover since it left', again[0] === 200 && lead4 && lead4.conversation_id === lead2.conversation_id &&
+      ho3 && ho3.pending === true && ho3.since === left2 && !!left2, JSON.stringify([again[0], lead4 && lead4.conversation_id, ho3, left2]));
+    const sentAt = Date.now();
+    const ask = AGENT_SEARCH ? 'Somewhere in this lane\'s earlier history is a code word: a lowercase word followed by four digits. Find it the way the lane handover tells you to, and reply with only that word.'
+      : AGENT_TURN ? 'Reply with only the code word that appears in the lane history you were handed (a lowercase word followed by four digits), and nothing else.'
+      : 'Lane handover test. No reply is needed.';
+    const sent = await call('POST', '/api/teams/' + team.id + '/messages', { content: ask });
+    check('a message to the lead is taken', sent[0] === 200, sent[0] + ' ' + JSON.stringify(sent[1]).slice(0, 200));
+    let ho4 = null;
+    for (let i = 0; i < 120; i++) { ho4 = handoverOf(app.profile, lead2.conversation_id); if (ho4 && ho4.pending === false) break; await sleep(1000); }
+    check('core-0031: the lead\'s next wake takes the handover and marks it delivered', ho4 && ho4.pending === false && !!ho4.delivered_at, JSON.stringify(ho4));
+    if (AGENT_TURN) {
+      let replies = [];
+      for (let i = 0; i < 240; i++) {
+        replies = jsonOf(app.profile, ['replies', lead2.conversation_id, String(sentAt), CODE + '-']) || [];
+        if (replies.some((c) => c.toLowerCase().includes(CODE))) break;
+        await sleep(1000);
+      }
+      check(AGENT_SEARCH ? 'core-0031: handed only how to search, the agent searched the lane and found the code word' : 'core-0031: the agent that came back names the code word from the history it was handed', replies.some((c) => c.toLowerCase().includes(CODE)), JSON.stringify(replies).slice(0, 400));
+    }
+    // The line on the real page, light and dark (pictures in .tmp\live-swap-shots, read before calling it done).
+    await app.js('location.hash = "#/team/' + team.id + '"; 0');
+    await app.js(`(() => { const st = document.createElement('style'); st.textContent = '.aiondx-welcome-backdrop,.aiondx-coach,.aiondx-whatsnew{display:none !important}'; document.head.appendChild(st); return 0; })()`);
+    const findNotice = () => app.js(`(() => {
+      const tab = [...document.querySelectorAll('[data-team-tab-role]')].find((el) => /lead/i.test(el.getAttribute('data-team-tab-role') || ''));
+      const hit = [...document.querySelectorAll('div')].filter((el) => !el.children.length && /took over this lane from/.test(el.textContent || ''));
+      const el = hit.find((e) => e.getBoundingClientRect().height > 0);
+      if (!el) { if (tab && !window.__swapTabClicked) { tab.click(); window.__swapTabClicked = 1; } return null; }
+      el.scrollIntoView({ block: 'center' });
+      const r = el.getBoundingClientRect();
+      return { text: el.textContent, h: Math.round(r.height), w: Math.round(r.width), color: getComputedStyle(el).color, theme: document.documentElement.getAttribute('data-theme') };
+    })()`);
+    let seen = null;
+    for (let i = 0; i < 40 && !seen; i++) { seen = await findNotice(); if (!seen) await sleep(500); }
+    check('core-0031: the line shows in the lead\'s lane on the page', !!seen && seen.h > 0 && /took over this lane from/.test(seen.text), JSON.stringify(seen));
+    const shotDir = path.join(__dirname, '..', '.tmp', 'live-swap-shots');
+    fs.mkdirSync(shotDir, { recursive: true });
+    for (let k = 0; k < 2 && seen; k++) {
+      await sleep(600);
+      const mode = await app.js(`document.documentElement.getAttribute('data-theme') || 'unknown'`);
+      const pic = await app.send('Page.captureScreenshot', { format: 'png' });
+      fs.writeFileSync(path.join(shotDir, 'lane-notice-' + mode + '.png'), Buffer.from(pic.result.data, 'base64'));
+      console.log('picture:', path.join(shotDir, 'lane-notice-' + mode + '.png'), JSON.stringify(seen));
+      if (k === 0) {
+        const other = mode === 'dark' ? 'light' : 'dark';   // the page's own theme attributes, as the click suite's pictures switch them
+        await app.js(`(() => { document.documentElement.setAttribute('data-theme', '${other}'); document.body.setAttribute('arco-theme', '${other}'); return 0; })()`);
+        await sleep(400);
+        seen = await findNotice();
+      }
+    }
+    await call('DELETE', '/api/teams/' + team.id + '/session');
     await call('DELETE', '/api/teams/' + team.id);
   } catch (e) {
     check('the test ran', false, e && e.stack || e);

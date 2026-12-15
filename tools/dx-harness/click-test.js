@@ -98,6 +98,14 @@ const LOOP_TAG = '[AionDX Loop: sent automatically, not typed by the user] ';
 const SKILLS_LINE = ' Skills: before a task, check your project’s skills (its *-procedures skill lists them); when you learn a better way, update the matching skill.';
 const NUDGE = LOOP_TAG + DEFAULT_MSG + SKILLS_LINE;   // what a Loop nudge sends since 2026-09-25 (the skills line since 2026-11-12)
 
+// A test browser left open by an earlier run (its profile still in use) takes the new launch over: Edge keeps one browser per profile, so
+// the suite drove the old one and its stale harness tabs, ran slowly and hit its 1500 s deadline (December 14th, 2026, four runs). Close
+// any browser on this suite's own profile first; nothing else uses that folder.
+try {
+  require('child_process').execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
+    "Get-CimInstance Win32_Process -Filter \"Name='msedge.exe'\" | Where-Object { $_.CommandLine -like '*aiondx-edge-profile-cdp*' } | ForEach-Object { try { Stop-Process -Id $_.ProcessId -Force -ErrorAction Stop } catch {} }"],
+    { windowsHide: true, timeout: 30000, stdio: 'ignore' });
+} catch { /* nothing to close, or PowerShell missing: the launch below still works */ }
 const edge = spawn(EDGE, [
   '--headless=new', '--disable-gpu', '--no-first-run', '--hide-scrollbars',
   `--user-data-dir=${PROFILE}`, `--remote-debugging-port=${PORT}`, '--window-size=1100,640', `${BASE}?theme=light`,
@@ -146,10 +154,18 @@ async function pageTarget() {
     };
     const centerOf = (sel) => js(`(() => { const e = document.querySelector(${JSON.stringify(sel)}); if (!e) return null;
       const r = e.getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; })()`);
-    const humanClick = async (sel) => {
-      const p = await centerOf(sel);
+    const humanClick = async (sel, reaim) => {
+      let p = await centerOf(sel);
       if (!p) throw new Error(`nothing to click at ${sel}`);
       await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: p.x, y: p.y });
+      // reaim: a control that can move as the pointer arrives is aimed at again, as a person would. A lead's Loop button slides 36 px left
+      // when AionDX's own Stop appears beside it a few seconds into a turn, and the press landed on the button's old place (December 14th,
+      // 2026: the suite stopped three times in a row at lead-last's armVia). Only where asked: the wait on every click outran the 1500 s.
+      if (reaim) {
+        await sleep(60);
+        const q = await centerOf(sel);
+        if (q && (Math.abs(q.x - p.x) > 2 || Math.abs(q.y - p.y) > 2)) { p = q; await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: p.x, y: p.y }); }
+      }
       await send('Input.dispatchMouseEvent', { type: 'mousePressed', x: p.x, y: p.y, button: 'left', clickCount: 1 });
       await sleep(120);
       await send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: p.x, y: p.y, button: 'left', clickCount: 1 });
@@ -252,7 +268,7 @@ async function pageTarget() {
     const armVia = async (scope) => {
       // a notice from the step before can sit on the button and take the click (the suite stopped here twice, 2026-11-29 and 12-03)
       await js('document.querySelectorAll(".aiondx-toast").forEach((t) => t.remove()); 0');
-      await humanClick(`${scope} .aiondx-loop button`);
+      await humanClick(`${scope} .aiondx-loop button`, true);
       for (let i = 0; i < 10 && !(await js('!!document.querySelector(".aiondx-menu .arco-dropdown-menu-item")')); i++) await sleep(100);
       if (!(await js('!!document.querySelector(".aiondx-menu .arco-dropdown-menu-item")'))) {
         console.log('ARMVIA ' + scope + ' ' + await js(`(() => { const b = document.querySelector('${scope} .aiondx-loop button'); if (!b) return 'no button';
@@ -1125,7 +1141,7 @@ async function pageTarget() {
       const LOOP_KEY = 'aionui.dx.harness1';
       const sent = async () => (await posts('/api/conversations/harness1/messages')).length;
       const pickForever = async (scope) => {
-        await humanClick(`${scope} .aiondx-loop button`);
+        await humanClick(`${scope} .aiondx-loop button`, true);
         await js(`(() => { document.querySelector('.aiondx-menu [data-choice="forever"]').scrollIntoView({ block: 'nearest' }); return 0; })()`);
         await humanClick('.aiondx-menu [data-choice="forever"]');
       };
@@ -4403,13 +4419,14 @@ async function pageTarget() {
           hows: [...c.querySelectorAll('.aiondx-whatsnew-how')].map((e) => e.textContent) }; })()`);
       await load('theme=light');
       await sleep(2600);
-      check(sc, 'a brand-new install (nothing saved yet) shows no card, and marks this release seen', !(await card()) && (await js(`localStorage.getItem('aionui.dx.whatsnew.seen')`)) === '0.28.10');
+      check(sc, 'a brand-new install (nothing saved yet) shows no card, and marks this release seen', !(await card()) && (await js(`localStorage.getItem('aionui.dx.whatsnew.seen')`)) === '0.28.11');
       await js(`(() => { localStorage.removeItem('aionui.dx.whatsnew.seen'); localStorage.setItem('aionui.dx.someSetting', '1'); return 0; })()`);
       await load('theme=light&keepls=1');
       await sleep(2600);
       const c = await card();
       const NEW28 = ['Tabs in your docs', 'Comments, the Claude Docs way', 'Suggest edits yourself', 'Questions, approvals, dates and statuses', 'Richer writing and tables', 'More charts, and drawings', 'Docs you can find', '@@ and @@@ in every chat', 'Chats where you choose', 'Skills in every chat', 'One set of skills for every agent', 'DX Skills', 'Skills that improve themselves', 'Agents plan before they build'];
       const NEW281 = ['Install Claude Code from AionDX', 'Docs stay as you left them', 'Skill changes your way', 'Projects are optional', 'Your messages go out as you type them', 'Fixes'];
+      const NEW2811 = ['A new agent in a lane knows its history'];
       const NEW2810 = ['A lane keeps its chat', 'Add an agent', 'ChatGPT accounts', 'Usage for Codex teammates', 'Agents cannot act as you'];
       const NEW289 = ['Send a file with no words', 'Pick a model any time', 'A chat becomes the team', 'Fixes'];
       const NEW288 = ['A lane\u2019s model from its own button', 'Right-click a tab', 'Notices you can close', 'A usage limit no longer restarts a Loop', 'Fixes'];
@@ -4418,16 +4435,18 @@ async function pageTarget() {
       const NEW285 = ['Lane colours', 'Pictures of any size', 'What changed in your docs', 'Big files go in as links', 'Folders go in as links', 'Archived chats stay where they are kept', 'Chats on a drive work on another PC', 'Usage alerts go off once', 'Claude Code installs with a meter', 'Fixes'];
       const NEW284 = ['Settings, made over', 'The Changelog', 'Tab colours in your docs', 'Pictures full screen', 'Fixes'];
       const NEW283 = ['AionDX settings', 'Chats that share a folder move together', 'Docs go where the chat goes', 'Request notes you can check', 'Ask-first chats are guarded', 'Fixes'];
-      check(sc, 'after an update the card names each new thing and says how to use it', c && c.title === 'New in AionDX 0.28.10' && JSON.stringify(c.names) === JSON.stringify(NEW2810) &&
-        /Swap this member for/.test(c.hows[0]) && /every message so far, in order/.test(c.hows[0]) && /has not read what the other agent did/.test(c.hows[0]) && /aiondx team replace/.test(c.hows[0]) &&
-        /\+ Add agent/.test(c.hows[1]) && /exactly as you typed it/.test(c.hows[1]) && /Configure permissions/.test(c.hows[1]) && /ChatGPT \(its name\)/.test(c.hows[2]) && /Install Codex/.test(c.hows[2]) &&
-        /5-hour and weekly bars/.test(c.hows[3]) && /aiondx usage --codex/.test(c.hows[3]) && /permission prompt/.test(c.hows[4]) && /pretend to be from you/.test(c.hows[4]), JSON.stringify(c));
+      check(sc, 'after an update the card names each new thing and says how to use it', c && c.title === 'New in AionDX 0.28.11' && JSON.stringify(c.names) === JSON.stringify(NEW2811) &&
+        /takes over starts with the lane\u2019s newest messages/.test(c.hows[0]) && /60,000 characters/.test(c.hows[0]) && /searches the rest/.test(c.hows[0]) &&
+        /what was said while it was away/.test(c.hows[0]) && /Chats and drives > Team lanes/.test(c.hows[0]), JSON.stringify(c));
       await js(`(() => { localStorage.setItem('aionui.dx.whatsnew.seen', '0.28.5'); return 0; })()`);
       await load('theme=light&keepls=1');
       await sleep(3600);
       const c6 = await card();
-      check(sc, 'someone updating from 0.28.5 sees 0.28.10’s, 0.28.9’s, 0.28.8’s, 0.28.7’s and 0.28.6’s, each saying how to use it', c6 && JSON.stringify(c6.names) === JSON.stringify(NEW2810.concat(NEW289).concat(NEW288).concat(NEW287).concat(NEW286)) &&
-        c6.hows.some((h) => /Ctrl\+Z takes back/.test(h)) && !c6.hows.some((h) => /Attached: its name/.test(h)) &&/^Right-click a team member/.test(c6.hows[NEW2810.length + NEW289.length + NEW288.length + NEW287.length]) && /More colours/.test(c6.hows[NEW2810.length + NEW289.length + NEW288.length + NEW287.length]) && /your own answer/.test(c6.hows[NEW2810.length + NEW289.length + NEW288.length + NEW287.length + 1]) && /lightning bolt/.test(c6.hows[NEW2810.length + NEW289.length + NEW288.length + NEW287.length + 2]) && /\+ Add account/.test(c6.hows[NEW2810.length + NEW289.length + NEW288.length + NEW287.length + 3]) && /Make this a team/.test(c6.hows[NEW2810.length + NEW289.length + NEW288.length + NEW287.length + 4]) && /New Chat page/.test(c6.hows[NEW2810.length + NEW289.length + NEW288.length + NEW287.length + 5]) && /asleep/.test(c6.hows[NEW2810.length + NEW289.length + NEW288.length + NEW287.length + 6]), JSON.stringify(c6));
+      check(sc, 'someone updating from 0.28.5 sees 0.28.11’s, 0.28.10’s, 0.28.9’s, 0.28.8’s, 0.28.7’s and 0.28.6’s, each saying how to use it', c6 && JSON.stringify(c6.names) === JSON.stringify(NEW2811.concat(NEW2810).concat(NEW289).concat(NEW288).concat(NEW287).concat(NEW286)) &&
+        /Swap this member for/.test(c6.hows[1]) && /every message so far, in order/.test(c6.hows[1]) && /aiondx team replace/.test(c6.hows[1]) &&
+        /\+ Add agent/.test(c6.hows[2]) && /exactly as you typed it/.test(c6.hows[2]) && /Configure permissions/.test(c6.hows[2]) && /ChatGPT \(its name\)/.test(c6.hows[3]) && /Install Codex/.test(c6.hows[3]) &&
+        /5-hour and weekly bars/.test(c6.hows[4]) && /aiondx usage --codex/.test(c6.hows[4]) && /permission prompt/.test(c6.hows[5]) && /pretend to be from you/.test(c6.hows[5]) &&
+        c6.hows.some((h) => /Ctrl\+Z takes back/.test(h)) && !c6.hows.some((h) => /Attached: its name/.test(h)) &&/^Right-click a team member/.test(c6.hows[NEW2811.length + NEW2810.length + NEW289.length + NEW288.length + NEW287.length]) && /More colours/.test(c6.hows[NEW2811.length + NEW2810.length + NEW289.length + NEW288.length + NEW287.length]) && /your own answer/.test(c6.hows[NEW2811.length + NEW2810.length + NEW289.length + NEW288.length + NEW287.length + 1]) && /lightning bolt/.test(c6.hows[NEW2811.length + NEW2810.length + NEW289.length + NEW288.length + NEW287.length + 2]) && /\+ Add account/.test(c6.hows[NEW2811.length + NEW2810.length + NEW289.length + NEW288.length + NEW287.length + 3]) && /Make this a team/.test(c6.hows[NEW2811.length + NEW2810.length + NEW289.length + NEW288.length + NEW287.length + 4]) && /New Chat page/.test(c6.hows[NEW2811.length + NEW2810.length + NEW289.length + NEW288.length + NEW287.length + 5]) && /asleep/.test(c6.hows[NEW2811.length + NEW2810.length + NEW289.length + NEW288.length + NEW287.length + 6]), JSON.stringify(c6));
       await clogShot('0.28.6', 'Fixes', '[data-testid="aiondx-whatsnew"]');
       await clogShot('0.28.8', 'Fixes', '[data-testid="aiondx-whatsnew"]');
       await clogShot('0.28.7', 'Answer now in a team lane', '[data-testid="aiondx-whatsnew"]');   // a fix in AionCore, with no control of its own
@@ -4435,7 +4454,7 @@ async function pageTarget() {
       await load('theme=light&keepls=1');
       await sleep(3600);
       const c4 = await card();
-      check(sc, 'someone updating from 0.27.4 sees everything new since, newest first', c4 && JSON.stringify(c4.names) === JSON.stringify(NEW2810.concat(NEW289).concat(NEW288).concat(NEW287).concat(NEW286).concat(NEW285).concat(NEW284).concat(NEW283).concat(NEW281).concat(NEW28).concat(['Type in your docs', 'Suggestions', 'Export to Word', 'Charts and diagrams', 'Ask for a DX Doc', 'Compaction by itself', 'DX Docs', 'More Claude accounts'])), JSON.stringify(c4));
+      check(sc, 'someone updating from 0.27.4 sees everything new since, newest first', c4 && JSON.stringify(c4.names) === JSON.stringify(NEW2811.concat(NEW2810).concat(NEW289).concat(NEW288).concat(NEW287).concat(NEW286).concat(NEW285).concat(NEW284).concat(NEW283).concat(NEW281).concat(NEW28).concat(['Type in your docs', 'Suggestions', 'Export to Word', 'Charts and diagrams', 'Ask for a DX Doc', 'Compaction by itself', 'DX Docs', 'More Claude accounts'])), JSON.stringify(c4));
       const box = await js(`(() => { const r = document.querySelector('[data-testid="aiondx-whatsnew"]').getBoundingClientRect(); return { right: Math.round(innerWidth - r.right), bottom: Math.round(innerHeight - r.bottom), w: Math.round(r.width) }; })()`);
       check(sc, 'it sits in the bottom right corner, small', box.right === 16 && box.bottom === 16 && box.w === 360, JSON.stringify(box));
       // November 16th: with 0.28.0's list the card ran off the top of the window ("CAN'T EVEN SEE THE WHOLE THING"). The whole card must
@@ -4473,7 +4492,7 @@ async function pageTarget() {
       await load('theme=dark&keepls=1');
       await sleep(3600);
       const fd = await js(`(() => { const c = document.querySelector('[data-testid="aiondx-whatsnew"]'); if (!c) return null; const r = c.getBoundingClientRect(); return { top: Math.round(r.top), h: Math.round(r.height), n: c.querySelectorAll('.aiondx-whatsnew-item').length }; })()`);
-      check(sc, 'at 1720 x 1392, dark: the 0.28.10 card (with 0.28.9\'s, 0.28.8\'s, 0.28.7\'s, 0.28.6\'s, 0.28.5\'s, 0.28.4\'s, 0.28.3\'s, 0.28.2\'s and 0.28.0\'s) is on screen, at most 520 high', fd && fd.top >= 16 && fd.h <= 520 && fd.n === 70, JSON.stringify(fd));
+      check(sc, 'at 1720 x 1392, dark: the 0.28.11 card (with 0.28.10\'s, 0.28.9\'s, 0.28.8\'s, 0.28.7\'s, 0.28.6\'s, 0.28.5\'s, 0.28.4\'s, 0.28.3\'s, 0.28.2\'s and 0.28.0\'s) is on screen, at most 520 high', fd && fd.top >= 16 && fd.h <= 520 && fd.n === 71, JSON.stringify(fd));
       await shot('whatsnew-dark');
       await send('Emulation.clearDeviceMetricsOverride', {});
     }
@@ -4839,6 +4858,9 @@ async function pageTarget() {
       await shot('click-test-accounts-settings-dark');
       await js(`(() => { document.documentElement.setAttribute('data-theme', 'light'); document.body.setAttribute('arco-theme', 'light'); return 0; })()`);
       await clogShot('0.28.6', 'More than one Claude account', '[data-testid="aiondx-claude-accounts"]');
+      // scrolled to first, as a person would: the row sat below the 514 px window on December 14th, 2026, and the press went nowhere
+      await js(`(() => { const b = document.querySelector('[data-codex-account="gpt-two"] [data-testid="aiondx-acct-again"]'); if (b) b.scrollIntoView({ block: 'center' }); return 0; })()`);
+      await sleep(150);
       await humanClick('[data-codex-account="gpt-two"] [data-testid="aiondx-acct-again"]');
       await sleep(300);
       check(sc, 'Sign in again on a ChatGPT account opens its Configure permissions, its name fixed', (await js(`(document.querySelector('[data-testid="aiondx-accdlg"] .aiondx-accdlg-h') || {}).textContent`)) === 'Sign in again: GPT Two' &&
@@ -6757,10 +6779,10 @@ async function pageTarget() {
       const onPage = async (pg) => { await js(`(() => { let w = document.getElementById('dxset-host'); if (!w) { w = document.createElement('div'); w.id = 'dxset-host'; w.className = 'settings-page-wrapper'; const c = document.createElement('div'); c.className = 'settings-page-content'; const own = document.createElement('div'); own.id = 'aionui-agents'; own.textContent = 'AionUi agent list'; c.appendChild(own); w.appendChild(c); document.body.appendChild(w); const sd = document.createElement('div'); sd.className = 'settings-sider'; sd.id = 'dxset-sider'; const hd = document.createElement('div'); hd.className = 'settings-sider__group-header'; hd.textContent = 'AI Core'; sd.appendChild(hd); const ag = document.createElement('div'); ag.setAttribute('data-settings-id', 'agent'); ag.className = 'settings-sider__item'; ag.textContent = 'Agents'; sd.appendChild(ag); document.body.appendChild(sd); } location.hash = '#/settings/agent?aiondx=PG'; return 0; })()`.replace('PG', pg)); await sleep(800); return js(`[...document.querySelectorAll('[data-testid="aiondx-dxset-' + ${JSON.stringify(pg)} + '"] .aiondx-opt-row')].map(r => r.getAttribute('data-opt'))`); };
       const pgAgents = await onPage('agents'), pgChats = await onPage('chats'), pgTyping = await onPage('typing');
       check(sc, 'each AionDX Settings page has its own options: Agents the Stop and Loop ones, Chats and drives the long-chat ones, Typing the rest',
-        JSON.stringify(pgAgents) === JSON.stringify(['stop.show', 'stop.force', 'loop.skillsLine', 'loop.resumeAfterLimit']) && JSON.stringify(pgChats) === JSON.stringify(['compact.auto', 'lag.bigPage', 'lag.chainPages']) &&
+        JSON.stringify(pgAgents) === JSON.stringify(['stop.show', 'stop.force', 'loop.skillsLine', 'loop.resumeAfterLimit']) && JSON.stringify(pgChats) === JSON.stringify(['compact.auto', 'lag.bigPage', 'lag.chainPages', 'lanes.handover']) &&
         JSON.stringify(pgTyping) === JSON.stringify(['spellcheck', 'draft.quote', 'links.files', 'links.docs', 'voice.system', 'help.tips']), JSON.stringify([pgAgents, pgChats, pgTyping]));
-      const optionIds = ['links.files', 'links.docs', 'help.tips', 'compact.auto', 'skills.atCompact', 'loop.skillsLine', 'loop.resumeAfterLimit', 'spellcheck', 'draft.quote', 'voice.system', 'stop.show', 'stop.force', 'lag.bigPage', 'lag.chainPages'];
-      check(sc, 'every option of the one list is on one of them (Skills on DX Skills)', JSON.stringify(optionIds) === JSON.stringify(['links.files', 'links.docs', 'help.tips', 'compact.auto', 'skills.atCompact', 'loop.skillsLine', 'loop.resumeAfterLimit', 'spellcheck', 'draft.quote', 'voice.system', 'stop.show', 'stop.force', 'lag.bigPage', 'lag.chainPages']), JSON.stringify(optionIds));
+      const optionIds = ['links.files', 'links.docs', 'help.tips', 'compact.auto', 'skills.atCompact', 'loop.skillsLine', 'loop.resumeAfterLimit', 'spellcheck', 'draft.quote', 'voice.system', 'stop.show', 'stop.force', 'lag.bigPage', 'lag.chainPages', 'lanes.handover'];
+      check(sc, 'every option of the one list is on one of them (Skills on DX Skills)', JSON.stringify(optionIds) === JSON.stringify(['links.files', 'links.docs', 'help.tips', 'compact.auto', 'skills.atCompact', 'loop.skillsLine', 'loop.resumeAfterLimit', 'spellcheck', 'draft.quote', 'voice.system', 'stop.show', 'stop.force', 'lag.bigPage', 'lag.chainPages', 'lanes.handover']), JSON.stringify(optionIds));
       const schema = ((await store())['aiondx.options.schema'] || {});
       check(sc, 'the list is published to the settings store for the command line', schema.build && Array.isArray(schema.options) && schema.options.some((o) => o.id === 'links.files' && o.default === 'outside' && o.choices.length === 2) && !schema.options.some((o) => o.id === 'links.external') &&
         schema.options.some((o) => o.id === 'via.loop' && o.type === 'command' && /aiondx loop/.test(o.via)), JSON.stringify(schema).slice(0, 160));
@@ -6893,6 +6915,23 @@ async function pageTarget() {
       await sleep(900);
       check(sc, 'Chats and drives has no voice panel or slot (the panel found the first AionDX card on any page)',
         await js(`!document.querySelector('[data-testid="aiondx-dxset-chats"] [data-testid="aiondx-voice-slot"]') && !document.querySelector('[data-testid="aiondx-dxset-chats"] [data-testid="aiondx-voice-panel"]')`));
+      // 0.28.11 (core-0031): how much of a lane's history an agent that takes it over gets, a number the user sets
+      const lh = await js(`(() => { const c = document.querySelector('[data-testid="aiondx-dxset-chats"] [data-group="Teams"]'); const i = c && c.querySelector('[data-testid="aiondx-opt-lanes.handover"]');
+        return c ? { title: (c.querySelector('.aiondx-dxl-card-title') || {}).textContent, value: i && i.value, min: i && i.min, max: i && i.max, unit: (c.querySelector('.aiondx-opt-unit') || {}).textContent,
+          help: (c.querySelector('[data-opt="lanes.handover"] .aiondx-opt-help') || {}).textContent || '', opt: window.__aionDx.option('lanes.handover') } : null; })()`);
+      check(sc, 'Chats and drives has a Team lanes card: the history handed to an agent taking over a lane, 60000 characters by default, 0 to 400000, saying it can search the rest',
+        lh && lh.title === 'Team lanes' && lh.value === '60000' && lh.min === '0' && lh.max === '400000' && lh.unit === 'characters' && lh.opt === 60000 && /aiondx chat search/.test(lh.help), JSON.stringify(lh));
+      await js(`(() => { const i = document.querySelector('[data-testid="aiondx-opt-lanes.handover"]'); i.value = '20000'; i.dispatchEvent(new Event('change', { bubbles: true })); return 0; })()`);
+      await sleep(400);
+      const lrec = (await store())['aiondx.options'] || {};
+      check(sc, 'a new amount is saved where AionCore reads it (aiondx.options values lanes.handover)', lrec.values && lrec.values['lanes.handover'] === 20000 && (await js(`window.__aionDx.option('lanes.handover')`)) === 20000, JSON.stringify(lrec));
+      await js(`(() => { const i = document.querySelector('[data-testid="aiondx-opt-lanes.handover"]'); i.value = '999999'; i.dispatchEvent(new Event('change', { bubbles: true })); return 0; })()`);
+      await sleep(300);
+      check(sc, 'an amount over the most is held to 400000', (await js(`window.__aionDx.option('lanes.handover')`)) === 400000, '');
+      await js(`(() => { const b = document.querySelector('[data-opt="lanes.handover"] .aiondx-opt-reset'); b.click(); return 0; })()`);
+      await sleep(400);
+      check(sc, 'Reset puts it back to 60000', (await js(`window.__aionDx.option('lanes.handover')`)) === 60000 && !(((await store())['aiondx.options'] || {}).values || {})['lanes.handover'], '');
+      await clogShot('0.28.11', 'A new agent in a lane knows its history', '[data-testid="aiondx-dxset-chats"] [data-group="Teams"]');
       // the Changelog under About: the group AionUi calls Other renamed, the entry after About, every release's items in order
       await js(`(() => { const sd = document.getElementById('dxset-sider'); const h = document.createElement('div'); h.className = 'settings-sider__group-header'; h.textContent = 'Other'; sd.appendChild(h);
         const a = document.createElement('div'); a.setAttribute('data-settings-id', 'about'); a.className = 'settings-sider__item'; a.textContent = 'About'; sd.appendChild(a);
@@ -6908,7 +6947,7 @@ async function pageTarget() {
           date: c ? (c.querySelector('.aiondx-clog-date') || {}).textContent : '', hidAgents: getComputedStyle(document.getElementById('aionui-agents')).display }; })()`);
       check(sc, 'Settings > About > Changelog: the group renamed About, Changelog after About and marked, every release newest first with all its items, each asking for its picture',
         cl.group === 'About' && cl.next && cl.on && cl.page && JSON.stringify(cl.rels) === JSON.stringify(cl.want) && cl.items === cl.wantItems && cl.items >= 30 &&
-        cl.firstName === 'A lane keeps its chat' && /^\.\/aiondx-changelog\/v0-28-10-a-lane-keeps-its-chat-(light|dark)\.png$/.test(cl.pic) && /^(January|February|March|April|May|June|July|August|September|October|November|December) \d+(st|nd|rd|th), 20\d\d$/.test(cl.date), JSON.stringify(cl));
+        cl.firstName === 'A new agent in a lane knows its history' && /^\.\/aiondx-changelog\/v0-28-11-a-new-agent-in-a-lane-knows-its-history-(light|dark)\.png$/.test(cl.pic) && /^(January|February|March|April|May|June|July|August|September|October|November|December) \d+(st|nd|rd|th), 20\d\d$/.test(cl.date), JSON.stringify(cl));
       await shot('changelog-light');
       await clogShot("0.28.4", "The Changelog", '[data-testid="aiondx-setnav-changelog"]');
       await page('agents');
