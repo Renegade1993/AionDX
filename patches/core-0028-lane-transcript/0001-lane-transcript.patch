@@ -1,0 +1,409 @@
+diff --git a/crates/aionui-app/src/router/team_conversation_adapters.rs b/crates/aionui-app/src/router/team_conversation_adapters.rs
+index b381a84a..04b29bab 100644
+--- a/crates/aionui-app/src/router/team_conversation_adapters.rs
++++ b/crates/aionui-app/src/router/team_conversation_adapters.rs
+@@ -564,6 +564,37 @@ impl TeamConversationProvisioningPort for TeamConversationAdapters {
+             .map(str::to_owned))
+     }
+ 
++    async fn earlier_slot_conversation(
++        &self,
++        user_id: &str,
++        team_id: &str,
++        slot_id: &str,
++        assistant_id: &str,
++        exclude: &str,
++    ) -> Result<Option<String>, TeamError> {
++        let rows = self
++            .conversation_repo
++            .list_team_slot_conversations(user_id, team_id, slot_id)
++            .await?;
++        Ok(rows
++            .into_iter()
++            .filter(|row| row.id != exclude)
++            .find(|row| {
++                let extra: serde_json::Value = serde_json::from_str(&row.extra).unwrap_or(serde_json::Value::Null);
++                extra
++                    .get("assistant_id")
++                    .or_else(|| extra.get("preset_assistant_id"))
++                    .and_then(serde_json::Value::as_str)
++                    .map(str::trim)
++                    == Some(assistant_id.trim())
++            })
++            .map(|row| row.id))
++    }
++
++    async fn move_conversation_messages(&self, user_id: &str, from: &str, to: &str) -> Result<u64, TeamError> {
++        Ok(self.conversation_repo.move_messages(user_id, from, to).await?)
++    }
++
+     async fn create_team_temp_workspace(&self, user_id: &str, team_id: &str) -> Result<String, TeamError> {
+         self.conversation_service
+             .create_team_temp_workspace(user_id, team_id)
+diff --git a/crates/aionui-db/src/repository/conversation.rs b/crates/aionui-db/src/repository/conversation.rs
+index 846e22b8..146c010c 100644
+--- a/crates/aionui-db/src/repository/conversation.rs
++++ b/crates/aionui-db/src/repository/conversation.rs
+@@ -108,6 +108,29 @@ pub trait IConversationRepository: Send + Sync {
+         Ok(Vec::new())
+     }
+ 
++    /// AionDX core-0028: the conversations a team slot has had (`extra.teamId` and `extra.slot_id` match), archived ones left
++    /// out. Those whose agent left a resumable session come first, the most recently active first; then the newest.
++    async fn list_team_slot_conversations(
++        &self,
++        _user_id: &str,
++        _team_id: &str,
++        _slot_id: &str,
++    ) -> Result<Vec<ConversationRow>, DbError> {
++        Ok(Vec::new())
++    }
++
++    /// AionDX core-0028: moves every message of `from_conversation_id` into `to_conversation_id`, both the caller's, keeping
++    /// each message's id and time, so a team lane's transcript stays with the lane when the agent in it is swapped. Returns
++    /// how many were moved. Messages sort by `(created_at, id)`, so the two histories interleave in time order.
++    async fn move_messages(
++        &self,
++        _user_id: &str,
++        _from_conversation_id: &str,
++        _to_conversation_id: &str,
++    ) -> Result<u64, DbError> {
++        Ok(0)
++    }
++
+     /// Returns the persisted assistant snapshot for a conversation, if any.
+     async fn get_assistant_snapshot(
+         &self,
+diff --git a/crates/aionui-db/src/repository/sqlite_conversation.rs b/crates/aionui-db/src/repository/sqlite_conversation.rs
+index e5136493..1db23fe5 100644
+--- a/crates/aionui-db/src/repository/sqlite_conversation.rs
++++ b/crates/aionui-db/src/repository/sqlite_conversation.rs
+@@ -1139,6 +1139,89 @@ impl IConversationRepository for SqliteConversationRepository {
+         }
+     }
+ 
++    async fn list_team_slot_conversations(
++        &self,
++        user_id: &str,
++        team_id: &str,
++        slot_id: &str,
++    ) -> Result<Vec<ConversationRow>, DbError> {
++        let rows = sqlx::query_as::<_, ConversationRow>(
++            "SELECT c.* FROM conversations c \
++             LEFT JOIN acp_session s ON s.conversation_id = c.id \
++             WHERE c.user_id = ? \
++               AND json_extract(c.extra, '$.teamId') = ? \
++               AND json_extract(c.extra, '$.slot_id') = ? \
++               AND c.archived_at IS NULL \
++             ORDER BY (s.session_id IS NOT NULL AND s.session_id != '') DESC, \
++                      COALESCE(s.last_active_at, 0) DESC, c.updated_at DESC, c.id DESC",
++        )
++        .bind(user_id)
++        .bind(team_id)
++        .bind(slot_id)
++        .fetch_all(&self.pool)
++        .await?;
++        Ok(rows)
++    }
++
++    async fn move_messages(
++        &self,
++        user_id: &str,
++        from_conversation_id: &str,
++        to_conversation_id: &str,
++    ) -> Result<u64, DbError> {
++        if from_conversation_id == to_conversation_id {
++            return Ok(0);
++        }
++        // Writer-lock-first transaction; see `insert_message_once` for why.
++        let mut connection = self.pool.acquire().await?;
++        sqlx::query("BEGIN IMMEDIATE").execute(&mut *connection).await?;
++
++        let result: Result<u64, DbError> = async {
++            for conv_id in [from_conversation_id, to_conversation_id] {
++                let exists: i64 =
++                    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM conversations WHERE user_id = ? AND id = ?)")
++                        .bind(user_id)
++                        .bind(conv_id)
++                        .fetch_one(&mut *connection)
++                        .await?;
++                if exists == 0 {
++                    return Err(DbError::NotFound(format!("Conversation '{conv_id}' not found")));
++                }
++            }
++            let latest: Option<TimestampMs> =
++                sqlx::query_scalar("SELECT MAX(created_at) FROM messages WHERE conversation_id = ?")
++                    .bind(from_conversation_id)
++                    .fetch_one(&mut *connection)
++                    .await?;
++            let moved = sqlx::query("UPDATE messages SET conversation_id = ? WHERE conversation_id = ?")
++                .bind(to_conversation_id)
++                .bind(from_conversation_id)
++                .execute(&mut *connection)
++                .await?
++                .rows_affected();
++            if let Some(bump) = latest {
++                sqlx::query("UPDATE conversations SET updated_at = MAX(updated_at, ?) WHERE id = ?")
++                    .bind(bump)
++                    .bind(to_conversation_id)
++                    .execute(&mut *connection)
++                    .await?;
++            }
++            Ok(moved)
++        }
++        .await;
++
++        match result {
++            Ok(moved) => {
++                sqlx::query("COMMIT").execute(&mut *connection).await?;
++                Ok(moved)
++            }
++            Err(error) => {
++                let _ = sqlx::query("ROLLBACK").execute(&mut *connection).await;
++                Err(error)
++            }
++        }
++    }
++
+     async fn resolve_backend_turn_anchor(
+         &self,
+         user_id: &str,
+@@ -2242,6 +2325,106 @@ mod tests {
+         assert_eq!(result.len(), 2);
+     }
+ 
++    /// AionDX core-0028: a slot's earlier conversations, the one whose agent left a resumable session first, even when an
++    /// empty one is newer; other slots, other teams and archived rows are left out.
++    #[tokio::test]
++    async fn list_team_slot_conversations_puts_resumable_first() {
++        let (repo, db) = setup().await;
++        let make = |team: &str, slot: &str, updated_at: i64| {
++            let mut c = sample_conversation(SYSTEM_USER_ID);
++            c.extra = format!(r#"{{"teamId":"{team}","slot_id":"{slot}","assistant_id":"bare:a"}}"#);
++            c.updated_at = updated_at;
++            c
++        };
++        let with_session = make("team_1", "slot_1", 1_000);
++        let empty_newer = make("team_1", "slot_1", 5_000);
++        let archived = make("team_1", "slot_1", 9_000);
++        let other_slot = make("team_1", "slot_2", 9_000);
++        let other_team = make("team_2", "slot_1", 9_000);
++        for c in [&with_session, &empty_newer, &archived, &other_slot, &other_team] {
++            repo.create(c).await.unwrap();
++        }
++        sqlx::query("UPDATE conversations SET archived_at = 1 WHERE id = ?")
++            .bind(&archived.id)
++            .execute(db.pool())
++            .await
++            .unwrap();
++        sqlx::query(
++            "INSERT INTO acp_session (conversation_id, agent_source, agent_id, session_id, last_active_at) \
++             VALUES (?, 'builtin', 'a', 'sess-1', 2000), (?, 'builtin', 'a', NULL, 6000)",
++        )
++        .bind(&with_session.id)
++        .bind(&empty_newer.id)
++        .execute(db.pool())
++        .await
++        .unwrap();
++
++        let ids: Vec<String> = repo
++            .list_team_slot_conversations(SYSTEM_USER_ID, "team_1", "slot_1")
++            .await
++            .unwrap()
++            .into_iter()
++            .map(|c| c.id)
++            .collect();
++        assert_eq!(ids, vec![with_session.id.clone(), empty_newer.id.clone()]);
++        assert!(
++            repo.list_team_slot_conversations("someone_else", "team_1", "slot_1")
++                .await
++                .unwrap()
++                .is_empty()
++        );
++    }
++
++    /// AionDX core-0028: moving a lane's messages keeps every id and time, interleaves with what the target had, and bumps the
++    /// target's recency; a conversation the caller does not own is refused and nothing moves.
++    #[tokio::test]
++    async fn move_messages_keeps_ids_and_order() {
++        let (repo, db) = setup().await;
++        let mut from = sample_conversation(SYSTEM_USER_ID);
++        from.updated_at = 10;
++        let mut to = sample_conversation(SYSTEM_USER_ID);
++        to.updated_at = 10;
++        repo.create(&from).await.unwrap();
++        repo.create(&to).await.unwrap();
++        let put = |conv: &str, id: &str, at: i64| {
++            let mut m = sample_message(conv);
++            m.id = id.to_owned();
++            m.created_at = at;
++            m
++        };
++        for m in [put(&from.id, "m1", 100), put(&to.id, "m2", 200), put(&from.id, "m3", 300)] {
++            repo.insert_message(SYSTEM_USER_ID, &m).await.unwrap();
++        }
++
++        assert_eq!(repo.move_messages(SYSTEM_USER_ID, &from.id, &from.id).await.unwrap(), 0);
++        let refused = repo.move_messages("someone_else", &from.id, &to.id).await;
++        assert!(refused.is_err());
++        assert_eq!(repo.move_messages(SYSTEM_USER_ID, &from.id, &to.id).await.unwrap(), 2);
++
++        let page = repo
++            .list_messages_page(
++                SYSTEM_USER_ID,
++                &to.id,
++                &MessagePageParams {
++                    limit: 50,
++                    direction: MessagePageDirection::InitialLatest,
++                },
++            )
++            .await
++            .unwrap();
++        let mut ids: Vec<&str> = page.items.iter().map(|m| m.id.as_str()).collect();
++        ids.sort_by_key(|id| page.items.iter().find(|m| m.id == *id).unwrap().created_at);
++        assert_eq!(ids, vec!["m1", "m2", "m3"]);
++        let left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM messages WHERE conversation_id = ?")
++            .bind(&from.id)
++            .fetch_one(db.pool())
++            .await
++            .unwrap();
++        assert_eq!(left, 0);
++        let bumped = repo.get(SYSTEM_USER_ID, &to.id).await.unwrap().unwrap().updated_at;
++        assert!(bumped >= 300);
++    }
++
+     /// Feeds the startup sweep that reaps orphan skill view directories, so it
+     /// must span USERS: scoping it to one user would make every other user's
+     /// conversation look dead and delete their views.
+diff --git a/crates/aionui-team/src/provisioning.rs b/crates/aionui-team/src/provisioning.rs
+index 57bd2913..c0e2efc2 100644
+--- a/crates/aionui-team/src/provisioning.rs
++++ b/crates/aionui-team/src/provisioning.rs
+@@ -111,6 +111,24 @@ pub trait TeamConversationProvisioningPort: Send + Sync {
+ 
+     async fn conversation_assistant_id(&self, conversation_id: &str) -> Result<Option<String>, TeamError>;
+ 
++    /// AionDX core-0028: an earlier conversation of this team slot that ran `assistant_id`, other than `exclude`, preferring
++    /// one whose agent left a resumable session. None when the slot never ran that assistant.
++    async fn earlier_slot_conversation(
++        &self,
++        _user_id: &str,
++        _team_id: &str,
++        _slot_id: &str,
++        _assistant_id: &str,
++        _exclude: &str,
++    ) -> Result<Option<String>, TeamError> {
++        Ok(None)
++    }
++
++    /// AionDX core-0028: moves every message of one conversation into another, so the lane's transcript follows the slot.
++    async fn move_conversation_messages(&self, _user_id: &str, _from: &str, _to: &str) -> Result<u64, TeamError> {
++        Ok(0)
++    }
++
+     async fn create_team_temp_workspace(&self, user_id: &str, team_id: &str) -> Result<String, TeamError>;
+ 
+     async fn patch_runtime_config(&self, conversation_id: &str, patch: serde_json::Value) -> Result<(), TeamError>;
+@@ -431,7 +449,8 @@ impl TeamAgentProvisioner {
+     }
+ 
+     /// AionDX: the agent in `team.agents[index]` is replaced by one on the requested assistant, under the same slot id, name (unless a new one is
+-    /// given) and role, with a new conversation. Any role may be replaced, the lead's included.
++    /// given) and role, on the conversation the slot had on that assistant before or a new one, with the lane's messages moved into it
++    /// (core-0028). Any role may be replaced, the lead's included.
+     pub(crate) async fn replace_agent(
+         &self,
+         user_id: &str,
+@@ -459,8 +478,44 @@ impl TeamAgentProvisioner {
+             .filter(|value| !value.is_empty())
+             .map(str::to_owned)
+             .unwrap_or_else(|| old.name.clone());
+-        let agent = self
+-            .provision_new_agent(
++        let model = req.model.unwrap_or_default();
++        // AionDX core-0028: the lane keeps its transcript. A slot going back to an assistant it ran before gets that
++        // conversation back, so the agent resumes its own session; otherwise it gets a new one. Either way the outgoing
++        // conversation's messages move into it, so the lane shows its whole history whatever agent works in it.
++        let earlier = match assistant_id.as_deref() {
++            Some(wanted) => self
++                .conversation_port
++                .earlier_slot_conversation(user_id, &team.id, &old.slot_id, wanted, &old.conversation_id)
++                .await
++                .unwrap_or_else(|e| {
++                    warn!(team_id = %team.id, slot_id = %old.slot_id, error = %e, "earlier slot conversation lookup failed");
++                    None
++                }),
++            None => None,
++        };
++        let agent = if let Some(conversation_id) = earlier {
++            let mut patch = serde_json::json!({ "workspace": workspace });
++            if !model.trim().is_empty() {
++                patch["current_model_id"] = serde_json::Value::String(model.clone());
++            }
++            self.conversation_port
++                .patch_runtime_config(&conversation_id, patch)
++                .await?;
++            info!(team_id = %team.id, slot_id = %old.slot_id, conversation_id = %conversation_id, outcome = "reused", "Team agent provisioned");
++            TeamAgent {
++                slot_id: old.slot_id.clone(),
++                name,
++                role: old.role,
++                conversation_id,
++                backend,
++                model,
++                assistant_id,
++                status: None,
++                conversation_type: None,
++                cli_path: None,
++            }
++        } else {
++            self.provision_new_agent(
+                 NewAgentProvisioning {
+                     user_id: user_id.to_owned(),
+                     team_id: team.id.clone(),
+@@ -468,16 +523,28 @@ impl TeamAgentProvisioner {
+                     name,
+                     role: old.role,
+                     backend,
+-                    model: req.model.unwrap_or_default(),
++                    model,
+                     assistant_id,
+                     workspace: Some(workspace),
+                     session_mode: row.session_mode.clone(),
+                 },
+                 Some(&mcp_selection),
+             )
+-            .await?;
++            .await?
++        };
+         team.agents[index] = agent.clone();
+         self.persist_agents(&team.id, &team.agents).await?;
++        // After the roster is saved: if the move fails, the history stays whole in the old conversation (as before this patch).
++        if agent.conversation_id != old.conversation_id {
++            match self
++                .conversation_port
++                .move_conversation_messages(user_id, &old.conversation_id, &agent.conversation_id)
++                .await
++            {
++                Ok(moved) => info!(team_id = %team.id, slot_id = %old.slot_id, from = %old.conversation_id, to = %agent.conversation_id, moved, "lane transcript moved"),
++                Err(e) => warn!(team_id = %team.id, slot_id = %old.slot_id, from = %old.conversation_id, error = %e, "lane transcript was not moved"),
++            }
++        }
+         Ok(agent)
+     }
+ 
+diff --git a/crates/aionui-team/src/service.rs b/crates/aionui-team/src/service.rs
+index 94f9b400..d8654a23 100644
+--- a/crates/aionui-team/src/service.rs
++++ b/crates/aionui-team/src/service.rs
+@@ -1191,8 +1191,8 @@ impl TeamSessionService {
+     }
+ 
+     /// AionDX: put another assistant in a member's slot, the lead's included (a request of 2026-10-20: "completely swap agent types in any team
+-    /// slot"). The slot id, name and role stay, so the mailbox, the task owners and the lead marker still point at it; the slot gets a new
+-    /// conversation on the new assistant (the old conversation is left as it is, out of the team). The team's live session is stopped, which
++    /// slot"). The slot id, name and role stay, so the mailbox, the task owners and the lead marker still point at it; the slot gets the
++    /// conversation it had on that assistant before, or a new one, and the lane's messages move into it (core-0028). The team's live session is stopped, which
+     /// ends every member's running process, so the caller does this between turns; the next message starts the session again from the saved roster.
+     pub async fn replace_agent(
+         &self,

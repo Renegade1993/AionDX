@@ -256,7 +256,7 @@
     '"Delivery retry limit reached" notice; those can be stale.';
 
   // Shared with agents; see the header.
-  var BUILD = '2026-12-13.1';
+  var BUILD = '2026-12-14.1';
   var PAGE_LOADED_AT = /[?&]dxopen=0(&|$)/.test(String(location.search || '')) ? 0 : Date.now();   // (the test harness passes dxopen=0) 2026-10-31: nothing the Loop does starts within a minute of the page opening, and a resume time that passed before it opened is dropped
   var SHARED_PREFIX = 'aiondx.loop.';
   var STATUS_PREFIX = 'aiondx.loopstatus.';
@@ -6289,7 +6289,8 @@
     } else {
       note.textContent = 'The member restarts between turns and carries on with its memory of this chat, on the other account from its next turn.';
       // A request of 2026-10-20: any agent type in any slot, the lead's included. AionCore's replace route (patch core-0006) keeps the slot, the name and the
-      // role, gives the slot a new conversation on the new agent, and stops the team's running agents; they start again on the next message.
+      // role, and stops the team's running agents; they start again on the next message. Since core-0028 (R-170) the slot gets back the conversation it had
+      // on that agent before, or a new one, and the lane's messages move into it, so the transcript stays whatever agent works in the lane.
       var cache = teamCache[t.teamId];
       var mine = cache && cache.assistants ? cache.assistants[t.slotId] : '';
       // November 16th ("now you have two sets of swappable agents"): a Claude account that "Agent for this chat" already switches to in
@@ -6302,7 +6303,7 @@
         more2.innerHTML = '<div class="arco-dropdown-menu-group-title">Swap this ' + (isLeadRole(t.role) ? 'lead' : 'member') + ' for</div><div class="aiondx-acct-items" data-group="swap"></div>';
         var box2 = more2.querySelector('[data-group="swap"]');
         swaps.forEach(function (a) {
-          var it = menuItem(a.name, 'A new conversation on this agent, in the same slot', 'data-assistant', a.id);
+          var it = menuItem(a.name, 'This agent in the same slot; the transcript stays', 'data-assistant', a.id);
           it.addEventListener('click', function (ev) {
             ev.preventDefault();
             ev.stopPropagation();
@@ -6626,7 +6627,8 @@
       '<div class="aiondx-acct-btns"><button type="button" class="arco-btn arco-btn-secondary arco-btn-size-small aiondx-acct-cancel">Cancel</button>' +
       '<button type="button" class="arco-btn arco-btn-primary arco-btn-size-small aiondx-acct-move">Swap it</button></div></div>';
     box.querySelector('.arco-dropdown-menu-group-title').textContent = 'Swap this ' + (isLeadRole(t.role) ? 'lead' : 'member') + ' for ' + a.name + '?';
-    box.querySelector('.aiondx-acct-warn').textContent = 'The slot, its name, its mailbox and its Loop stay. It gets a new conversation on ' + a.name + ', empty: the old conversation\u2019s history stays with the old agent, out of the team. ' +
+    box.querySelector('.aiondx-acct-warn').textContent = 'The slot, its name, its mailbox, its Loop and its transcript stay: every message so far stays in this lane. ' +
+      a.name + ' picks up its own session if it worked in this slot before, or starts a new one; either way it has not read what the other agent did here. ' +
       'Every agent in this team stops now and starts again with the next message, so do it when none is working.';
     placeAcctMenu(acctEls[t.key]);
     box.querySelector('.aiondx-acct-cancel').addEventListener('click', function (ev) { ev.preventDefault(); ev.stopPropagation(); closeAcctMenu(); });
@@ -14944,15 +14946,17 @@
   // opens on the Welcome screen, marks it seen without showing it.
   var WHATS_NEW = {
     // the release being built: its date is set the day it is released (the Changelog shows it)
-    release: '0.28.9', date: '2026-12-13',
+    release: '0.28.10', date: '2026-12-14',
     items: [
+      ['A lane keeps its chat', 'In a team lane, click the agent button beside the model picker and pick another agent under Swap this member for: the lane keeps every message so far, in order, and swapping back keeps them too. An agent that worked in that lane before picks up its own session, but it has not read what the other agent did there, so tell it. A swap made by an agent (aiondx team replace) works the same way.'],
+    ],
+    // earlier releases' items, shown to anyone who has not seen them (someone updating from 0.27.4 sees 0.27.5's too)
+    earlier: [{ release: '0.28.9', date: '2026-12-13', items: [
       ['Send a file with no words', 'Attach a file or a picture and press Send or Enter with the message box empty: the file goes by itself. Nothing is ever written into the box for it, and what you type stays as you typed it; 0.28.8’s “Attached:” line is gone.'],
       ['Pick a model any time', 'A chat that is stopped, or has not started yet, takes a new model or effort from its picker straight away: the picker no longer spins until you send a message. Agents can change a chat’s model, effort and mode with aiondx model, and any team member’s, their own included, with aiondx member set.'],
       ['A chat becomes the team', 'Right-click a chat and choose Make this a team: the name you type is the team’s name, and the chat itself becomes the team’s lead. It leaves the chat list and opens as the team, with Add member. Its menu has Open its team page and Dissolve.'],
       ['Fixes', 'A team stopped after 30 idle minutes starts again at its Loop’s resume time. A wide team lane shows the usage meter with its figures, not only the bars. With a file attached, Respond now, the lightning bolt and Send later never take your words out of the box without the file. The × on a notice over the title bar closes it.'],
-    ],
-    // earlier releases' items, shown to anyone who has not seen them (someone updating from 0.27.4 sees 0.27.5's too)
-    earlier: [{ release: '0.28.8', date: '2026-12-01', items: [
+    ] }, { release: '0.28.8', date: '2026-12-01', items: [
       ['A lane\u2019s model from its own button', 'In a team lane that is not running, click Select Model in its header: it lists the models (Default, Fable, Opus, Sonnet, Haiku). A pick is saved and starts nothing; Start it now at the bottom wakes the lane. The separate model list in the agent menu is gone.'],
       ['Right-click a tab', 'In a DX Doc, right-click a tab to rename it, add a sub-tab, move it, colour it or delete it. The \u25be button after the tabs is gone.'],
       ['Notices you can close', 'Every notice at the top of the window has an × that closes it, and closing one never opens the page it is about. Each goes by itself (after 9 seconds, or a minute for the ones that matter), and the time stops while the pointer is on it. A usage limit is announced once for the account, not once per lane or after a reload, and stays in the chat’s bell until it resets. A compaction AionDX asks for shows in the chat as just /compact.'],

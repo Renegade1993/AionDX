@@ -4403,13 +4403,14 @@ async function pageTarget() {
           hows: [...c.querySelectorAll('.aiondx-whatsnew-how')].map((e) => e.textContent) }; })()`);
       await load('theme=light');
       await sleep(2600);
-      check(sc, 'a brand-new install (nothing saved yet) shows no card, and marks this release seen', !(await card()) && (await js(`localStorage.getItem('aionui.dx.whatsnew.seen')`)) === '0.28.9');
+      check(sc, 'a brand-new install (nothing saved yet) shows no card, and marks this release seen', !(await card()) && (await js(`localStorage.getItem('aionui.dx.whatsnew.seen')`)) === '0.28.10');
       await js(`(() => { localStorage.removeItem('aionui.dx.whatsnew.seen'); localStorage.setItem('aionui.dx.someSetting', '1'); return 0; })()`);
       await load('theme=light&keepls=1');
       await sleep(2600);
       const c = await card();
       const NEW28 = ['Tabs in your docs', 'Comments, the Claude Docs way', 'Suggest edits yourself', 'Questions, approvals, dates and statuses', 'Richer writing and tables', 'More charts, and drawings', 'Docs you can find', '@@ and @@@ in every chat', 'Chats where you choose', 'Skills in every chat', 'One set of skills for every agent', 'DX Skills', 'Skills that improve themselves', 'Agents plan before they build'];
       const NEW281 = ['Install Claude Code from AionDX', 'Docs stay as you left them', 'Skill changes your way', 'Projects are optional', 'Your messages go out as you type them', 'Fixes'];
+      const NEW2810 = ['A lane keeps its chat'];
       const NEW289 = ['Send a file with no words', 'Pick a model any time', 'A chat becomes the team', 'Fixes'];
       const NEW288 = ['A lane\u2019s model from its own button', 'Right-click a tab', 'Notices you can close', 'A usage limit no longer restarts a Loop', 'Fixes'];
       const NEW287 = ['Stop means stop', 'Keep some lanes, leave the rest', 'Ctrl+Z as in other programs', 'The context ring after a compaction', 'Your accent under every theme', 'Answer now in a team lane', 'A lane\u2019s model before it starts', 'Run a missed task'];
@@ -4417,15 +4418,14 @@ async function pageTarget() {
       const NEW285 = ['Lane colours', 'Pictures of any size', 'What changed in your docs', 'Big files go in as links', 'Folders go in as links', 'Archived chats stay where they are kept', 'Chats on a drive work on another PC', 'Usage alerts go off once', 'Claude Code installs with a meter', 'Fixes'];
       const NEW284 = ['Settings, made over', 'The Changelog', 'Tab colours in your docs', 'Pictures full screen', 'Fixes'];
       const NEW283 = ['AionDX settings', 'Chats that share a folder move together', 'Docs go where the chat goes', 'Request notes you can check', 'Ask-first chats are guarded', 'Fixes'];
-      check(sc, 'after an update the card names each new thing and says how to use it', c && c.title === 'New in AionDX 0.28.9' && JSON.stringify(c.names) === JSON.stringify(NEW289) &&
-        /the file goes by itself\. Nothing is ever written into the box/.test(c.hows[0]) && /no longer spins until you send a message/.test(c.hows[1]) && /aiondx model/.test(c.hows[1]) &&
-        /chat itself becomes the team’s lead/.test(c.hows[2]) && /resume time/.test(c.hows[3]) && /usage meter with its figures/.test(c.hows[3]) && /never take your words out of the box/.test(c.hows[3]), JSON.stringify(c));
+      check(sc, 'after an update the card names each new thing and says how to use it', c && c.title === 'New in AionDX 0.28.10' && JSON.stringify(c.names) === JSON.stringify(NEW2810) &&
+        /Swap this member for/.test(c.hows[0]) && /every message so far, in order/.test(c.hows[0]) && /has not read what the other agent did/.test(c.hows[0]) && /aiondx team replace/.test(c.hows[0]), JSON.stringify(c));
       await js(`(() => { localStorage.setItem('aionui.dx.whatsnew.seen', '0.28.5'); return 0; })()`);
       await load('theme=light&keepls=1');
       await sleep(3600);
       const c6 = await card();
-      check(sc, 'someone updating from 0.28.5 sees 0.28.9’s, 0.28.8’s, 0.28.7’s and 0.28.6’s, each saying how to use it', c6 && JSON.stringify(c6.names) === JSON.stringify(NEW289.concat(NEW288).concat(NEW287).concat(NEW286)) &&
-        c6.hows.some((h) => /Ctrl\+Z takes back/.test(h)) && !c6.hows.some((h) => /Attached: its name/.test(h)) &&/^Right-click a team member/.test(c6.hows[NEW289.length + NEW288.length + NEW287.length]) && /More colours/.test(c6.hows[NEW289.length + NEW288.length + NEW287.length]) && /your own answer/.test(c6.hows[NEW289.length + NEW288.length + NEW287.length + 1]) && /lightning bolt/.test(c6.hows[NEW289.length + NEW288.length + NEW287.length + 2]) && /\+ Add account/.test(c6.hows[NEW289.length + NEW288.length + NEW287.length + 3]) && /Make this a team/.test(c6.hows[NEW289.length + NEW288.length + NEW287.length + 4]) && /New Chat page/.test(c6.hows[NEW289.length + NEW288.length + NEW287.length + 5]) && /asleep/.test(c6.hows[NEW289.length + NEW288.length + NEW287.length + 6]), JSON.stringify(c6));
+      check(sc, 'someone updating from 0.28.5 sees 0.28.10’s, 0.28.9’s, 0.28.8’s, 0.28.7’s and 0.28.6’s, each saying how to use it', c6 && JSON.stringify(c6.names) === JSON.stringify(NEW2810.concat(NEW289).concat(NEW288).concat(NEW287).concat(NEW286)) &&
+        c6.hows.some((h) => /Ctrl\+Z takes back/.test(h)) && !c6.hows.some((h) => /Attached: its name/.test(h)) &&/^Right-click a team member/.test(c6.hows[NEW2810.length + NEW289.length + NEW288.length + NEW287.length]) && /More colours/.test(c6.hows[NEW2810.length + NEW289.length + NEW288.length + NEW287.length]) && /your own answer/.test(c6.hows[NEW2810.length + NEW289.length + NEW288.length + NEW287.length + 1]) && /lightning bolt/.test(c6.hows[NEW2810.length + NEW289.length + NEW288.length + NEW287.length + 2]) && /\+ Add account/.test(c6.hows[NEW2810.length + NEW289.length + NEW288.length + NEW287.length + 3]) && /Make this a team/.test(c6.hows[NEW2810.length + NEW289.length + NEW288.length + NEW287.length + 4]) && /New Chat page/.test(c6.hows[NEW2810.length + NEW289.length + NEW288.length + NEW287.length + 5]) && /asleep/.test(c6.hows[NEW2810.length + NEW289.length + NEW288.length + NEW287.length + 6]), JSON.stringify(c6));
       await clogShot('0.28.6', 'Fixes', '[data-testid="aiondx-whatsnew"]');
       await clogShot('0.28.8', 'Fixes', '[data-testid="aiondx-whatsnew"]');
       await clogShot('0.28.7', 'Answer now in a team lane', '[data-testid="aiondx-whatsnew"]');   // a fix in AionCore, with no control of its own
@@ -4433,7 +4433,7 @@ async function pageTarget() {
       await load('theme=light&keepls=1');
       await sleep(3600);
       const c4 = await card();
-      check(sc, 'someone updating from 0.27.4 sees everything new since, newest first', c4 && JSON.stringify(c4.names) === JSON.stringify(NEW289.concat(NEW288).concat(NEW287).concat(NEW286).concat(NEW285).concat(NEW284).concat(NEW283).concat(NEW281).concat(NEW28).concat(['Type in your docs', 'Suggestions', 'Export to Word', 'Charts and diagrams', 'Ask for a DX Doc', 'Compaction by itself', 'DX Docs', 'More Claude accounts'])), JSON.stringify(c4));
+      check(sc, 'someone updating from 0.27.4 sees everything new since, newest first', c4 && JSON.stringify(c4.names) === JSON.stringify(NEW2810.concat(NEW289).concat(NEW288).concat(NEW287).concat(NEW286).concat(NEW285).concat(NEW284).concat(NEW283).concat(NEW281).concat(NEW28).concat(['Type in your docs', 'Suggestions', 'Export to Word', 'Charts and diagrams', 'Ask for a DX Doc', 'Compaction by itself', 'DX Docs', 'More Claude accounts'])), JSON.stringify(c4));
       const box = await js(`(() => { const r = document.querySelector('[data-testid="aiondx-whatsnew"]').getBoundingClientRect(); return { right: Math.round(innerWidth - r.right), bottom: Math.round(innerHeight - r.bottom), w: Math.round(r.width) }; })()`);
       check(sc, 'it sits in the bottom right corner, small', box.right === 16 && box.bottom === 16 && box.w === 360, JSON.stringify(box));
       // November 16th: with 0.28.0's list the card ran off the top of the window ("CAN'T EVEN SEE THE WHOLE THING"). The whole card must
@@ -4471,7 +4471,7 @@ async function pageTarget() {
       await load('theme=dark&keepls=1');
       await sleep(3600);
       const fd = await js(`(() => { const c = document.querySelector('[data-testid="aiondx-whatsnew"]'); if (!c) return null; const r = c.getBoundingClientRect(); return { top: Math.round(r.top), h: Math.round(r.height), n: c.querySelectorAll('.aiondx-whatsnew-item').length }; })()`);
-      check(sc, 'at 1720 x 1392, dark: the 0.28.9 card (with 0.28.8\'s, 0.28.7\'s, 0.28.6\'s, 0.28.5\'s, 0.28.4\'s, 0.28.3\'s, 0.28.2\'s and 0.28.0\'s) is on screen, at most 520 high', fd && fd.top >= 16 && fd.h <= 520 && fd.n === 65, JSON.stringify(fd));
+      check(sc, 'at 1720 x 1392, dark: the 0.28.10 card (with 0.28.9\'s, 0.28.8\'s, 0.28.7\'s, 0.28.6\'s, 0.28.5\'s, 0.28.4\'s, 0.28.3\'s, 0.28.2\'s and 0.28.0\'s) is on screen, at most 520 high', fd && fd.top >= 16 && fd.h <= 520 && fd.n === 66, JSON.stringify(fd));
       await shot('whatsnew-dark');
       await send('Emulation.clearDeviceMetricsOverride', {});
     }
@@ -6678,7 +6678,7 @@ async function pageTarget() {
           date: c ? (c.querySelector('.aiondx-clog-date') || {}).textContent : '', hidAgents: getComputedStyle(document.getElementById('aionui-agents')).display }; })()`);
       check(sc, 'Settings > About > Changelog: the group renamed About, Changelog after About and marked, every release newest first with all its items, each asking for its picture',
         cl.group === 'About' && cl.next && cl.on && cl.page && JSON.stringify(cl.rels) === JSON.stringify(cl.want) && cl.items === cl.wantItems && cl.items >= 30 &&
-        cl.firstName === 'Send a file with no words' && /^\.\/aiondx-changelog\/v0-28-9-send-a-file-with-no-words-(light|dark)\.png$/.test(cl.pic) && /^(January|February|March|April|May|June|July|August|September|October|November|December) \d+(st|nd|rd|th), 20\d\d$/.test(cl.date), JSON.stringify(cl));
+        cl.firstName === 'A lane keeps its chat' && /^\.\/aiondx-changelog\/v0-28-10-a-lane-keeps-its-chat-(light|dark)\.png$/.test(cl.pic) && /^(January|February|March|April|May|June|July|August|September|October|November|December) \d+(st|nd|rd|th), 20\d\d$/.test(cl.date), JSON.stringify(cl));
       await shot('changelog-light');
       await clogShot("0.28.4", "The Changelog", '[data-testid="aiondx-setnav-changelog"]');
       await page('agents');
@@ -6823,6 +6823,7 @@ async function pageTarget() {
     }
     {
       const sc = 'swap';
+      await send('Emulation.setDeviceMetricsOverride', { width: 1500, height: 1000, deviceScaleFactor: 1, mobile: false });   // R-170: looked at at a real size
       await load('team=1&theme=light');
       await sleep(1200);
       await js('window.__aionDx.repaint(); 0');
@@ -6831,10 +6832,11 @@ async function pageTarget() {
       await sleep(300);
       const items = () => js(`[...document.querySelectorAll('.aiondx-acct-menu .arco-dropdown-menu-item')].map(i => ({ assistant: i.getAttribute('data-assistant'), agent: i.getAttribute('data-agent'), group: i.parentElement.getAttribute('data-group'), text: i.textContent }))`);
       check(sc, 'every member column has the agent control, a Claude member with one Claude agent included', (await js(`document.querySelectorAll('[data-testid="aiondx-account"]').length`)) >= 2);
+      await clogShot('0.28.10', 'A lane keeps its chat', '[data-slot-id="slotB"] [data-testid="aiondx-account"]');
       await humanClick('[data-slot-id="slotB"] [data-testid="aiondx-account"]');
       await sleep(300);
       const swaps = (await items()).filter((i) => i.group === 'swap');
-      check(sc, 'its menu offers to swap the member for any other enabled agent, in the same slot', swaps.length >= 2 && swaps.every((i) => i.assistant && /A new conversation on this agent/.test(i.text)), JSON.stringify(swaps));
+      check(sc, 'its menu offers to swap the member for any other enabled agent, in the same slot', swaps.length >= 2 && swaps.every((i) => i.assistant && /the transcript stays/.test(i.text)), JSON.stringify(swaps));
       check(sc, 'the title says who is being swapped', /Swap this member for/.test(await js(`(document.querySelector('.aiondx-acct-menu') || {}).textContent || ''`)));
       // November 16th: a Claude account already in "Agent for this chat" (switched in place, memory kept) is not offered again as a swap
       const both = await js(`(() => { const t = (g) => [...document.querySelectorAll('.aiondx-acct-menu [data-group="' + g + '"] .aiondx-item-title')].map((e) => e.textContent); const h = t('here'); return t('swap').filter((n) => h.indexOf(n) >= 0); })()`);
@@ -6842,6 +6844,17 @@ async function pageTarget() {
       await js(`window.__stub.routes['POST /api/teams/team1/agents/slotB/replace'] = { success: true, data: { slot_id: 'slotB' } }; window.__calls.length = 0; 0`);
       await js(`document.querySelector('.aiondx-acct-menu [data-assistant="${swaps[0].assistant}"]').click(); 0`);   // the menu can run past a short page: a real press would miss it
       check(sc, 'a click asks first: what stays, what is new, and that the team stops', /Swap this member for/.test(await js(`(document.querySelector('.aiondx-acct-menu') || {}).textContent || ''`)) && /Every agent in this team stops now/.test(await js(`(document.querySelector('.aiondx-acct-menu') || {}).textContent || ''`)));
+      // R-170 (core-0028): the confirmation says the transcript stays; read light and dark, and it must fit in the window
+      const swapText = await js(`(document.querySelector('.aiondx-acct-menu') || {}).textContent || ''`);
+      check(sc, 'the confirmation says the transcript stays and that the agent has not read the other agent\'s work', /its transcript stay/.test(swapText) && /has not read what the other agent did/.test(swapText), swapText.slice(0, 300));
+      for (const theme of ['light', 'dark']) {
+        await js(`(() => { document.documentElement.setAttribute('data-theme', '${theme}'); document.body.setAttribute('arco-theme', '${theme}'); return 0; })()`);
+        await sleep(200);
+        await shot('swap-confirm-' + theme);
+      }
+      await js(`(() => { document.documentElement.setAttribute('data-theme', 'light'); document.body.setAttribute('arco-theme', 'light'); return 0; })()`);
+      const swapFit = await js(`(() => { const c = document.querySelector('.aiondx-acct-menu .aiondx-acct-confirm'); if (!c) return null; const r = c.closest('.aiondx-acct-menu').getBoundingClientRect(); const b = c.querySelector('.aiondx-acct-move').getBoundingClientRect(); return { top: r.top, bottom: r.bottom, left: r.left, right: r.right, h: innerHeight, w: innerWidth, btnBottom: b.bottom, btnRight: b.right }; })()`);
+      check(sc, 'the confirmation fits in a 1500x1000 window, its Swap button on screen', !!swapFit && swapFit.top >= 0 && swapFit.bottom <= swapFit.h && swapFit.left >= 0 && swapFit.right <= swapFit.w && swapFit.btnBottom <= swapFit.h && swapFit.btnRight <= swapFit.w, JSON.stringify(swapFit));
       await js(`document.querySelector('.aiondx-acct-menu .aiondx-acct-move').click(); 0`);
       await sleep(500);
       check(sc, 'with an agent in the team working (the lead is), nothing is swapped and it says why', (await js(`window.__calls.filter(c => c.path.endsWith('/replace')).length`)) === 0 && (await toasts()).some((t) => /Not swapped: an agent in this team is working/.test(t)), JSON.stringify(await toasts()));
@@ -6852,6 +6865,7 @@ async function pageTarget() {
       await js('window.__calls.length = 0; 0');
       await js(`document.querySelector('.aiondx-acct-menu .aiondx-acct-move').click(); 0`);
       const posted = await js(`window.__calls.filter(c => c.path.endsWith('/replace')).map(c => [c.method, c.path, c.body])`);
+      await send('Emulation.clearDeviceMetricsOverride', {});
       check(sc, 'with the team idle, the swap is posted to that slot with the chosen assistant', posted.length === 1 && posted[0][0] === 'POST' && posted[0][1] === '/api/teams/team1/agents/slotB/replace' && posted[0][2].assistant_id === swaps[0].assistant, JSON.stringify(posted));
     }
     {

@@ -107,7 +107,7 @@ namespace AionDx
             return dx;
         }
 
-        const string Version = "1.17.0";
+        const string Version = "1.17.1";
         const long HoldDefault = 45;   // minutes of short replies the Loop keeps the cache warm through (aiondx-ui.js HOLD_MIN)
         const long HoldMax = 240;      // aiondx-ui.js HOLD_MIN_MAX
         const long ResumeWarmMaxMs = 50 * 60000;   // aiondx-ui.js RESUME_WARM_MAX_MS
@@ -1495,8 +1495,9 @@ namespace AionDx
             "member set starts its agent first (its process only; no message is sent and no turn is taken), then sets them. " +
             "A model change is saved with the roster and switched in the member's running agent at once (or from its next turn; the answer says which); " +
             "a member that is not running starts on it. member list shows the model in use, and the saved one beside it when they differ. For a chat that is not on a team, use aiondx model. " +
-            "replace keeps the slot id, name and role (the mailbox and task owners still point at it), gives the slot a new conversation on the new agent, " +
-            "and stops the team's running agents: do it between turns, and expect every member to start again on the next message. " +
+            "replace keeps the slot id, name and role (the mailbox and task owners still point at it) and the lane's transcript: the slot gets back the conversation " +
+            "it had on that agent before, or a new one, and every message so far moves into it. The agent resumes only its own session, so tell it what the other agent did. " +
+            "replace also stops the team's running agents: do it between turns, and expect every member to start again on the next message. " +
             "The user sees each change and can change it back from the member's pickers.";
 
         static string[] EffortIds = new[] { "reasoning_effort", "thought_level", "effort", "thinking_budget", "thinking" };
