@@ -89,6 +89,17 @@ async function run() {
     assert.equal(plan?.seven_day?.u, .17);
 
     const api = (method, url, body) => app.js('(' + browserApi + ')(...' + JSON.stringify(body === undefined ? [method, url] : [method, url, body]) + ')');
+    // A fresh profile's first-run setup (aiondx.provisioned) reloads the page once; a request made across that reload fails to fetch.
+    await waitFor(async () => { const st = await api('GET', '/api/settings/client'); const p = st && st[1] && st[1]['aiondx.provisioned']; return p && Number(p.v) >= 2 ? p : null; }, 'first-run setup');
+    await app.js('window.__codexLiveMark = 1; 0');
+    for (let i = 0; i < 20; i++) {
+      const st = await app.js('[!!window.__codexLiveMark, !!window.__aionDx && !!window.__backendPort, sessionStorage.getItem("aionui.dx.provision-reloaded")]');
+      if (st && !st[0] && st[1]) break;
+      if (st && st[0] && st[2] && i >= 2) break;
+      if (st && st[0] && i >= 8) break;
+      await sleep(500);
+    }
+    await waitFor(() => app.js('!!window.__aionDx && !!window.__backendPort && (!!window.__coreCsrfToken || /(?:aiondx|aionui)-csrf-token=/.test(document.cookie))'), 'desktop after first-run setup');
     const assistants = await waitFor(async () => {
       const result = await api('GET', '/api/assistants');
       if (!Array.isArray(result?.[1])) return null;
