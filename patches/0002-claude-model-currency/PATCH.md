@@ -411,3 +411,13 @@ fetch decompresses with zlib streams and printed a libuv assertion on exit.
 `"any"`, which every account added in Add an agent gets, is allowed in every project and owns its domain; `"work"` and `"personal"` are
 taken as they are; an account without one keeps the old rule, so nothing changes for the accounts set up before. A project's `accounts`
 list may also name an account by its key. Verify: `node patches\0002-claude-model-currency\test-docs-strict.js` (5 checks).
+
+## December 17th, 2026 (after 0.28.12): a chat the database does not have runs on the default account
+
+The release tests' own profiles start Claude chats that this PC's database does not have. The launcher found no agent for them and left
+them on the default Claude folder, whose own sign-in had expired, so every test that needed a real Claude turn failed ("OAuth session
+expired"). Now a chat that is not in the database runs on the config's `defaultAccount` (its token, its folder), but only when the database
+was read (a busy or unreadable database guesses nothing) and the launch came with the default folder: no `CLAUDE_CONFIG_DIR`, and the
+profile folder is the real one (a Work agent, started with its own home, is left alone). `readChat` now says whether it read the database
+(`read`) and found the chat (`found`). On a PC without a launcher config (everyone else) nothing changes.
+Verify: `node patches\0002-claude-model-currency\test-unknown-chat.js` (5 checks; the 0.28.12 launcher fails the first).

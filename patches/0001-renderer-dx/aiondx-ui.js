@@ -256,7 +256,7 @@
     '"Delivery retry limit reached" notice; those can be stale.';
 
   // Shared with agents; see the header.
-  var BUILD = '2026-12-17.1';
+  var BUILD = '2026-12-17.4';
   var PAGE_LOADED_AT = /[?&]dxopen=0(&|$)/.test(String(location.search || '')) ? 0 : Date.now();   // (the test harness passes dxopen=0) 2026-10-31: nothing the Loop does starts within a minute of the page opening, and a resume time that passed before it opened is dropped
   var SHARED_PREFIX = 'aiondx.loop.';
   var STATUS_PREFIX = 'aiondx.loopstatus.';
@@ -14508,10 +14508,12 @@
   var OLDER_RE = /\/api\/conversations\/([^/?#]+)\/messages\?[^#]*\bbefore=/;
   function pacedOlderPage(convId, args) {
     var now = Date.now();
+    olderAsked++;
     var recent = (olderLoads[convId] || []).filter(function (t) { return now - t < 10000; });
     olderLoads[convId] = recent;
     var scrolling = function () { return Date.now() - lastScrollGestureAt < 2500; };
     if (recent.length < opt('lag.chainPages') || scrolling()) { recent.push(now); return nativeFetch.apply(window, args); }
+    if (now - lastFillAt < 2500) { recent.push(now); return nativeFetch.apply(window, args); }   // a list on screen filling itself (below)
     diagnose('older-pages-held', convId.slice(0, 8), { pages: recent.length });
     return new Promise(function (resolve) {
       var until = Date.now() + 10 * 60000;
@@ -14522,6 +14524,55 @@
         resolve(nativeFetch.apply(window, args));
       }, 400);
     });
+  }
+
+  // A chat on screen too short to scroll fills itself (December 17th, 2026, the user, of a team lead's lane that showed four replies and nothing
+  // above them: "restore the ... chat history"). AionUi asks for a chat's older messages only from the list's scroll event, near its top
+  // (MessageList.tsx handleMessageListScroll). A first page of 50 that is mostly tool calls folds into a few "View Steps" rows, the list does not
+  // fill its box, nothing can scroll, and no older page is ever asked for: the history looks gone. Every second, a list that is on screen and
+  // shorter than its box gets that scroll event, so AionUi loads the page before, until the list fills its box. At most FILL_PAGES per list,
+  // none for a list that is hidden (a team member not in front), and it stops once three asks in a row send no page request (AionUi has no
+  // older messages for it, or is busy). Progress is counted in page requests, not in height: a list shorter than its box keeps the box's
+  // height, and a page of tool calls can fold into the "View Steps" row already on top. Those pages are not held by the pacing above.
+  var FILL_PAGES = 20;
+  var lastFillAt = 0;
+  var olderAsked = 0;             // older-page requests sent by AionUi so far (pacedOlderPage counts them)
+  var fills = typeof WeakMap === 'function' ? new WeakMap() : null;
+  // A list that was too short to scroll showed its newest message, so once it fills, the view goes to the newest message (AionUi keeps the old
+  // rows where they were, which can leave the newest ones below the fold), unless you scrolled it yourself meanwhile.
+  var fillSoon = 0;
+  function fillShortLists() {
+    if (!fills || disabled()) return;
+    var ls = document.querySelectorAll('[data-testid="message-list-scroller"]');
+    var now = Date.now();
+    var filling = false;
+    for (var i = 0; i < ls.length; i++) {
+      var s = ls[i];
+      if (!s.isConnected || s.clientHeight < 80 || !s.getClientRects().length) continue;   // not on screen
+      var f = fills.get(s);
+      if (!f) { f = { asks: 0, flat: 0, seen: -1, at: 0, first: 0, done: false, key: null }; fills.set(s, f); }
+      if (s.scrollHeight > s.clientHeight + 8) {                                               // it fills its box: scrolling works
+        f.flat = 0;
+        if (f.asks && !f.done) { f.done = true; if (lastScrollGestureAt < f.first) s.scrollTop = s.scrollHeight; }
+        continue;
+      }
+      // the same list element can show another chat (AionUi keeps it when you switch): a list whose newest row changed starts over
+      var rows = s.querySelectorAll('[id^="message-"]');
+      var key = rows.length ? rows[rows.length - 1].id : '';
+      if (f.key !== key) { f.key = key; f.asks = 0; f.flat = 0; f.seen = -1; f.at = 0; f.done = false; }
+      if (f.asks >= FILL_PAGES || f.flat >= 3) continue;
+      filling = true;
+      if (now - f.at < 900) continue;
+      if (f.seen >= 0) f.flat = olderAsked === f.seen ? f.flat + 1 : 0;
+      if (!f.asks) f.first = now;
+      f.asks++;
+      f.at = now;
+      lastFillAt = now;
+      f.seen = olderAsked;
+      s.dispatchEvent(new Event('scroll'));
+    }
+    // while a list is filling, look again in a quarter second (the view is put back on the newest message without a visible wait)
+    if (filling && !fillSoon) fillSoon = setTimeout(function () { fillSoon = 0; try { fillShortLists(); } catch (e) { /* next second */ } }, 250);
   }
 
   // Where a picture came from. AionUi loads a picture from its path as a data URL (POST /api/fs/image-base64), so the page has no path left. The
@@ -20000,6 +20051,7 @@
     watchLanePill();
     watchEmptyPaste();
     setInterval(function () { try { teamLeadRedirect(); } catch (e) { /* next time */ } }, 1500);
+    setInterval(function () { try { fillShortLists(); } catch (e) { /* next second */ } }, 1000);   // a short chat on screen loads its older messages
     // Bubble phase: AionUi's own right-click menus run first and mark the event handled.
     document.addEventListener('contextmenu', onContextMenu);
     render();

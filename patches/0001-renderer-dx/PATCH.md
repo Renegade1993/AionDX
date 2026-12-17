@@ -1087,3 +1087,21 @@ Anthropic's cache length for an AionDX chat changed on its side on October 12th,
   list (`/api/conversations?limit=500`); only chats the list leaves out (archived ones) are read on their own, once. A chat that answers
   404 has its usage, cache and context records removed (`forgetGoneChat`), so the next load does not ask again.
 - Tests: click section `limits` (two new checks: the records of a 404 chat go; recorded chats are named by the list, none read one by one).
+
+## December 17th, 2026 (after 0.28.12, BUILD `2026-12-17.4`): a list too short to scroll loads its history
+
+- The user: "restore the ... Team Lead chat history"; the lane showed four replies and nothing above them. AionUi loads a chat's older
+  pages only from its list's scroll event near the top (MessageList.tsx `handleMessageListScroll`). A newest page of 50 rows that are
+  mostly tool calls folds into a few "View Steps" rows; the list does not fill its box, cannot scroll, and never asks for more.
+- `fillShortLists` (a 1-second timer in `start()`, a quarter second while a list is filling): a list on screen whose content is not taller
+  than its box gets a `scroll` event, so AionUi's own handler loads the page before. Progress is counted in AionUi's older-page requests
+  (`olderAsked`, counted in `pacedOlderPage`); a list stops after 20 pages, or after three asks that sent no request (no older messages).
+  When the list fills, the view goes to the newest message unless the user scrolled it meanwhile. State is per list element and starts
+  over when the list's newest row changes (AionUi keeps the element when you switch chats). Pages asked for this way are not held by the
+  older-page pacing (`lag.chainPages`), and no longer logged as held.
+- Test: `tools\test-live-shortlist.js` (release set), the real built app with a made-up lane (300 old answers, then two pages of tool
+  calls): with the old renderer 6 rows and no scroll, with this one the old answers load, the list scrolls, the newest replies stay at
+  the bottom, and it stops. `DX_SHORTLIST_FROM=<chat id>` runs it on a copy of one of this PC's chats instead (a real
+  team lead's lane: 9 rows, then 49 within 2 s).
+- AionUi fault found on the way, not fixed: in one made-up chat the fourth older page put the list back two pages, every time, also with
+  no AionDX renderer (`! LLM Files\2026-12-17_AionUi-short-list-and-older-page-rewind.md`).

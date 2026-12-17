@@ -82,6 +82,12 @@ function realProfileDir() {
   }
   return os.homedir();
 }
+/** Two folder paths name the same folder (Windows: case and the trailing separator do not matter). */
+function samePath(a, b) {
+  if (!a || !b) return false;
+  const n = (x) => path.resolve(String(x)).replace(/[\\/]+$/, '').toLowerCase();
+  return n(a) === n(b);
+}
 
 const NPM_CLAUDE_EXE = path.join(HERE, 'node_modules', '@anthropic-ai', 'claude-code', 'bin', 'claude.exe');
 const NATIVE_CLAUDE_EXE = path.join(realProfileDir(), '.local', 'bin', 'claude.exe');
@@ -283,12 +289,14 @@ const DEFAULT_DB = findBackendDb(process.env.APPDATA || path.join(realProfileDir
 /** What the database says about this chat: its agent, its user, any per-chat choice, and every Claude
  *  agent's environment. Read-only; any failure leaves the fields empty. */
 function readChat(dbPath, convId) {
-  const out = { agentId: null, userId: null, chosenAgent: null, chosenAccount: null, envs: {} };
+  const out = { agentId: null, userId: null, chosenAgent: null, chosenAccount: null, envs: {}, read: false, found: false };
   let db = null;
   try {
     const { DatabaseSync } = require('node:sqlite');
     db = new DatabaseSync(dbPath, { readOnly: true });
     const row = db.prepare('SELECT extra, user_id FROM conversations WHERE id = ?').get(convId);
+    out.read = true;
+    out.found = !!row;
     if (row) {
       out.userId = row.user_id;
       try { const ex = JSON.parse(row.extra || '{}') || {}; out.agentId = ex.agent_id || null; out.teamId = ex.teamId || ex.team_id || null; } catch { /* no agent */ }
@@ -817,6 +825,15 @@ try {
   else if (!chosen && cfg && cfg.accounts && agentId) {
     account = accounts[agentId] || accounts[cfg.defaultAccount] || null;
     accountKey = accounts[agentId] ? agentId : (account ? String(cfg.defaultAccount) : '');
+  }
+  // A chat this PC's database does not have (December 17th, 2026: the release tests' own profiles), started with this PC's default Claude
+  // folder (no other account's home or config folder in its environment), runs on the config's default account: the default folder's own
+  // sign-in had expired and every test chat failed with "OAuth session expired". Only when the database was read and the chat is not in
+  // it, so a busy database never moves one of the user's chats to another account.
+  else if (!chosen && cfg && cfg.accounts && !agentId && facts.read && !facts.found && cfg.defaultAccount && accounts[cfg.defaultAccount] &&
+           !process.env.CLAUDE_CONFIG_DIR && samePath(process.env.USERPROFILE || process.env.HOME || '', realProfileDir())) {
+    account = accounts[cfg.defaultAccount];
+    accountKey = String(cfg.defaultAccount);
   }
 
   if (account) {

@@ -34,6 +34,8 @@ echo ==== swap a member >> "%OUT%"
 node tools\test-live-swap.js >> "%OUT%" 2>&1
 echo ==== codex resume >> "%OUT%"
 node tools\test-live-codex-resume.js >> "%OUT%" 2>&1
+echo ==== a lane too short to scroll loads its history >> "%OUT%"
+node tools\test-live-shortlist.js >> "%OUT%" 2>&1
 echo ==== look >> "%OUT%"
 node tools\test-live-look.js >> "%OUT%" 2>&1
 echo ==== theme and accent >> "%OUT%"
