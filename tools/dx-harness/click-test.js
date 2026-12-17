@@ -116,8 +116,18 @@ function finish(code, msg) {
   try { edge.kill(); } catch { /* already gone */ }
   process.exit(code);
 }
-// 1500 s: the suite passed 730 checks in its own runs but outgrew 900 s inside the release tests (November 14th, 2026)
-const deadline = setTimeout(() => finish(2, "DEADLINE: suite did not finish within 1500 s"), 1500000);
+// 1500 s: the suite passed 730 checks in its own runs but outgrew 900 s inside the release tests (November 14th, 2026). 2400 s: inside
+// the 0.28.12 release tests it was in its lanes section, two from the end and still making pictures, when 1500 s ran out (December 17th,
+// 2026). A kill switch for a hung run, not a speed check.
+const DEADLINE_S = 2400;
+// what has passed and failed so far goes out with the deadline too: a run stopped by it printed nothing (December 17th, 2026)
+const results = [];
+const printResults = () => { for (const r of results) console.log(`${r.ok ? 'PASS' : 'FAIL'}  ${r.scenario.padEnd(13)} ${r.name}${r.ok || !r.detail ? '' : `   [${r.detail}]`}`); };
+const deadline = setTimeout(() => {
+  printResults();
+  const last = results.length ? results[results.length - 1].scenario : 'none';
+  finish(2, `\n${results.filter((r) => r.ok).length}/${results.length} passed before the deadline (last section reached: ${last})\nDEADLINE: suite did not finish within ` + DEADLINE_S + ' s');
+}, DEADLINE_S * 1000);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 async function pageTarget() {
@@ -133,7 +143,6 @@ async function pageTarget() {
 }
 
 (async () => {
-  const results = [];
   const check = (scenario, name, ok, detail) => { results.push({ scenario, name, ok: !!ok, detail: detail === undefined ? '' : String(detail) }); if (process.env.AIONDX_CHANGELOG_SHOTS) console.log((ok ? 'PASS ' : 'FAIL ') + scenario + '  ' + name); };
   try {
     const target = await pageTarget();
@@ -251,6 +260,10 @@ async function pageTarget() {
       await sleep(60);
       await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: p.x, y: p.y });
       await sleep(waitMs);
+      // a busy machine opens the card late: in the 0.28.12 release run every Loop card read after 600 ms was missing, yet the picture
+      // taken a moment later showed it open (the same sections passed 83/83 alone). Past the delay, wait up to 2 s more for it.
+      // A short hover (the "does not flash open" check) is read at once.
+      if (waitMs >= 600) for (let i = 0; i < 20 && !(await js('!!document.querySelector(".aiondx-tip")')); i++) await sleep(100);
     };
     const unhover = async () => { await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: 5, y: 5 }); await sleep(250); };
     const tipInfo = () => js(`(() => { const t = document.querySelector('.aiondx-tip'); if (!t) return null;
@@ -275,6 +288,12 @@ async function pageTarget() {
           const r = b.getBoundingClientRect(); const e = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
           return JSON.stringify({ rect: [r.left, r.top, r.width, r.height], at: e ? (e.className && e.className.baseVal !== undefined ? e.className.baseVal : e.className) + ' <' + e.tagName + '>' : null,
             mine: !!e && b.contains(e), menus: document.querySelectorAll('.aiondx-menu').length, h: innerHeight, w: innerWidth }); })()`));
+        // Setup, not a check (the toggle sections check that a click opens the menu): a person whose click missed a button that moved
+        // clicks it again. December 17th, 2026: stop-phrase stopped here with the pointer on the button's own icon and no menu, right
+        // after a message to the lead brought AionDX's Stop up beside it.
+        await humanClick(`${scope} .aiondx-loop button`, true);
+        for (let i = 0; i < 10 && !(await js('!!document.querySelector(".aiondx-menu .arco-dropdown-menu-item")')); i++) await sleep(100);
+        console.log('ARMVIA again: ' + ((await js('!!document.querySelector(".aiondx-menu .arco-dropdown-menu-item")')) ? 'the menu opened' : 'still no menu'));
       }
       await humanClick('.aiondx-menu .arco-dropdown-menu-item');   // first item is "On"
     };
@@ -378,6 +397,13 @@ async function pageTarget() {
       content: { content: 'The selected Agent returned a non-standard protocol error', type: 'error', error: {
         message: 'The selected Agent returned a non-standard protocol error', code: 'USER_AGENT_PROTOCOL_ERROR',
         detail: 'Agent protocol error (code -32011): Connection error, send a message to continue retrying ({"cognition.ai/errorKind":"resource_exhausted","cognition.ai/retryable":true})' } } }); return 0; })()`;
+    // 0.28.12: a failed turn in the agent's own words, as AionCore stores it since core-0032 (Codex's usage limit)
+    const saidTipJs = (conv, msAgo, said) => `(() => { window.__stub.histories[${JSON.stringify(conv)}].push({ id: 'err' + Math.random(),
+      position: 'left', type: 'tips', hidden: false, created_at: Date.now() - ${msAgo},
+      content: { content: ${JSON.stringify(said)}, type: 'error', error: { message: ${JSON.stringify(said)}, code: 'USER_LLM_PROVIDER_RATE_LIMITED',
+        detail: ${JSON.stringify(said)}, retryable: false } } }); return 0; })()`;
+    const clockIn = (ms) => { const d = new Date(Date.now() + ms); d.setSeconds(0, 0); const h = d.getHours(), mi = d.getMinutes();
+      return { at: d.getTime(), text: ((h + 11) % 12 + 1) + ':' + ('0' + mi).slice(-2) + (h < 12 ? ' AM' : ' PM') }; };
     const setSlot = (slot, st) => js(`(() => { window.__stub.routes['GET /api/teams/team1/run-state'].data.slot_work
       .forEach(w => { if (w.slot_id === ${JSON.stringify(slot)}) w.state = ${JSON.stringify(st)}; }); return 0; })()`);
     const saved = (key) => js(`JSON.parse(localStorage.getItem(${JSON.stringify(key)}))`);
@@ -441,6 +467,33 @@ async function pageTarget() {
       toB = await posts('/api/teams/team1/agents/slotB/messages');
       check(sc, 'retries 10 min after the first try', toB.length === 2, toB.length);
       check(sc, 'loop stays on through the pause', (await label('[data-slot-id="slotB"]')) === 'Loop · On');
+    }
+
+    // 0.28.12: a paused lane whose last turn failed on its account's usage limit, in the agent's own words with a time
+    // (December 16th, 2026: a ChatGPT lead was resumed 9 times into "You've hit your usage limit ... try again at 6:40 PM").
+    {
+      const sc = 'paused-limit';
+      await load('team=1&theme=light');
+      await armVia('[data-slot-id="slotB"]');
+      await setSlot('slotB', 'paused');
+      const until = clockIn(2 * 3600000);
+      await js(saidTipJs('convB', 25 * 60000, 'You\u2019ve hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro), visit https://chatgpt.com/settings/usage to purchase more credits or try again at ' + until.text + '.'));
+      await js('window.__calls.length = 0; 0');
+      await js('window.__aionDx.tickNow()');
+      check(sc, 'no resume while the account is at the limit it named, though its retry wait (20 min) is over', (await posts('/api/teams/team1/agents/slotB/messages')).length === 0);
+      let st = await saved(KEY_B);
+      check(sc, 'the Loop says the account is at its usage limit and that it switches off at the time given', st && /^Paused: (?:your \w+ account|the agent\u2019s account) is at its usage limit\. The Loop switches off at \d\d:\d\d, when it resets; nothing starts without you\.$/.test(st.why || '') &&
+        Math.abs(st.limitUntil - until.at) < 2000, st && JSON.stringify([st.why, st.limitUntil - until.at]));
+      await age('convB', 3 * 3600000);
+      await js('window.__aionDx.tickNow()');
+      check(sc, 'still none an hour later', (await posts('/api/teams/team1/agents/slotB/messages')).length === 0);
+      // The time passes: the Loop goes off and sends nothing (2026-12-03: nothing starts without you).
+      await js(`window.__stub.histories.convB.length = 0; 0`);
+      await js(saidTipJs('convB', 10 * 60000, 'You\u2019ve hit your usage limit. Try again in 5 minutes.'));
+      await js('window.__aionDx.tickNow()');
+      st = await saved(KEY_B);
+      check(sc, 'at the time it gave, nothing is sent and the Loop switches itself off', (await posts('/api/teams/team1/agents/slotB/messages')).length === 0 && st && st.on === false &&
+        /nothing starts without you/.test(st.offReason || ''), st && JSON.stringify([st.on, st.offReason]));
     }
 
     // With the lead and a teammate both paused, the teammate goes first.
@@ -1953,6 +2006,27 @@ async function pageTarget() {
       for (let i = 0; i < 12; i++) { await js('window.__aionDx.repaint()'); await sleep(250); }
       const goneAsks = await js(`window.__calls.filter(c => c.method === 'GET' && c.path === '/api/conversations/gonechat').length`);
       check(sc, 'a deleted chat with a usage record is asked about once over 12 repaints, not on each', goneAsks === 1, goneAsks);
+      // ...and its leftover records go with it, so the next page load does not ask again (2026-12-17: seven deleted chats answered 404 at
+      // every load). Chats in the chat list are named by that one read, never one request each (81 at once at every page load).
+      const goneRec = await js(`['aiondx.usage.conv.gonechat', 'aiondx.cache.conv.gonechat'].filter(k => k in window.__stub.store).length`);
+      check(sc, 'a chat that answers 404 has its usage record removed', goneRec === 0, goneRec);
+      await load('theme=light');
+      await js(`(() => { delete window.__stub.store['aiondx.usage.conv.harness1'];
+        window.__stub.routes['GET /api/conversations'] = { success: true, data: { has_more: false, items: [
+          { id: 'harness1', name: 'Harness', extra: { backend: 'claude', agent_id: 'x' } },
+          { id: 'listed1', name: 'Listed one', extra: { backend: 'claude', agent_id: 'x' } },
+          { id: 'listed2', name: 'Listed two', extra: { backend: 'claude', agent_id: 'y' } }] } };
+        return 0; })()`);
+      await putStore('aiondx.usage.acct.k9', { label: 'Main', at: Date.now() - 20000, status: 'allowed', seven_day: { u: 0.2, reset: nowS + 2 * 86400, status: 'allowed' } });
+      await putStore('aiondx.usage.conv.listed1', { acct: 'k9', at: Date.now() });
+      await putStore('aiondx.usage.conv.listed2', { acct: 'k9', at: Date.now() });
+      await js('window.__calls.length = 0; 0');
+      await js('window.__aionDx.pullNow()');
+      for (let i = 0; i < 8; i++) { await js('window.__aionDx.repaint()'); await sleep(250); }
+      const reads = await js(`window.__calls.filter(c => c.method === 'GET' && /^\\/api\\/conversations(\\/(listed1|listed2|gonechat))?$/.test(c.path)).map(c => c.path)`);
+      check(sc, 'the recorded chats are named by one read of the chat list, with none read one by one and the deleted one not asked again',
+        reads.length >= 1 && reads.every((x) => x === '/api/conversations'), JSON.stringify(reads));
+      await js(`(() => { delete window.__stub.routes['GET /api/conversations']; ['listed1', 'listed2'].forEach(k => delete window.__stub.store['aiondx.usage.conv.' + k]); return 0; })()`);
 
       // Claude's own limit message, with no usage reading to go by: waited out to the time it states.
       await load('theme=light');
@@ -1966,8 +2040,18 @@ async function pageTarget() {
       await js('window.__aionDx.tickNow()');
       check(sc, 'a limit message in the chat holds the Loop back', (await posts('/api/conversations/harness1/messages')).length === 0);
       st = await saved('aionui.dx.harness1');
-      check(sc, 'until the time it states, plus 30 s (' + stated.clock + ')', st && Math.abs(st.nextRetryAt - stated.at) < 2000, st && st.nextRetryAt - stated.at);
-      check(sc, 'and the Loop says the turn failed and when it retries', st && /^The last turn failed\. Retry 1 of 10 at \d\d:\d\d\.$/.test(st.why || ''), st && st.why);
+      // 0.28.12: a usage limit the agent states is waited out like one the usage readings show (it was retried at the time before)
+      check(sc, 'until the time it states (' + stated.clock + ')', st && Math.abs(st.limitUntil + 30000 - stated.at) < 2000, st && st.limitUntil + 30000 - stated.at);
+      check(sc, 'and the Loop says the account is at its usage limit and switches off then', st && /^Paused: (?:your \w+ account|the agent\u2019s account) is at its usage limit\. The Loop switches off at \d\d:\d\d, when it resets; nothing starts without you\.$/.test(st.why || ''), st && st.why);
+      // Codex's words (core-0032 keeps them as the error's message): "try again at", a time two hours on.
+      await load('theme=light');
+      await armVia('');
+      const cx = clockIn(2 * 3600000);
+      await js(saidTipJs('harness1', 60000, 'You\u2019ve hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro), visit https://chatgpt.com/settings/usage to purchase more credits or try again at ' + cx.text + '.'));
+      await js('window.__calls.length = 0; 0');
+      await js('window.__aionDx.tickNow()');
+      st = await saved('aionui.dx.harness1');
+      check(sc, 'Codex\u2019s "try again at" holds a solo chat back to that time', (await posts('/api/conversations/harness1/messages')).length === 0 && st && Math.abs(st.limitUntil - cx.at) < 2000 && /usage limit/.test(st.why || ''), st && JSON.stringify([st.limitUntil - cx.at, st.why]));
       // An ordinary long message that mentions a limit is not one.
       await load('theme=light');
       await armVia('');
@@ -1981,11 +2065,14 @@ async function pageTarget() {
       const cases = await js(`(() => { const at = new Date(2026, 9, 1, 12, 0, 0).getTime(); const f = (t, a) => window.__aionDx.statedResetMs(t, a === undefined ? at : a); const H = 3600000;
         return { pm: f('5-hour limit reached \u00b7 resets 3pm') / H, half: f('resets at 3:30 pm') / H, am: f('Weekly limit reached \u00b7 resets 11:30 am') / H, h24: f('limit resets at 15:00') / H,
           date: f('limit reached \u00b7 resets Oct 5, 9am') / H, rel: f('Your limit will reset in 19 minutes') / 60000, none: f('5-hour limit reached'), times: f('it resets 5 times a day'),
-          zone: f('resets 3pm (America/Denver)', Date.UTC(2026, 9, 1, 20, 0, 0)) / H, zone2: f('resets 9am (America/Denver)', Date.UTC(2026, 9, 1, 20, 0, 0)) / H, bad: f('resets 13pm') }; })()`);
+          zone: f('resets 3pm (America/Denver)', Date.UTC(2026, 9, 1, 20, 0, 0)) / H, zone2: f('resets 9am (America/Denver)', Date.UTC(2026, 9, 1, 20, 0, 0)) / H, bad: f('resets 13pm'),
+          codex: f('You\u2019ve hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro), visit https://chatgpt.com/settings/usage to purchase more credits or try again at 6:40 PM.') / H,
+          codexDate: f('You\u2019ve hit your usage limit. Upgrade to Pro or try again at Oct 3rd, 2026 12:30 AM.') / H, codexIn: f('Try again in 45 minutes.') / 60000, later: f('Try again later.') }; })()`);
       check(sc, 'a clock time is read as the next time it comes round', cases && cases.pm === 3 && cases.half === 3.5 && cases.am === 23.5 && cases.h24 === 3, JSON.stringify(cases));
       check(sc, 'with a date, and "in N minutes" still works', cases && cases.date === 93 && cases.rel === 19, JSON.stringify(cases));
       check(sc, 'a zone in brackets is used', cases && cases.zone === 1 && cases.zone2 === 19, JSON.stringify(cases));
       check(sc, 'no time, or not a time, gives none', cases && cases.none === 0 && cases.times === 0 && cases.bad === 0, JSON.stringify(cases));
+      check(sc, 'Codex\'s wording is read too: "try again at 6:40 PM", a date with its year, "try again in N minutes"', cases && Math.abs(cases.codex - (6 + 40 / 60)) < 1e-9 && cases.codexDate === 36.5 && cases.codexIn === 45 && cases.later === 0, JSON.stringify(cases));
     }
 
     // ---- schedule send (R-003, 2026-10-01) ----
@@ -2133,6 +2220,112 @@ async function pageTarget() {
       await sleep(900);
       p = await posts('/api/teams/team1/agents/slotB/messages');
       check(sc, 'when due it goes to that member through the team', p.length === 1 && p[0].body.content === 'worker, rerun the seed check', JSON.stringify(p));
+    }
+
+    // ---- Send later takes the files in the box with the words (0.28.12, R-180) ----
+    {
+      const sc = 'schedfiles';
+      await load('theme=light');
+      await sleep(500);
+      const btn = '[data-testid="aiondx-sched-btn"]';
+      const schedKeys = async () => Object.keys(await store()).filter(k => k.indexOf('aiondx.sched.') === 0);
+      // AionUi's send box, as React draws it: upload chips above the box (FilePreview: path, onRemove keeping the list it was drawn with)
+      // and the files picked for the message (selectedWorkspaceItems). The stand-in hangs that on the box the way React does.
+      const fakeBox = (uploads, items) => js(`(() => { const ta = document.querySelector('[data-testid="sendbox-input"]'); const panel = ta.closest('.sendbox-panel');
+        window.__fb = { uploads: ${JSON.stringify(uploads)}, items: ${JSON.stringify(items)} };
+        const draw = () => { panel.querySelectorAll('[data-test-chip]').forEach((c) => c.remove()); window.__fb.uploads.forEach((u) => { const c = document.createElement('div');
+          c.className = 'relative inline-block mb-10px'; c.setAttribute('data-test-chip', '1'); c.innerHTML = '<div class="h-60px rd-8px">' + u.split('\\\\').pop() + '</div>'; panel.insertBefore(c, panel.firstChild); }); };
+        draw();
+        const props = () => { const snap = window.__fb.uploads.slice(); return { onSend: () => {}, selectedWorkspaceItems: window.__fb.items, onSelectedWorkspaceItemsChange: (n) => { window.__fb.items = n; },
+          prefix: [{ props: { children: snap.map((u) => ({ props: { path: u, onRemove: () => { window.__fb.uploads = snap.filter((v) => v !== u); draw(); } } })) } }] }; };
+        const sendBox = {}; Object.defineProperty(sendBox, 'memoizedProps', { get: props }); sendBox.return = null;
+        Object.keys(ta).filter((k) => k.indexOf('__reactFiber$') === 0).forEach((k) => { delete ta[k]; });
+        ta['__reactFiber$harness'] = { memoizedProps: { className: 'textarea' }, return: sendBox };
+        window.__dxc = []; window.aiondxDx = { call: (op, a) => { window.__dxc.push([op, a]); return Promise.resolve(op === 'schedkeep'
+          ? { ok: true, paths: a.files.map((f) => 'C:\\\\Data\\\\AionDX\\\\aiondx-sched-files\\\\' + a.id + '\\\\' + f.split('\\\\').pop()) } : { ok: true }); } };
+        return 0; })()`);
+      const typeIn = async (text) => { await humanClick('[data-testid="sendbox-input"]'); await send('Input.insertText', { text }); await sleep(400); };
+      const pickIn = async (mins) => { await humanClick(btn); await sleep(250);
+        await js(`(() => { const m = document.querySelector('.aiondx-sched-menu'); m.querySelector('.aiondx-sched-mode[data-mode="in"]').click(); const e = m.querySelector('.aiondx-sched-mins'); e.value = '${mins}'; e.dispatchEvent(new Event('input', { bubbles: true })); return 0; })()`); };
+      const plan = { path: 'docs/plan.md', name: 'plan.md', isFile: true, chatRef: { kind: 'project', pe_id: 'pe_1', relative_path: 'docs/plan.md' } };
+      await fakeBox(['C:\\Temp\\aionui\\shot.png', 'C:\\Temp\\aionui\\backup.zip'], [plan]);
+      await typeIn('look at these when you can');
+      await pickIn(30);
+      const note = await js(`document.querySelector('.aiondx-sched-note').textContent`);
+      check(sc, 'with files in the box the menu says they go with it', note === 'The 2 files in the box go with it.', note);
+      await shot('click-test-sched-files');
+      await js('document.querySelectorAll(".aiondx-toast").forEach(t => t.remove()); 0');
+      await humanClick('.aiondx-sched-go');
+      await sleep(900);
+      let keys = await schedKeys();
+      let rec = keys.length === 1 ? (await store())[keys[0]] : null;
+      const keptDir = rec ? 'C:\\Data\\AionDX\\aiondx-sched-files\\' + rec.id + '\\' : '';
+      check(sc, 'scheduled with its words and every file: the uploads as AionDX\u2019s own copies, the picked file as it was picked', rec && rec.text === 'look at these when you can' && rec.kept === true &&
+        JSON.stringify(rec.files) === JSON.stringify([{ kind: 'local', path: keptDir + 'shot.png' }, { kind: 'local', path: keptDir + 'backup.zip' }, plan.chatRef]), JSON.stringify(rec));
+      const dxc = await js('window.__dxc');
+      check(sc, 'the copies were asked for with the message\u2019s id', dxc.length === 1 && dxc[0][0] === 'schedkeep' && rec && dxc[0][1].id === rec.id && JSON.stringify(dxc[0][1].files) === JSON.stringify(['C:\\Temp\\aionui\\shot.png', 'C:\\Temp\\aionui\\backup.zip']), JSON.stringify(dxc));
+      const left = await js(`({ text: document.querySelector('[data-testid="sendbox-input"]').value, chips: document.querySelectorAll('[data-test-chip]').length, uploads: window.__fb.uploads.length, items: window.__fb.items.length })`);
+      check(sc, 'and the box is empty: the words, both file chips and the picked file', left.text === '' && left.chips === 0 && left.uploads === 0 && left.items === 0, JSON.stringify(left));
+      check(sc, 'the notice names the files', (await toasts()).some((x) => /^Scheduled for .+\."look at these when you can" with 3 files: shot\.png, backup\.zip, plan\.md$/.test(x)), JSON.stringify(await toasts()));
+      await humanClick(btn);
+      await sleep(250);
+      const line = await js(`[...document.querySelectorAll('.aiondx-sched-item-text')].map((e) => e.textContent)`);
+      check(sc, 'the waiting list shows the files too', line.length === 1 && line[0] === '"look at these when you can" with 3 files: shot.png, backup.zip, plan.md', JSON.stringify(line));
+      await clogShot('0.28.12', 'Send later takes files', '.aiondx-sched-item-text');
+      await js('document.body.dispatchEvent(new MouseEvent("mousedown", { bubbles: true })); 0');
+      // due: the words and the files go together, and the copies are marked sent (kept a while for the agent to read)
+      await putStore(keys[0], Object.assign({}, rec, { due: Date.now() - 2000 }));
+      await js('window.__aionDx.pullNow()');
+      await js('window.__calls.length = 0; window.__dxc.length = 0; 0');
+      await js('window.__aionDx.fireSched()');
+      await sleep(900);
+      let p = await posts('/api/conversations/harness1/messages');
+      check(sc, 'when due, the words and the files are sent together', p.length === 1 && p[0].body.content === 'look at these when you can' && JSON.stringify(p[0].body.files) === JSON.stringify(rec.files), JSON.stringify(p));
+      check(sc, 'and AionDX\u2019s copies are marked sent', JSON.stringify(await js('window.__dxc')) === JSON.stringify([['schedsent', { id: rec.id }]]), JSON.stringify(await js('window.__dxc')));
+      check(sc, 'it leaves the list', (await schedKeys()).length === 0);
+
+      // A picture with no words
+      await load('theme=light');
+      await sleep(500);
+      await fakeBox(['C:\\Temp\\aionui\\only.png'], []);
+      await sleep(300);
+      check(sc, 'a box with only a file has the Send later button on', await js(`!document.querySelector('${btn}').disabled`));
+      await pickIn(20);
+      await humanClick('.aiondx-sched-go');
+      await sleep(900);
+      keys = await schedKeys();
+      rec = keys.length === 1 ? (await store())[keys[0]] : null;
+      check(sc, 'a file with no words can be scheduled', rec && rec.text === '' && rec.files && rec.files.length === 1 && /only\.png$/.test(rec.files[0].path) && (await js('document.querySelectorAll("[data-test-chip]").length')) === 0, JSON.stringify(rec));
+      // AionCore refuses it when due (a file gone): it waits in the list with AionCore's reason, not retried every 5 seconds
+      await js(`window.__stub.routes['POST /api/conversations/harness1/messages'] = { __status: 400, success: false, code: 'BAD_REQUEST', error: 'chat file not found: C:\\\\x\\\\only.png' }; 0`);
+      await putStore(keys[0], Object.assign({}, rec, { due: Date.now() - 2000 }));
+      await js('window.__aionDx.pullNow()');
+      await js('window.__aionDx.fireSched()');
+      await sleep(900);
+      rec = (await store())[keys[0]];
+      check(sc, 'refused when due, it waits as failed with AionCore\u2019s reason', rec && /^AionCore refused it: chat file not found: C:\\x\\only\.png$/.test(rec.failed || ''), JSON.stringify(rec));
+      await js(`delete window.__stub.routes['POST /api/conversations/harness1/messages']; window.__dxc.length = 0; 0`);
+      await humanClick(btn);
+      await sleep(250);
+      await humanClick('.aiondx-sched-cancel');
+      await sleep(400);
+      check(sc, 'Cancel removes it and drops AionDX\u2019s copies', (await schedKeys()).length === 0 && JSON.stringify(await js('window.__dxc')) === JSON.stringify([['scheddrop', { id: keys[0].slice('aiondx.sched.'.length) }]]), JSON.stringify(await js('window.__dxc')));
+
+      // A box AionDX cannot read: nothing is taken (the words never go without the files)
+      await load('theme=light');
+      await sleep(500);
+      await js(`(() => { const ta = document.querySelector('[data-testid="sendbox-input"]'); Object.keys(ta).filter((k) => k.indexOf('__reactFiber$') === 0).forEach((k) => { delete ta[k]; });
+        const p = ta.closest('.sendbox-panel'); const c = document.createElement('div'); c.className = 'relative inline-block mb-10px'; c.setAttribute('data-test-chip', '1');
+        c.innerHTML = '<div class="h-60px rd-8px">x.pdf</div>'; p.insertBefore(c, p.firstChild); return 0; })()`);
+      await typeIn('words with an unreadable file');
+      await pickIn(15);
+      await js('document.querySelectorAll(".aiondx-toast").forEach(t => t.remove()); 0');
+      await humanClick('.aiondx-sched-go');
+      await sleep(600);
+      check(sc, 'when the box\u2019s files cannot be read nothing is scheduled and the box keeps everything', (await schedKeys()).length === 0 &&
+        (await js(`document.querySelector('[data-testid="sendbox-input"]').value`)) === 'words with an unreadable file' && (await js('document.querySelectorAll("[data-test-chip]").length')) === 1 &&
+        (await toasts()).some((x) => /^Not scheduled: AionDX could not read the files attached here\./.test(x)), JSON.stringify(await toasts()));
+      await js(`(() => { document.querySelectorAll('[data-test-chip]').forEach((c) => c.remove()); delete window.aiondxDx; return 0; })()`);
     }
 
     // ---- the sidebar's team spinner (R-007, 2026-10-01) ----
@@ -2501,7 +2694,27 @@ async function pageTarget() {
       const runs = await js(`window.__calls.filter(c => c.method === 'POST' && /\\/api\\/cron\\/jobs\\/.*\\/run$/.test(c.path)).map(c => c.path)`);
       check(sc, 'pressed, it runs this chat\'s task of that name through AionCore\'s run-now route', JSON.stringify(runs) === JSON.stringify(['/api/cron/jobs/job-here/run']), JSON.stringify(runs));
       check(sc, 'and says it started', (await js(`document.querySelector('#fake-missed [data-testid="aiondx-run-task"]').textContent`)) === 'Started' && (await toasts()).some((x) => /^Running "Office purchase list daily price check" now\./.test(x)));
-      await js(`(() => { document.getElementById('fake-missed').remove(); delete window.__stub.routes['GET /api/cron/jobs']; return 0; })()`);
+      // 0.28.12 (core-0032): the chat is mid-turn, so AionCore runs the task when the turn ends; and a refusal gives AionCore's reason
+      const freshMissed = async () => { await js(`(() => { const o = document.getElementById('fake-missed'); if (o) o.remove(); document.querySelectorAll('.aiondx-toast').forEach((t) => t.remove());
+        const row = document.createElement('div'); row.className = 'bg-message-tips rd-8px p-x-12px p-y-8px'; row.id = 'fake-missed';
+        row.textContent = 'Scheduled task "Office purchase list daily price check" was missed while the system was unavailable. It was not run automatically.';
+        (document.querySelector('[data-testid="message-list-content"]') || document.body).appendChild(row); return 0; })()`); await js('window.__aionDx.repaint()'); await sleep(400); };
+      await js(`window.__stub.routes['POST /api/cron/jobs/job-here/run'] = { success: true, data: { conversation_id: 'harness1', runs_after_turn: true } }; 0`);
+      await freshMissed();
+      await humanClick('#fake-missed [data-testid="aiondx-run-task"]');
+      await sleep(600);
+      check(sc, 'on a chat in the middle of a turn it says the task runs when the turn ends', (await js(`document.querySelector('#fake-missed [data-testid="aiondx-run-task"]').textContent`)) === 'Runs after this turn' &&
+        (await toasts()).some((x) => /^"Office purchase list daily price check" runs as soon as the chat\u2019s current turn ends\./.test(x)), JSON.stringify(await toasts()));
+      await clogShot('0.28.12', 'Run now runs', '#fake-missed [data-testid="aiondx-run-task"]');
+      await js(`window.__stub.routes['POST /api/cron/jobs/job-here/run'] = { __status: 400, success: false, code: 'WORKSPACE_PATH_RUNTIME_UNAVAILABLE',
+        error: 'The working folder cannot be used: drive W: is not connected (W:\\\\Work\\\\Prices).' }; 0`);
+      await freshMissed();
+      await humanClick('#fake-missed [data-testid="aiondx-run-task"]');
+      await sleep(600);
+      const refused = await toasts();
+      check(sc, 'refused, it gives AionCore\u2019s reason, not just the status', (await js(`document.querySelector('#fake-missed [data-testid="aiondx-run-task"]').textContent`)) === 'Run the task now' &&
+        refused.some((x) => x.indexOf('The task did not start: The working folder cannot be used: drive W: is not connected (W:\\Work\\Prices).') === 0), JSON.stringify(refused));
+      await js(`(() => { document.getElementById('fake-missed').remove(); delete window.__stub.routes['GET /api/cron/jobs']; window.__stub.routes['POST /api/cron/jobs/job-here/run'] = { success: true }; return 0; })()`);
     }
 
     // ---- the accent under every theme, and the AionDX theme kept through AionUi's light/dark switch (2026-11-26) ----
@@ -3504,6 +3717,7 @@ async function pageTarget() {
       await js(`fetch('http://127.0.0.1:58699/api/conversations/harness1/runtime/ensure', { method: 'POST', credentials: 'include' }).then(r => r.json()).then(j => { window.__ens = j; }); 0`);
       await sleep(700);
       check(sc, "the chat's model list is read for versions, and the pill gets one", (await pill()) === 'Sonnet 5 · High' && !!(await js('window.__ens && window.__ens.data')), await pill());
+      await clogShot('0.28.9', 'Pick a model any time', '#solo [data-testid="acp-model-selector"]');   // the picture was never made (found December 17th, 2026)
       await js(`(() => { const m = document.createElement('div'); m.id = 'fake-models'; m.className = 'arco-dropdown-menu';
         for (const n of ['Default (recommended)', 'Opus', 'Opus (1M context)', 'Fable', 'Opus 4.8']) {
           const it = document.createElement('div'); it.className = 'arco-dropdown-menu-item';
@@ -3919,6 +4133,114 @@ async function pageTarget() {
       const mvT = await js('window.__pl.calls.filter((c) => c[0] === "move").pop()');
       check(sc, 'and both go in one move', mvT && JSON.stringify(mvT[1].items) === '[{"kind":"c","id":"sA"},{"kind":"c","id":"sB"}]' && mvT[1].to === 'H:\\Chats', JSON.stringify(mvT));
       await js(`(() => { delete window.aiondxPlaces; location.hash = ''; return 0; })()`);
+      await send('Emulation.clearDeviceMetricsOverride', {});
+    }
+    // ---- R-176 (December 16th, 2026): chats move between PCs without losing anything: the failures box and Try again, the folder renames,
+    // and what the sync says (merged, archived, a team taking over, chats of a gone team listed again, a failure told once)
+    {
+      const sc = 'placesmerge';
+      const addCards = () => js(`(() => { let w = document.getElementById('dxset-host'); if (!w) { w = document.createElement('div'); w.id = 'dxset-host'; w.className = 'settings-page-wrapper'; const c = document.createElement('div'); c.className = 'settings-page-content'; const own = document.createElement('div'); own.id = 'aionui-agents'; own.textContent = 'AionUi agent list'; c.appendChild(own); w.appendChild(c); document.body.appendChild(w); const sd = document.createElement('div'); sd.className = 'settings-sider'; sd.id = 'dxset-sider'; const ag = document.createElement('div'); ag.setAttribute('data-settings-id', 'agent'); ag.className = 'settings-sider__item'; ag.textContent = 'Agents'; sd.appendChild(ag); document.body.appendChild(sd); } location.hash = '#/settings/agent?aiondx=chats'; return 0; })()`);
+      const bridge = () => js(`(() => {
+        window.__pm = { calls: [], seq: [], failed: [{ id: 'bad00001', name: 'Survey notes', error: 'file is not a database', package: 'W:\\\\Chats\\\\Survey notes (bad00001)', exportedAt: 5, kind: 'c' }], last: null, renamed: false };
+        const items = () => [
+          { kind: 'c', id: 'c1', name: 'Harbor Survey', ws: 'W:\\\\Chats\\\\hi can you look (c1)\\\\workspace', exists: true, placed: true, package: 'W:\\\\Chats\\\\' + (window.__pm.renamed ? 'Harbor Survey (c1)' : 'hi can you look (c1)'), place: 'W:\\\\Chats', missing: false, convIds: ['c1'], updated: 30,
+            ...(window.__pm.renamed ? {} : { folderName: 'hi can you look (c1)', wantName: 'Harbor Survey (c1)' }) },
+          { kind: 'c', id: 'c2', name: 'Budget', ws: 'C:\\\\x\\\\c2', exists: true, placed: false, package: null, place: null, missing: false, convIds: ['c2'], updated: 20 } ];
+        window.aiondxPlaces = { call: (op, a) => {
+          window.__pm.calls.push([op, a || {}]); window.__pm.seq.push(op);
+          if (op === 'status') return Promise.resolve({ ok: true, items: items(), places: ['W:\\\\Chats'], groups: {}, home: 'C:\\\\me', last: window.__pm.last, failed: window.__pm.failed });
+          if (op === 'retry') { window.__pm.failed = []; return Promise.resolve({ ok: true }); }
+          if (op === 'sync') return Promise.resolve({ ok: true, exported: 0, changed: [], relink: [], incoming: [], failed: window.__pm.failed, cleared: [] });
+          if (op === 'rename') { window.__pm.renamed = true; window.__pm.last = { op: 'rename', names: ['Harbor Survey'], at: 1 }; return Promise.resolve({ ok: true, renamed: [{ kind: 'c', id: 'c1', name: 'Harbor Survey', from: 'W:\\\\Chats\\\\hi can you look (c1)', to: 'W:\\\\Chats\\\\Harbor Survey (c1)', journal: 'j' }] }); }
+          if (op === 'undo') { window.__pm.renamed = false; window.__pm.last = null; return Promise.resolve({ ok: true, undone: 'rename', names: ['Harbor Survey'] }); }
+          if (op === 'log') return Promise.resolve({ ok: true });
+          return Promise.resolve({ ok: false, error: 'unknown' });
+        } };
+        ['c1', 'c2'].forEach((id) => { window.__stub.routes['POST /api/conversations/' + id + '/runtime/hold'] = (url, body) => { window.__pm.seq.push((body.hold ? 'hold:' : 'release:') + id); return { success: true, data: { held: !!body.hold } }; }; });
+        return 0; })()`);
+      const toasts = () => js('[...document.querySelectorAll(".aiondx-toasts .aiondx-toast")].map(t => [...t.querySelectorAll(".aiondx-toast-text, .aiondx-toast-sub")].map(e => e.textContent).join(""))');
+      const askYes = async (re) => {
+        const t = await js(`(document.querySelector('[data-testid="aiondx-places-ask"] .aiondx-places-asktext') || {}).textContent`);
+        const ok = !!t && re.test(t);
+        if (t) await humanClick('[data-testid="aiondx-places-askyes"]');
+        await sleep(400);
+        return { ok, t };
+      };
+      await send('Emulation.setDeviceMetricsOverride', { width: 1500, height: 1000, deviceScaleFactor: 1, mobile: false });
+      await load('theme=light');
+      await bridge();
+      await addCards();
+      await sleep(1200);
+      await humanClick('[data-testid="aiondx-places-open"]');
+      await sleep(800);
+      const fb = await js(`(() => { const b = document.querySelector('[data-testid="aiondx-places-failed"]'); return b ? { shown: !b.hidden && b.getBoundingClientRect().height > 0, text: b.textContent, btn: !!b.querySelector('[data-testid="aiondx-places-failed-bad00001"] button') } : null; })()`);
+      check(sc, 'a chat on a drive that could not come in is listed, with the reason and Try again', fb && fb.shown && /1 chat on a drive could not come in/.test(fb.text) && /Survey notes \(bad00001\)/.test(fb.text) && /file is not a database/.test(fb.text) && fb.btn, JSON.stringify(fb));
+      const rn = await js(`(() => { const b = document.querySelector('[data-testid="aiondx-places-rename"]'); return b ? { shown: !b.hidden, text: b.textContent } : null; })()`);
+      const w1 = await js(`(document.querySelector('[data-testid="aiondx-places-row-c-c1"] .aiondx-places-where') || {}).textContent`);
+      check(sc, 'a package folder named otherwise than its chat is marked, and the rename button says how many', rn && rn.shown && rn.text === 'Name its folder after its chat' && w1 === 'W:\\Chats \u00b7 its folder is "hi can you look (c1)"', JSON.stringify([rn, w1]));
+      for (const theme of ['light', 'dark']) {
+        await js(`(() => { document.documentElement.setAttribute('data-theme', '${theme}'); document.body.setAttribute('arco-theme', '${theme}'); return 0; })()`);
+        await sleep(250);
+        await shot('places-failed-' + theme);
+      }
+      await js(`(() => { document.documentElement.setAttribute('data-theme', 'light'); document.body.setAttribute('arco-theme', 'light'); return 0; })()`);
+      await clogShot('0.28.12', 'Chats between PCs keep everything', '[data-testid="aiondx-places-failed"]');
+      await js('window.__pm.seq = []; 0');
+      await humanClick('[data-testid="aiondx-places-failed-bad00001"] button');
+      await sleep(1200);
+      const rseq = await js('window.__pm.seq.filter((s) => s === "retry" || s === "sync")');
+      const st1 = await js(`(document.querySelector('.aiondx-places .aiondx-places-status') || {}).textContent`);
+      check(sc, 'Try again: the package goes back into the sync, run now, and the box says it came in', JSON.stringify(rseq.slice(0, 2)) === '["retry","sync"]' && (await js('window.__pm.calls.find((c) => c[0] === "retry")[1].id')) === 'bad00001' && st1 === 'It came in.' &&
+        (await js(`document.querySelector('[data-testid="aiondx-places-failed"]').hidden`)), JSON.stringify([rseq, st1]));
+      await js('window.__pm.seq = []; 0');
+      await humanClick('[data-testid="aiondx-places-rename"]');
+      await sleep(300);
+      const ar = await askYes(/^Name this folder after its chat\?\n\n"hi can you look \(c1\)" becomes "Harbor Survey \(c1\)"\n\nTheir agents stop while it runs\. Another PC finds the new names by itself\. Undo puts the old names back\.$/);
+      await sleep(900);
+      const rs = await js('window.__pm.seq.filter((s) => s !== "status" && s !== "sync")');
+      check(sc, 'Name folders after their chats: asked first, naming each old and new name, then the chat held, renamed, released', ar.ok && JSON.stringify(rs) === '["hold:c1","rename","release:c1"]' &&
+        JSON.stringify(await js('window.__pm.calls.find((c) => c[0] === "rename")[1].items')) === '[{"kind":"c","id":"c1"}]', JSON.stringify([ar, rs]));
+      let tn = await toasts();
+      const after = await js(`({ btn: document.querySelector('[data-testid="aiondx-places-rename"]').hidden, undo: document.querySelector('[data-testid="aiondx-places-undo"]').textContent })`);
+      check(sc, 'it says so; the button goes, and Undo offers to undo the renaming', tn.some((t) => /^Renamed 1 folder after its chat\./.test(t)) && after.btn === true && after.undo === 'Undo the last renaming', JSON.stringify([tn, after]));
+      await humanClick('[data-testid="aiondx-places-undo"]');
+      await sleep(300);
+      const au = await askYes(/^Undo the last renaming \(Harbor Survey\)\?$/);
+      await sleep(900);
+      check(sc, 'Undo the renaming: asked, then undone', au.ok && (await js('window.__pm.calls.some((c) => c[0] === "undo")')), JSON.stringify(au));
+      await humanClick('.aiondx-places .aiondx-plugins-close');
+      await sleep(300);
+      // what the sync says, once
+      await js(`(() => { document.querySelectorAll('.aiondx-toasts .aiondx-toast').forEach((t) => t.remove()); window.__pm.failed = [{ id: 'bad00002', name: 'Field log', error: 'database disk image is malformed', package: 'W:\\\\Chats\\\\Field log (bad00002)', exportedAt: 9, kind: 'c' }];
+        const old = window.aiondxPlaces.call; window.aiondxPlaces.call = (op, a) => {
+          if (op === 'sync') { window.__pm.calls.push([op, a || {}]); return Promise.resolve({ ok: true, exported: 0, changed: [{ kind: 'c', id: 'mg', name: 'Village Freight', package: 'W:\\\\Chats\\\\Village Freight (mg)' }], relink: [],
+            incoming: [{ kind: 'c', id: 'ar', name: 'Old map', package: 'W:\\\\Chats\\\\Old map (ar)' }, { kind: 't', id: 'nt', name: 'Field Team', package: 'W:\\\\Chats\\\\Field Team (nt)' }],
+            failed: window.__pm.failed, cleared: [{ id: 'o1', name: 'Helper one', team: 'gone' }, { id: 'o2', name: 'Helper two', team: 'gone' }] }); }
+          if (op === 'import') { window.__pm.calls.push([op, a || {}]);
+            if (/\\(mg\\)/.test(a.package)) return Promise.resolve({ ok: true, imported: { id: 'mg', kind: 'c', name: 'Village Freight', mode: 'merge', kept: 1, added: 2, convIds: ['mg'] } });
+            if (/\\(ar\\)/.test(a.package)) return Promise.resolve({ ok: true, imported: { id: 'ar', kind: 'c', name: 'Old map', mode: 'new', archived: true, convIds: ['ar'] } });
+            return Promise.resolve({ ok: true, imported: { id: 'nt0000001', kind: 't', name: 'Field Team', mode: 'takeover', convIds: ['l1'], tookOver: [{ id: 'ot0000001', name: 'Field Team', chats: 1, archived: true }] } }); }
+          return old(op, a); };
+        ['mg', 'ar', 'l1', 'o1', 'o2', 'nt0000001'].forEach((id) => { window.__stub.routes['POST /api/conversations/' + id + '/runtime/hold'] = (url, body) => ({ success: true, data: { held: !!body.hold } });
+          window.__stub.routes['GET /api/conversations/' + id] = { success: true, data: { id, name: id } }; });
+        window.__stub.routes['GET /api/teams/nt0000001'] = { success: true, data: { id: 'nt0000001', name: 'Field Team' } };
+        return 0; })()`);
+      await js('window.__aionDx.placesSyncNow()');
+      await sleep(2000);
+      tn = await toasts();
+      check(sc, 'nothing that came in is said to be unopenable (each opens as the signed-in user)', !tn.some((t) => /cannot open it/.test(t)), JSON.stringify(tn));
+      check(sc, 'a chat changed on both PCs while apart: merged, both sides\u2019 messages kept, this PC\u2019s going to the drive next', tn.some((t) => /^"Village Freight": changed here and on another PC while apart\.Both sides\u2019 messages are kept, in time order, and this PC\u2019s go to the drive next\.$/.test(t)), JSON.stringify(tn));
+      check(sc, 'a chat that comes in archived is named, and said to be under Archived', tn.some((t) => /^"Old map" came in archived from a drive\.It is under Archived, at the foot of the chat list\.$/.test(t)), JSON.stringify(tn));
+      check(sc, 'a newer team that takes its lead from an older one names both, by name and id, and says the older one is archived', tn.some((t) => /^"Field Team" \(nt000000\) from the drive took over 1 chat from "Field Team" \(ot000000\)\."Field Team" lost its lead, so it is archived \(not deleted\)/.test(t)), JSON.stringify(tn));
+      check(sc, 'chats of a team no longer on this PC are named as listed again', tn.some((t) => /^2 chats from teams that are not on this PC are listed as plain chats again: "Helper one", "Helper two"\./.test(t)), JSON.stringify(tn));
+      check(sc, 'a package that could not come in is told, with the reason and where to try again', tn.some((t) => /^"Field log" could not come in from the drive\.Database disk image is malformed\. Settings > Where your chats live lists it, with Try again\.$/.test(t)), JSON.stringify(tn));
+      await shot('places-sync-notices');
+      await js(`(() => { document.querySelectorAll('.aiondx-toasts .aiondx-toast').forEach((t) => t.remove()); return 0; })()`);
+      await js('window.__aionDx.placesSyncNow()');
+      await sleep(1500);
+      tn = await toasts();
+      check(sc, 'the same failure is not told again at the next sync', !tn.some((t) => /could not come in/.test(t)), JSON.stringify(tn));
+      await js(`(() => { delete window.aiondxPlaces; localStorage.removeItem('aionui.dx.places.failtold'); location.hash = ''; return 0; })()`);
       await send('Emulation.clearDeviceMetricsOverride', {});
     }
 
@@ -4419,13 +4741,14 @@ async function pageTarget() {
           hows: [...c.querySelectorAll('.aiondx-whatsnew-how')].map((e) => e.textContent) }; })()`);
       await load('theme=light');
       await sleep(2600);
-      check(sc, 'a brand-new install (nothing saved yet) shows no card, and marks this release seen', !(await card()) && (await js(`localStorage.getItem('aionui.dx.whatsnew.seen')`)) === '0.28.11');
+      check(sc, 'a brand-new install (nothing saved yet) shows no card, and marks this release seen', !(await card()) && (await js(`localStorage.getItem('aionui.dx.whatsnew.seen')`)) === '0.28.12');
       await js(`(() => { localStorage.removeItem('aionui.dx.whatsnew.seen'); localStorage.setItem('aionui.dx.someSetting', '1'); return 0; })()`);
       await load('theme=light&keepls=1');
       await sleep(2600);
       const c = await card();
       const NEW28 = ['Tabs in your docs', 'Comments, the Claude Docs way', 'Suggest edits yourself', 'Questions, approvals, dates and statuses', 'Richer writing and tables', 'More charts, and drawings', 'Docs you can find', '@@ and @@@ in every chat', 'Chats where you choose', 'Skills in every chat', 'One set of skills for every agent', 'DX Skills', 'Skills that improve themselves', 'Agents plan before they build'];
       const NEW281 = ['Install Claude Code from AionDX', 'Docs stay as you left them', 'Skill changes your way', 'Projects are optional', 'Your messages go out as you type them', 'Fixes'];
+      const NEW2812 = ['Run now runs', 'Send later takes files', 'ChatGPT picks up where it left off', 'One usage meter, on the agent button', 'Chats between PCs keep everything', 'Fixes'];
       const NEW2811 = ['A new agent in a lane knows its history'];
       const NEW2810 = ['A lane keeps its chat', 'Add an agent', 'ChatGPT accounts', 'Usage for Codex teammates', 'Agents cannot act as you'];
       const NEW289 = ['Send a file with no words', 'Pick a model any time', 'A chat becomes the team', 'Fixes'];
@@ -4435,26 +4758,34 @@ async function pageTarget() {
       const NEW285 = ['Lane colours', 'Pictures of any size', 'What changed in your docs', 'Big files go in as links', 'Folders go in as links', 'Archived chats stay where they are kept', 'Chats on a drive work on another PC', 'Usage alerts go off once', 'Claude Code installs with a meter', 'Fixes'];
       const NEW284 = ['Settings, made over', 'The Changelog', 'Tab colours in your docs', 'Pictures full screen', 'Fixes'];
       const NEW283 = ['AionDX settings', 'Chats that share a folder move together', 'Docs go where the chat goes', 'Request notes you can check', 'Ask-first chats are guarded', 'Fixes'];
-      check(sc, 'after an update the card names each new thing and says how to use it', c && c.title === 'New in AionDX 0.28.11' && JSON.stringify(c.names) === JSON.stringify(NEW2811) &&
-        /takes over starts with the lane\u2019s newest messages/.test(c.hows[0]) && /60,000 characters/.test(c.hows[0]) && /searches the rest/.test(c.hows[0]) &&
-        /what was said while it was away/.test(c.hows[0]) && /Chats and drives > Team lanes/.test(c.hows[0]), JSON.stringify(c));
+      check(sc, 'after an update the card names each new thing and says how to use it', c && c.title === 'New in AionDX 0.28.12' && JSON.stringify(c.names) === JSON.stringify(NEW2812) &&
+        /Run now in Scheduled Tasks/.test(c.hows[0]) && /Runs after this turn/.test(c.hows[0]) && /a drive that is not connected/.test(c.hows[0]) &&
+        /files and pictures in the message box/.test(c.hows[1]) && /a file with no words can be scheduled/.test(c.hows[1]) &&
+        /no longer reloads its whole history/.test(c.hows[2]) && /usage limit/.test(c.hows[2]) &&
+        /on the agent button beside the model picker/.test(c.hows[3]) && /click the bars for the usage settings/.test(c.hows[3]) &&
+        /both sides\u2019 messages are kept/.test(c.hows[4]) && /Where your chats live/.test(c.hows[4]) && /Try again/.test(c.hows[4]) && /Name its folder after its chat/.test(c.hows[4]) &&
+        /watched there again/.test(c.hows[5]), JSON.stringify(c));
       await js(`(() => { localStorage.setItem('aionui.dx.whatsnew.seen', '0.28.5'); return 0; })()`);
       await load('theme=light&keepls=1');
       await sleep(3600);
       const c6 = await card();
-      check(sc, 'someone updating from 0.28.5 sees 0.28.11’s, 0.28.10’s, 0.28.9’s, 0.28.8’s, 0.28.7’s and 0.28.6’s, each saying how to use it', c6 && JSON.stringify(c6.names) === JSON.stringify(NEW2811.concat(NEW2810).concat(NEW289).concat(NEW288).concat(NEW287).concat(NEW286)) &&
-        /Swap this member for/.test(c6.hows[1]) && /every message so far, in order/.test(c6.hows[1]) && /aiondx team replace/.test(c6.hows[1]) &&
-        /\+ Add agent/.test(c6.hows[2]) && /exactly as you typed it/.test(c6.hows[2]) && /Configure permissions/.test(c6.hows[2]) && /ChatGPT \(its name\)/.test(c6.hows[3]) && /Install Codex/.test(c6.hows[3]) &&
-        /5-hour and weekly bars/.test(c6.hows[4]) && /aiondx usage --codex/.test(c6.hows[4]) && /permission prompt/.test(c6.hows[5]) && /pretend to be from you/.test(c6.hows[5]) &&
-        c6.hows.some((h) => /Ctrl\+Z takes back/.test(h)) && !c6.hows.some((h) => /Attached: its name/.test(h)) &&/^Right-click a team member/.test(c6.hows[NEW2811.length + NEW2810.length + NEW289.length + NEW288.length + NEW287.length]) && /More colours/.test(c6.hows[NEW2811.length + NEW2810.length + NEW289.length + NEW288.length + NEW287.length]) && /your own answer/.test(c6.hows[NEW2811.length + NEW2810.length + NEW289.length + NEW288.length + NEW287.length + 1]) && /lightning bolt/.test(c6.hows[NEW2811.length + NEW2810.length + NEW289.length + NEW288.length + NEW287.length + 2]) && /\+ Add account/.test(c6.hows[NEW2811.length + NEW2810.length + NEW289.length + NEW288.length + NEW287.length + 3]) && /Make this a team/.test(c6.hows[NEW2811.length + NEW2810.length + NEW289.length + NEW288.length + NEW287.length + 4]) && /New Chat page/.test(c6.hows[NEW2811.length + NEW2810.length + NEW289.length + NEW288.length + NEW287.length + 5]) && /asleep/.test(c6.hows[NEW2811.length + NEW2810.length + NEW289.length + NEW288.length + NEW287.length + 6]), JSON.stringify(c6));
+      check(sc, 'someone updating from 0.28.5 sees 0.28.12’s, 0.28.11’s, 0.28.10’s, 0.28.9’s, 0.28.8’s, 0.28.7’s and 0.28.6’s, each saying how to use it', c6 && JSON.stringify(c6.names) === JSON.stringify(NEW2812.concat(NEW2811).concat(NEW2810).concat(NEW289).concat(NEW288).concat(NEW287).concat(NEW286)) &&
+        /Swap this member for/.test(c6.hows[NEW2812.length + 1]) && /every message so far, in order/.test(c6.hows[NEW2812.length + 1]) && /aiondx team replace/.test(c6.hows[NEW2812.length + 1]) &&
+        /\+ Add agent/.test(c6.hows[NEW2812.length + 2]) && /exactly as you typed it/.test(c6.hows[NEW2812.length + 2]) && /Configure permissions/.test(c6.hows[NEW2812.length + 2]) && /ChatGPT \(its name\)/.test(c6.hows[NEW2812.length + 3]) && /Install Codex/.test(c6.hows[NEW2812.length + 3]) &&
+        /5-hour and weekly bars/.test(c6.hows[NEW2812.length + 4]) && /aiondx usage --codex/.test(c6.hows[NEW2812.length + 4]) && /permission prompt/.test(c6.hows[NEW2812.length + 5]) && /pretend to be from you/.test(c6.hows[NEW2812.length + 5]) &&
+        c6.hows.some((h) => /Ctrl\+Z takes back/.test(h)) && !c6.hows.some((h) => /Attached: its name/.test(h)) &&/^Right-click a team member/.test(c6.hows[NEW2812.length + NEW2811.length + NEW2810.length + NEW289.length + NEW288.length + NEW287.length]) && /More colours/.test(c6.hows[NEW2812.length + NEW2811.length + NEW2810.length + NEW289.length + NEW288.length + NEW287.length]) && /your own answer/.test(c6.hows[NEW2812.length + NEW2811.length + NEW2810.length + NEW289.length + NEW288.length + NEW287.length + 1]) && /lightning bolt/.test(c6.hows[NEW2812.length + NEW2811.length + NEW2810.length + NEW289.length + NEW288.length + NEW287.length + 2]) && /\+ Add account/.test(c6.hows[NEW2812.length + NEW2811.length + NEW2810.length + NEW289.length + NEW288.length + NEW287.length + 3]) && /Make this a team/.test(c6.hows[NEW2812.length + NEW2811.length + NEW2810.length + NEW289.length + NEW288.length + NEW287.length + 4]) && /New Chat page/.test(c6.hows[NEW2812.length + NEW2811.length + NEW2810.length + NEW289.length + NEW288.length + NEW287.length + 5]) && /asleep/.test(c6.hows[NEW2812.length + NEW2811.length + NEW2810.length + NEW289.length + NEW288.length + NEW287.length + 6]), JSON.stringify(c6));
       await clogShot('0.28.6', 'Fixes', '[data-testid="aiondx-whatsnew"]');
       await clogShot('0.28.8', 'Fixes', '[data-testid="aiondx-whatsnew"]');
       await clogShot('0.28.7', 'Answer now in a team lane', '[data-testid="aiondx-whatsnew"]');   // a fix in AionCore, with no control of its own
+      await clogShot('0.28.12', 'ChatGPT picks up where it left off', '[data-testid="aiondx-whatsnew"]');   // AionCore's, with no control of its own
+      await clogShot('0.28.12', 'Fixes', '[data-testid="aiondx-whatsnew"]');
+      await clogShot('0.28.10', 'Agents cannot act as you', '[data-testid="aiondx-whatsnew"]');   // AionCore's; never had a picture (December 17th)
+      await clogShot('0.28.9', 'Fixes', '[data-testid="aiondx-whatsnew"]');
       await js(`(() => { localStorage.setItem('aionui.dx.whatsnew.seen', '0.27.4'); return 0; })()`);
       await load('theme=light&keepls=1');
       await sleep(3600);
       const c4 = await card();
-      check(sc, 'someone updating from 0.27.4 sees everything new since, newest first', c4 && JSON.stringify(c4.names) === JSON.stringify(NEW2811.concat(NEW2810).concat(NEW289).concat(NEW288).concat(NEW287).concat(NEW286).concat(NEW285).concat(NEW284).concat(NEW283).concat(NEW281).concat(NEW28).concat(['Type in your docs', 'Suggestions', 'Export to Word', 'Charts and diagrams', 'Ask for a DX Doc', 'Compaction by itself', 'DX Docs', 'More Claude accounts'])), JSON.stringify(c4));
+      check(sc, 'someone updating from 0.27.4 sees everything new since, newest first', c4 && JSON.stringify(c4.names) === JSON.stringify(NEW2812.concat(NEW2811).concat(NEW2810).concat(NEW289).concat(NEW288).concat(NEW287).concat(NEW286).concat(NEW285).concat(NEW284).concat(NEW283).concat(NEW281).concat(NEW28).concat(['Type in your docs', 'Suggestions', 'Export to Word', 'Charts and diagrams', 'Ask for a DX Doc', 'Compaction by itself', 'DX Docs', 'More Claude accounts'])), JSON.stringify(c4));
       const box = await js(`(() => { const r = document.querySelector('[data-testid="aiondx-whatsnew"]').getBoundingClientRect(); return { right: Math.round(innerWidth - r.right), bottom: Math.round(innerHeight - r.bottom), w: Math.round(r.width) }; })()`);
       check(sc, 'it sits in the bottom right corner, small', box.right === 16 && box.bottom === 16 && box.w === 360, JSON.stringify(box));
       // November 16th: with 0.28.0's list the card ran off the top of the window ("CAN'T EVEN SEE THE WHOLE THING"). The whole card must
@@ -4492,7 +4823,7 @@ async function pageTarget() {
       await load('theme=dark&keepls=1');
       await sleep(3600);
       const fd = await js(`(() => { const c = document.querySelector('[data-testid="aiondx-whatsnew"]'); if (!c) return null; const r = c.getBoundingClientRect(); return { top: Math.round(r.top), h: Math.round(r.height), n: c.querySelectorAll('.aiondx-whatsnew-item').length }; })()`);
-      check(sc, 'at 1720 x 1392, dark: the 0.28.11 card (with 0.28.10\'s, 0.28.9\'s, 0.28.8\'s, 0.28.7\'s, 0.28.6\'s, 0.28.5\'s, 0.28.4\'s, 0.28.3\'s, 0.28.2\'s and 0.28.0\'s) is on screen, at most 520 high', fd && fd.top >= 16 && fd.h <= 520 && fd.n === 71, JSON.stringify(fd));
+      check(sc, 'at 1720 x 1392, dark: the 0.28.12 card (with 0.28.11\'s, 0.28.10\'s, 0.28.9\'s, 0.28.8\'s, 0.28.7\'s, 0.28.6\'s, 0.28.5\'s, 0.28.4\'s, 0.28.3\'s, 0.28.2\'s and 0.28.0\'s) is on screen, at most 520 high', fd && fd.top >= 16 && fd.h <= 520 && fd.n === 77, JSON.stringify(fd));
       await shot('whatsnew-dark');
       await send('Emulation.clearDeviceMetricsOverride', {});
     }
@@ -4529,7 +4860,7 @@ async function pageTarget() {
       t = await tip();
       check(sc, 'and after a reload the Loop tip stays away', !t || t.id !== 'aiondx-coach-loop', JSON.stringify(t));
       // the Docs link tip, on a page with a doc link, once the others are done
-      await js(`(() => { const d = {}; ['bell','loop','ctx3','account','account2','answernow','sched','bolt','menu','dxdocs','dxcharts','dxedit','dxsuggest','dxexport','add-account','groups','dxskills','skills','places','drive','signin'].forEach((k) => { d[k] = 1; }); localStorage.setItem('aionui.dx.tips.done', JSON.stringify(d)); return 0; })()`);
+      await js(`(() => { const d = {}; ['bell','loop','ctx3','account','account2','account3','answernow','sched','sched2','bolt','menu','dxdocs','dxcharts','dxedit','dxsuggest','dxexport','add-account','groups','dxskills','skills','places','drive','signin'].forEach((k) => { d[k] = 1; }); localStorage.setItem('aionui.dx.tips.done', JSON.stringify(d)); return 0; })()`);
       await load('theme=light&tips=1&keepls=1');
       await sleep(2600);
       t = await tip();
@@ -6566,22 +6897,31 @@ async function pageTarget() {
       await js('window.__aionDx.pullNow()');
       await js('window.__aionDx.repaint()');
       await sleep(300);
+      // 0.28.12 (R-182): the bars are on the agent's pill, in place of its icon, the same as a ChatGPT lane's; the figures are in its hover
       const meter = (scope) => js(`(() => { const m = document.querySelector(${JSON.stringify((scope ? scope + ' ' : '') + '[data-testid="aiondx-usage"]')}); if (!m) return null;
-        const n = m.nextElementSibling; return { text: m.querySelector('.aiondx-usage-text').textContent, next: n && n.getAttribute('data-testid'),
-          bars: [...m.querySelectorAll('.aiondx-usage-bar i')].map(i => i.style.width), title: m.title, compact: m.classList.contains('aiondx-usage--compact'),
+        const pill = m.closest('[data-testid="aiondx-account"]'), icon = pill && pill.querySelector('.aiondx-acct-icon');
+        return { text: m.querySelector('.aiondx-usage-text').textContent, inPill: !!pill, first: !!pill && pill.firstElementChild === m, iconHidden: !!icon && getComputedStyle(icon).display === 'none',
+          shownText: getComputedStyle(m.querySelector('.aiondx-usage-text')).display !== 'none', tab: (m.closest('[data-team-tab-role]') || {}).getAttribute ? m.closest('[data-team-tab-role]').getAttribute('data-testid') : '',
+          bars: [...m.querySelectorAll('.aiondx-usage-bar i')].map(i => i.style.width), title: m.title, label: m.getAttribute('aria-label') || '', compact: m.classList.contains('aiondx-usage--compact'),
           limit: m.getAttribute('data-limit'), h: Math.round(m.getBoundingClientRect().height) }; })()`);
       let um = await meter('');
-      check(sc, "a Claude chat shows its account's 5-hour and weekly usage just left of the agent control", um && um.text === '5h 92% \u00b7 wk 87%' &&
-        um.next === 'aiondx-account' && parseFloat(um.bars[0]) === 92 && parseFloat(um.bars[1]) === 87 && um.h <= 20, JSON.stringify(um));
-      check(sc, 'its tooltip names the account and when each window resets', um && /^Claude usage, Main: 5-hour window 92% \(resets .+\); week 87% \(resets .+\)\. Read at /.test(um.title), um && um.title);
+      check(sc, "a Claude chat shows its account's 5-hour and weekly bars on its agent button, where the icon was (no separate meter with figures)", um && um.inPill && um.first && um.iconHidden &&
+        !um.shownText && um.compact && parseFloat(um.bars[0]) === 92 && parseFloat(um.bars[1]) === 87 && um.h <= 20 && (await js(`document.querySelectorAll('[data-testid="aiondx-usage"]').length`)) === 1, JSON.stringify(um));
+      check(sc, 'its words name the account and when each window resets (for a screen reader; the button\u2019s hover card shows them)', um && um.title === '' && /^Claude usage, Main: 5-hour window 92% \(resets .+\); week 87% \(resets .+\)\. Read at /.test(um.label), um && um.label);
       await shot('click-test-usage');
+      await clogShot('0.28.12', 'One usage meter, on the agent button', '[data-testid="aiondx-account"]');
+      await humanClick('[data-testid="aiondx-account"] [data-testid="aiondx-usage"]');
+      await sleep(400);
+      check(sc, 'a click on the bars opens the usage settings, not the agent menu', await js(`!!document.querySelector('[data-testid="aiondx-usage-panel"]') && !document.querySelector('.aiondx-acct-menu')`));
+      await js(`(() => { const p = document.querySelector('[data-testid="aiondx-usage-panel"] [data-act="close"]'); if (p) p.click(); return 0; })()`);
+      await sleep(200);
       await putStore('aiondx.usage.acct.k1', { label: 'Main', at: Date.now() - 45 * 60000, five_hour: { u: 0.5 }, seven_day: { u: 0.5 } });
       await js('window.__aionDx.pullNow()');
       await js('window.__aionDx.repaint()');
       await sleep(300);
       um = await meter('');
-      check(sc, 'a reading older than 30 minutes is shown dimmed, and its tooltip says how old it is',
-        um && await js('document.querySelector(\'[data-testid="aiondx-usage"]\').getAttribute("data-stale")') === '1' && /\(45 minutes ago; it may be higher now\)/.test(um.title), JSON.stringify(um));
+      check(sc, 'a reading older than 30 minutes is shown dimmed, and its words say how old it is',
+        um && await js('document.querySelector(\'[data-testid="aiondx-usage"]\').getAttribute("data-stale")') === '1' && /\(45 minutes ago; it may be higher now\)/.test(um.label), JSON.stringify(um));
       await putStore('aiondx.usage.acct.k1', { label: 'Main', at: Date.now() - 4 * 24 * 3600000, five_hour: { u: 0.5 }, seven_day: { u: 0.5 } });
       await js('window.__aionDx.pullNow()');
       await js('window.__aionDx.repaint()');
@@ -6592,7 +6932,7 @@ async function pageTarget() {
       await js('window.__aionDx.repaint()');
       await sleep(300);
       um = await meter('');
-      check(sc, 'a window past its reset time reads 0%, not the old figure', um && um.text === '5h 0% \u00b7 wk 40%' && /5-hour window 0% \(has reset\)/.test(um.title), JSON.stringify(um));
+      check(sc, 'a window past its reset time reads 0%, not the old figure', um && parseFloat(um.bars[0]) === 0 && parseFloat(um.bars[1]) === 40 && /5-hour window 0% \(has reset\)/.test(um.label), JSON.stringify(um));
       // Where the chat is too narrow for the meter it gives way, and the account pill's hover card carries the figures.
       await putStore('aiondx.usage.acct.k1', { label: 'Main', at: Date.now() - 60000, status: 'allowed_warning',
         five_hour: { u: 0.92, reset: nowS + 1800, status: 'allowed_warning' }, seven_day: { u: 0.87, reset: nowS + 4 * 86400, status: 'allowed_warning' } });
@@ -6601,12 +6941,8 @@ async function pageTarget() {
       await sleep(300);
       await hover('[data-testid="aiondx-account"]');
       let ti = await tipInfo();
-      check(sc, "hovering the account pill shows the agent and the usage", ti && /^Agent: /.test(ti.title) && ti.points.length === 2 && /^5-hour window 92% \(resets /.test(ti.points[0]) && /^Week 87%/.test(ti.points[1]) && /^Claude usage, Main, read just now\.$/.test(ti.body), JSON.stringify(ti));
+      check(sc, "hovering the agent button shows the agent, the figures and when each window resets", ti && /^Agent: /.test(ti.title) && ti.points.length === 2 && /^5-hour window 92% \(resets /.test(ti.points[0]) && /^Week 87%/.test(ti.points[1]) && /^Claude usage, Main, read just now\.$/.test(ti.body), JSON.stringify(ti));
       await unhover();
-      const narrow = await js(`(() => { const m = document.querySelector('[data-testid="aiondx-usage"]'); const p = m.parentNode;
-        const keep = p.style.cssText; p.style.cssText = keep + ';width:150px;max-width:150px;overflow:hidden'; window.__aionDx.repaint();
-        const r = { narrow: m.getAttribute('data-narrow'), shown: getComputedStyle(m).display !== 'none' }; p.style.cssText = keep; window.__aionDx.repaint(); r.after = m.getAttribute('data-narrow'); return r; })()`);
-      check(sc, 'a chat too narrow for the meter hides its figures (the bars stay), and shows them again when there is room', narrow && narrow.narrow === '1' && narrow.shown === true && narrow.after === null, JSON.stringify(narrow));
       await load('team=1&theme=light');
       await putStore('aiondx.usage.acct.k2', { label: 'Second', at: Date.now(), status: 'rejected',
         five_hour: { u: 1, reset: nowS + 7200, status: 'rejected' }, seven_day: { u: 0.8, reset: nowS + 3 * 86400, status: 'allowed_warning' } });
@@ -6616,14 +6952,9 @@ async function pageTarget() {
       await js('window.__aionDx.repaint()');
       await sleep(400);
       um = await meter('[data-slot-id="slotB"]');
-      check(sc, 'a team column shows the bars alone, and a reached limit is marked', um && um.compact && um.limit === 'reached' && /5-hour window 100%, limit reached/.test(um.title), JSON.stringify(um));
+      check(sc, 'a team column (no tab bar) shows the bars on the member\u2019s agent button, and a reached limit is marked', um && um.inPill && um.compact && um.limit === 'reached' && /5-hour window 100%, limit reached/.test(um.label), JSON.stringify(um));
       check(sc, 'a member with no reading shows none', !(await meter('[data-slot-id="slotA"]')));
-      // a lane wide enough (a one-member team, 2026-12-04: two 36 px bars across a whole window) shows the whole meter, figures too
-      const wide = await js(`(() => { const m = document.querySelector('[data-slot-id="slotB"] [data-testid="aiondx-usage"]'); if (!m) return null; const p = m.parentNode;
-        const keep = p.style.cssText; p.style.cssText = keep + ';width:900px;min-width:900px'; window.__aionDx.repaint();
-        const r = { compact: m.classList.contains('aiondx-usage--compact'), text: getComputedStyle(m.querySelector('.aiondx-usage-text')).display !== 'none' && m.querySelector('.aiondx-usage-text').textContent };
-        p.style.cssText = keep; window.__aionDx.repaint(); r.after = m.classList.contains('aiondx-usage--compact'); return r; })()`);
-      check(sc, 'a team lane wide enough shows the whole meter with its figures, and the bars alone again when narrow', wide && wide.compact === false && wide.text === '5h 100% · wk 80%' && wide.after === true, JSON.stringify(wide));
+      await shot('click-test-usage-team');
       // The single view of a team: no column around the member in front (a request of 2026-10-02).
       await load('team=1&single=1&front=slotB&theme=light');
       await putStore('aiondx.usage.acct.k2', { label: 'Second', at: Date.now(), status: 'allowed_warning',
@@ -6634,10 +6965,14 @@ async function pageTarget() {
       await js('window.__aionDx.repaint()');
       await sleep(500);
       um = await meter('');
-      check(sc, "the single view of a team shows the usage of the member in front, in full", um && !um.compact && um.text === '5h 60% \u00b7 wk 80%' && /^Claude usage, Second: 5-hour window 60%/.test(um.title), JSON.stringify(um));
+      check(sc, "the single view of a team: a Claude member\u2019s bars are on its tab in the team bar, with the figures in the tab\u2019s tooltip", um && um.tab === 'team-tab-slotB' && um.compact && !um.inPill &&
+        parseFloat(um.bars[0]) === 60 && /^Claude usage, Second: 5-hour window 60%/.test(um.title) && (await js(`document.querySelectorAll('[data-testid="aiondx-usage"]').length`)) === 1, JSON.stringify(um));
+      await shot('click-test-usage-tabs');
       await js("localStorage.setItem('team-active-slot-team1', 'slotA'); window.__aionDx.repaint(); 0");
       await sleep(500);
-      check(sc, 'and moves with the tab in front: the lead has no reading, so no meter', !(await meter('')));
+      check(sc, 'with the lead in front, each tab keeps its own: the second member\u2019s tab its bars, the lead\u2019s tab (no reading) and its agent button none',
+        (await js(`(() => { const all = [...document.querySelectorAll('[data-testid="aiondx-usage"]')]; return all.length === 1 && !!all[0].closest('[data-testid="team-tab-slotB"]'); })()`)) &&
+        !(await meter('[data-testid="team-tab-slotA"]')) && !(await meter('[data-testid="aiondx-account"]')), JSON.stringify(await js(`[...document.querySelectorAll('[data-testid="aiondx-usage"]')].map((e) => (e.closest('[data-testid]') || {}).outerHTML ? e.parentElement.getAttribute('data-testid') || e.parentElement.className : '')`)));
     }
 
     // ---- opening a chat does not start its agent (2026-09-26, a request) ----
@@ -6947,7 +7282,7 @@ async function pageTarget() {
           date: c ? (c.querySelector('.aiondx-clog-date') || {}).textContent : '', hidAgents: getComputedStyle(document.getElementById('aionui-agents')).display }; })()`);
       check(sc, 'Settings > About > Changelog: the group renamed About, Changelog after About and marked, every release newest first with all its items, each asking for its picture',
         cl.group === 'About' && cl.next && cl.on && cl.page && JSON.stringify(cl.rels) === JSON.stringify(cl.want) && cl.items === cl.wantItems && cl.items >= 30 &&
-        cl.firstName === 'A new agent in a lane knows its history' && /^\.\/aiondx-changelog\/v0-28-11-a-new-agent-in-a-lane-knows-its-history-(light|dark)\.png$/.test(cl.pic) && /^(January|February|March|April|May|June|July|August|September|October|November|December) \d+(st|nd|rd|th), 20\d\d$/.test(cl.date), JSON.stringify(cl));
+        cl.firstName === 'Run now runs' && /^\.\/aiondx-changelog\/v0-28-12-run-now-runs-(light|dark)\.png$/.test(cl.pic) && /^(January|February|March|April|May|June|July|August|September|October|November|December) \d+(st|nd|rd|th), 20\d\d$/.test(cl.date), JSON.stringify(cl));
       await shot('changelog-light');
       await clogShot("0.28.4", "The Changelog", '[data-testid="aiondx-setnav-changelog"]');
       await page('agents');
@@ -7142,7 +7477,8 @@ async function pageTarget() {
       // Patch 0024 (PR 5): a Codex (ChatGPT) teammate shows its plan's 5-hour and weekly use, as a Claude member does. The numbers come
       // from the main process's bridge (window.aiondxCodexUsage, made up here by ?codexb=1); the live check is patches\0024-codex-usage\test-live.js.
       const meters = () => js(`[...document.querySelectorAll('[data-testid="aiondx-usage"]')].map((e) => ({ codex: e.getAttribute('data-provider') === 'codex',
-        text: (e.querySelector('.aiondx-usage-text') || {}).textContent || '', title: e.title, wk: !e.querySelector('[data-w="wk"]').hidden,
+        text: (e.querySelector('.aiondx-usage-text') || {}).textContent || '', title: e.title || e.getAttribute('aria-label') || '', wk: !e.querySelector('[data-w="wk"]').hidden,
+        inPill: !!e.closest('[data-testid="aiondx-account"]'), compact: e.classList.contains('aiondx-usage--compact'),
         where: (() => { const c = e.closest('[data-slot-id]'); if (c) return c.getAttribute('data-slot-id'); const t = e.closest('[data-team-tab-role]'); return t ? t.getAttribute('data-testid') : ''; })() }))`);
       const settle = async () => { await sleep(1200); for (let i = 0; i < 3; i++) { await js('window.__aionDx.repaint(); 0'); await sleep(700); } };
       await load('team=1&codexb=1&theme=light');
@@ -7151,10 +7487,19 @@ async function pageTarget() {
       const cx = m.filter((x) => x.codex);
       check(sc, 'a Codex member shows its ChatGPT plan: two bars, 5h 42% and wk 17%', cx.length >= 1 && cx.every((x) => x.text === '5h 42% \u00b7 wk 17%' && x.wk), JSON.stringify(m));
       check(sc, 'only the Codex member\'s meters say Codex (the Claude lead\'s never)', cx.length >= 1 && cx.every((x) => /slotB/.test(x.where)) && !m.some((x) => x.codex && /slotA/.test(x.where)), JSON.stringify(m));
-      check(sc, 'its hover says ChatGPT / Codex usage, with both windows and when it was read', cx.length >= 1 && /^ChatGPT \/ Codex usage: /.test(cx[0].title) && /5-hour window/.test(cx[0].title) && /week/.test(cx[0].title) && /Read at /.test(cx[0].title), cx[0] && cx[0].title);
+      check(sc, 'its words say ChatGPT / Codex usage, with both windows and when it was read', cx.length >= 1 && /^ChatGPT \/ Codex usage: /.test(cx[0].title) && /5-hour window/.test(cx[0].title) && /week/.test(cx[0].title) && /Read at /.test(cx[0].title), cx[0] && cx[0].title);
+      // 0.28.12 (R-182): the same bars as a Claude member, in the same place: on the member's agent button, the bars alone
+      const cl = m.filter((x) => !x.codex);
+      check(sc, 'a ChatGPT member and a Claude member show their usage the same way: bars alone, on the agent button', cx.every((x) => x.inPill && x.compact) && cl.every((x) => x.inPill && x.compact), JSON.stringify(m));
+      await hover('[data-slot-id="slotB"] [data-testid="aiondx-account"]');
+      const cxTip = await tipInfo();
+      check(sc, "hovering the ChatGPT member's agent button shows its figures and reset times", cxTip && cxTip.points.length === 2 && /^5-hour window 42%/.test(cxTip.points[0]) && /^ChatGPT \/ Codex usage/.test(cxTip.body), JSON.stringify(cxTip));
+      await unhover();
       await humanClick('[data-testid="aiondx-usage"][data-provider="codex"]');
       await sleep(400);
-      check(sc, 'clicking it opens nothing (the usage panel is Claude\'s)', !(await js(`!!document.querySelector('.aiondx-uspanel')`)));
+      check(sc, 'clicking its bars opens the agent menu, never the usage panel (that panel is Claude\'s)', !(await js(`!!document.querySelector('.aiondx-uspanel')`)) && (await js(`!!document.querySelector('.aiondx-acct-menu')`)));
+      await js(`(() => { const b = document.querySelector('[data-slot-id="slotB"] [data-testid="aiondx-account"]'); if (document.querySelector('.aiondx-acct-menu') && b) b.click(); return 0; })()`);
+      await sleep(300);
       await shot('codex-usage-light');
       await clogShot('0.28.10', 'Usage for Codex teammates', '[data-testid="aiondx-usage"][data-provider="codex"]');
       await js(`(() => { document.documentElement.setAttribute('data-theme', 'dark'); document.body.setAttribute('arco-theme', 'dark'); return 0; })()`);
@@ -7625,6 +7970,7 @@ async function pageTarget() {
       const mk = await posts('/api/teams/from-conversation');
       check(sc, 'Make this a team asks AionCore to make this chat the lead, by its id, with the name given', mk.length === 1 && mk[0].body.conversation_id === 'harness1' && mk[0].body.name === 'Harness team', JSON.stringify(mk));
       check(sc, 'then opens the new team and says the chat keeps its history and folder', (await js('location.hash')) === '#/team/teamN' && /^This chat now leads "Harness team"\./.test((await toasts())[0] || '') && /Same history and folder/.test((await toasts())[0] || ''), JSON.stringify([await js('location.hash'), await toasts()]));
+      await clogShot('0.28.9', 'A chat becomes the team', '.aiondx-toast');   // the picture was never made (found December 17th, 2026)
       // the name typed is the team's name even when AionCore stored another (a request of 2026-12-04: the team took a name of its own)
       await load('theme=light');
       await js(`(() => { const R = window.__stub.routes; R['POST /api/teams/from-conversation'] = { __status: 201, success: true, data: { id: 'teamM', name: 'Suggested team' } };
@@ -7799,7 +8145,7 @@ async function pageTarget() {
     finish(failed ? 1 : 0, `\n${results.length - failed}/${results.length} passed`);
   } catch (e) {
     // the details too: a run that ends in an error is the one that most needs them (November 13th, 2026)
-    for (const r of results) console.log(`${r.ok ? 'PASS' : 'FAIL'}  ${r.scenario.padEnd(13)} ${r.name}${r.ok || !r.detail ? '' : `   [${r.detail}]`}`);
+    printResults();
     finish(2, `ERROR: ${e.message}` + (process.env.DX_STACK ? '\n' + e.stack : ''));
   }
 })();

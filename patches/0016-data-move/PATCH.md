@@ -66,3 +66,29 @@ Exit codes 0 ok, 1 refused or failed and undone, 2 failed and not fully undone. 
 `cmdImport` called `itemInfo` for a team package whose chats were on this PC but whose team row was not (the team turned back into chats
 here) and raised "No team <id>"; the drive sync retried it every minute and logged a warning each time. Such a package is now skipped
 (`imported.skipped`: its chats are here without the team), nothing is written. Test: test-place-move-second-pc.js (fails without the change).
+
+## December 17th, 2026 (0.28.12): chats between PCs keep everything (R-176), and the project record follows a move
+
+- `import` merges by primary key instead of making a copy: a new package comes in whole; a package newer than this PC's copy wins row by
+  row (`forward`), keeping this PC's `project_id`, `folder_id` and `user_id`; when both sides changed (`merge`), each side's rows are kept,
+  this PC's win on a clash, except that a half-written message here (`pending`, `work`) takes the package's finished one. A newer team's
+  package takes over chats an older team here still lists (`takeover`, the older team archived when its lead goes); an older team's package
+  with rows this PC lacks merges just those chats (`chats`). Missing working folders are made (`foldersMade`). No more "(from the drive"
+  copies. `packageNews` counts the package's rows this PC does not have.
+- `export` refuses to write over a package that has rows this PC lacks unless the PC last wrote it itself (`known`); the page brings the
+  package in first. `retirePackage` marks a package taken over (`manifest.retired`), and the drive scan skips it.
+- `relink` names both items when the ids differ, says when a picked folder is a "(from the drive" copy, and refuses a package that has none
+  of this item's folders. `tidy` with no items clears gone teams' marks (`clearGoneTeams`). `rename` names a package folder after its chat.
+- `rebindProjects`: AionCore binds every chat and team to a project whose workspace entry names a folder (`conversations` and `teams`:
+  `project_id`, `folder_id`; AionCore's `folders` and `project_explorer`). A move rewrote the chat's paths and left that record on the old
+  folder, so AionCore could not watch the folder ("fs subscribe: target mount failed ... neither a file nor a directory", 17 warnings for
+  one chat this morning) and a file attached from the Files panel resolved against a folder that was gone. Now every rewrite of an item's
+  paths (move, back, relink, rename, tidy) also points each of its chats and its team at AionCore's record of the new folder when there is
+  one (matched without regard to case: older rows kept it), and otherwise clears the binding so AionCore binds it itself on its next read
+  (`ConversationService::get`, `backfill_team_binding_best_effort`). A chat bound on purpose to another folder that is there is left alone.
+  The start-up `tidy` repairs chats moved before this (`rebound`, with an undo journal written only when something changed); a dry run on
+  a copy of the user's database found 38 (33 chats, 5 teams).
+- A scheduled task tied to a moved chat (`cron_jobs.conversation_id`) has its stored paths rewritten with the chat's (R-179: "Holiday
+  price check" named a folder its chat had left). Rewritten only, never written into the package: a task is this PC's.
+- Tests: `test-place-projects.js` (20, new), `patches\0009-identity\test-places-merge.js` (44, new), `test-place-move.js` (109),
+  `test-place-move-second-pc.js` (35), `patches\0009-identity\test-places-main.js` (40), the click section `placesmerge` (13).

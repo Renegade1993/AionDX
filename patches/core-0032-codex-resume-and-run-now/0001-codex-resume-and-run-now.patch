@@ -1,0 +1,648 @@
+diff --git a/crates/aionui-ai-agent/src/protocol/send_error.rs b/crates/aionui-ai-agent/src/protocol/send_error.rs
+index 02896310..ca666818 100644
+--- a/crates/aionui-ai-agent/src/protocol/send_error.rs
++++ b/crates/aionui-ai-agent/src/protocol/send_error.rs
+@@ -521,6 +521,9 @@ fn is_uninformative_acp_message(message: &str) -> bool {
+ 
+ fn classify_upstream_detail(detail: &str) -> AgentSendError {
+     let lower = detail.to_ascii_lowercase();
++    if is_account_usage_limit(&lower) {
++        return account_usage_limit_error(detail);
++    }
+     let classified = classify_agent_lifecycle(&lower)
+         .or_else(|| classify_provider_text(&lower))
+         .or_else(|| classify_aionui_state(&lower))
+@@ -529,6 +532,42 @@ fn classify_upstream_detail(detail: &str) -> AgentSendError {
+     classified.into_send_error(detail.to_owned())
+ }
+ 
++/// AionDX core-0032: the account behind the agent is out of usage until a set time. Codex says "You've hit your usage
++/// limit. Upgrade to Pro (...) or try again at 6:40 PM." (codex-cli 0.177, December 16th, 2026; AionCore adds "usage
++/// limit reached" when only Codex's error kind says so); Claude says "You've hit your limit \u{b7} resets 3pm" or names
++/// the weekly limit. None of the generic arms knew these words, so the failure was filed as an unknown error, which
++/// AionCore retries by restarting the agent: on December 16th one lead's every wake restarted Codex four to six times
++/// against the limit and the chat showed only "The upstream Agent failed while handling the request".
++fn is_account_usage_limit(lower: &str) -> bool {
++    contains_any(
++        lower,
++        &[
++            "usage limit",
++            "spend limit reached",
++            "weekly limit",
++            "5-hour limit",
++            "five-hour limit",
++            "out of extra usage",
++        ],
++    ) || (lower.contains("hit your") && lower.contains("limit"))
++}
++
++/// The provider's own sentence is the message, so the chat, the team bar and the Loop show why the turn stopped and
++/// when it can go again ("try again at 6:40 PM"). A provider error: not retried by AionCore (TurnRecoveryPolicy skips
++/// provider errors) and marked not retryable, since a retry before the stated time fails the same way.
++fn account_usage_limit_error(detail: &str) -> AgentSendError {
++    let said: String = detail.trim().chars().take(400).collect();
++    AgentSendError::new(
++        if said.is_empty() { "The model provider account has reached its usage limit".to_string() } else { said },
++        AgentErrorCode::UserLlmProviderRateLimited,
++        AgentErrorOwnership::UserLlmProvider,
++        Some(detail.to_owned()),
++        false,
++        false,
++        None,
++    )
++}
++
+ fn unknown_upstream_error(detail: String) -> AgentSendError {
+     unknown_upstream_classification().into_send_error(detail)
+ }
+@@ -1808,6 +1847,36 @@ mod tests {
+         );
+     }
+ 
++    /// AionDX core-0032: an account's usage limit is a provider limit whose message is the provider's own sentence,
++    /// not retried (retryable false; TurnRecoveryPolicy skips provider errors).
++    #[test]
++    fn account_usage_limit_is_a_provider_limit_in_the_providers_words() {
++        let codex = "You\u{2019}ve hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro), visit https://chatgpt.com/settings/usage to purchase more credits or try again at 6:40 PM.";
++        for detail in [
++            codex,
++            "Request failed (usage limit reached)",
++            "You've hit your limit \u{b7} resets 3pm (America/Denver)",
++            "You've hit your weekly limit, resets 5am",
++            "boom (spend limit reached)",
++        ] {
++            assert_classification_without_resolution(
++                detail,
++                AgentErrorCode::UserLlmProviderRateLimited,
++                AgentErrorOwnership::UserLlmProvider,
++            );
++            let err = AgentSendError::from_agent_error(AgentError::bad_gateway(detail));
++            assert_eq!(err.stream_error().message, detail, "the chat shows the provider's words");
++            assert_eq!(err.stream_error().retryable, Some(false), "{detail}");
++        }
++        // A plain rate limit keeps its own retryable classification.
++        assert_classification(
++            "Rate limited, retry after 5000ms",
++            AgentErrorCode::UserLlmProviderRateLimited,
++            AgentErrorOwnership::UserLlmProvider,
++            AgentErrorResolutionKind::Retry,
++        );
++    }
++
+     #[test]
+     fn classifies_provider_billing_auth_and_rate_limit() {
+         assert_classification(
+diff --git a/crates/aionui-api-types/src/cron.rs b/crates/aionui-api-types/src/cron.rs
+index 94eb8209..7162aea1 100644
+--- a/crates/aionui-api-types/src/cron.rs
++++ b/crates/aionui-api-types/src/cron.rs
+@@ -229,9 +229,12 @@ pub struct ListCronJobsQuery {
+ // F. Other responses
+ // ---------------------------------------------------------------------------
+ 
+-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
++#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+ pub struct RunNowResponse {
+     pub conversation_id: String,
++    /// AionDX core-0032: the chat was in the middle of a turn, so the run goes as soon as that turn ends.
++    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
++    pub runs_after_turn: bool,
+ }
+ 
+ #[derive(Debug, Clone, Deserialize)]
+@@ -864,6 +867,7 @@ mod tests {
+     fn run_now_response_serialize() {
+         let r = RunNowResponse {
+             conversation_id: "conv_new".into(),
++            ..Default::default()
+         };
+         let json = serde_json::to_value(&r).unwrap();
+         assert_eq!(json["conversation_id"], "conv_new");
+@@ -873,6 +877,7 @@ mod tests {
+     fn run_now_response_roundtrip() {
+         let r = RunNowResponse {
+             conversation_id: "conv_1".into(),
++            runs_after_turn: true,
+         };
+         let json = serde_json::to_string(&r).unwrap();
+         let parsed: RunNowResponse = serde_json::from_str(&json).unwrap();
+diff --git a/crates/aionui-app/tests/cron_e2e.rs b/crates/aionui-app/tests/cron_e2e.rs
+index 8b4bca57..cd84deeb 100644
+--- a/crates/aionui-app/tests/cron_e2e.rs
++++ b/crates/aionui-app/tests/cron_e2e.rs
+@@ -761,8 +761,77 @@ async fn rn1b_run_now_returns_active_conversation_when_conversation_is_busy() {
+ 
+     let body = body_json(resp).await;
+     assert_eq!(body["data"]["conversation_id"], json!(conversation_id));
++    // AionDX core-0032 (R-179): the run waits for the turn instead of being dropped, and the chat says so.
++    assert_eq!(body["data"]["runs_after_turn"], json!(true));
++    let said = services
++        .database
++        .pool()
++        .clone();
++    let note: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM messages WHERE conversation_id = ? AND content LIKE '%runs as soon as the current turn ends%'")
++        .bind(&conversation_id)
++        .fetch_one(&said)
++        .await
++        .unwrap();
++    assert_eq!(note.0, 1, "the chat says the task runs when the turn ends");
+ 
+     drop(claim);
++    // Once the turn ends the task runs (the job records a run).
++    let mut ran = false;
++    for _ in 0..60 {
++        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
++        let row: (Option<i64>,) = sqlx::query_as("SELECT last_run_at FROM cron_jobs WHERE id = ?")
++            .bind(job_id)
++            .fetch_one(&said)
++            .await
++            .unwrap();
++        if row.0.is_some() {
++            ran = true;
++            break;
++        }
++    }
++    assert!(ran, "the task ran after the turn ended");
++}
++
++/// AionDX core-0032 (R-179): a task whose stored folder is gone (the chat was moved to another folder since the task was
++/// made) runs in the chat's current folder; creating and running it are both accepted.
++#[tokio::test]
++async fn rn1d_run_now_uses_the_chats_current_folder_when_the_tasks_copy_is_gone() {
++    let (mut app, services) = build_app_with_mock_agents().await;
++    let (token, csrf) = setup_and_login(&mut app, &services, "admin", "StrongP@ss1").await;
++    let base = std::env::temp_dir().join(format!("aionui-cron-moved-{}", aionui_common::generate_short_id()));
++    let current = base.join("current");
++    std::fs::create_dir_all(&current).unwrap();
++    let gone = base.join("old-folder-gone");
++
++    let create_conv_req = json_with_token(
++        "POST",
++        "/api/conversations",
++        json!({ "type": "acp", "name": "Moved Chat", "extra": { "workspace": current.to_string_lossy() } }),
++        &token,
++        &csrf,
++    );
++    let create_conv_resp = app.clone().oneshot(create_conv_req).await.unwrap();
++    assert_eq!(create_conv_resp.status(), StatusCode::CREATED);
++    let conversation_id = body_json(create_conv_resp).await["data"]["id"].as_str().unwrap().to_owned();
++
++    let mut body = create_job_body("Moved Chat Job");
++    body["conversation_id"] = json!(conversation_id);
++    body["agent_config"]["workspace"] = json!(gone.to_string_lossy());
++    let created = create_job(&mut app, &services, &token, &csrf, body).await;
++    let job_id = created["id"].as_str().unwrap();
++
++    let req = json_with_token("POST", &format!("/api/cron/jobs/{job_id}/run"), json!({}), &token, &csrf);
++    let resp = app.clone().oneshot(req).await.unwrap();
++    assert_eq!(resp.status(), StatusCode::OK, "the stale copy no longer refuses the run");
++    let body = body_json(resp).await;
++    assert_eq!(body["data"]["conversation_id"], json!(conversation_id));
++    assert!(body["data"].get("runs_after_turn").is_none(), "an idle chat runs at once");
++
++    // Editing the task is accepted too (the edit checked the stale copy before).
++    let req = json_with_token("PUT", &format!("/api/cron/jobs/{job_id}"), json!({ "name": "Moved Chat Job, renamed" }), &token, &csrf);
++    let resp = app.clone().oneshot(req).await.unwrap();
++    assert!(resp.status().is_success(), "edit refused: {}", resp.status());
++    let _ = std::fs::remove_dir_all(&base);
+ }
+ 
+ #[tokio::test]
+diff --git a/crates/aionui-common/src/error.rs b/crates/aionui-common/src/error.rs
+index 11c5840d..4461d026 100644
+--- a/crates/aionui-common/src/error.rs
++++ b/crates/aionui-common/src/error.rs
+@@ -196,8 +196,10 @@ impl ApiError {
+             Self::Coded { message, .. } => message.clone(),
+             Self::UnprocessableEntity(message) => message.clone(),
+             Self::ConversationArchived(message) => message.clone(),
+-            Self::WorkspacePathUnavailable(_) => "Workspace path is unavailable.".to_owned(),
+-            Self::WorkspacePathRuntimeUnavailable(_) => "Workspace path is unavailable at runtime.".to_owned(),
++            // AionDX core-0032: the folder and why, so a refusal can be acted on (a task's Run now said only "(400)").
++            Self::WorkspacePathUnavailable(path) | Self::WorkspacePathRuntimeUnavailable(path) => {
++                format!("The working folder cannot be used: {}.", workspace_unavailable_reason(path))
++            }
+         }
+     }
+ }
+@@ -217,9 +219,38 @@ fn workspace_path_details(path: &str, operation: &str) -> Value {
+         "field": "workspace",
+         "workspace_path": path,
+         "operation": operation,
++        "reason": workspace_unavailable_reason(path),
+     })
+ }
+ 
++/// AionDX core-0032: why a working folder cannot be used, in words a person can act on: "drive W: is not connected
++/// (W:\Work\x)", "C:\x does not exist (moved or deleted)". Read when the refusal is made, so it says what is true now.
++pub fn workspace_unavailable_reason(path: &str) -> String {
++    let p = Path::new(path);
++    let mut root = std::path::PathBuf::new();
++    for c in p.components() {
++        match c {
++            std::path::Component::Prefix(_) | std::path::Component::RootDir => root.push(c.as_os_str()),
++            _ => break,
++        }
++    }
++    if !root.as_os_str().is_empty() && root.as_path() != p && fs::metadata(&root).is_err() {
++        let r = root.to_string_lossy();
++        let r = r.trim_end_matches(['\\', '/']);
++        return if r.starts_with("\\\\") || r.starts_with("//") {
++            format!("the network share {r} cannot be reached ({path})")
++        } else {
++            format!("drive {r} is not connected ({path})")
++        };
++    }
++    match fs::metadata(p) {
++        Ok(meta) if meta.is_dir() => format!("{path} could not be used"),
++        Ok(_) => format!("{path} is a file, not a folder"),
++        Err(err) if err.kind() == std::io::ErrorKind::NotFound => format!("{path} does not exist (moved or deleted)"),
++        Err(err) => format!("{path} cannot be opened: {err}"),
++    }
++}
++
+ fn path_outside_sandbox_details(field: Option<&'static str>, operation: Option<&'static str>) -> Value {
+     let mut details = serde_json::Map::new();
+     if let Some(field) = field {
+@@ -294,6 +325,37 @@ impl std::fmt::Display for ErrorChain<'_> {
+ #[cfg(test)]
+ mod tests {
+     use super::*;
++
++    /// AionDX core-0032: the refusal says which folder and why.
++    #[test]
++    fn workspace_unavailable_reason_names_the_folder_and_the_cause() {
++        let base = std::env::temp_dir().join("aionui-common-workspace-reason");
++        std::fs::create_dir_all(&base).unwrap();
++        let gone = base.join("gone");
++        let _ = std::fs::remove_dir_all(&gone);
++        let gone = gone.to_string_lossy().to_string();
++        assert_eq!(workspace_unavailable_reason(&gone), format!("{gone} does not exist (moved or deleted)"));
++        let file = base.join("a-file.txt");
++        std::fs::write(&file, b"x").unwrap();
++        let file = file.to_string_lossy().to_string();
++        assert_eq!(workspace_unavailable_reason(&file), format!("{file} is a file, not a folder"));
++        let msg = ApiError::WorkspacePathRuntimeUnavailable(gone.clone()).public_message();
++        assert_eq!(msg, format!("The working folder cannot be used: {gone} does not exist (moved or deleted)."));
++        let details = ApiError::WorkspacePathUnavailable(gone.clone()).error_details().unwrap();
++        assert_eq!(details["workspace_path"], gone.as_str());
++        assert!(details["reason"].as_str().unwrap().contains("does not exist"));
++        // A drive letter that is not there (Windows): said as a drive that is not connected.
++        #[cfg(windows)]
++        {
++            let free = ('M'..='Z').map(|c| format!("{c}:\\")).find(|root| std::fs::metadata(root).is_err());
++            if let Some(root) = free {
++                let path = format!("{root}Work\\Project");
++                let drive = root.trim_end_matches('\\');
++                assert_eq!(workspace_unavailable_reason(&path), format!("drive {drive} is not connected ({path})"));
++            }
++        }
++    }
++
+     use axum::body::to_bytes;
+ 
+     #[test]
+diff --git a/crates/aionui-cron/src/executor.rs b/crates/aionui-cron/src/executor.rs
+index 66af476a..9382e8b4 100644
+--- a/crates/aionui-cron/src/executor.rs
++++ b/crates/aionui-cron/src/executor.rs
+@@ -912,6 +912,22 @@ impl JobExecutor {
+     }
+ 
+     async fn resolve_execution_workspace_raw(&self, job: &CronJob, conversation_id: &str) -> Result<String, CronError> {
++        // AionDX core-0032 (R-179): a task tied to an existing chat runs in that chat's folder as it is now. The task keeps a
++        // copy of the folder from the day it was made, and that copy was checked first: once the chat moved (AionDX's project
++        // folders), every run, Run now and edit of the task failed on a folder that no longer existed, though the turn itself
++        // runs in the chat's own folder. The task's copy is used only when the chat has none.
++        if job.execution_mode == ExecutionMode::Existing
++            && let Some(row) = self.get_conversation_row_for_user(&job.user_id, conversation_id).await?
++        {
++            let extra = serde_json::from_str::<serde_json::Value>(&row.extra).unwrap_or_default();
++            if let Some(workspace) = extra
++                .get("workspace")
++                .and_then(|value| value.as_str())
++                .filter(|value| !value.trim().is_empty())
++            {
++                return Ok(workspace.to_owned());
++            }
++        }
+         if let Some(workspace) = job.agent_config.as_ref().and_then(|config| config.workspace.as_deref()) {
+             return Ok(workspace.to_owned());
+         }
+@@ -1529,6 +1545,54 @@ mod tests {
+         assert_eq!(agent.send_calls(), 0, "owner mismatch must not dispatch");
+     }
+ 
++    /// AionDX core-0032 (R-179): a task on an existing chat checks and uses the chat's folder as it is now; the folder the
++    /// task stored when it was made (here gone, as after AionDX moved the chat to a project folder) no longer refuses it.
++    #[tokio::test]
++    async fn existing_chat_task_uses_the_chats_current_folder_over_its_stale_copy() {
++        let agent = Arc::new(RecordingAgent::new("conv_1", "default", true));
++        let task_manager = Arc::new(RecordingTaskManager::new(AgentInstance::Mock(agent)));
++        let chat_folder = ensure_named_workspace_path("aionui-cron-moved-chat-current-folder");
++        let repo = Arc::new(MissingWorkspaceConversationRepo::new(
++            "conv_1",
++            serde_json::json!({ "workspace": chat_folder }),
++        ));
++        let executor = make_executor_with_task_manager_and_repo(task_manager, repo);
++        let gone = std::env::temp_dir().join("aionui-cron-moved-chat-old-folder-gone");
++        let _ = std::fs::remove_dir_all(&gone);
++        let mut job = sample_job();
++        job.agent_config.as_mut().unwrap().workspace = Some(gone.to_string_lossy().to_string());
++
++        assert_eq!(executor.resolve_job_workspace_raw(&job).await.unwrap(), chat_folder);
++        executor
++            .validate_runtime_job_workspace(&job)
++            .await
++            .expect("the chat's own folder exists, so the task may run");
++
++        // A chat with no folder of its own still falls back to the task's copy, and a missing one is refused with the path.
++        let repo = Arc::new(MissingWorkspaceConversationRepo::new("conv_1", serde_json::json!({})));
++        let task_manager = Arc::new(RecordingTaskManager::new(AgentInstance::Mock(Arc::new(RecordingAgent::new(
++            "conv_1", "default", true,
++        )))));
++        let executor = make_executor_with_task_manager_and_repo(task_manager, repo);
++        match executor.validate_runtime_job_workspace(&job).await {
++            Err(CronError::WorkspacePathRuntimeUnavailable(path)) => assert_eq!(path, gone.to_string_lossy()),
++            other => panic!("expected the stale copy to be refused, got {other:?}"),
++        }
++
++        // A task that makes a new chat each time keeps its own folder first (nothing to follow).
++        let task_manager = Arc::new(RecordingTaskManager::new(AgentInstance::Mock(Arc::new(RecordingAgent::new(
++            "conv_1", "default", true,
++        )))));
++        let repo = Arc::new(MissingWorkspaceConversationRepo::new(
++            "conv_1",
++            serde_json::json!({ "workspace": chat_folder }),
++        ));
++        let executor = make_executor_with_task_manager_and_repo(task_manager, repo);
++        let mut fresh = job.clone();
++        fresh.execution_mode = ExecutionMode::NewConversation;
++        assert_eq!(executor.resolve_job_workspace_raw(&fresh).await.unwrap(), gone.to_string_lossy());
++    }
++
+     #[tokio::test]
+     async fn prepare_run_now_returns_active_conversation_when_runtime_state_is_already_claimed() {
+         let agent = Arc::new(RecordingAgent::new("conv_1", "default", true));
+diff --git a/crates/aionui-cron/src/service.rs b/crates/aionui-cron/src/service.rs
+index 2b8ab55c..b7538f65 100644
+--- a/crates/aionui-cron/src/service.rs
++++ b/crates/aionui-cron/src/service.rs
+@@ -23,6 +23,10 @@ use crate::events::CronEventEmitter;
+ 
+ use crate::error::CronError;
+ use crate::executor::{ExecutionResult, JobExecutor, PreparedRunNow, RETRY_INTERVAL_MS};
++
++/// AionDX core-0032: how often a Run now on a busy chat checks whether the turn has ended, and how long it waits at most.
++const RUN_NOW_POLL: std::time::Duration = std::time::Duration::from_secs(2);
++const RUN_NOW_WAIT_MAX: std::time::Duration = std::time::Duration::from_secs(6 * 3600);
+ use crate::scheduler::{
+     CronScheduler, compute_next_run, compute_next_run_after_occurrence, validate_schedule, validate_timezone,
+ };
+@@ -826,7 +830,14 @@ impl CronService {
+         let prepared = match self.executor.prepare_run_now(&job).await? {
+             PreparedRunNow::Ready(prepared) => prepared,
+             PreparedRunNow::AlreadyRunning { conversation_id } => {
+-                return Ok(RunNowResponse { conversation_id });
++                // AionDX core-0032 (R-179): upstream returned the busy chat to open and ran nothing. The user, December
++                // 17th, 2026: "IF I SAY RUN NOW IN EITHER OF THOSE TWO PLACES, IT SHOULD RUN!" The run now waits for the
++                // chat's current turn to end, then goes, and the chat says so.
++                self.run_now_after_turn(user_id, &job, &conversation_id).await;
++                return Ok(RunNowResponse {
++                    conversation_id,
++                    runs_after_turn: true,
++                });
+             }
+         };
+         self.bind_materialized_existing_conversation_if_needed(&mut job, &prepared.conversation_id)
+@@ -841,7 +852,96 @@ impl CronService {
+             service.handle_run_now_result(&user_id, &job_id, result).await;
+         });
+ 
+-        Ok(RunNowResponse { conversation_id })
++        Ok(RunNowResponse {
++            conversation_id,
++            ..Default::default()
++        })
++    }
++
++    /// AionDX core-0032: Run now on a chat in the middle of a turn. A line in the chat says the task runs when the turn
++    /// ends; a background wait (every 2 s, at most RUN_NOW_WAIT_MAX) then runs it as Run now would, reading the task
++    /// again first (it may have been edited or deleted while it waited). Another turn that starts first is waited out too.
++    async fn run_now_after_turn(&self, user_id: &str, job: &CronJob, conversation_id: &str) {
++        let note = format!(
++            "Scheduled task \u{201c}{}\u{201d} runs as soon as the current turn ends.",
++            job.name
++        );
++        if let Err(err) = self.executor.insert_tips_message(conversation_id, &note, "info").await {
++            warn!(job_id = %job.id, conversation_id, error = %err, "Failed to note a run-now that waits for the turn");
++        }
++        info!(job_id = %job.id, conversation_id, "Run-now waits for the conversation's current turn to end");
++        let service = self.clone();
++        let user_id = user_id.to_owned();
++        let job_id = job.id.clone();
++        let conversation_id = conversation_id.to_owned();
++        tokio::spawn(async move {
++            let deadline = tokio::time::Instant::now() + RUN_NOW_WAIT_MAX;
++            loop {
++                tokio::time::sleep(RUN_NOW_POLL).await;
++                if service.executor.is_conversation_claimed(&conversation_id) {
++                    if tokio::time::Instant::now() >= deadline {
++                        warn!(job_id = %job_id, conversation_id = %conversation_id, "Run-now gave up waiting for the turn to end");
++                        let _ = service
++                            .executor
++                            .insert_tips_message(
++                                &conversation_id,
++                                "The scheduled task did not run: the chat's turn went on for 6 hours. Press Run now again.",
++                                "warning",
++                            )
++                            .await;
++                        return;
++                    }
++                    continue;
++                }
++                let row = match service.repo.get_by_id_for_user(&user_id, &job_id).await {
++                    Ok(Some(row)) => row,
++                    Ok(None) => {
++                        info!(job_id = %job_id, "Run-now: the task was deleted while it waited");
++                        return;
++                    }
++                    Err(err) => {
++                        error!(job_id = %job_id, error = %err, "Run-now: failed to read the task after the wait");
++                        return;
++                    }
++                };
++                let mut job = match cron_job_from_row(row) {
++                    Ok(job) => job,
++                    Err(err) => {
++                        error!(job_id = %job_id, error = %err, "Run-now: failed to read the task after the wait");
++                        return;
++                    }
++                };
++                match service.resolve_job_agent_type(&job).await {
++                    Ok(agent_type) => job.agent_type = agent_type,
++                    Err(err) => {
++                        service
++                            .handle_run_now_result(&user_id, &job_id, ExecutionResult::Error { message: err.to_string() })
++                            .await;
++                        return;
++                    }
++                }
++                let prepared = match service.executor.prepare_run_now(&job).await {
++                    Ok(PreparedRunNow::Ready(prepared)) => prepared,
++                    Ok(PreparedRunNow::AlreadyRunning { .. }) => continue,
++                    Err(err) => {
++                        service
++                            .handle_run_now_result(&user_id, &job_id, ExecutionResult::Error { message: err.to_string() })
++                            .await;
++                        return;
++                    }
++                };
++                if let Err(err) = service
++                    .bind_materialized_existing_conversation_if_needed(&mut job, &prepared.conversation_id)
++                    .await
++                {
++                    error!(job_id = %job_id, error = %err, "Run-now: failed to bind the conversation after the wait");
++                    return;
++                }
++                let result = service.executor.execute_prepared(&job, prepared).await;
++                service.handle_run_now_result(&user_id, &job_id, result).await;
++                return;
++            }
++        });
+     }
+ 
+     // -----------------------------------------------------------------------
+diff --git a/crates/aionui-session/src/backend/codex_conn.rs b/crates/aionui-session/src/backend/codex_conn.rs
+index b97ead38..035b2acf 100644
+--- a/crates/aionui-session/src/backend/codex_conn.rs
++++ b/crates/aionui-session/src/backend/codex_conn.rs
+@@ -590,9 +590,17 @@ fn thread_start_params(config: &SessionConfig) -> HandshakeParams {
+ /// sandbox/instructions had no direct oracle in the probe — re-sending the
+ /// start-time values is at worst a no-op, while dropping them is a confirmed loss
+ /// on the probed axes.
++///
++/// AionDX core-0032: `excludeTurns: true`. Without it codex answers a resume with the whole thread
++/// (`thread.turns`), re-reading the rollout on every wake and warning "Full-history hydration is deprecated
++/// for paginated threads; use `excludeTurns: true`" (codex-cli 0.177.4, ThreadResumeParams.excludeTurns:
++/// "return only thread metadata and live-resume state without populating `thread.turns`"). Nothing here reads
++/// the turns of a resume reply (only `thread/rollback`'s, `rollback_to_turn`), and the model's own context is
++/// the rollout either way.
+ fn thread_resume_params(config: &SessionConfig, thread_id: &str) -> HandshakeParams {
+     let HandshakeParams(mut params) = thread_start_params(config);
+     params["threadId"] = json!(thread_id);
++    params["excludeTurns"] = json!(true);
+     HandshakeParams(params)
+ }
+ 
+@@ -608,6 +616,9 @@ fn thread_fork_params(config: &SessionConfig, parent_thread_id: &str, last_turn_
+     if let Some(turn_id) = last_turn_id {
+         params["lastTurnId"] = json!(turn_id);
+     }
++    // AionDX core-0032: as on resume, the reply carries no copy of the whole thread (ThreadForkParams.excludeTurns,
++    // codex-cli 0.177.4); a fork's success needs nothing from it (`thread/started` binds the new thread).
++    params["excludeTurns"] = json!(true);
+     HandshakeParams(params)
+ }
+ 
+@@ -1867,6 +1878,7 @@ async fn reader_task(
+                                     .and_then(|e| e.get("message").and_then(Value::as_str).or_else(|| e.as_str()))
+                                     .unwrap_or("codex reported a fatal error")
+                                     .to_string();
++                                let message = with_codex_limit_kind(message, params.get("error"));
+                                 tracing::warn!(
+                                     conversation_id = %session_id,
+                                     turn_gen = cur,
+@@ -3843,6 +3855,7 @@ fn map_turn_completed(params: &Value) -> SessionEvent {
+         .and_then(Value::as_str)
+         .unwrap_or("")
+         .to_string();
++    let result_text = if is_error { with_codex_limit_kind(result_text, error) } else { result_text };
+     // C-3 (correctness): httpStatusCode is NOT top-level on turn.error — it is
+     // NESTED inside the externally-tagged `CodexErrorInfo` variant object on
+     // `error.codexErrorInfo`, e.g. {"httpConnectionFailed":{"httpStatusCode":500}}
+@@ -3878,6 +3891,31 @@ fn map_turn_completed(params: &Value) -> SessionEvent {
+     }
+ }
+ 
++/// AionDX core-0032: a failed Codex turn's text names the limit it hit. Codex's own message usually says it ("You've
++/// hit your usage limit. Upgrade to Pro (...) or try again at 6:40 PM.", codex-cli 0.177), and AionCore's classifier
++/// reads that text; when the message names no limit but `codexErrorInfo` does (ErrorNotification schema, 0.177.4:
++/// usageLimitExceeded, the three spend limits, rateLimitExceeded), the kind is added in words so the failure is filed
++/// as a provider limit and not as an unknown error that AionCore restarts Codex to retry.
++fn with_codex_limit_kind(message: String, error: Option<&Value>) -> String {
++    let note = match error.and_then(|e| e.get("codexErrorInfo")).and_then(Value::as_str) {
++        Some("usageLimitExceeded") => "usage limit reached",
++        Some("apiKeySpendLimitExceeded" | "projectSpendLimitExceeded" | "organizationSpendLimitExceeded") => {
++            "spend limit reached"
++        }
++        Some("rateLimitExceeded") => "rate limit reached",
++        _ => return message,
++    };
++    if message.to_ascii_lowercase().contains("limit") {
++        return message;
++    }
++    if message.trim().is_empty() {
++        let mut s = note.to_string();
++        s[..1].make_ascii_uppercase();
++        return s;
++    }
++    format!("{} ({note})", message.trim_end())
++}
++
+ /// Extract an HTTP status from a codex error message of the form
+ /// `"unexpected status <NNN> <reason>: …"` (the shape a real provider HTTP error
+ /// takes when codex collapses `codexErrorInfo` to `"other"` and carries the status
+@@ -6291,6 +6329,38 @@ mod tests {
+         );
+     }
+ 
++    /// AionDX core-0032: Codex's usage-limit failure keeps its own words (live text, December 16th, 2026, codex-cli
++    /// 0.177), and a limit named only by `codexErrorInfo` is added in words so the classifier files it as a limit.
++    #[tokio::test]
++    async fn failed_turn_keeps_codex_usage_limit_words() {
++        let said = "You\u{2019}ve hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro), visit https://chatgpt.com/settings/usage to purchase more credits or try again at 6:40 PM.";
++        let frame = json!({"jsonrpc":"2.0","method":"turn/completed","params":{"threadId":"th1","turn":{"id":"t1","status":"failed","error":{"message":said,"codexErrorInfo":"usageLimitExceeded"}}}}).to_string();
++        let events = drive_codex(&[frame.as_str()]).await;
++        let text = events
++            .iter()
++            .find_map(|e| match e {
++                SessionEvent::TurnResult { is_error: true, result_text, .. } => Some(result_text.clone()),
++                _ => None,
++            })
++            .expect("an error terminal");
++        assert_eq!(text, said, "a message that already names the limit is passed on as Codex wrote it");
++    }
++
++    #[test]
++    fn codex_limit_kind_is_added_only_when_the_words_lack_it() {
++        let info = |kind: &str| json!({"message": "", "codexErrorInfo": kind});
++        assert_eq!(with_codex_limit_kind("Request failed".into(), Some(&info("usageLimitExceeded"))), "Request failed (usage limit reached)");
++        assert_eq!(with_codex_limit_kind(String::new(), Some(&info("usageLimitExceeded"))), "Usage limit reached");
++        assert_eq!(with_codex_limit_kind("boom".into(), Some(&info("projectSpendLimitExceeded"))), "boom (spend limit reached)");
++        assert_eq!(with_codex_limit_kind("boom".into(), Some(&info("rateLimitExceeded"))), "boom (rate limit reached)");
++        // Already worded, another kind, an object kind or no error: unchanged.
++        assert_eq!(with_codex_limit_kind("You've hit your usage limit".into(), Some(&info("usageLimitExceeded"))), "You've hit your usage limit");
++        assert_eq!(with_codex_limit_kind("boom".into(), Some(&info("serverOverloaded"))), "boom");
++        let nested = json!({"codexErrorInfo": {"httpConnectionFailed": {"httpStatusCode": 429}}});
++        assert_eq!(with_codex_limit_kind("boom".into(), Some(&nested)), "boom");
++        assert_eq!(with_codex_limit_kind("boom".into(), None), "boom");
++    }
++
+     /// The message-status extractor must NOT mis-fire on arbitrary numbers (model
+     /// ids, request ids, token counts) — only on the anchored `status <NNN>` shape.
+     #[test]
+@@ -8199,6 +8269,13 @@ mod tests {
+         assert!(bare["params"].get("config").is_none());
+         assert!(bare["params"].get("developerInstructions").is_none());
+         assert!(bare["params"].get("baseInstructions").is_none());
++        // AionDX core-0032: a resume never asks for the whole thread back (both shapes).
++        assert_eq!(frame["params"]["excludeTurns"], true);
++        assert_eq!(bare["params"]["excludeTurns"], true);
++        // ...nor a fork (the history is copied into the new thread on codex's side; the reply needs none of it).
++        let fork = thread_fork_params(&config, "th-1", None).into_frame(4, "thread/fork");
++        assert_eq!(fork["params"]["excludeTurns"], true);
++        assert_eq!(fork["params"]["threadId"], "th-1");
+     }
+ 
+     /// R4 live spawn: open_session MUST route through the INJECTED Spawner (S14,

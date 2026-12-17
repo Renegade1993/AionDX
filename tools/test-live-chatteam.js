@@ -31,6 +31,11 @@ const WORK = path.join(os.tmpdir(), 'aiondx-chatteam-work');
       return [r.status, j]; })()`);
     const data = (r) => (r && r[1] && r[1].data !== undefined) ? r[1].data : (r && r[1]);
 
+    // A fresh profile's first-run setup reloads the page once, and a request made across that reload is cut off: in the 0.28.12
+    // release run the member add went out at the moment of the reload and came back as a failed fetch.
+    const prov = await app.firstRunDone();
+    check('the first-run setup has finished before anything is made', !!prov, JSON.stringify(prov));
+
     let as = null, list = [];
     for (let i = 0; i < 40; i++) {
       as = await call('GET', '/api/assistants');
@@ -45,7 +50,7 @@ const WORK = path.join(os.tmpdir(), 'aiondx-chatteam-work');
     // A plain chat, in its own folder.
     const cr = await call('POST', '/api/conversations', { name: 'Chat to team test', assistant: { id: a1.id, locale: 'en-US' }, extra: { workspace: WORK, custom_workspace: true } });
     const conv = data(cr);
-    check('a plain chat is created', cr[0] >= 200 && cr[0] < 300 && conv && conv.id, cr[0] + ' ' + JSON.stringify(cr[1]).slice(0, 300));
+    check('a plain chat is created', cr[0] >= 200 && cr[0] < 300 && conv && conv.id, cr[0] + ' ' + String(JSON.stringify(cr[1] === undefined ? cr : cr[1])).slice(0, 300));
     if (!conv || !conv.id) throw new Error('no chat, nothing more to test');
 
     // 1. Chat to team.
@@ -53,14 +58,14 @@ const WORK = path.join(os.tmpdir(), 'aiondx-chatteam-work');
     const team = data(made);
     const lead = team && (team.assistants || team.agents || [])[0];
     check('POST /api/teams/from-conversation makes it the lead of a new team, the same chat', made[0] === 201 && team && team.name === 'Grown team' && lead && lead.conversation_id === conv.id && /^lead/.test(lead.role),
-      made[0] + ' ' + JSON.stringify(made[1]).slice(0, 400));
+      made[0] + ' ' + String(JSON.stringify(made[1] === undefined ? made : made[1])).slice(0, 400));
     if (!team || !team.id) throw new Error('no team');
     const g1 = data(await call('GET', '/api/conversations/' + conv.id)) || {};
     const ex1 = g1.extra || {};
     check('the chat keeps its id, name and folder, and is marked as the team\'s lead', g1.id === conv.id && ex1.teamId === team.id && ex1.role === 'lead' && path.resolve(String(ex1.workspace || '')).toLowerCase() === path.resolve(WORK).toLowerCase(),
       JSON.stringify({ id: g1.id, teamId: ex1.teamId, role: ex1.role, ws: ex1.workspace }));
     const again = await call('POST', '/api/teams/from-conversation', { conversation_id: conv.id, name: 'Twice' });
-    check('the same chat cannot be made a team twice', again[0] >= 400 && again[0] < 500, again[0] + ' ' + JSON.stringify(again[1]).slice(0, 200));
+    check('the same chat cannot be made a team twice', again[0] >= 400 && again[0] < 500, again[0] + ' ' + String(JSON.stringify(again[1] === undefined ? again : again[1])).slice(0, 200));
     const missing = await call('POST', '/api/teams/from-conversation', { conversation_id: 'not-a-chat', name: 'x' });
     check('a chat that does not exist is refused', missing[0] >= 400 && missing[0] < 500, missing[0]);
     const extraField = await call('POST', '/api/teams/from-conversation', { conversation_id: conv.id, name: 'x', role: 'lead' });
@@ -69,14 +74,14 @@ const WORK = path.join(os.tmpdir(), 'aiondx-chatteam-work');
     // A member added the usual way.
     const add = await call('POST', '/api/teams/' + team.id + '/agents', { assistant_id: a1.id, name: 'Helper', role: 'teammate', model: '' });
     const member = data(add);
-    check('a member can be added to the grown team', add[0] >= 200 && add[0] < 300 && member && member.conversation_id, add[0] + ' ' + JSON.stringify(add[1]).slice(0, 300));
+    check('a member can be added to the grown team', add[0] >= 200 && add[0] < 300 && member && member.conversation_id, add[0] + ' ' + String(JSON.stringify(add[1] === undefined ? add : add[1])).slice(0, 300));
     const tl = data(await call('GET', '/api/teams')) || [];
     check('the team is in the team list with both', tl.some((t) => t.id === team.id && (t.assistants || t.agents || []).length === 2), JSON.stringify(tl.map((t) => t.id)));
 
     // 2. Team back to chats.
     const dis = await call('POST', '/api/teams/' + team.id + '/dissolve', {});
     const dd = data(dis);
-    check('POST /api/teams/{id}/dissolve hands back both chats', dis[0] === 200 && dd && dd.members && dd.members.length === 2 && dd.members.some((m) => m.conversation_id === conv.id), dis[0] + ' ' + JSON.stringify(dis[1]).slice(0, 400));
+    check('POST /api/teams/{id}/dissolve hands back both chats', dis[0] === 200 && dd && dd.members && dd.members.length === 2 && dd.members.some((m) => m.conversation_id === conv.id), dis[0] + ' ' + String(JSON.stringify(dis[1] === undefined ? dis : dis[1])).slice(0, 400));
     const gone = await call('GET', '/api/teams/' + team.id);
     check('the team is gone', gone[0] === 404 || gone[0] === 403 || (gone[0] >= 400), gone[0]);
     const g2 = data(await call('GET', '/api/conversations/' + conv.id)) || {};

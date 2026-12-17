@@ -92,8 +92,10 @@ const READ = (hash, want) => `new Promise((resolve) => {
       const arc = ind.querySelectorAll('circle')[1];
       const off = arc ? Number(arc.getAttribute('stroke-dashoffset')) : NaN;
       const circ = arc ? Number(arc.getAttribute('stroke-dasharray')) || 56.5487 : 56.5487;
-      const mt = b.querySelector('[data-testid="aiondx-usage"]');
-      out.push({ meter: !!mt, mtext: mt ? mt.textContent : '', mtip: mt ? mt.title : '', bar5: mt ? getComputedStyle(mt.querySelector('.aiondx-usage-bar[data-w="5h"]')).display : '', title: ind.title || '', pct: isNaN(off) ? null : Math.round((1 - off / circ) * 100), ours: ind.classList.contains('aiondx-ctx'), slot: b.getAttribute && b.getAttribute('data-slot-id') });
+      // 0.28.12 (R-182): a lane's bars are on its tab when the team shows tabs, or on its agent button; the words are the tab's tooltip or the label
+      const sid = b.getAttribute && b.getAttribute('data-slot-id');
+      const mt = b.querySelector('[data-testid="aiondx-usage"]') || (sid && document.querySelector('[data-testid="team-tab-' + sid + '"] [data-testid="aiondx-usage"]'));
+      out.push({ meter: !!mt, mtext: mt ? mt.textContent : '', mtip: mt ? (mt.title || mt.getAttribute('aria-label') || '') : '', bar5: mt ? getComputedStyle(mt.querySelector('.aiondx-usage-bar[data-w="5h"]')).display : '', title: ind.title || '', pct: isNaN(off) ? null : Math.round((1 - off / circ) * 100), ours: ind.classList.contains('aiondx-ctx'), slot: b.getAttribute && b.getAttribute('data-slot-id') });
     }
     return out;
   };

@@ -31,6 +31,7 @@ const WANT = (fs.readFileSync(path.join(__dirname, '..', 'patches', '0001-render
     await app.overrideScript('aiondx-ui.js', path.join(__dirname, '..', 'patches', '0001-renderer-dx', 'aiondx-ui.js'));
     for (let i = 0; i < 60; i++) { await sleep(1000); if ((await app.js('window.__aionDx && window.__aionDx.build')) === WANT && (await app.js('!!window.__backendPort'))) break; }
     log('build ' + await app.js('window.__aionDx && window.__aionDx.build'));
+    await app.firstRunDone();   // the first-run setup and its one page reload, before anything is made
     await app.js(`(() => { const s = document.createElement('style'); s.textContent = '.aiondx-welcome-backdrop,.aiondx-coach,.aiondx-whatsnew{display:none !important}'; document.head.appendChild(s); return 0; })()`);
     const as = await call('GET', '/api/assistants');
     const claude = (as[1] || []).filter((a) => a && a.enabled !== false && /claude/i.test(String((a.agent && (a.agent.acp_backend || a.agent.backend)) || a.name || '')));

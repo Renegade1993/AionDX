@@ -12,6 +12,7 @@
  *   await app.js('document.title');           // Runtime.evaluate, returns the value
  *   await app.key('z', { ctrl: true });       // a real key press through the browser's input path
  *   await app.type('hello');                  // Input.insertText
+ *   await app.firstRunDone();                 // waits out the first-run setup and its one page reload; call before making anything
  *   await app.close();                        // kills the process tree, restores the registry key
  *
  * Every launch has a hard deadline (deadlineMs, default 300 s): the process tree is killed when it passes.
@@ -163,7 +164,30 @@ async function launch(opts) {
     overrides.push({ urlEnd: urlPart, dir });
     await wire();
   };
-  return { js, send, key, type, events, close, port, profile, page, sleep, overrideScript, overrideFolder, pid: child.pid };
+  // A fresh profile's first-run setup writes aiondx.provisioned (v 2) to the client settings, switches Aion CLI off and reloads the page
+  // once; a request made across that reload is cut off with no answer (the swap, Codex usage and chat-to-team tests each lost one).
+  // Waits for the record, then for the reload, and gives back the record (null when it never came). Call it before making anything.
+  const firstRunDone = async () => {
+    let prov = null;
+    for (let i = 0; i < 60; i++) {
+      const d = await js(`(async () => { try {
+        const r = await fetch('http://127.0.0.1:' + window.__backendPort + '/api/settings/client', { credentials: 'include' });
+        const j = await r.json(); return (j && j.data !== undefined ? j.data : j) || null; } catch (e) { return null; } })()`);
+      prov = d && !d.__error ? d['aiondx.provisioned'] : null;
+      if (prov && Number(prov.v) >= 2) break;
+      await sleep(1000);
+    }
+    await js('window.__firstRunMark = 1; 0');
+    for (let i = 0; i < 20; i++) {
+      const st = await js('[!!window.__firstRunMark, !!window.__aionDx && !!window.__backendPort, sessionStorage.getItem("aionui.dx.provision-reloaded")]');
+      if (Array.isArray(st) && !st[0] && st[1]) break;          // reloaded and up again
+      if (Array.isArray(st) && st[0] && st[2] && i >= 2) break; // this window already reloaded once, before the mark
+      if (Array.isArray(st) && st[0] && i >= 8) break;          // no reload came
+      await sleep(500);
+    }
+    return prov && Number(prov.v) >= 2 ? prov : null;
+  };
+  return { js, send, key, type, events, close, port, profile, page, sleep, overrideScript, overrideFolder, firstRunDone, pid: child.pid };
 }
 
 module.exports = { launch, sleep };

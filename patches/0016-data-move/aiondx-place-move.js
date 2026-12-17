@@ -21,7 +21,9 @@
  *   export { items: [...] }                                             the rows into each package (kept current while the chat lives there)
  *   import { package: <folder> }                                        a package another PC wrote: its chat (or team) into this database
  *   tidy   { items?: [...] }                                           packages made before November 16th, 2026: their working folders
- *                                                                       get their own names back (AionUi listed "workspace" ones under Projects)
+ *                                                                       get their own names back (AionUi listed "workspace" ones under Projects);
+ *                                                                       with no items, chats marked with a gone team are cleared (R-176)
+ *   rename { items: [...] }                                             each package's folder named after its chat or team now (R-176)
  *   undo   { journal: <file> }                                          a move undone from its journal
  *   status {}                                                           every chat and team: its working folder, whether it is there, placed
  * Common: --db <chats database> --home <user folder> --work <folder for journals and backups>. Prints one JSON line; exit 0 ok, 1 refused
@@ -99,7 +101,10 @@ function itemRows(db, info) {
 /** The item's rows with every old folder path rewritten to its new one (text columns only); returns how many values changed. */
 function rewriteRows(db, info, pairs, journal) {
   let changed = 0;
-  const tables = CONV_TABLES.concat(info.kind === 't' ? TEAM_TABLES : []);
+  // a scheduled task tied to a chat keeps its own copy of the chat's folder (agent_config): it follows the chat (R-179, December 17th, 2026:
+  // "Holiday price check" still named a folder its chat had left, and Run now was refused). Rewritten here only: a task is this PC's, and
+  // is not written into the package, so it never runs on two PCs.
+  const tables = CONV_TABLES.concat(info.kind === 't' ? TEAM_TABLES : [], [['cron_jobs', 'conversation_id']]);
   db.exec('BEGIN IMMEDIATE');
   try {
     for (const [t, col] of tables) {
@@ -122,9 +127,56 @@ function rewriteRows(db, info, pairs, journal) {
         changed++;
       }
     }
+    changed += rebindProjects(db, { convs: info.convIds, teams: info.kind === 't' ? [info.id] : [] }, journal, pairs);
     db.exec('COMMIT');
   } catch (e) { try { db.exec('ROLLBACK'); } catch { /* none */ } throw e; }
   return changed;
+}
+
+/** AionCore's project record of a chat's or team's working folder follows it when the folder moves. Each chat and team is bound to a
+ *  project whose workspace entry names a folder (conversations and teams: project_id, folder_id; AionCore's folders and project_explorer).
+ *  A move rewrote the chat's paths but not that record, so it kept naming the old folder: AionCore could not watch the folder ("fs
+ *  subscribe: target mount failed ... neither a file nor a directory", December 17th, 2026: 18 chats here), and a file attached from the
+ *  Files panel resolved against a folder that was gone. A chat or team whose bound folder is gone (or is one this move just left) and whose
+ *  working folder is there is pointed at that folder's record when AionCore has one; otherwise its binding is cleared and AionCore makes
+ *  the record itself the next time it reads it (its own lazy bind, the same one a chat made before projects existed goes through).
+ *  ids: the chats and teams to look at (all of them when null); pairs: the folders a move just left; returns how many were rebound. */
+function rebindProjects(db, ids, journal, pairs) {
+  if (!hasTable(db, 'folders') || !hasTable(db, 'project_explorer')) return 0;
+  const { fileURLToPath, pathToFileURL } = require('url');
+  const isDir = (p) => { try { return fs.statSync(p).isDirectory(); } catch { return false; } };
+  const uriPath = (u) => { try { return u ? fileURLToPath(u) : ''; } catch { return ''; } };
+  const left = (b) => (pairs || []).some(([o]) => normDir(b) === normDir(o) || inside(b, o));
+  const find = db.prepare("SELECT pe.project_id, pe.folder_id FROM folders f JOIN project_explorer pe ON pe.folder_id = f.folder_id AND pe.role = 'workspace' " +
+    'AND pe.owner_user_id = ? WHERE lower(f.resource_canonical) = lower(?) LIMIT 1');
+  let n = 0;
+  for (const [t, wsOf] of [['conversations', (r) => { try { return String((JSON.parse(r.extra || '{}') || {}).workspace || ''); } catch { return ''; } }], ['teams', (r) => String(r.workspace || '')]]) {
+    if (!hasTable(db, t)) continue;
+    const cols = tableCols(db, t).map((c) => c.name);
+    if (!cols.includes('project_id') || !cols.includes('folder_id')) continue;
+    const keys = ids ? (t === 'teams' ? ids.teams : ids.convs) || [] : null;
+    if (keys && !keys.length) continue;
+    const rows = db.prepare('SELECT x.id, x.user_id, x.' + (t === 'teams' ? 'workspace' : 'extra') + ', x.project_id, x.folder_id, f.resource_uri AS uri FROM "' + t + '" x ' +
+      'LEFT JOIN folders f ON f.folder_id = x.folder_id' + (keys ? ' WHERE x.id IN (' + keys.map(() => '?').join(',') + ')' : '')).all(...(keys || []));
+    for (const r of rows) {
+      const ws = wsOf(r);
+      if (!ws || !isDir(ws)) continue;                  // nothing there to bind to
+      const bound = r.project_id ? uriPath(r.uri) : '';
+      if (bound && normDir(bound) === normDir(ws)) continue;
+      if (bound && isDir(bound) && !left(bound)) continue;   // a folder that is there: a project chosen on purpose stays
+      let hit = null;
+      try { hit = find.get(r.user_id, pathToFileURL(path.resolve(ws).replace(/[\\/]+$/, '')).href); } catch { hit = null; }
+      // not bound (a move cleared it): bound only to a record that is there. AionCore's own bind would make a second project for a folder
+      // that already has one under AionDX's data folder, which its one-workspace-per-folder rule refuses, and the chat would stay unbound.
+      if (!r.project_id && !hit) continue;
+      const pid = hit ? hit.project_id : null, fid = hit ? hit.folder_id : null;
+      if (pid === r.project_id && fid === r.folder_id) continue;
+      db.prepare('UPDATE "' + t + '" SET project_id = ?, folder_id = ? WHERE id = ?').run(pid, fid, r.id);
+      if (journal) journal.rows.push({ t, pk: 'id', id: r.id, c: 'project_id', v: r.project_id }, { t, pk: 'id', id: r.id, c: 'folder_id', v: r.folder_id });
+      n++;
+    }
+  }
+  return n;
 }
 
 // ---------------------------------------------------------------- agents' history (Claude Code's folders, and other agents' files)
@@ -476,16 +528,19 @@ function importHistory(userHome, pkg, m, pairs) {
   if (!exists(root)) return { files: 0, folded };
   for (const cfg of fs.readdirSync(root)) {
     const cfgHere = exists(path.join(userHome, cfg)) ? path.join(userHome, cfg) : path.join(userHome, '.claude');
-    // a config folder this PC does not have (.claude-work, say): its history goes where this PC's Claude Code reads it, and the result says so
-    if (cfgHere !== path.join(userHome, cfg) && cfg !== '.claude') folded.push(cfg);
     const seen = new Set();
+    let copied = 0;
     for (const w of m.workspaces) {
       if (seen.has(w.rel)) continue;
       seen.add(w.rel);
       const from = path.join(root, cfg, mangle(w.rel));
       if (!exists(from)) continue;
-      n += syncTree(from, path.join(cfgHere, 'projects', mangle(path.join(pkg, w.rel))), pairs);
+      copied += syncTree(from, path.join(cfgHere, 'projects', mangle(path.join(pkg, w.rel))), pairs);
     }
+    n += copied;
+    // a config folder this PC does not have (.claude-work, say): its history goes where this PC's Claude Code reads it, and the result says
+    // so, only when files were copied (December 15th, 2026: the log said it on every import, with nothing copied)
+    if (copied && cfgHere !== path.join(userHome, cfg) && cfg !== '.claude') folded.push(cfg);
   }
   return { files: n, folded };
 }
@@ -843,6 +898,15 @@ function dropPackageFiles(pkg, journal) {
  *  manifest following. One journal per item; a failure puts that item back. Items with nothing to do are skipped. */
 function cmdTidy(db, a, ctx) {
   const out = [];
+  const cleared = a.items ? [] : clearGoneTeams(db);
+  // chats and teams moved before their project records followed them (rebindProjects): put right once, with a journal to undo it by
+  let rebound = 0;
+  if (!a.items) {
+    const rows = { rows: [] };
+    db.exec('BEGIN IMMEDIATE');
+    try { rebound = rebindProjects(db, null, rows, null); db.exec('COMMIT'); } catch (e) { try { db.exec('ROLLBACK'); } catch { /* none */ } rebound = 0; }
+    if (rebound) { const j = newJournal(ctx.work, 'rebind projects'); j.rows = rows.rows; j.state = 'done'; j.save(); }
+  }
   let items = a.items;
   if (!items) {   // every chat and team
     items = db.prepare('SELECT id FROM conversations').all().map((r) => ({ kind: 'c', id: r.id }));
@@ -888,7 +952,64 @@ function cmdTidy(db, a, ctx) {
       out.push({ kind: info.kind, id: info.id, name: info.name, error: e.message + (left.length ? ' (not everything could be put back: ' + left.join('; ') + ')' : '') });
     }
   }
-  return { tidied: out };
+  return { tidied: out, cleared, rebound };
+}
+/** Chats still marked as members of a team that is not on this PC: the marks go, as AionCore's own dissolve clears them (teamId, slot_id,
+ *  role, team_mcp_stdio_config), so they list and sync as plain chats. December 15th, 2026: three TEP member chats kept a gone team's mark,
+ *  were listed nowhere, never written to their package, and their package was read again every minute. */
+function clearGoneTeams(db) {
+  if (!hasTable(db, 'teams')) return [];
+  const teams = new Set(db.prepare('SELECT id FROM teams').all().map((r) => r.id));
+  const out = [];
+  const upd = db.prepare('UPDATE conversations SET extra = ? WHERE id = ?');
+  for (const c of db.prepare("SELECT id, name, extra FROM conversations WHERE extra LIKE '%teamId%'").all()) {
+    let e; try { e = JSON.parse(c.extra || '{}'); } catch { continue; }
+    if (!e || typeof e.teamId !== 'string' || !e.teamId.trim() || teams.has(e.teamId)) continue;
+    const team = e.teamId;
+    for (const k of ['teamId', 'slot_id', 'role', 'team_mcp_stdio_config']) delete e[k];
+    upd.run(JSON.stringify(e), c.id);
+    out.push({ id: c.id, name: c.name || 'Chat', team });
+  }
+  return out;
+}
+/** A package's folder named after its chat or team now ("<name> (<id8>)"), the way a move names it; folders were named once, at the move,
+ *  from the name the chat had then, often its first message (R-176). The folder is renamed where it is; the rows, the agents' history, the
+ *  projects list, the manifest and the drive's list follow, as for Find it. One journal per item, for Undo; a failure puts that item back. */
+function cmdRename(db, a, ctx) {
+  const out = [];
+  for (const item of a.items || []) {
+    let info; try { info = itemInfo(db, item); } catch (e) { out.push({ id: item.id, error: e.message }); continue; }
+    const at = packageOf(db, info);
+    if (!at) { out.push({ id: info.id, name: info.name, error: 'not in a place of its own' }); continue; }
+    const want = path.join(path.dirname(at.dir), safeName(info.name) + ' (' + info.id.slice(0, 8) + ')');
+    if (path.basename(at.dir) === path.basename(want)) { out.push({ id: info.id, name: info.name, skipped: 'already named after it' }); continue; }
+    const journal = newJournal(ctx.work, 'rename ' + info.kind + ':' + info.id);
+    try {
+      if (exists(want) && path.resolve(want).toLowerCase() !== path.resolve(at.dir).toLowerCase()) throw new Error('Something is already at ' + want + '.');
+      for (const f of [MANIFEST, ROWS]) { const p = path.join(at.dir, f); if (exists(p)) { const saved = path.join(journal.dir, 'package', f); fs.mkdirSync(path.dirname(saved), { recursive: true }); fs.copyFileSync(p, saved); journal.steps.push({ kind: 'saved', file: p, saved }); } }   // undone last, once the folder has its old name back
+      fs.renameSync(at.dir, want);
+      journal.steps.push({ kind: 'rename', from: at.dir, to: want });
+      journal.save();
+      const pairs = (at.m.workspaces || []).map((w) => [path.join(at.dir, w.rel), path.join(want, w.rel)]);
+      const cdirs = claudeDirs(ctx.home, db);
+      for (const [o, n] of pairs) moveClaudeHistory(cdirs, o, n, journal);
+      const rows = rewriteRows(db, info, [[at.dir, want]], journal);
+      journal.save();
+      moveOtherHistory(ctx.home, [[at.dir, want]], journal, 30000);
+      followProjects(ctx, [[at.dir, want]], journal);
+      const layout = (at.m.workspaces || []).map((w) => ({ convId: w.convId, old: path.join(want, w.rel), rel: w.rel }));
+      exportRows(db, info, want, layout, at.m.home, ctx.home, undefined, 'rename');
+      indexOnDrive(want, info, false);
+      journal.steps.push({ kind: 'index', pkg: at.dir, id: info.id, ikind: info.kind, name: info.name, remove: false });
+      journal.state = 'done'; journal.save();
+      out.push({ kind: info.kind, id: info.id, name: info.name, from: at.dir, to: want, rows, journal: journal.file });
+    } catch (e) {
+      journal.state = 'failed'; journal.save();
+      const left = undoJournal(journal, db);
+      out.push({ kind: info.kind, id: info.id, name: info.name, error: e.message + (left.length ? ' (not everything could be put back: ' + left.join('; ') + ')' : ' Nothing was changed.') });
+    }
+  }
+  return { renamed: out };
 }
 /** Find it: the folder the user points at is the package (or the bare working folder) now; the rows and history follow it there. */
 function cmdRelink(db, a, ctx) {
@@ -905,7 +1026,22 @@ function cmdRelink(db, a, ctx) {
   const journal = newJournal(ctx.work, 'relink ' + info.kind + ':' + info.id);
   const pairs = [];
   if (m) {
-    if (m.id !== info.id) throw new Error('That folder holds "' + m.name + '", not "' + info.name + '".');
+    if (m.id !== info.id) {
+      // December 15th, 2026: "That folder holds "TEP Team", not "TEP Team"": two teams of one name read as the same. Both by name and id, and
+      // who wrote the package when. A "(from the drive)" copy (made before 0.28.12, when both PCs had changed) is told what it is.
+      const h = (Array.isArray(m.history) && m.history.length ? m.history[m.history.length - 1] : null) || { by: m.exportedBy, at: m.exportedAt };
+      const who = h && h.at ? ', written by ' + (h.by || 'another PC') + ' on ' + new Date(h.at).toISOString().slice(0, 10) : '';
+      const copy = /\(from the drive, (\d{4}-\d{2}-\d{2})\)\s*$/.exec(info.name || '');
+      if (copy) throw new Error('"' + info.name + '" is a copy AionDX made on ' + copy[1] + ', when this PC and the drive had both changed it. That folder holds the chat it was copied from, "' + m.name + '" (' + String(m.id).slice(0, 8) + who + '). AionDX now brings the drive\'s new messages into that chat itself; once it has everything, delete this copy.');
+      throw new Error('That folder holds "' + m.name + '" (' + String(m.id).slice(0, 8) + who + '), not "' + info.name + '" (' + String(info.id).slice(0, 8) + ').');
+    }
+    // the working folders of this item's own chats must be in the package (December 15th, 2026: a package whose folder was gone was taken,
+    // and its manifest rewritten from an old list of folders)
+    const mine = (m.workspaces || []).filter((w) => (w.convId === null || w.convId === undefined) ? info.kind === 't' : info.convIds.includes(w.convId));
+    if (!mine.length && (m.workspaces || []).length) throw new Error('That package lists "' + info.name + '" but none of its working folders. Copy the whole package folder from the other PC or the drive, then try again.');
+    const gone = mine.filter((w) => !exists(path.join(to, w.rel)));
+    if (gone.length) throw new Error('"' + info.name + '" is in that package, but its working folder is not: ' + path.join(to, gone[0].rel) + '. Copy the whole package folder from the other PC or the drive, then try again.');
+    m = Object.assign({}, m, { workspaces: mine });
     for (const w of m.workspaces) {
       const now = path.join(to, w.rel);
       const before = w.convId ? workspaceOf(db, w.convId) : info.team && info.team.workspace;
@@ -946,6 +1082,15 @@ function cmdExport(db, a, ctx) {
     // archived or restored since the package was written (an old-style stamp does not see it)
     const archivedMoved = !!m.archived !== isArchived(db, info);
     if (!a.force && !groupMoved && !archivedMoved && sameVersion(db, info, m.version)) { out.push({ id: info.id, skipped: 'unchanged' }); continue; }
+    // R-176: no PC writes over rows it has not got. Unless this PC wrote the package last or has brought in everything up to its last
+    // write (a.known: the package's exportedAt then), the package's ids are read first; any this PC lacks and it writes nothing, and the
+    // sync brings them in (merged) before the next write. December 15th, 2026: a PC with Igiugig up to December 8th wrote it over the
+    // drive's copy, which had up to December 14th.
+    const known = a.known ? a.known[info.id] : undefined;
+    if (!a.force && !(known && m.exportedAt && known === m.exportedAt)) {
+      const news = packageNews(db, pkg);
+      if (news.total) { out.push({ id: info.id, behind: news.total, byTable: news.byTable, package: pkg, name: info.name, kind: info.kind }); continue; }
+    }
     const layout = m.workspaces.map((w) => ({ convId: w.convId, old: path.join(pkg, w.rel), rel: w.rel }));
     const nm = exportRows(db, info, pkg, layout, m.home, ctx && ctx.home, group, 'export');
     indexOnDrive(pkg, info, false);   // the drive's list keeps current with its packages (its times went stale: only move and relink wrote it)
@@ -967,12 +1112,62 @@ function ownerFor(db, named) {
   if (!real.length) throw new Error('This AionDX has no signed-in user to give the chat to yet; open it once first.');
   throw new Error('This AionDX has more than one user; AionDX has to say which one the chat is for.');
 }
-/** Another PC's package into this database: its rows (this PC's user; its paths where the package is now). Same ids already here: the
- *  newer one wins when only one side changed since they last met; both changed, the package's comes in as a copy beside it. */
+/** The primary key of a table, to match a package's row with this PC's (a chat's session and snapshot rows are keyed by the chat). */
+function pkOf(db, t) { const c = tableCols(db, t).find((x) => x.pk); return c ? c.name : null; }
+const UNFINISHED = new Set(['pending', 'work']);
+/** How many of a package's rows this PC does not have, per table, by primary key. Ids only, read from the package's own file. onlyChats:
+ *  count the rows of those chats alone (an older team's package: a member this PC never had is not news for the chats it has). */
+function packageNews(db, pkg, onlyChats) {
+  const out = { total: 0, byTable: {} };
+  let src; try { src = openDb(path.join(pkg, ROWS), true); } catch { return out; }
+  try {
+    for (const [t, col] of CONV_TABLES.concat(TEAM_TABLES)) {
+      if (t === 'acp_session' || t === 'conversation_assistant_snapshots') continue;   // one per chat: the chat itself counts
+      if (!hasTable(src, t) || !hasTable(db, t)) continue;
+      const isConv = CONV_TABLES.some((x) => x[0] === t);
+      if (onlyChats && !isConv) continue;
+      const pk = pkOf(src, t) || 'id';
+      const has = db.prepare('SELECT 1 FROM "' + t + '" WHERE "' + pk + '" = ?');
+      let n = 0;
+      const sel = onlyChats ? src.prepare('SELECT "' + pk + '" AS k FROM "' + t + '" WHERE "' + col + '" IN (' + (onlyChats.length ? onlyChats.map(() => '?').join(',') : "''") + ')').all(...onlyChats)
+        : src.prepare('SELECT "' + pk + '" AS k FROM "' + t + '"').all();
+      for (const r of sel) if (!has.get(r.k)) n++;
+      if (n) { out.byTable[t] = n; out.total += n; }
+    }
+  } finally { src.close(); }
+  return out;
+}
+/** Teams on this PC (not archived) that have any of these chats as a member. */
+function teamsWith(db, convIds) {
+  if (!hasTable(db, 'teams')) return [];
+  const arch = tableCols(db, 'teams').some((c) => c.name === 'archived_at');
+  return db.prepare('SELECT * FROM teams' + (arch ? ' WHERE archived_at IS NULL' : '')).all().filter((t) => {
+    let a = []; try { a = JSON.parse(t.agents || '[]'); } catch { a = []; }
+    return a.some((x) => x && convIds.includes(x.conversation_id));
+  });
+}
+/** An old team package, kept on the drive but no longer offered: its manifest says so and the drive's list leaves it out (December 15th,
+ *  2026: the drive listed "TEP Team" twice, the old team's package and the new one's, for the same lead). Its files stay. */
+function retirePackage(pkg, m, team) {
+  const mm = Object.assign({}, m, { retired: { by: os.hostname(), at: Date.now(), for: { id: team.id, name: team.name || 'Team' } } });
+  fs.writeFileSync(path.join(pkg, MANIFEST + '.tmp'), JSON.stringify(mm, null, 1));
+  fs.renameSync(path.join(pkg, MANIFEST + '.tmp'), path.join(pkg, MANIFEST));
+  indexOnDrive(pkg, { id: m.id, kind: m.kind, name: m.name }, true);
+}
+/** Another PC's package into this database, merged by id (R-176, December 16th, 2026). Rows this PC lacks are added; nothing here is
+ *  deleted. A chat this PC does not have comes in whole ("new"). One it has: when only the drive changed since they last met, the drive's
+ *  version of rows both have wins ("forward"); when both changed, this PC's rows stay, both sides' messages are kept, and a message this PC
+ *  has half-written that the drive has finished takes the drive's ("merge"). The chat's project and sidebar folder here are kept. Before
+ *  December 17th, 2026 both-changed made a "(from the drive)" copy with new ids and only-the-drive replaced every row: an import that way
+ *  rolled Igiugig back to December 8th on one PC, and its write-back put that over the drive.
+ *  A team package whose team is not here while its chats are (here in another team): the newer team (by when it was made) takes over the
+ *  chats, and the older team here loses them and is archived ("takeover"); an older team's package with messages this PC lacks brings
+ *  those into the chats only ("chats"); with nothing new it is retired. */
 function cmdImport(db, a, ctx) {
   const pkg = path.resolve(String(a.package || ''));
   const m = readJson(path.join(pkg, MANIFEST));
   if (!m || !m.id) throw new Error('No AionDX chat in ' + pkg + '.');
+  if (m.retired) return { imported: { id: m.id, skipped: 'retired: an older package of the team "' + ((m.retired.for || {}).name || 'Team') + '"', retired: true } };
   const src = openDb(path.join(pkg, ROWS), true);
   const rows = {};
   try { for (const t of CONV_TABLES.concat(TEAM_TABLES).map((x) => x[0]).concat(['assistant_definitions', 'agent_metadata'])) if (hasTable(src, t)) rows[t] = src.prepare('SELECT * FROM "' + t + '"').all(); } finally { src.close(); }
@@ -986,46 +1181,49 @@ function cmdImport(db, a, ctx) {
   const here = m.convIds.filter((id) => db.prepare('SELECT 1 FROM conversations WHERE id = ?').get(id));
   const last = (a.lastSync || {});   // { version: local version when they last met, exportedAt: the package's then }
   let mode = 'new';
-  // A team package whose chats are here but whose team is not (the team was turned back into chats on this PC): nothing to compare it with,
-  // and bringing it in would write over those chats or make a second team of them. It is left alone, and said so (December 3rd, 2026: the
-  // sync read "No team ..." every minute for such a package, as a failure).
-  if (here.length && m.kind === 't' && !db.prepare('SELECT 1 FROM teams WHERE id = ?').get(m.id))
-    return { imported: { id: m.id, skipped: 'its chats are on this PC without the team (turned back into chats here), so the team was not brought in' } };
-  if (here.length) {
+  let olderTeams = [];
+  if (here.length && m.kind === 't' && !db.prepare('SELECT 1 FROM teams WHERE id = ?').get(m.id)) {
+    const others = teamsWith(db, m.convIds);
+    // its chats are plain chats here (the team was turned back into chats on this PC): left alone, and said so (December 3rd, 2026)
+    if (!others.length) return { imported: { id: m.id, skipped: 'its chats are on this PC without the team (turned back into chats here), so the team was not brought in' } };
+    const made = (t) => Number(t && t.created_at) || 0;
+    const pkgTeam = (rows.teams || [])[0] || {};
+    if (others.every((t) => made(t) < made(pkgTeam))) { mode = 'takeover'; olderTeams = others; }
+    else {
+      const news = packageNews(db, pkg, here);
+      if (!news.total) {
+        const keep = others.slice().sort((x, y) => made(y) - made(x))[0];
+        retirePackage(pkg, m, keep);
+        return { imported: { id: m.id, skipped: 'retired: an older package of the team "' + (keep.name || 'Team') + '" (' + String(keep.id).slice(0, 8) + '), which this PC has', retired: true } };
+      }
+      mode = 'chats';
+    }
+  } else if (here.length) {
     const info = itemInfo(db, { kind: m.kind, id: m.id });
     const localChanged = !last.version || !sameVersion(db, info, last.version);
     const pkgChanged = !last.exportedAt || m.exportedAt !== last.exportedAt;
     if (!pkgChanged) return { imported: { id: m.id, skipped: 'this PC has it as the package has it' + (localChanged ? ' (and newer: it will be written to the package)' : '') } };
-    mode = localChanged ? 'copy' : 'replace';
+    mode = localChanged ? 'merge' : 'forward';
   }
-  // a copy gets new ids everywhere (the chat, its messages, a team and its members)
-  const idMap = new Map();
-  if (mode === 'copy') {
-    const fresh = () => crypto.randomUUID();
-    for (const id of m.convIds) idMap.set(id, fresh());
-    if (m.kind === 't') idMap.set(m.id, fresh());
-  }
-  const remap = (v) => { if (typeof v !== 'string' || !idMap.size) return v; let u = v; for (const [o, n] of idMap) u = u.split(o).join(n); return u; };
+  // which side's version of a row both have stays. new and forward: the package's (a leftover row of a chat deleted here, its session row
+  // for one, used to refuse the chat back for good with a duplicate key). merge and chats: this PC's, except a message this PC has
+  // half-written that the package has finished. takeover: the package's chat and session rows (they carry the new team's marks).
+  const pkgWins = (t, local, inc) => {
+    if (mode === 'new' || mode === 'forward') return true;
+    if (mode === 'takeover' && (t === 'conversations' || t === 'acp_session' || t === 'conversation_assistant_snapshots')) return true;
+    if (t === 'messages') return UNFINISHED.has(String(local.status || '')) && !UNFINISHED.has(String(inc.status || ''));
+    return false;
+  };
   const fixRow = (t, r) => {
     const o = Object.assign({}, r);
-    for (const k of Object.keys(o)) if (typeof o[k] === 'string') { o[k] = rewrite(o[k], pairs); o[k] = remap(o[k]); }
+    for (const k of Object.keys(o)) if (typeof o[k] === 'string') o[k] = rewrite(o[k], pairs);
     if ('user_id' in o) o.user_id = user.u;
-    if ('project_id' in o) o.project_id = null;
-    if ('folder_id' in o) o.folder_id = null;
-    if (t === 'messages' && mode === 'copy') o.id = crypto.randomUUID();
-    if (t === 'mailbox' && mode === 'copy' && typeof o.id === 'string') o.id = crypto.randomUUID();
-    if (t === 'team_tasks' && mode === 'copy' && typeof o.id === 'string') o.id = crypto.randomUUID();
-    if ((t === 'conversations' || t === 'teams') && mode === 'copy') o.name = String(o.name || m.name) + ' (from the drive, ' + new Date(m.exportedAt).toISOString().slice(0, 10) + ')';
     return o;
   };
+  const keepHere = new Set(['project_id', 'folder_id', 'user_id']);   // this PC's project, sidebar folder and owner of a row it has
   db.exec('BEGIN IMMEDIATE');
   try {
-    if (mode === 'replace') {
-      // children first: with foreign keys on, a chat row cannot go before its messages, a team before its mailbox
-      if (m.kind === 't') for (const [t, col] of TEAM_TABLES.slice().reverse()) if (hasTable(db, t)) db.prepare('DELETE FROM "' + t + '" WHERE "' + col + '" = ?').run(m.id);
-      for (const [t, col] of CONV_TABLES.slice().reverse()) if (hasTable(db, t)) db.prepare('DELETE FROM "' + t + '" WHERE "' + col + '" IN (' + m.convIds.map(() => '?').join(',') + ')').run(...m.convIds);
-    }
-    let n = 0, skipped = 0;
+    let added = 0, updated = 0, skipped = 0;
     const agentsAdded = addAgents(db, agents, user.u);
     if (defs.length && hasTable(db, 'assistant_definitions')) {
       const have = new Set(tableCols(db, 'assistant_definitions').map((c) => c.name));
@@ -1053,31 +1251,81 @@ function cmdImport(db, a, ctx) {
       }
       return true;
     };
-    for (const [t, list] of Object.entries(rows)) {
-      if (!hasTable(db, t) || !list.length) continue;
+    // tables in the order their links need: chats before their messages, a team before its mail
+    const order = ['teams', 'conversations'].concat(Object.keys(rows).filter((t) => t !== 'teams' && t !== 'conversations'));
+    for (const t of order) {
+      const list = rows[t];
+      if (!list || !list.length || !hasTable(db, t)) continue;
+      if (mode === 'chats' && TEAM_TABLES.some((x) => x[0] === t)) continue;   // the older team's own rows stay out
       const have = new Set(tableCols(db, t).map((c) => c.name));
+      const pk = pkOf(db, t);
+      const convCol = (CONV_TABLES.find((x) => x[0] === t) || [])[1];
+      const getLocal = pk ? db.prepare('SELECT * FROM "' + t + '" WHERE "' + pk + '" = ?') : null;
       for (const r0 of list) {
+        if (mode === 'chats' && convCol && !here.includes(r0[convCol])) continue;   // a member chat this PC never had stays with its team
         const r = fixRow(t, r0);
+        const local = getLocal && r[pk] !== undefined && r[pk] !== null ? getLocal.get(r[pk]) : null;
+        if (local) {
+          if (!pkgWins(t, local, r)) continue;
+          const cols = Object.keys(r).filter((c) => have.has(c) && c !== pk && !keepHere.has(c) && r[c] !== local[c]);
+          if (!cols.length) continue;
+          if (!linked(t, r)) { skipped++; continue; }
+          db.prepare('UPDATE "' + t + '" SET ' + cols.map((c) => '"' + c + '" = ?').join(', ') + ' WHERE "' + pk + '" = ?').run(...cols.map((c) => r[c]), r[pk]);
+          updated++;
+          continue;
+        }
+        if ('project_id' in r) r.project_id = null;   // a project and a folder are this PC's own
+        if ('folder_id' in r) r.folder_id = null;
         if (!linked(t, r)) { skipped++; continue; }
         const cols = Object.keys(r).filter((c) => have.has(c));
         db.prepare('INSERT INTO "' + t + '" (' + cols.map((c) => '"' + c + '"').join(',') + ') VALUES (' + cols.map(() => '?').join(',') + ')').run(...cols.map((c) => r[c]));
-        n++;
+        added++;
+      }
+    }
+    // the older team here gives up the chats the newer one took, and is archived when its lead went (never deleted)
+    const tookOver = [];
+    for (const t of olderTeams) {
+      let ag = []; try { ag = JSON.parse(t.agents || '[]'); } catch { ag = []; }
+      const gone = ag.filter((x) => x && m.convIds.includes(x.conversation_id));
+      const left = ag.filter((x) => !(x && m.convIds.includes(x.conversation_id)));
+      const leadGone = gone.some((x) => x.role === 'lead' || x.slot_id === t.lead_agent_id) || !left.length;
+      const now = Date.now();
+      const tcols = new Set(tableCols(db, 'teams').map((c) => c.name));
+      const sets = ['agents = ?', 'updated_at = ?'], vals = [JSON.stringify(left), now];
+      if (tcols.has('agents_version')) sets.push('agents_version = agents_version + 1');
+      if (leadGone && tcols.has('archived_at')) { sets.push('archived_at = ?'); vals.push(now); }
+      db.prepare('UPDATE teams SET ' + sets.join(', ') + ' WHERE id = ?').run(...vals, t.id);
+      tookOver.push({ id: t.id, name: t.name || 'Team', chats: gone.length, archived: leadGone });
+    }
+    // rows this PC has that the package lacks: the next write-back puts them on the drive, so both PCs end with everything
+    let kept = 0;
+    if (mode !== 'new') {
+      const ids = mode === 'chats' ? here : m.convIds;
+      for (const [t, col] of [['messages', 'conversation_id']].concat(m.kind === 't' && mode !== 'chats' ? [['mailbox', 'team_id'], ['team_tasks', 'team_id']] : [])) {
+        if (!hasTable(db, t)) continue;
+        const pkIds = new Set((rows[t] || []).map((r) => r.id));
+        const keys = col === 'team_id' ? [m.id] : ids;
+        if (!keys.length) continue;
+        for (const r of db.prepare('SELECT id FROM "' + t + '" WHERE "' + col + '" IN (' + keys.map(() => '?').join(',') + ')').all(...keys)) if (!pkIds.has(r.id)) kept++;
       }
     }
     db.exec('COMMIT');
-    const newId = mode === 'copy' ? idMap.get(m.id) || m.id : m.id;
+    // every working folder the chat names is there after it comes in (December 15th, 2026: a chat that came in named a folder that did not
+    // exist, so its agent could not start)
+    const foldersMade = [];
+    for (const w of m.workspaces || []) { const d = path.join(pkg, w.rel); if (!exists(d)) { try { fs.mkdirSync(d, { recursive: true }); foldersMade.push(d); } catch { /* reported below as missing */ } } }
     // history files name the folder where the chat first lived (home) as well as where the package was written
     const histPairs = pairs.concat(m.workspaces.map((w) => [m.home && m.home[w.convId || '_team'], path.join(pkg, w.rel)]).filter(([o, n]) => o && o.toLowerCase() !== n.toLowerCase()));
     const hist = importHistory(ctx.home, pkg, m, histPairs);
-    let version = null, convIds = m.convIds;
-    try { const inf = itemInfo(db, { kind: m.kind, id: newId }); version = localVersion(db, inf); convIds = inf.convIds; } catch { /* counted next time */ }
+    let version = null, convIds = mode === 'chats' ? here : m.convIds;
+    if (mode !== 'chats') { try { const inf = itemInfo(db, { kind: m.kind, id: m.id }); version = localVersion(db, inf); convIds = inf.convIds; } catch { /* counted next time */ } }
     // a journal of the import: what came in and for whom (ids and counts only), so support can tell when and how it ran
-    try { const j = newJournal(ctx.work, 'import ' + m.kind + ':' + m.id); j.state = 'imported'; j.info = { id: newId, from: m.id, kind: m.kind, mode, owner: user.u, rows: n, skipped, agentsAdded, history: hist.files, package: pkg, at: Date.now() }; j.save(); } catch { /* no journal: the import stands */ }
+    try { const j = newJournal(ctx.work, 'import ' + m.kind + ':' + m.id); j.state = 'imported'; j.info = { id: m.id, kind: m.kind, mode, owner: user.u, added, updated, kept, skipped, agentsAdded, history: hist.files, tookOver, foldersMade, package: pkg, at: Date.now() }; j.save(); } catch { /* no journal: the import stands */ }
     // the agents the chats need that are on neither PC as custom agents nor built in here (a missing record makes a chat fail on its first message)
     const needs = agentIdsOf({ conversations: rows.conversations || [], acp_session: rows.acp_session || [], teams: rows.teams || [] })
       .filter((id) => hasTable(db, 'agent_metadata') && !db.prepare('SELECT 1 FROM agent_metadata WHERE agent_id = ? AND (user_id IS NULL OR user_id = ?)').get(id, user.u));
-    return { imported: { id: newId, from: m.id, kind: m.kind, name: m.name, mode, rows: n, skipped, owner: user.u, convIds, agentsAdded, agentsMissing: needs,
-      history: hist.files, historyFolded: hist.folded, version, exportedAt: m.exportedAt, group: m.group || null, archived: !!m.archived } };
+    return { imported: { id: m.id, from: m.id, kind: m.kind, name: m.name, mode, rows: added + updated, added, updated, kept, skipped, owner: user.u, convIds, agentsAdded, agentsMissing: needs,
+      history: hist.files, historyFolded: hist.folded, foldersMade, tookOver, version, exportedAt: m.exportedAt, group: m.group || null, archived: !!m.archived } };
   } catch (e) { try { db.exec('ROLLBACK'); } catch { /* none */ } throw e; }
 }
 
@@ -1097,6 +1345,8 @@ function cmdStatus(db) {
     const at = there ? pkgDirOf(ws, id) : null;
     return { exists: there, placed: !!at, package: at ? at.dir : null, packaged: looksPackaged(ws, id) };
   };
+  // a package folder named otherwise than its chat is now (folders were named once, at the move): the name it would get
+  const named = (pkg, name, id) => { if (!pkg) return {}; const want = safeName(name) + ' (' + String(id).slice(0, 8) + ')'; return path.basename(pkg) === want ? {} : { folderName: path.basename(pkg), wantName: want }; };
   const hasArch = tableCols(db, 'conversations').some((c) => c.name === 'archived_at');
   for (const c of db.prepare('SELECT id, name, extra, updated_at' + (hasArch ? ', archived_at' : ', NULL AS archived_at') + ' FROM conversations').all()) {
     let e = {}; try { e = JSON.parse(c.extra || '{}'); } catch { /* none */ }
@@ -1106,17 +1356,18 @@ function cmdStatus(db) {
     // November 19th, 2026 (the user: an archived chat "stays where it's stored ... and it remains archived until it's restored or deleted"):
     // an archived chat kept in a place is still listed, marked archived, so it is still written to its package (archived there too)
     if (c.archived_at && !where.placed) continue;
-    items.push(Object.assign({ kind: 'c', id: c.id, name: c.name || 'Chat', ws, custom: !!e.customWorkspace, updated: c.updated_at || 0, convIds: [c.id], archived: !!c.archived_at }, where));
+    items.push(Object.assign({ kind: 'c', id: c.id, name: c.name || 'Chat', ws, custom: !!e.customWorkspace, updated: c.updated_at || 0, convIds: [c.id], archived: !!c.archived_at }, where, named(where.package, c.name || 'Chat', c.id)));
   }
   for (const t of teams) {
     if (t.archived_at && !look(t.workspace || '', t.id).placed) continue;
     let agents = []; try { agents = JSON.parse(t.agents || '[]'); } catch { /* none */ }
-    items.push(Object.assign({ kind: 't', id: t.id, name: t.name || 'Team', ws: t.workspace || '', custom: true, members: agents.length, updated: t.updated_at || 0, archived: !!t.archived_at, convIds: agents.map((a) => a && a.conversation_id).filter(Boolean) }, look(t.workspace || '', t.id)));
+    const tw = look(t.workspace || '', t.id);
+    items.push(Object.assign({ kind: 't', id: t.id, name: t.name || 'Team', ws: t.workspace || '', custom: true, members: agents.length, updated: t.updated_at || 0, archived: !!t.archived_at, convIds: agents.map((a) => a && a.conversation_id).filter(Boolean) }, tw, named(tw.package, t.name || 'Team', t.id)));
   }
   return { items };
 }
 
-module.exports = { cmdStatus, rewrite, spellings, mangle, localVersion, localVersionOld, sameVersion, ownerFor, agentRowsFor, addAgents, homeHere, packageLayout, cmdMove, cmdBack, cmdRelink, cmdExport, cmdImport, undoJournal, openDb, MANIFEST, ROWS, DRIVE_INDEX };
+module.exports = { cmdStatus, rewrite, spellings, mangle, localVersion, localVersionOld, sameVersion, ownerFor, agentRowsFor, addAgents, homeHere, packageLayout, cmdMove, cmdBack, cmdRelink, cmdExport, cmdImport, cmdRename, clearGoneTeams, rebindProjects, packageNews, undoJournal, openDb, safeName, MANIFEST, ROWS, DRIVE_INDEX };
 
 if (require.main === module) {
   const cmd = argv[0];
@@ -1130,10 +1381,10 @@ if (require.main === module) {
     db = openDb(dbFile, cmd === 'status');
     const r = cmd === 'move' ? cmdMove(db, args, ctx) : cmd === 'back' ? cmdBack(db, args, ctx) : cmd === 'relink' ? cmdRelink(db, args, ctx)
       : cmd === 'status' ? cmdStatus(db) : cmd === 'export' ? cmdExport(db, args, ctx) : cmd === 'import' ? cmdImport(db, args, ctx)
-      : cmd === 'tidy' ? cmdTidy(db, args, ctx)
+      : cmd === 'tidy' ? cmdTidy(db, args, ctx) : cmd === 'rename' ? cmdRename(db, args, ctx)
       : cmd === 'undo' ? (() => { const j = readJson(args.journal); if (!j) throw new Error('No journal at ' + args.journal + '.'); const left = undoJournal(j, db); return { undone: !left.length, left }; })()
       : null;
-    if (!r) done({ ok: false, error: 'Commands: status, move, back, relink, export, import, tidy, undo.' }, 1);
+    if (!r) done({ ok: false, error: 'Commands: status, move, back, relink, export, import, tidy, rename, undo.' }, 1);
     db.close(); db = null;
     done(Object.assign({ ok: true }, r));
   } catch (e) {

@@ -8,7 +8,7 @@
  * A chat, a team and their neighbours in a database with the real tables; working folders with files; Claude history; another agent's
  * file. Moves to a folder on this drive and (when there) to a second drive (H: by default, AIONDX_TEST_DRIVE), back, undo, a failure
  * midway, Find it after the package moved, export when changed, and import into a fresh database as another PC would (changed on both
- * sides: two copies).
+ * sides: merged by id, R-176).
  */
 const fs = require('fs');
 const path = require('path');
@@ -395,13 +395,13 @@ else {
   const man2 = Object.assign({}, man, { exportedAt: man.exportedAt + 5000 });
   fs.writeFileSync(path.join(seen, 'aiondx-chat.json'), JSON.stringify(man2));
   r = run('import', { package: seen, lastSync }, null, db2, home2);
-  check('both changed: the drive\'s comes in as a copy', r.code === 0 && r.out.imported.mode === 'copy' && r.out.imported.id !== 't1', r.raw);
+  check('both changed: merged into the same team by id, no copy (R-176)', r.code === 0 && r.out.imported.mode === 'merge' && r.out.imported.id === 't1', r.raw);
   const d3 = new DatabaseSync(db2, { readOnly: true });
   const teams3 = d3.prepare('SELECT id, name FROM teams ORDER BY name').all();
   const nConv3 = d3.prepare('SELECT COUNT(*) AS n FROM conversations').get().n;
   const kept = d3.prepare("SELECT content FROM messages WHERE id = 'x2'").get();
   d3.close();
-  check('both changed: two teams, four member chats, this PC\'s change kept', teams3.length === 2 && /from the drive/.test(teams3[1].name) && nConv3 === 4 && !!kept, JSON.stringify(teams3) + ' ' + nConv3);
+  check('both changed: one team, its two member chats, this PC\'s message kept and counted for the write-back', teams3.length === 1 && teams3[0].name === 'Team One' && nConv3 === 2 && !!kept && r.out.imported.kept === 1, JSON.stringify(teams3) + ' ' + nConv3 + ' ' + r.raw);
   // only the drive changed: replaced
   const db3 = path.join(BASE, 'pc3', 'AionDX', 'aionui', 'aiondx-backend.db');
   makeDb(db3, false).close();
@@ -412,7 +412,7 @@ else {
   fs.writeFileSync(path.join(seen, 'aiondx-chat.json'), JSON.stringify(Object.assign({}, man3, { exportedAt: man3.exportedAt + 1 })));
   r = run('import', { package: seen, lastSync: ls3 }, null, db3, home2);
   { const d = new DatabaseSync(db3, { readOnly: true }); r.n = d.prepare('SELECT COUNT(*) AS n FROM teams').get().n; d.close(); }
-  check('only the drive changed: replaced in place, one team', r.code === 0 && r.out.imported.mode === 'replace' && r.n === 1, r.raw);
+  check('only the drive changed: brought forward in place, one team', r.code === 0 && r.out.imported.mode === 'forward' && r.n === 1, r.raw);
 
   // a move to the other drive undone: the original folder was removed once the copy was checked; undo copies it back
   r = run('move', { items: [{ kind: 'c', id: 'c4' }], to: DRIVE_DIR });

@@ -1079,3 +1079,11 @@ Anthropic's cache length for an AionDX chat changed on its side on October 12th,
   actual size, Esc or a click beside it closes).
 - Tests: click sections options, dxsettings (the look, the voice slot, the Changelog), dxtabs (tab colours), dxdocs (the lightbox).
   `tools\shoot-settings.js` photographs every Settings page of the built app, light and dark, with `--script` running edited scripts.
+
+## December 17th, 2026 (0.28.12): bug sweep of the backend log
+
+- The usage meter's account guess read every chat that had a usage record, one request each, at every page load (81 at once this morning,
+  seven of them for chats deleted weeks before that answered 404 each time). `agentListRead` names them all from one read of the chat
+  list (`/api/conversations?limit=500`); only chats the list leaves out (archived ones) are read on their own, once. A chat that answers
+  404 has its usage, cache and context records removed (`forgetGoneChat`), so the next load does not ask again.
+- Tests: click section `limits` (two new checks: the records of a 404 chat go; recorded chats are named by the list, none read one by one).

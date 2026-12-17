@@ -33,6 +33,7 @@ const TYPED = 'Typed By The User';
     await app.overrideScript('aiondx-ui.js', path.join(__dirname, '..', 'patches', '0001-renderer-dx', 'aiondx-ui.js'));
     for (let i = 0; i < 60; i++) { await sleep(1000); if ((await app.js('window.__aionDx && window.__aionDx.build')) === WANT && (await app.js('!!window.__backendPort'))) break; }
     log('build ' + await app.js('window.__aionDx && window.__aionDx.build'));
+    await app.firstRunDone();   // the first-run setup and its one page reload, before anything is made
     await app.js(`(() => { const s = document.createElement('style'); s.textContent = '.aiondx-welcome-backdrop,.aiondx-coach,.aiondx-whatsnew{display:none !important}'; document.head.appendChild(s); return 0; })()`);
     let claude = [];
     for (let i = 0; i < 40; i++) {

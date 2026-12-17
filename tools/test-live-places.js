@@ -66,6 +66,8 @@ const deadline = setTimeout(() => { console.log('DEADLINE'); process.exit(2); },
     check('AionCore holds the chat', hold && hold.status === 200 && hold.j && hold.j.data && hold.j.data.held === true, JSON.stringify(hold));
     const ensure = await app.js(`window.__t.call('POST', '/api/conversations/${conv.id}/runtime/ensure', {})`);
     check('a held chat does not start', ensure && ensure.status !== 200 && /being moved/.test(JSON.stringify(ensure.j)), JSON.stringify(ensure));
+    const projectOf = async () => { const g = await app.js(`window.__t.call('GET', '/api/conversations/${conv.id}')`); return g && g.j && (g.j.data || g.j).project_id; };
+    const p0 = await projectOf();
     const mv = await app.js(`window.aiondxPlaces.call('move', { items: [{ kind: 'c', id: ${JSON.stringify(conv.id)} }], to: ${JSON.stringify(testDir)} })`);
     const rel = await app.js(`window.__t.call('POST', '/api/conversations/${conv.id}/runtime/hold', { hold: false })`);
     check('moved to the drive, then released', mv && mv.ok && rel && rel.status === 200, JSON.stringify([mv, rel]));
@@ -76,6 +78,14 @@ const deadline = setTimeout(() => { console.log('DEADLINE'); process.exit(2); },
     const own = path.join(pkg || '', path.basename(conv.ws || ''));
     check('AionCore reads the chat\'s new working folder on the drive, under its own name', !!pkg && /-temp-/.test(path.basename(conv.ws || '')) && wsNow === own, JSON.stringify([pkg, wsNow]));
     check('its file is there, and gone from AionDX\'s folder', fs.existsSync(path.join(own, 'notes.txt')) && !fs.existsSync(conv.ws));
+    // AionCore's project record follows the move (December 17th, 2026: it kept naming the old folder, so AionCore could not watch the folder
+    // and a file attached from the Files panel resolved against a folder that was gone). The read above lets AionCore bind it again.
+    const p1 = await projectOf();
+    const det = p1 ? await app.js(`window.__t.call('GET', '/api/projects/${p1}')`) : null;
+    const wsEntry = det && det.j && det.j.data && det.j.data.explorer && (det.j.data.explorer.entries || []).find((e) => e.role === 'workspace');
+    const shown = wsEntry ? path.resolve(String(wsEntry.display_path || '')).toLowerCase() : '';
+    check('after the move, AionCore binds the chat to a project of its new folder', !!p0 && !!p1 && p1 !== p0 && det && det.status === 200 && shown === path.resolve(own).toLowerCase(),
+      JSON.stringify([p0, p1, det && det.status, shown, own]));
     check('the drive lists it', (() => { try { return JSON.parse(fs.readFileSync(index, 'utf8')).packages.some((p) => p.id === conv.id); } catch (e) { return false; } })());
     const ens2 = await app.js(`window.__t.call('POST', '/api/conversations/${conv.id}/runtime/ensure', {})`);
     check('released, it is not refused for its folder (not held, not missing)', ens2 && !/being moved|WorkspacePath|workspace path/i.test(JSON.stringify(ens2.j)), JSON.stringify(ens2));
@@ -86,6 +96,8 @@ const deadline = setTimeout(() => { console.log('DEADLINE'); process.exit(2); },
     const got2 = await app.js(`window.__t.call('GET', '/api/conversations/${conv.id}')`);
     const ws2 = got2 && got2.j && (got2.j.data || got2.j).extra && (got2.j.data || got2.j).extra.workspace;
     check('Bring back: in AionDX\'s folder again, with its file', bk && bk.ok && ws2 === conv.ws && fs.existsSync(path.join(conv.ws, 'notes.txt')), JSON.stringify([bk, ws2]));
+    const p2 = await projectOf();
+    check('Bring back: bound to the project of its first folder again', !!p0 && p2 === p0, JSON.stringify([p0, p2]));
   } catch (e) {
     check('no exception', false, e.stack);
   } finally {

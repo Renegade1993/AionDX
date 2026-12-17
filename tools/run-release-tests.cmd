@@ -32,6 +32,8 @@ echo ==== chat to team and back >> "%OUT%"
 node tools\test-live-chatteam.js >> "%OUT%" 2>&1
 echo ==== swap a member >> "%OUT%"
 node tools\test-live-swap.js >> "%OUT%" 2>&1
+echo ==== codex resume >> "%OUT%"
+node tools\test-live-codex-resume.js >> "%OUT%" 2>&1
 echo ==== look >> "%OUT%"
 node tools\test-live-look.js >> "%OUT%" 2>&1
 echo ==== theme and accent >> "%OUT%"

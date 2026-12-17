@@ -210,3 +210,13 @@ out of settings.json, the cache folders deleted). Test plugin changes only throu
 - `aiondx-accounts.js`: save with no domain keeps the name exactly as typed and saves `"domain": "any"`; op `brand` (preload
   `aiondxAccounts.brand`) reads the providers' logos from `<data folder>\brand`.
 - Verify: `node patches\0009-identity\test-accounts.js` (29 checks), `node patches\0025-chatgpt\test-codex-accounts.js`.
+
+## December 17th, 2026 (0.28.12)
+
+- `aiondx-places-main.js` (R-176): a package that fails to come in is held (`rec.held`, with its reason) and not tried again until it
+  changes or the user presses Try again (op `retry`); `status` and `sync` return `failed`. Export passes `known` (when this PC last wrote
+  each package) and a package with rows this PC lacks comes in before anything is written to it. Op `rename` (the package folder named
+  after its chat), undone like a move. The start-up tidy's `cleared` and `rebound` go to the log.
+- `aiondx-dxdocs-main.js`: one `destroyed` listener per window (a `WeakSet`), which stops every watch that window had. One listener per
+  watch call passed Electron's limit of ten ("MaxListenersExceededWarning: 11 destroyed listeners added to [WebContents]").
+- Verify: `node patches\0009-identity\test-places-merge.js` (44), `test-places-main.js` (40), `test-dxdocs-main.js` (44).

@@ -15,8 +15,12 @@
  *   sync                    drives scanned for packages; placed ones written back when changed here; what came in or changed elsewhere listed
  *   import {package}        a package's chat or team into this AionDX (as another PC's), its sync state kept
  *   groupPlace {group, to}  a group's place (null: none)
+ *   retry {id}              a package that failed to come in is tried again at the next sync (R-176)
+ *   rename {items}          each package's folder named after its chat or team now (R-176); Undo covers it
  * The record: <userData>\aiondx-places.json = { placed: { id: { kind, package, at } }, places: [recent], groups: { id: place },
- * sync: { id: { version, exportedAt } }, last: { op, items, journals } }.
+ * sync: { id: { version, exportedAt } }, last: { op, items, journals }, held: { package id: { package, exportedAt, error, name, kind, at } } }.
+ * A package that failed to come in is held (R-176, December 15th, 2026: the same failure was tried every minute and only logged): it is tried
+ * again when the drive's copy changes, when AionDX starts, or on Try again, and the page lists it with the reason.
  */
 const fs = require('fs');
 const path = require('path');
@@ -49,7 +53,7 @@ function install(electron, opts) {
     let r = null;
     try { r = JSON.parse(fs.readFileSync(recFile(), 'utf8')); } catch { /* none yet */ }
     r = r && typeof r === 'object' ? r : {};
-    for (const k of ['placed', 'groups', 'sync']) if (!r[k] || typeof r[k] !== 'object') r[k] = {};
+    for (const k of ['placed', 'groups', 'sync', 'held']) if (!r[k] || typeof r[k] !== 'object') r[k] = {};
     if (!Array.isArray(r.places)) r.places = [];
     return r;
   }
@@ -73,11 +77,16 @@ function install(electron, opts) {
     try {
       if (!o.log) return;
       if (cmd === 'status' && out.ok) return;
-      if (cmd === 'export' && out.ok && !(out.exported || []).some((e) => e.exported || e.error)) return;
+      if (cmd === 'export' && out.ok && !(out.exported || []).some((e) => e.exported || e.error || e.behind)) return;
+      if (cmd === 'tidy' && out.ok && !(out.tidied || []).length && !(out.cleared || []).length && !out.rebound) return;
       const brief = { ok: !!out.ok, error: out.error || undefined, ms };
       if (out.imported) brief.imported = { id: out.imported.id, from: out.imported.from, kind: out.imported.kind, mode: out.imported.mode, owner: out.imported.owner, rows: out.imported.rows, skipped: out.imported.skipped, agentsAdded: (out.imported.agentsAdded || []).map((a) => a.agent_id), agentsMissing: out.imported.agentsMissing };
+      if (out.imported) Object.assign(brief.imported, { added: out.imported.added, updated: out.imported.updated, kept: out.imported.kept, tookOver: out.imported.tookOver, foldersMade: (out.imported.foldersMade || []).length, retired: out.imported.retired || undefined, skippedWhy: typeof out.imported.skipped === 'string' ? out.imported.skipped : undefined });
       if (out.relinked) brief.relinked = { id: out.relinked.id, at: out.relinked.at, rows: out.relinked.rows };
-      if (out.exported) brief.exported = out.exported.map((e) => e.id + (e.exported ? ' written' : e.error ? ' error ' + e.error : ' ' + (e.skipped || '')));
+      if (out.exported) brief.exported = out.exported.map((e) => e.id + (e.exported ? ' written' : e.error ? ' error ' + e.error : e.behind ? ' not written: the package has ' + e.behind + ' rows this PC lacks (brought in first)' : ' ' + (e.skipped || '')));
+      if (out.cleared && out.cleared.length) brief.cleared = out.cleared.map((c) => c.id + ' (team ' + c.team + ')');
+      if (out.rebound) brief.rebound = out.rebound;   // chats and teams whose project record named a folder they had left
+      if (out.renamed) brief.renamed = out.renamed.map((e) => e.id + (e.to ? ' to ' + e.to : e.error ? ' error ' + e.error : ' ' + (e.skipped || '')));
       if (args && args.package) brief.package = args.package;
       if (args && args.items) brief.items = args.items.map((i) => i.kind + ':' + i.id);
       o.log((out.ok ? '' : 'WARN ') + 'aiondx:places ' + cmd + ' ' + JSON.stringify(brief));
@@ -124,7 +133,8 @@ function install(electron, opts) {
     for (const it of items) if (it.placed && it.package && (!rec.placed[it.id] || rec.placed[it.id].package !== it.package) && it.exists) { rec.placed[it.id] = { kind: it.kind, package: it.package, at: Date.now() }; changed = true; }
     for (const id of Object.keys(rec.placed)) if (!items.some((it) => it.id === id)) { delete rec.placed[id]; changed = true; }
     if (changed) writeRec(rec);
-    return { ok: true, items, places: rec.places, groups: rec.groups, home: userData(), last: rec.last ? { op: rec.last.op, names: rec.last.names || [], at: rec.last.at } : null };
+    const failed = Object.keys(rec.held).filter((id) => rec.held[id].error).map((id) => Object.assign({ id }, rec.held[id]));
+    return { ok: true, items, places: rec.places, groups: rec.groups, home: userData(), last: rec.last ? { op: rec.last.op, names: rec.last.names || [], at: rec.last.at } : null, failed };
   }
 
   async function choose(title, start) {
@@ -143,7 +153,7 @@ function install(electron, opts) {
         const out = [];
         for (const p of (idx && idx.packages) || []) {
           const dir = path.join(root, p.path || '');
-          try { const m = JSON.parse(await fs.promises.readFile(path.join(dir, 'aiondx-chat.json'), 'utf8')); if (m && m.id) out.push({ dir, m }); } catch { /* gone */ }
+          try { const m = JSON.parse(await fs.promises.readFile(path.join(dir, 'aiondx-chat.json'), 'utf8')); if (m && m.id && !m.retired) out.push({ dir, m }); } catch { /* gone */ }
         }
         return out;
       } catch { return null; }
@@ -154,13 +164,18 @@ function install(electron, opts) {
 
   /** The minute's work: placed items written back (unless someone else wrote their package since), and what the drives hold. */
   let tidied = false;
+  let freshStart = true;   // the first sync after AionDX starts tries every held package again
+  /** A package held after a failure is left alone until its copy on the drive changes (or AionDX starts, or Try again). */
+  const isHeld = (rec, id, m) => { const h = rec.held[id]; return !!h && !freshStart && !!m && h.exportedAt === m.exportedAt; };
   /** groupOf: { item id: its sidebar group's name } from the page, written into each package so another PC files it the same way. */
   let lastGroupOf;   // the page's groups at its last sync, for the export as AionDX quits
   async function sync(groupOf) {
     if (groupOf) lastGroupOf = groupOf;
     // once per start: packages made before November 16th, 2026 get their working folders' own names back (AionUi listed them under
-    // Projects); a chat whose agent holds its folder is skipped and tried again at the next start
-    if (!tidied) { tidied = true; try { await run('tidy', {}, 300000); } catch { /* next start */ } }
+    // Projects); a chat whose agent holds its folder is skipped and tried again at the next start. And chats still marked with a team
+    // that is not on this PC are cleared, as dissolving a team does (R-176); the page names them.
+    let cleared = [];
+    if (!tidied) { tidied = true; try { const t = await run('tidy', {}, 300000); cleared = (t && t.cleared) || []; } catch { /* next start */ } }
     const st = await status();
     if (!st.ok) return st;
     const rec = readRec();
@@ -171,26 +186,34 @@ function install(electron, opts) {
       let m = null;
       try { m = JSON.parse(fs.readFileSync(path.join(it.package, 'aiondx-chat.json'), 'utf8')); } catch { continue; }
       const s = rec.sync[it.id];
-      if (s && m.exportedAt && s.exportedAt && m.exportedAt !== s.exportedAt) changed.push({ kind: it.kind, id: it.id, name: it.name, package: it.package });
+      if (s && m.exportedAt && s.exportedAt && m.exportedAt !== s.exportedAt) { if (!isHeld(rec, it.id, m)) changed.push({ kind: it.kind, id: it.id, name: it.name, package: it.package }); }
       else toExport.push({ kind: it.kind, id: it.id });
     }
     let exported = [];
     if (toExport.length) {
-      const r = await run('export', { items: toExport, groupOf }, 300000);
+      // what this PC has written or brought in of each package: a package written since by someone else is read before it is written over
+      const known = {};
+      for (const it of toExport) if (rec.sync[it.id] && rec.sync[it.id].exportedAt) known[it.id] = rec.sync[it.id].exportedAt;
+      const r = await run('export', { items: toExport, groupOf, known }, 300000);
       if (r.ok) {
         exported = r.exported.filter((e) => e.exported);
         for (const e of exported) rec.sync[e.id] = { version: e.exported, exportedAt: e.exportedAt };
         // first sight of a package this PC did not write (a fresh record): what it holds is the starting point
         for (const e of r.exported) if (e.skipped === 'unchanged' && !rec.sync[e.id]) { const it = byId.get(e.id); try { const m = JSON.parse(fs.readFileSync(path.join(it.package, 'aiondx-chat.json'), 'utf8')); rec.sync[e.id] = { version: m.version, exportedAt: m.exportedAt }; } catch { /* next time */ } }
+        // the package has rows this PC lacks: not written; they are brought in (merged) first, and the merged chat written next time
+        for (const e of r.exported) if (e.behind) { const it = byId.get(e.id); let m = null; try { m = JSON.parse(fs.readFileSync(path.join(e.package, 'aiondx-chat.json'), 'utf8')); } catch { /* read at import */ } if (!isHeld(rec, e.id, m)) changed.push({ kind: e.kind || (it && it.kind), id: e.id, name: e.name || (it && it.name), package: e.package, behind: e.behind }); }
       }
     }
     for (const { dir, m } of await scanDrives()) {
       const it = byId.get(m.id);
-      if (!it) { if (!rec.declined || !rec.declined[m.id]) incoming.push({ kind: m.kind, id: m.id, name: m.name, package: dir }); continue; }
+      if (!it) { if ((!rec.declined || !rec.declined[m.id]) && !isHeld(rec, m.id, m)) incoming.push({ kind: m.kind, id: m.id, name: m.name, package: dir }); continue; }
       if (it.missing && it.package && it.package.toLowerCase() !== dir.toLowerCase()) relink.push({ kind: it.kind, id: it.id, name: it.name, to: dir });
     }
+    for (const id of Object.keys(rec.held)) if (!rec.held[id].package || !fs.existsSync(path.join(rec.held[id].package, 'aiondx-chat.json'))) delete rec.held[id];   // gone from the drive
     writeRec(rec);
-    return { ok: true, exported: exported.length, changed, relink, incoming };
+    freshStart = false;
+    const failed = Object.keys(rec.held).filter((id) => rec.held[id].error).map((id) => Object.assign({ id }, rec.held[id]));
+    return { ok: true, exported: exported.length, changed, relink, incoming, failed, cleared };
   }
 
   async function handle(req) {
@@ -238,6 +261,7 @@ function install(electron, opts) {
       for (const j of last.journals.slice().reverse()) { const r = await run('undo', { journal: j }); if (!r.ok || !r.undone) left.push((r.left || [r.error]).join('; ')); }
       const rec2 = readRec();
       if (last.op === 'move') for (const it of last.items) { delete rec2.placed[it.id]; delete rec2.sync[it.id]; }
+      if (last.op === 'rename') for (const it of last.items) delete rec2.placed[it.id];   // found again where it is by the next status
       rec2.last = null;
       writeRec(rec2);
       return left.length ? { ok: false, error: 'Not everything could be undone: ' + left.join(' | ') } : { ok: true, undone: last.op, names: last.names };
@@ -249,13 +273,31 @@ function install(electron, opts) {
       try { m = JSON.parse(fs.readFileSync(path.join(pkg, 'aiondx-chat.json'), 'utf8')); } catch { return { ok: false, error: 'No AionDX chat in ' + pkg + '.' }; }
       const rec = readRec();
       const r = await run('import', { package: pkg, lastSync: rec.sync[m.id] || null, user: req.user ? String(req.user) : undefined });
-      if (r.ok && r.imported && typeof r.imported.skipped !== 'string') {   // skipped: text when it was not brought in, a count of rows left out when it was
-        const rec2 = readRec();
+      const rec2 = readRec();
+      if (!r.ok) rec2.held[m.id] = { package: pkg, exportedAt: m.exportedAt || null, error: String(r.error || 'no answer').slice(0, 600), name: m.name || '', kind: m.kind, at: Date.now() };
+      else delete rec2.held[m.id];
+      if (r.ok && r.imported && typeof r.imported.skipped !== 'string' && r.imported.mode !== 'chats') {   // skipped: text when it was not brought in, a count of rows left out when it was
         const id = r.imported.id;
         rec2.placed[id] = { kind: m.kind, package: pkg, at: Date.now() };
         rec2.sync[m.id] = { version: r.imported.version, exportedAt: m.exportedAt };
-        if (id !== m.id) rec2.sync[id] = { version: r.imported.version, exportedAt: m.exportedAt };
-        writeRec(rec2);
+      }
+      writeRec(rec2);
+      return r;
+    }
+    if (op === 'retry') {   // Try again: the held package goes back into the next sync
+      const rec = readRec();
+      delete rec.held[String(req.id || '')];
+      writeRec(rec);
+      return { ok: true };
+    }
+    if (op === 'rename') {
+      const r = await run('rename', { items: req.items || [] }, 600000);
+      const done = ((r && r.renamed) || []).filter((d) => d.to);
+      if (done.length) {
+        const rec = readRec();
+        for (const d of done) rec.placed[d.id] = { kind: d.kind, package: d.to, at: Date.now() };
+        rec.last = { op: 'rename', at: Date.now(), names: done.map((d) => d.name), items: done.map((d) => ({ kind: d.kind, id: d.id })), journals: done.map((d) => d.journal) };
+        writeRec(rec);
       }
       return r;
     }
@@ -338,7 +380,9 @@ function install(electron, opts) {
       const node = nodeExe();
       if (!safe.length || !node || !fs.existsSync(mover())) return;
       const jf = path.join(os.tmpdir(), 'aiondx-place-quit-' + process.pid + '.json');
-      fs.writeFileSync(jf, JSON.stringify({ items: safe, groupOf: lastGroupOf }));
+      const known = {};
+      for (const it of safe) if (rec.sync[it.id] && rec.sync[it.id].exportedAt) known[it.id] = rec.sync[it.id].exportedAt;
+      fs.writeFileSync(jf, JSON.stringify({ items: safe, groupOf: lastGroupOf, known }));
       const r = cp.spawnSync(node, ['--no-warnings', mover(), 'export', '--db', dbFile(), '--home', homeDir(), '--work', workDir(), '--json-file', jf], { windowsHide: true, timeout: 30000, encoding: 'utf8', env: childEnv() });
       try { fs.rmSync(jf, { force: true }); } catch { /* best effort */ }
       try {

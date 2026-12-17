@@ -152,7 +152,7 @@ process.env.AIONDX_PORTABLE_ROOTS = ROOT;
   r = await a.call('sync');
   check('PC1 sync sees the drive\'s copy changed by another PC', r.ok && r.changed.length === 1 && r.changed[0].id === 'x1', JSON.stringify(r));
   r = await a.call('import', { package: pkgX });
-  check('PC1 takes it (only the drive changed): replaced in place', r.ok && r.imported.mode === 'replace', JSON.stringify(r));
+  check('PC1 takes it (only the drive changed): brought forward in place, the new message added', r.ok && r.imported.mode === 'forward' && r.imported.added === 1 && r.imported.id === 'x1', JSON.stringify(r));
   { const d = new DatabaseSync(pc1.dbFile, { readOnly: true }); const n = d.prepare("SELECT COUNT(*) AS n FROM messages WHERE conversation_id = 'x1'").get().n; d.close(); check('PC1 has PC2\'s new message', n === 2, n); }
   // PC1 changes it and closes: written back on the way out
   { const d = new DatabaseSync(pc1.dbFile); d.prepare("INSERT INTO messages VALUES ('x1-m3','x1','from pc1',30)").run(); d.prepare("UPDATE conversations SET updated_at = 300 WHERE id = 'x1'").run(); d.close(); }

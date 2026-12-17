@@ -256,7 +256,7 @@
     '"Delivery retry limit reached" notice; those can be stale.';
 
   // Shared with agents; see the header.
-  var BUILD = '2026-12-14.4';
+  var BUILD = '2026-12-17.1';
   var PAGE_LOADED_AT = /[?&]dxopen=0(&|$)/.test(String(location.search || '')) ? 0 : Date.now();   // (the test harness passes dxopen=0) 2026-10-31: nothing the Loop does starts within a minute of the page opening, and a resume time that passed before it opened is dropped
   var SHARED_PREFIX = 'aiondx.loop.';
   var STATUS_PREFIX = 'aiondx.loopstatus.';
@@ -475,14 +475,15 @@
    *  Returned in ms, or 0 when the text gives none. */
   function statedResetMs(text, at) {
     text = text || '';
-    var m = /reset in (\d+)\s*(second|minute|hour)s?/i.exec(text);
+    var m = /(?:reset|try again) in (\d+)\s*(second|minute|hour)s?/i.exec(text);
     if (m) {
       var unit = m[2].toLowerCase();
       return Number(m[1]) * (unit === 'second' ? 1000 : unit === 'minute' ? 60000 : 3600000);
     }
-    // A clock time, as Claude words it: "resets 3pm", "resets at 3:30 pm (America/Denver)", "resets Oct 5, 9am".
-    var c = /resets?\s+(?:at\s+)?(?:(?:on\s+)?(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s+(\d{1,2})(?:st|nd|rd|th)?,?\s+(?:at\s+)?)?(\d{1,2})(?::(\d{2}))?\s*([ap])\.?m\.?(?![a-z])(?:\s*\(([A-Za-z_]+(?:\/[A-Za-z_+\-0-9]+)+|UTC|GMT)\))?/i.exec(text) ||
-            /resets?\s+(?:at\s+)?(?:(?:on\s+)?(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s+(\d{1,2})(?:st|nd|rd|th)?,?\s+(?:at\s+)?)?(\d{1,2}):(\d{2})()(?:\s*\(([A-Za-z_]+(?:\/[A-Za-z_+\-0-9]+)+|UTC|GMT)\))?/i.exec(text);
+    // A clock time, as Claude words it: "resets 3pm", "resets at 3:30 pm (America/Denver)", "resets Oct 5, 9am";
+    // and as Codex does (0.28.12): "try again at 6:40 PM", "try again at Dec 16th, 2026 12:59 AM".
+    var c = /(?:resets?|try again)\s+(?:at\s+)?(?:(?:on\s+)?(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s+(\d{1,2})(?:st|nd|rd|th)?,?\s+(?:\d{4},?\s+)?(?:at\s+)?)?(\d{1,2})(?::(\d{2}))?\s*([ap])\.?m\.?(?![a-z])(?:\s*\(([A-Za-z_]+(?:\/[A-Za-z_+\-0-9]+)+|UTC|GMT)\))?/i.exec(text) ||
+            /(?:resets?|try again)\s+(?:at\s+)?(?:(?:on\s+)?(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s+(\d{1,2})(?:st|nd|rd|th)?,?\s+(?:\d{4},?\s+)?(?:at\s+)?)?(\d{1,2}):(\d{2})()(?:\s*\(([A-Za-z_]+(?:\/[A-Za-z_+\-0-9]+)+|UTC|GMT)\))?/i.exec(text);
     if (!c) return 0;
     var h = Number(c[3]), mi = c[4] ? Number(c[4]) : 0, ap = (c[5] || '').toLowerCase();
     if (ap) { if (h < 1 || h > 12) return 0; if (ap === 'p' && h < 12) h += 12; else if (ap === 'a' && h === 12) h = 0; }
@@ -494,6 +495,20 @@
     return ms > 0 && ms <= 8 * 86400000 ? ms : 0;
   }
   var MONTHS = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'];
+  /** An account's usage limit in an agent's own words ("You\u2019ve hit your usage limit ... try again at 6:40 PM", Codex;
+   *  "You've hit your limit \u00b7 resets 3pm", Claude). A burst limit ("Your limit will reset in 19 minutes", Devin) is not one. */
+  var USAGE_LIMIT_RE = /usage limit|spend limit|weekly limit|(?:you['\u2019]?ve|you have|you)\s+(?:hit|reached)\s+(?:your|the)\s+(?:[\w-]+\s+){0,2}limit/i;
+  // conversation id -> { until } : a usage limit the agent's last error stated, with the time it lifts. On December 16th, 2026 a
+  // ChatGPT lead's turns failed on "You've hit your usage limit ... try again at 6:40 PM", which no usage reading showed, and the
+  // Loop resumed it 9 times into the limit. accountLimit counts this one too, so the Loop, the notice and the bell wait it out
+  // like any other (0.28.12).
+  var statedLimits = {};
+  function noteStatedLimit(convId, msgs) {
+    var err = msgs ? lastError(msgs) : null;
+    var ms = err && USAGE_LIMIT_RE.test(err.text || '') ? statedResetMs(err.text, err.at) : 0;
+    if (ms) statedLimits[convId] = { until: (err.at || Date.now()) + ms };
+    else delete statedLimits[convId];
+  }
   /** The next time the wall clock in `tz` (an IANA name; the local zone when empty) reads h:mi after `at`, in epoch ms.
    *  With a month (0-based) and day it is that date instead. 0 when the zone is not known. */
   function clockAfter(h, mi, tz, at, mon, day) {
@@ -3876,6 +3891,7 @@
     if (isDead(convId)) { if (s.on) setOn(t, false, 'you stopped this chat'); return; }
     var msgs = await getMessages(convId, 40);
     if (!msgs) return;
+    noteStatedLimit(convId, msgs);
     var lastAny = msgs[msgs.length - 1];
     // The agent's last message, and its cache window: measured by the launcher when it can be (cacheWindow), else the last message
     // plus CACHE_TTL_MS. Kept for the button's warmth ring and the tool's loop_status.
@@ -3925,24 +3941,7 @@
     // The account is out of usage: nothing sent now can be answered, and each nudge only draws another "limit reached".
     // The usage tap records which window is rejected and when it resets; wait for that, then resume the agent once.
     // a request of 2026-10-01.
-    var lim = accountLimit(convId);
-    if (lim) {
-      if (s.limitUntil !== lim.until) { s.limitUntil = lim.until; s.limitDone = 0; save(t, s); }
-      why(t, s, 'Paused: your ' + (lim.provider || 'Claude') + ' account is at its ' + lim.name + ' limit. ' + (opt('loop.resumeAfterLimit') === true
-        ? 'The Loop carries on at ' + hhmm(lim.until + LIMIT_MARGIN_MS) + ', when it resets.'
-        : 'The Loop switches off at ' + hhmm(lim.until + LIMIT_MARGIN_MS) + ', when it resets; nothing starts without you.'));
-      return;
-    }
-    if (s.limitUntil) {
-      if (opt('loop.resumeAfterLimit') === true) { s.limitDone = s.limitUntil; s.limitUntil = 0; save(t, s); }
-      else {
-        // a request of 2026-12-03 ("I NEVER WANT LANES FIRING UP WITHOUT MY ACTION": a Loop left on for two days nudged a lane at the reset)
-        s.limitUntil = 0; s.limitDone = 0; save(t, s);
-        setOn(t, false, 'the limit it was waiting out reset: nothing starts without you');
-        notify(t, 'Loop off for {who}: the usage limit it was waiting out has reset.', 'Nothing starts without you. Switch the Loop on to carry on, or turn on “Carry on after a usage limit resets” in Settings > AionDX > Agents.');
-        return;
-      }
-    }
+    if (waitOutLimit(t, s, convId, '')) return;
     var limitResume = !!s.limitDone && (s.lastFired || 0) < s.limitDone;
     // A resume time (see RESUME_WARM_MAX_MS): due now, or still ahead.
     var wake = s.wakeAt || 0;
@@ -4230,6 +4229,31 @@
   function sendLane(t, backend) { return t.teamId + (backend === 'claude' ? '.claude' : ''); }
   function sendGap(backend) { return backend === 'claude' ? CLAUDE_SEND_GAP_MS : TEAM_SEND_GAP_MS; }
 
+  /** The account is at a usage limit (the readings, or the agent's own last error): say so and wait (true). At the reset the
+   *  Loop switches off, or with "Carry on after a usage limit resets" goes on once (false, limitDone set). `pre` starts the
+   *  status line. Shared by a working chat's nudge and a paused member's resume since 0.28.12; before, a paused lane was
+   *  resumed on the retry schedule straight into the limit. */
+  function waitOutLimit(t, s, convId, pre) {
+    var lim = accountLimit(convId);
+    if (lim) {
+      if (s.limitUntil !== lim.until) { s.limitUntil = lim.until; s.limitDone = 0; save(t, s); }
+      why(t, s, pre + 'Paused: ' + (lim.provider ? 'your ' + lim.provider + ' account' : 'the agent\u2019s account') + ' is at its ' + lim.name + ' limit. ' + (opt('loop.resumeAfterLimit') === true
+        ? 'The Loop carries on at ' + hhmm(lim.until + LIMIT_MARGIN_MS) + ', when it resets.'
+        : 'The Loop switches off at ' + hhmm(lim.until + LIMIT_MARGIN_MS) + ', when it resets; nothing starts without you.'));
+      return true;
+    }
+    if (s.limitUntil) {
+      if (opt('loop.resumeAfterLimit') === true) { s.limitDone = s.limitUntil; s.limitUntil = 0; save(t, s); }
+      else {
+        // a request of 2026-12-03 ("I NEVER WANT LANES FIRING UP WITHOUT MY ACTION": a Loop left on for two days nudged a lane at the reset)
+        s.limitUntil = 0; s.limitDone = 0; save(t, s);
+        setOn(t, false, 'the limit it was waiting out reset: nothing starts without you');
+        notify(t, 'Loop off for {who}: the usage limit it was waiting out has reset.', 'Nothing starts without you. Switch the Loop on to carry on, or turn on “Carry on after a usage limit resets” in Settings > AionDX > Agents.');
+        return true;
+      }
+    }
+    return false;
+  }
   /** A paused team member: resume it on the retry schedule (see the header). */
   async function resumeIfDue(t, s, work, slotList, convId, backend) {
     var lane = sendLane(t, backend);
@@ -4243,6 +4267,10 @@
     }
     var msgs = await getMessages(convId, 20);
     var err = msgs ? lastError(msgs) : null;
+    if (msgs) noteStatedLimit(convId, msgs);
+    if (waitOutLimit(t, s, convId, '')) return;
+    // the limit it waited out has reset and the user asked it to carry on: resume now, the limit was the pause's cause
+    if (s.limitDone && err && err.at <= s.limitDone + LIMIT_MARGIN_MS) { err = null; s.limitDone = 0; s.resumeAttempts = 0; n = 0; s.pausedSeen = now - WAIT_LIMIT_MS; save(t, s); }
     // A stated reset counts from the newest failure (a failed resume leaves a fresh one);
     // otherwise from the pause, then from the last resume.
     var since = (err && statedResetMs(err.text))
@@ -4591,6 +4619,7 @@
       chatPlaces.groupPlaces = r.groups || {};
       chatPlaces.last = r.last;
       chatPlaces.home = r.home || '';
+      chatPlaces.failed = r.failed || [];
       chatPlaces.at = Date.now();
       chatPlaces.missing = {};
       chatPlaces.items.forEach(function (it) { if (it.missing) chatPlaces.missing[placeKey(it)] = it; });
@@ -4827,13 +4856,65 @@
     var last = chatPlaces.last;
     if (!last) return;
     var items = (chatPlaces.items || []).filter(function (i) { return (last.names || []).indexOf(i.name) >= 0; });
-    var ok = await placesAsk('Undo the last ' + (last.op === 'move' ? 'move' : last.op === 'back' ? 'bring-back' : 'Find it') + ' (' + (last.names || []).join(', ') + ')?', 'Undo');
+    var ok = await placesAsk('Undo the last ' + placesOpWord(last.op) + ' (' + (last.names || []).join(', ') + ')?', 'Undo');
     if (!ok) return;
     var r = await placesDo('undo', items, {}, 'undo');
     if (!r) return;
     if (r.ok) toast('Undone.', ''); else placesStatus(r.error || 'Not undone.', true);
   }
 
+  function placesOpWord(op) { return op === 'move' ? 'move' : op === 'back' ? 'bring-back' : op === 'rename' ? 'renaming' : 'Find it'; }
+  /** Placed chats and teams whose package folder is named otherwise than they are now (named once, at the move: often a first message). */
+  function placesToRename() { return (chatPlaces.items || []).filter(function (it) { return it.placed && it.wantName && !it.missing; }); }
+  async function placesRename() {
+    var items = placesToRename();
+    if (!items.length) return;
+    var ok = await placesAsk('Name ' + (items.length === 1 ? 'this folder' : 'these ' + items.length + ' folders') + ' after ' + (items.length === 1 ? 'its chat' : 'their chats') + '?\n\n' +
+      items.slice(0, 8).map(function (it) { return '"' + it.folderName + '" becomes "' + it.wantName + '"'; }).join('\n') + (items.length > 8 ? '\nand ' + (items.length - 8) + ' more' : '') +
+      '\n\nTheir agents stop while it runs. Another PC finds the new names by itself. Undo puts the old names back.', 'Rename');
+    if (!ok) return;
+    var r = await placesDo('rename', items, { items: items.map(function (i) { return { kind: i.kind, id: i.id }; }) }, 'rename');
+    if (!r) return;
+    var done = ((r && r.renamed) || []).filter(function (d) { return d.to; }), bad = ((r && r.renamed) || []).filter(function (d) { return d.error; });
+    if (done.length) toast('Renamed ' + plural(done.length, 'folder', 'folders') + ' after ' + (done.length === 1 ? 'its chat' : 'their chats') + '.', 'Undo it from Settings > Where your chats live.');
+    if (!r.ok || bad.length) placesStatus('Not renamed: ' + (r.error || bad.map(function (d) { return '"' + d.name + '": ' + d.error; }).join('; ')), true);
+  }
+  /** Try again: a package that failed to come in goes back into the sync, run now. */
+  async function placesRetry(id) {
+    var b = placesBridge();
+    if (!b || !id) return;
+    await b.call('retry', { id: id });
+    placesStatus('Trying again...');
+    await placesSync();
+    await placesLoad();
+    var still = (chatPlaces.failed || []).filter(function (f) { return f.id === id; })[0];
+    paintPlaces();   // first: a repaint resets the status line
+    placesStatus(still ? 'It still could not come in: ' + still.error : 'It came in.', !!still);
+  }
+  function paintPlacesFailed(box) {
+    var el = box.querySelector('.aiondx-places-failed');
+    var list = chatPlaces.failed || [];
+    el.hidden = !list.length;
+    el.textContent = '';
+    if (!list.length) return;
+    el.appendChild(gEl('div', 'aiondx-places-failed-head', plural(list.length, 'chat on a drive could not come in', 'chats on a drive could not come in') + '. Each is tried again when its copy on the drive changes, when AionDX starts, or now:'));
+    list.forEach(function (f) {
+      var row = gEl('div', 'aiondx-places-failed-row');
+      row.setAttribute('data-testid', 'aiondx-places-failed-' + f.id);
+      var t = gEl('div', 'aiondx-places-failed-text');
+      t.appendChild(gEl('span', 'aiondx-places-name', (f.name || f.id) + ' (' + String(f.id).slice(0, 8) + ')'));
+      t.appendChild(gEl('span', 'aiondx-places-where', String(f.error || '') + (f.package ? ' \u00b7 ' + f.package : '')));
+      t.lastChild.title = String(f.error || '') + (f.package ? '\n' + f.package : '');
+      row.appendChild(t);
+      var b = gEl('button', 'arco-btn arco-btn-secondary arco-btn-size-mini', 'Try again');
+      b.type = 'button';
+      b.setAttribute('data-act', 'retry');
+      b.setAttribute('data-id', f.id);
+      b.disabled = chatPlaces.busy;
+      row.appendChild(b);
+      el.appendChild(row);
+    });
+  }
   // ---- the dialog
   function openPlaces() {
     if (!placesBridge()) return;
@@ -4851,12 +4932,14 @@
             '<label class="aiondx-places-allbox"><input type="checkbox" class="aiondx-places-all" data-testid="aiondx-places-all"> Select all</label>' +
             '<input type="search" class="aiondx-places-find" placeholder="Find a chat, team or group" aria-label="Find a chat, team or group" data-testid="aiondx-places-find">' +
           '</div>' +
+          '<div class="aiondx-places-failed" data-testid="aiondx-places-failed" hidden></div>' +
           '<div class="aiondx-places-list" role="list" data-testid="aiondx-places-list"></div>' +
           '<div class="aiondx-welcome-status aiondx-places-status" aria-live="polite"></div>' +
           '<div class="aiondx-places-actions">' +
             '<button type="button" class="arco-btn arco-btn-primary arco-btn-size-small aiondx-places-move" data-testid="aiondx-places-move" disabled>Move ticked to...</button>' +
             '<button type="button" class="arco-btn arco-btn-secondary arco-btn-size-small aiondx-places-back" data-testid="aiondx-places-back" disabled>Bring ticked back</button>' +
             '<button type="button" class="arco-btn arco-btn-text arco-btn-size-small aiondx-places-undo" data-testid="aiondx-places-undo" hidden>Undo the last move</button>' +
+            '<button type="button" class="arco-btn arco-btn-text arco-btn-size-small aiondx-places-rename" data-testid="aiondx-places-rename" hidden>Name folders after their chats</button>' +
             '<span class="aiondx-places-gap"></span>' +
             (portableBridge() ? '<button type="button" class="arco-btn arco-btn-text arco-btn-size-small aiondx-places-everything" data-testid="aiondx-places-everything">Move everything...</button>' : '') +
           '</div>' +
@@ -4874,6 +4957,13 @@
       box.querySelector('.aiondx-places-move').addEventListener('click', function (ev) { ev.preventDefault(); placesMoveMenu(ev.currentTarget); });
       box.querySelector('.aiondx-places-back').addEventListener('click', function (ev) { ev.preventDefault(); placesBack(placesTicked()); });
       box.querySelector('.aiondx-places-undo').addEventListener('click', function (ev) { ev.preventDefault(); placesUndo(); });
+      box.querySelector('.aiondx-places-rename').addEventListener('click', function (ev) { ev.preventDefault(); placesRename(); });
+      box.querySelector('.aiondx-places-failed').addEventListener('click', function (ev) {
+        var btn = ev.target && ev.target.closest ? ev.target.closest('button[data-act="retry"]') : null;
+        if (!btn || chatPlaces.busy) return;
+        ev.preventDefault();
+        placesRetry(btn.getAttribute('data-id'));
+      });
       var every = box.querySelector('.aiondx-places-everything');
       if (every) every.addEventListener('click', function (ev) { ev.preventDefault(); closePlaces(); moveToDrive(); });
       box.querySelector('.aiondx-places-list').addEventListener('click', onPlacesListClick);
@@ -4931,8 +5021,9 @@
     lab.appendChild(ic);
     var txt = gEl('span', 'aiondx-places-text');
     txt.appendChild(gEl('span', 'aiondx-places-name', it.name + (it.kind === 't' && it.members ? ' (' + plural(it.members, 'member', 'members') + ')' : '')));
-    var where = gEl('span', 'aiondx-places-where', whereText(it));
-    where.title = it.missing ? it.ws : (it.placed ? it.package || '' : it.ws || '');
+    var where = gEl('span', 'aiondx-places-where', whereText(it) + (it.wantName && !it.missing ? ' \u00b7 its folder is "' + it.folderName + '"' : ''));
+    where.title = it.missing ? it.ws : (it.placed ? (it.package || '') + (it.wantName ? '\nName folders after their chats renames it "' + it.wantName + '".' : '') : it.ws || '');
+    if (it.wantName && !it.missing) row.setAttribute('data-rename', '1');
     txt.appendChild(where);
     lab.appendChild(txt);
     row.appendChild(lab);
@@ -5016,7 +5107,12 @@
     bk.disabled = chatPlaces.busy || !ticked.some(function (i) { return i.placed; });
     un.hidden = !chatPlaces.last;
     un.disabled = chatPlaces.busy;
-    if (chatPlaces.last) un.textContent = 'Undo the last ' + (chatPlaces.last.op === 'move' ? 'move' : chatPlaces.last.op === 'back' ? 'bring-back' : 'Find it');
+    if (chatPlaces.last) un.textContent = 'Undo the last ' + placesOpWord(chatPlaces.last.op);
+    var rn = box.querySelector('.aiondx-places-rename'), nOff = placesToRename().length;
+    rn.hidden = !nOff;
+    rn.disabled = chatPlaces.busy;
+    rn.textContent = 'Name ' + (nOff === 1 ? 'its folder' : nOff + ' folders') + ' after ' + (nOff === 1 ? 'its chat' : 'their chats');
+    paintPlacesFailed(box);
     var every = box.querySelector('.aiondx-places-everything');
     if (every) every.disabled = chatPlaces.busy;
     var nMiss = (chatPlaces.items || []).filter(function (i) { return i.missing; }).length;
@@ -5179,6 +5275,15 @@
     try {
       var r = await b.call('sync', { groupOf: placesGroupOf() });
       if (!r || !r.ok) return;
+      chatPlaces.failed = r.failed || [];
+      placesNoteFailures(chatPlaces.failed);
+      // R-176: chats still marked with a team this PC does not have are cleared at start (as dissolving a team does) and listed again
+      if ((r.cleared || []).length) {
+        toast(plural(r.cleared.length, 'chat from a team that is not on this PC is', 'chats from teams that are not on this PC are') + ' listed as ' + (r.cleared.length === 1 ? 'a plain chat' : 'plain chats') + ' again: ' +
+          r.cleared.slice(0, 6).map(function (c) { return '"' + c.name + '"'; }).join(', ') + (r.cleared.length > 6 ? ' and ' + (r.cleared.length - 6) + ' more' : '') + '.', 'Before, they were listed nowhere and never written to the drive.', { stay: true });
+        placesLog(b, 'info', 'cleared the marks of a gone team from ' + r.cleared.map(function (c) { return c.id + ' (team ' + c.team + ')'; }).join(', '));
+        nudgeLists(r.cleared.map(function (c) { return { kind: 'c', id: c.id }; }));   // AionCore tells the sidebar
+      }
       var came = [];
       // a drive back under another letter: its chats used from there, by themselves
       for (var i = 0; i < (r.relink || []).length; i++) {
@@ -5207,14 +5312,46 @@
       }
       if (came.length || (r.relink || []).length) {
         await placesLoad();
-        placesFileCame(came);
-        nudgeLists(came);
-        if (came.length) toast(plural(came.length, 'chat came', 'chats came') + ' in from a drive: ' + came.map(function (c) { return c.name; }).join(', ') + '.',
-          came.some(function (c) { return c.mode === 'copy'; }) ? 'Changed here and on another PC while apart: the drive\'s copy is kept beside yours, marked "from the drive".' : '');
-        redrawIfOpen(came.map(function (c) { return { kind: c.kind, id: c.id, convIds: [] }; }));
+        placesFileCame(came.filter(function (c) { return c.mode !== 'chats'; }));
+        nudgeLists(came.filter(function (c) { return c.mode !== 'chats'; }));
+        placesTellCame(came);
+        redrawIfOpen(came.map(function (c) { return { kind: c.kind, id: c.id, convIds: c.convIds || [] }; }));
       }
     } catch (e) {
     } finally { placesSyncing = false; }
+  }
+  /** What came in from a drive, told once (R-176). New ones and teams by name; a chat both PCs changed while apart is merged, both sides'
+   *  messages kept; archived ones are said to be under Archived; a newer team that took its chats from an older one names both. A chat the
+   *  other PC only added to comes in without a notice (its new messages are in it). Before December 17th, 2026 both-changed made a copy. */
+  function placesTellCame(came) {
+    var fresh = came.filter(function (c) { return c.mode === 'new' || c.mode === 'takeover'; });
+    var merged = came.filter(function (c) { return c.mode === 'merge'; });
+    var arch = fresh.filter(function (c) { return c.archived; });
+    var live = fresh.filter(function (c) { return !c.archived; });
+    if (live.length) toast(plural(live.length, 'chat came', 'chats came') + ' in from a drive: ' + live.map(function (c) { return c.name; }).join(', ') + '.', '');
+    if (arch.length) toast(arch.map(function (c) { return '"' + c.name + '"'; }).join(', ') + (arch.length === 1 ? ' came in archived' : ' came in archived') + ' from a drive.', (arch.length === 1 ? 'It is' : 'They are') + ' under Archived, at the foot of the chat list.');
+    if (merged.length) toast(merged.map(function (c) { return '"' + c.name + '"'; }).join(', ') + ': changed here and on another PC while apart.', 'Both sides\u2019 messages are kept, in time order' + (merged.some(function (c) { return c.kept; }) ? ', and this PC\u2019s go to the drive next.' : '.'));
+    came.forEach(function (c) {
+      (c.tookOver || []).forEach(function (o) {
+        toast('"' + c.name + '" (' + String(c.id).slice(0, 8) + ') from the drive took over ' + plural(o.chats, 'chat', 'chats') + ' from "' + o.name + '" (' + String(o.id).slice(0, 8) + ').',
+          o.archived ? '"' + o.name + '" lost its lead, so it is archived (not deleted): it is under Archived with what it had left.' : '"' + o.name + '" keeps its other members.', { stay: true });
+      });
+      if (c.mode === 'chats') toast('Messages from an older copy of "' + c.name + '" on the drive came into its chats here.', 'The older team itself was left on the drive; once it has nothing new it is no longer offered.');
+    });
+  }
+  /** A package that could not come in is told once (until its copy on the drive changes); Settings > Where your chats live lists it with Try again. */
+  function placesNoteFailures(list) {
+    var seen = {};
+    try { seen = JSON.parse(localStorage.getItem('aionui.dx.places.failtold') || '{}') || {}; } catch (e) { seen = {}; }
+    var now = {};
+    (list || []).forEach(function (f) {
+      var k = f.id + '@' + (f.exportedAt || '');
+      now[k] = 1;
+      if (seen[k]) return;
+      var why = String(f.error || 'no reason given').slice(0, 300).replace(/\s+$/, '');
+      toast('"' + (f.name || f.id) + '" could not come in from the drive.', why.charAt(0).toUpperCase() + why.slice(1) + (/[.!?]$/.test(why) ? '' : '.') + ' Settings > Where your chats live lists it, with Try again.', { stay: true });
+    });
+    try { localStorage.setItem('aionui.dx.places.failtold', JSON.stringify(now)); } catch (e) {}
   }
   /** Each grouped chat's and team's sidebar group, by name, for the packages: another PC files them the same way (November 16th, 2026).
    *  An archived one's group too: archived on a drive, it still belongs to its group there. */
@@ -6122,7 +6259,12 @@
     }).catch(function () { if (codexPlans[k]) { codexPlans[k] = null; schedule(); } });
   }
   function codexPlanOf(convId) { return codexPlans[codexPlanKey(convId)] || null; }
-  function renderCodexTabUsage(liveUsage) {
+  /** One meter per agent, on the agent's pill (0.28.12, R-182: "CHATGPT SHOWS THE METER ON THE AGENT "PILL".....MAKE CLAUDE DO THE SAME
+   *  PER AGENT"). In a team's tab bar (AionUi's single view) every lane's tab carries its own 5-hour and week bars, Claude and ChatGPT
+   *  alike; where there is no tab for a lane, the bars go inside its agent button beside the model (renderAccounts). Before, only a
+   *  ChatGPT lane's tab had them, a Claude lane showed a separate meter in its header, and a solo chat a meter with "5h · wk" figures. */
+  function tabFor(slot) { return slot ? document.querySelector('[data-team-tab-role][data-testid="team-tab-' + slot + '"]') : null; }
+  function renderTabUsage(liveUsage) {
     var r = route(), team = r && r.kind === 'team' && teamCache[r.id];
     if (!team || disabled()) return;
     document.querySelectorAll('[data-team-tab-role]').forEach(function (tab) {
@@ -6130,12 +6272,12 @@
       var cid = team.map[slot], info = cid && convInfo[cid];
       if (!cid) return;
       if (!info || Date.now() - info.at > CONV_INFO_MS) loadConvInfo(cid);
-      if (!info || info.backend !== 'codex') return;
+      if (!info || (info.backend !== 'codex' && info.backend !== 'claude')) return;
       var name = tab.querySelector('[data-testid^="team-tab-name-"]');
       if (!name) return;
-      var t = { kind: 'team', key: 'codex-tab:' + r.id + ':' + slot, usageTab: true };
+      var t = { kind: 'team', key: 'tab:' + r.id + ':' + slot, usageTab: true, teamId: r.id, slotId: slot };
       liveUsage[t.key] = true;
-      placeUsage(t, name, cid, true);
+      placeUsage(t, name, cid, info.backend === 'codex');
     });
   }
   function renderAccounts() {
@@ -6151,9 +6293,10 @@
       if (!info) { if (usageEls[t.key]) liveUsage[t.key] = true; return; }   // chat info is being read: keep the meter on screen meanwhile
       // A team column offers only Claude-to-Claude switches; a solo chat always has new-chat picks. A Claude member that is
       // offered no switch (one Claude agent only, or the lists not read yet) still gets its usage bar, before the model picker.
+      var onTab = t.kind === 'team' && !!tabFor(t.slotId);
       if (!info.agentId || !agentList.at) {
-        if (info.backend === 'claude' || (info.backend === 'codex' && !t.single)) {
-          liveUsage[t.key] = true; placeUsage(t, t.anchor, convId, info.backend === 'codex');
+        if ((info.backend === 'claude' || info.backend === 'codex') && !onTab) {
+          liveUsage[t.key] = true; placeUsage(t, t.anchor, convId, info.backend === 'codex', null);
         }
         return;
       }
@@ -6165,10 +6308,10 @@
       el.classList.toggle('aiondx-acct--compact', t.kind === 'team' && !t.single);
       if (el.parentNode !== t.anchor.parentNode || el.nextSibling !== t.anchor) t.anchor.parentNode.insertBefore(el, t.anchor);
       paintAcct(el, t, convId, info);
-      if (info.backend !== 'codex' || !t.single) placeUsage(t, el, convId, info.backend === 'codex');
-      else dropUsage(t.key);
+      if (onTab || (info.backend !== 'claude' && info.backend !== 'codex')) { dropUsage(t.key); el.removeAttribute('data-meter'); }
+      else placeUsage(t, null, convId, info.backend === 'codex', el);
     });
-    renderCodexTabUsage(liveUsage);
+    renderTabUsage(liveUsage);
     Object.keys(acctEls).forEach(function (k) {
       if (live[k]) return;
       var el = acctEls[k];
@@ -7202,9 +7345,37 @@
       var e = g && g.data && g.data.extra;
       if (g && g.data) { agentOf[convId] = String((e && e.agent_id) || ''); schedule(); return; }
       delete agentAsked[convId];
-      if (g && g.err === 404) agentOf[convId] = '';
+      if (g && g.err === 404) { agentOf[convId] = ''; forgetGoneChat(convId); }
       else agentAskFailed[convId] = Date.now();
     }, function () { delete agentAsked[convId]; agentAskFailed[convId] = Date.now(); });
+  }
+  /** A chat the backend no longer has keeps no usage, cache or context record: each one sent a read that answered 404 at every page load. */
+  function forgetGoneChat(convId) {
+    if (!usageConv[convId] && !cacheConv[convId] && !ctxCompact[convId]) return;
+    var gone = {};
+    gone[USAGE_CONV + convId] = null; gone[CACHE_CONV + convId] = null; gone[CTX_COMPACT + convId] = null;
+    delete usageConv[convId]; delete cacheConv[convId]; delete ctxCompact[convId];
+    putPrefs(gone);
+    console.log('[dx] usage records of a deleted chat removed: ' + convId);
+  }
+  // One read of the chat list names the agent of every chat with a usage record. Reading each chat on its own sent one request per record
+  // at every page load (2026-12-17: 81 at once, seven of them for chats deleted weeks before). The list leaves out archived chats, so a
+  // chat missing from it is read on its own, once.
+  var agentListAt = 0, agentListBusy = false;
+  function agentListRead() {
+    if (agentListBusy || Date.now() - agentListAt < 60000) return;
+    agentListBusy = true;
+    agentListAt = Date.now();
+    var each = function () { Object.keys(usageConv).forEach(function (cid) { if (agentOf[cid] === undefined && !agentPrefs[cid]) agentRead(cid); }); };
+    getJson('/api/conversations?limit=500').then(function (g) {
+      agentListBusy = false;
+      var d = g && g.data;
+      if (d && Array.isArray(d.items)) d.items.forEach(function (x) {
+        if (x && x.id && agentOf[x.id] === undefined) agentOf[x.id] = String((x.extra && x.extra.agent_id) || '');
+      });
+      each();   // the chats the list left out (archived or deleted), or every one when the list could not be read
+      schedule();
+    }, function () { agentListBusy = false; each(); });
   }
   function usageGuess(convId) {
     // the agent a chat runs on: the one picked for it in the account menu, else the one it was made with
@@ -7214,7 +7385,7 @@
     if (!aid) return null;
     var best = null;
     Object.keys(usageConv).forEach(function (cid) {
-      if (agentFor(cid) === undefined) { agentRead(cid); return; }
+      if (agentFor(cid) === undefined) { agentListRead(); return; }
       if (agentFor(cid) !== aid) return;
       if (!best || (Number(usageConv[cid].at) || 0) > (Number(best.at) || 0)) best = usageConv[cid];
     });
@@ -7267,8 +7438,13 @@
     var codex = !!(ci && ci.backend === 'codex');
     if (codex) loadCodexPlan(convId);
     var a = codex ? codexPlanOf(convId) : usageRecord(convId);
-    if (!a) return null;
     var best = null;
+    // The limit the agent's own last error stated, when the usage readings show none (0.28.12): see noteStatedLimit.
+    var st = statedLimits[convId];
+    if (st && st.until + LIMIT_MARGIN_MS > Date.now()) {
+      best = { name: 'usage', until: st.until, provider: codex ? 'ChatGPT' : ci && ci.backend === 'claude' ? 'Claude' : '', acct: codex ? 'chatgpt:' + codexPlanKey(convId) : '' };
+    }
+    if (!a) return best;
     [['5-hour', a.five_hour], ['weekly', a.seven_day]].forEach(function (p) {
       var w = p[1];
       if (!w || !(Number(w.reset) > 0)) return;
@@ -7318,8 +7494,7 @@
     if (plan) label = label.replace(/\s*\((?:Free|Pro|Max|Ultra)\)\s*$/i, '');
     return (label ? ', ' + label : '') + (plan ? (label ? ' · ' : ', ') + plan : '');
   }
-  var USAGE_FULL_MIN_PX = 620;   // a team lane's header at least this wide shows the whole usage meter
-  function placeUsage(t, beforeEl, convId, codex) {
+  function placeUsage(t, beforeEl, convId, codex, pill) {
     if (codex) loadCodexPlan(convId);
     var a = codex ? codexPlanOf(convId) : usageOf(convId);
     var fiveRaw = a && a.five_hour, weekRaw = a && a.seven_day;
@@ -7329,7 +7504,7 @@
       if (!fiveRaw && !weekRaw) a = null;
     }
     var el = usageEls[t.key];
-    if (!a) { if (el && el.parentNode) el.parentNode.removeChild(el); delete usageEls[t.key]; return; }
+    if (!a) { if (el && el.parentNode) el.parentNode.removeChild(el); delete usageEls[t.key]; if (pill) pill.removeAttribute('data-meter'); return; }
     if (!el) {
       el = document.createElement('div');
       el.className = 'aiondx-usage';
@@ -7347,9 +7522,14 @@
     else delete el.dataset.provider;
     // A team lane shows the bars alone only where its header is narrow (2026-12-04: a one-member team, its header the window's whole width,
     // showed two 36 px bars and no figures); a wide lane shows the whole meter, as a chat does.
-    var hdrW = beforeEl.parentNode && beforeEl.parentNode.getBoundingClientRect ? beforeEl.parentNode.getBoundingClientRect().width : 0;
-    el.classList.toggle('aiondx-usage--compact', t.usageTab || (t.kind === 'team' && !t.single && !(hdrW >= USAGE_FULL_MIN_PX)));
-    if (el.parentNode !== beforeEl.parentNode || el.nextSibling !== beforeEl) beforeEl.parentNode.insertBefore(el, beforeEl);
+    // 0.28.12: always the bars alone, on the agent's pill; the figures and reset times are in its hover (the tab's tooltip, the
+    // agent button's card). The whole meter with "5h · wk" figures (2026-12-04, for a wide lane) went with the separate meter.
+    el.classList.add('aiondx-usage--compact');
+    el.classList.toggle('aiondx-usage--inpill', !!pill);
+    if (pill) {
+      if (el.parentNode !== pill || pill.firstChild !== el) pill.insertBefore(el, pill.firstChild);
+      if (pill.getAttribute('data-meter') !== '1') pill.setAttribute('data-meter', '1');
+    } else if (el.parentNode !== beforeEl.parentNode || el.nextSibling !== beforeEl) beforeEl.parentNode.insertBefore(el, beforeEl);
     // An account with no 5-hour window (Ultra, from 2026-10-30) has no 5-hour figure in its readings: the meter then shows the week alone.
     var has5 = !!windowNow(fiveRaw), hasWeek = !codex || !!windowNow(weekRaw);
     var five = windowNow(fiveRaw) || { u: 0 }, week = windowNow(weekRaw) || { u: 0 };
@@ -7371,13 +7551,11 @@
       (!codex && !has5 ? ' (this plan has no 5-hour limit)' : '') +
       '. Read at ' + new Date(Number(a.at) || Date.now()).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }) +
       (stale ? ' (' + ageText(Date.now() - (Number(a.at) || 0)) + '; it may be higher now)' : '') + '.';
-    if (el.title !== tip) { el.title = tip; el.setAttribute('aria-label', tip); }
+    // inside the agent button its hover card says this (two tooltips at once otherwise); the words stay for a screen reader
+    if (el.getAttribute('aria-label') !== tip) el.setAttribute('aria-label', tip);
+    var shownTip = pill ? '' : tip;
+    if (el.title !== shownTip) el.title = shownTip;
     el.setAttribute('data-limit', five.status === 'rejected' || week.status === 'rejected' ? 'reached' : '');
-    // Too narrow for the whole meter: it gives way, and hovering the account pill shows the same figures.
-    if (!el.classList.contains('aiondx-usage--compact')) {
-      el.removeAttribute('data-narrow');
-      if (tx.scrollWidth > tx.clientWidth + 1) el.setAttribute('data-narrow', '1');
-    }
   }
   /** The account pill's hover card: which agent, and what its usage looks like now. */
   function fillAcctTip(el, pill) {
@@ -7387,18 +7565,22 @@
     box.innerHTML = '<div class="aiondx-tip-title"></div><div class="aiondx-tip-body"></div><ul class="aiondx-tip-list"></ul><div class="aiondx-tip-foot"></div>';
     box.querySelector('.aiondx-tip-title').textContent = 'Agent: ' + (cur ? agentName(cur.id) : 'not known yet');
     var body = box.querySelector('.aiondx-tip-body'), list = box.querySelector('.aiondx-tip-list');
-    var a = info && info.backend === 'claude' ? usageOf(convId) : null;
+    var codex = !!(info && info.backend === 'codex');
+    var a = info && info.backend === 'claude' ? usageOf(convId) : codex ? codexPlanOf(convId) : null;
     if (a) {
       var lines = [windowText('5-hour window', a.five_hour), windowText('Week', a.seven_day)].filter(Boolean);
       lines.forEach(function (x) { var li = document.createElement('li'); li.textContent = x; list.appendChild(li); });
       var age = Date.now() - (Number(a.at) || 0);
-      body.textContent = 'Claude usage' + acctName(a) + ', read ' + ageText(age) + (age > USAGE_STALE_MS ? '; it may be higher now.' : '.');
+      body.textContent = (codex ? 'ChatGPT / Codex usage' + (a.account && a.accountId && a.accountId !== 'default' ? ', ' + a.account : '') : 'Claude usage' + acctName(a)) +
+        ', read ' + ageText(age) + (age > USAGE_STALE_MS ? '; it may be higher now.' : '.');
     } else {
-      body.style.display = info && info.backend === 'claude' ? '' : 'none';
-      body.textContent = 'No usage reading yet. It appears after this chat\u2019s Claude makes its next request.';
+      body.style.display = info && (info.backend === 'claude' || codex) ? '' : 'none';
+      body.textContent = 'No usage reading yet. It appears after this chat\u2019s ' + (codex ? 'Codex' : 'Claude') + ' makes its next request.';
     }
     if (!list.firstChild) list.style.display = 'none';
-    box.querySelector('.aiondx-tip-foot').textContent = 'Click to switch this chat to another agent.';
+    box.querySelector('.aiondx-tip-foot').textContent = pill.getAttribute('data-meter') === '1' && !codex
+      ? 'Click the bars for usage settings and alerts; anywhere else on it to switch this chat to another agent.'
+      : 'Click to switch this chat to another agent.';
   }
   function acctPill(node) { return node && node.closest ? node.closest('.aiondx-acct') : null; }
   function watchAcctHover() {
@@ -9842,6 +10024,12 @@
     '.aiondx-places-findit,.aiondx-places-gplace,.aiondx-places-gclear{flex:0 0 auto}',
     '.aiondx-places-empty{padding:18px 12px;font-size:13px;color:var(--color-text-3)}',
     '.aiondx-places-status{min-height:18px;margin-top:8px}',
+    '.aiondx-places-failed{margin:0 0 8px;padding:8px 10px;border:1px solid rgb(var(--danger-3));border-radius:8px;background:rgba(var(--danger-6),.06);display:flex;flex-direction:column;gap:6px;max-height:160px;overflow:auto}',
+    '.aiondx-places-failed[hidden]{display:none}',
+    '.aiondx-places-failed-head{font-size:12px;color:var(--color-text-2)}',
+    '.aiondx-places-failed-row{display:flex;align-items:center;gap:8px}',
+    '.aiondx-places-failed-text{display:flex;flex-direction:column;min-width:0;flex:1}',
+    '.aiondx-places-failed-row .aiondx-places-where{color:rgb(var(--danger-6))}',
     '.aiondx-places-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:8px}',
     '.aiondx-places-gap{flex:1 1 auto}',
     '.aiondx-places-menu{position:fixed;z-index:10060;min-width:260px;max-width:min(520px,90vw);padding:4px;border:1px solid var(--color-border-2);border-radius:8px;background:var(--color-bg-popup, var(--color-bg-2));box-shadow:0 8px 24px rgba(0,0,0,.25)}',
@@ -9914,7 +10102,6 @@
     '.aiondx-usage-text{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}',
     '.aiondx-usage[data-no5h="1"] .aiondx-usage-bar[data-w="5h"]{display:none}',   // a plan with no 5-hour window (Ultra): the week bar alone
     '.aiondx-usage[data-limit="reached"] .aiondx-usage-text{color:rgb(var(--danger-6))}',
-    '.aiondx-usage[data-narrow="1"] .aiondx-usage-text{display:none}',
     '.aiondx-usage[data-stale="1"]{opacity:.55}',
     '.aiondx-usage--compact{margin-inline-end:4px}',
     '.aiondx-usage{cursor:pointer}',
@@ -9952,6 +10139,13 @@
     '.aiondx-viewer-stage img{max-width:100%;max-height:100%;object-fit:contain;user-select:none;transition:transform .08s ease-out}',
     'body:has(.aiondx-viewer) .aiondx-toasts{z-index:10090}',
     '.aiondx-usage--compact .aiondx-usage-text{display:none}',
+    '.aiondx-acct[data-meter="1"] .aiondx-acct-icon{display:none}',
+    '.aiondx-usage.aiondx-usage--inpill{margin-inline-end:6px;padding:4px 0}',
+    '.aiondx-usage.aiondx-usage--inpill .aiondx-usage-bars{width:30px}',
+    '.aiondx-acct[data-meter="1"] .aiondx-acct-label:empty{display:none}',
+    // a team column's agent button is a 24 px circle; with bars in it, it becomes a short round-ended pill so the bars sit inside it
+    '.aiondx-acct.aiondx-acct--compact[data-meter="1"]{width:auto;padding:0 7px;border-radius:12px}',
+    '.aiondx-acct--compact .aiondx-usage.aiondx-usage--inpill{margin-inline-end:0}',
     '.aiondx-usage--compact .aiondx-usage-bars{width:36px}',
     // Respond now: a small tick box in each message box's top-right corner (inside the box's top padding),
     // and a bolt to the left of a message still waiting in the queue.
@@ -11444,8 +11638,8 @@
   // scope, text, due, at }), so it survives closing the app and shows in any window. Every window checks every 5 seconds
   // and sends what is due through the same route a Loop nudge takes; a window claims a record in the store first, so two
   // windows do not both send it. A message due while the app was closed goes out when it opens, and the notice says it
-  // was late. Text only; attachments in the box are not scheduled. Menu: the button's popover lists what is waiting,
-  // with Send now and Cancel.
+  // was late. Since 0.28.12 (R-180) the files attached in the box go with the words (see boxFiles and schedKeepFiles); a message can be
+  // files alone. Menu: the button's popover lists what is waiting, with its files, and Send now and Cancel.
   var SCHED_STORE = 'aiondx.sched.';
   var SCHED_LS = KEY_PREFIX + 'sched';
   var SCHED_CLAIM_MS = 120000;      // a claim this old belongs to a window that died
@@ -11462,8 +11656,23 @@
     '<path d="M12 10.3v3.4l2.2 1.4M9.8 3.5h4.4M12 3.5V7" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
 
   function validSched(r) {
-    return !!r && typeof r === 'object' && typeof r.id === 'string' && typeof r.text === 'string' && !!r.text.trim() && Number(r.due) > 0 &&
-      /^(conv|team)\./.test(String(r.scope || ''));
+    return !!r && typeof r === 'object' && typeof r.id === 'string' && typeof r.text === 'string' && (!!r.text.trim() || schedFiles(r).length > 0) &&
+      Number(r.due) > 0 && /^(conv|team)\./.test(String(r.scope || ''));
+  }
+  /** A scheduled message's files: AionCore's file references ({ kind: 'local' | 'upload' | 'project', ... }), as its send takes them. */
+  function schedFiles(r) {
+    return r && Array.isArray(r.files) ? r.files.filter(function (f) { return f && typeof f === 'object' && typeof f.kind === 'string'; }) : [];
+  }
+  function fileNameOf(ref) {
+    var p = String((ref && (ref.kind === 'project' ? ref.relative_path : ref.path)) || '');
+    return p.split(/[\\/]/).pop() || p;
+  }
+  /** What a scheduled message says, for a notice or its line in the list: its words, and its files by name. */
+  function schedSummary(r) {
+    var names = schedFiles(r).map(fileNameOf);
+    var words = quoteOf(r.text);
+    var files = names.length ? (names.length === 1 ? names[0] : names.length + ' files: ' + names.join(', ')) : '';
+    return words ? (files ? '"' + words + '" with ' + files : '"' + words + '"') : files;
   }
   function schedLocal() {
     try { var a = JSON.parse(localStorage.getItem(SCHED_LS)); return Array.isArray(a) ? a.filter(validSched) : []; } catch (e) { return []; }
@@ -11496,6 +11705,7 @@
     body[SCHED_STORE + id] = null;
     return putPrefs(body);
   }
+  var schedPruned = false;
   function takeSched(data) {
     var next = {};
     Object.keys(data).forEach(function (k) {
@@ -11504,6 +11714,8 @@
       if (validSched(v)) next[v.id] = v;
     });
     schedStore = next;
+    // once a window, when the store has answered: copies of messages sent over 30 days ago, or of ones no longer waiting, go (0.28.12)
+    if (!schedPruned) { schedPruned = true; schedDx('schedprune', { keep: Object.keys(next).concat(Object.keys(schedUnsynced)) }); }
     Object.keys(schedUnsynced).forEach(function (id) {
       if (next[id]) { delete schedUnsynced[id]; return; }
       var body = {};
@@ -11526,20 +11738,94 @@
     return d.toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric' }) + ' ' + time;
   }
 
-  /** Put this box's text on the schedule, due at dueMs, and empty the box. */
-  function scheduleSend(t, dueMs) {
+  /** The files attached in a message box, read from AionUi's own send box (0.28.12, R-180): the uploads it shows as chips above the
+   *  box (FilePreview elements with a path and onRemove, in SendBox's prefix) and the files and folders picked for this message
+   *  (SendBox's selectedWorkspaceItems, set with onSelectedWorkspaceItemsChange). AionUi sends them as collectChatFileRefs does: an upload
+   *  by its path, a picked item by its chatRef. null when the box is not the shape AionUi 2.2 draws. */
+  function boxFiles(box) {
+    try {
+      var key = box && Object.keys(box).filter(function (k) { return k.indexOf('__reactFiber$') === 0; })[0];
+      var f = key ? box[key] : null;
+      for (var depth = 0; f && depth < 60; f = f.return, depth++) {
+        var p = f.memoizedProps;
+        if (!p || typeof p !== 'object' || typeof p.onSend !== 'function' || !('prefix' in p || 'selectedWorkspaceItems' in p)) continue;
+        var uploads = [];
+        (function walk(n, d) {
+          if (!n || d > 14) return;
+          if (Array.isArray(n)) { n.forEach(function (x) { walk(x, d + 1); }); return; }
+          if (typeof n !== 'object' || !n.props) return;
+          if (typeof n.props.path === 'string' && typeof n.props.onRemove === 'function') { uploads.push({ path: n.props.path, remove: n.props.onRemove }); return; }
+          walk(n.props.children, d + 1);
+        })(p.prefix, 0);
+        var items = Array.isArray(p.selectedWorkspaceItems) ? p.selectedWorkspaceItems.filter(function (i) { return i && (typeof i === 'string' || i.path || i.chatRef); }) : [];
+        return { uploads: uploads, items: items, setItems: typeof p.onSelectedWorkspaceItemsChange === 'function' ? p.onSelectedWorkspaceItemsChange : null };
+      }
+    } catch (e) { /* not the shape known */ }
+    return null;
+  }
+  /** Copies of a message's uploads kept by AionDX (the main process, userData\aiondx-sched-files\<id>), so a picture in the temp folder
+   *  that is cleaned away before the message is due still goes. Without the main process (WebUI) the uploads are sent from where they are. */
+  async function schedKeepFiles(id, paths) {
+    if (!paths.length) return { ok: true, paths: [] };
+    if (!window.aiondxDx || typeof window.aiondxDx.call !== 'function') return { ok: true, paths: paths, kept: false };
+    var r = await window.aiondxDx.call('schedkeep', { id: id, files: paths });
+    return r && r.ok ? { ok: true, paths: r.paths, kept: true } : { ok: false, error: (r && r.error) || 'AionDX could not keep a copy of the files.' };
+  }
+  function schedDx(op, args) { try { if (window.aiondxDx && typeof window.aiondxDx.call === 'function') window.aiondxDx.call(op, args).catch(function () {}); } catch (e) { /* not in the app */ } }
+  /** Take the files off the box once they are scheduled. An upload chip's onRemove keeps the list it was drawn with, so they go one at a
+   *  time, the box read again after each (two removed from one drawing would put the first back). */
+  async function clearBoxFiles(box) {
+    for (var i = 0; i < 40; i++) {
+      var bf = boxFiles(box);
+      if (!bf) return false;
+      if (bf.items.length && bf.setItems) { bf.setItems([]); await new Promise(function (r) { setTimeout(r, 40); }); continue; }
+      if (!bf.uploads.length) return true;
+      bf.uploads[0].remove();
+      await new Promise(function (r) { setTimeout(r, 40); });
+    }
+    return false;
+  }
+  var schedBusyBox = {};
+  /** Put this box's words and files on the schedule, due at dueMs, and empty the box. */
+  async function scheduleSend(t, dueMs) {
     var box = draftBox(t);
     var text = box ? String(box.value || '') : '';
-    if (!text.trim()) { toast('Nothing to schedule.', 'Type the message first.'); return false; }
-    if (filesAttached(box)) { toast('Not scheduled: a file is attached.', 'A scheduled message carries words only. Your message and the file are still in the box: send them now, or take the file off and schedule the words.'); return false; }
+    var chips = filesAttached(box);
+    var bf = box ? boxFiles(box) : null;
+    if (chips && (!bf || (!bf.uploads.length && !bf.items.length))) {
+      // AionUi's box is not the shape AionDX knows: never take the words and leave the files behind (2026-12-13)
+      toast('Not scheduled: AionDX could not read the files attached here.', 'Your message and its files are still in the box. Send them now, or tell AionDX\u2019s developer: this AionUi box is new to it.');
+      return false;
+    }
+    var picked = bf ? bf.items : [];
+    var uploads = bf ? bf.uploads.map(function (u) { return u.path; }) : [];
+    if (!text.trim() && !uploads.length && !picked.length) { toast('Nothing to schedule.', 'Type the message or attach a file first.'); return false; }
     if (!(dueMs >= Date.now() + SCHED_MIN_MS)) { toast('That time has passed.', 'Pick a time that is still ahead.'); return false; }
-    var rec = { v: 1, id: Date.now().toString(36) + Math.random().toString(36).slice(2, 6), scope: draftScope(t), text: text.slice(0, DRAFT_MAX_CHARS), due: dueMs, at: Date.now() };
-    schedPut(rec);
-    setComposerValue(box, '');
-    saveDraft(rec.scope, '', true);
-    notify(t, 'Scheduled for ' + whenText(dueMs) + '.', '"' + quoteOf(text) + '"');
-    renderSched();
-    return true;
+    if (schedBusyBox[t.key]) return false;
+    schedBusyBox[t.key] = true;
+    try {
+      var id = Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+      var kept = await schedKeepFiles(id, uploads);
+      if (!kept.ok) { toast('Not scheduled: ' + String(kept.error).replace(/\.$/, '') + '.', 'Your message and its files are still in the box.'); return false; }
+      var files = kept.paths.map(function (p) { return kept.kept ? { kind: 'local', path: p } : { kind: 'upload', path: p }; });
+      var seen = {};
+      files.forEach(function (f) { seen[f.kind + '\u0000' + f.path] = 1; });
+      picked.forEach(function (i) {
+        var ref = typeof i === 'string' ? { kind: 'upload', path: i } : i.chatRef && typeof i.chatRef.kind === 'string' ? i.chatRef : { kind: 'upload', path: i.path };
+        var k = ref.kind + '\u0000' + (ref.kind === 'project' ? ref.pe_id + '\u0000' + ref.relative_path : ref.path);
+        if (!seen[k]) { seen[k] = 1; files.push(ref); }
+      });
+      var rec = { v: 1, id: id, scope: draftScope(t), text: text.slice(0, DRAFT_MAX_CHARS), due: dueMs, at: Date.now() };
+      if (files.length) { rec.files = files; rec.kept = !!kept.kept; }
+      schedPut(rec);
+      setComposerValue(box, '');
+      saveDraft(rec.scope, '', true);
+      var cleared = files.length ? await clearBoxFiles(box) : true;
+      notify(t, 'Scheduled for ' + whenText(dueMs) + '.', schedSummary(rec));
+      if (!cleared) toast('Scheduled with its files, but the box still shows them.', 'Take them off before you send anything else, or they go with it too.');
+      renderSched();
+      return true;
+    } finally { delete schedBusyBox[t.key]; }
   }
   /** Take the record in the store for this window before sending it, so another open window does not send it too. */
   async function schedClaim(rec) {
@@ -11568,14 +11854,22 @@
       if (!(await schedClaim(rec))) return;
       var t = schedTarget(rec.scope);
       if (!t) { schedFail(rec, 'its chat is not known'); return; }
+      var body = { content: rec.text, files: schedFiles(rec) };
       var r = t.kind === 'conv'
-        ? await postJson('/api/conversations/' + t.convId + '/messages', { content: rec.text })
-        : await postJson('/api/teams/' + t.teamId + '/agents/' + encodeURIComponent(t.slotId) + '/messages', { content: rec.text });
+        ? await postJson('/api/conversations/' + t.convId + '/messages', body)
+        : await postJson('/api/teams/' + t.teamId + '/agents/' + encodeURIComponent(t.slotId) + '/messages', body);
       if (r.status === 401 || r.status === 403 || r.status === 404) { schedFail(rec, 'the chat refused it (' + r.status + ')'); return; }
+      // a file that is gone or a message AionCore will not take is not retried every 5 seconds: it waits in the list, with AionCore's reason
+      if (r.status === 400 || r.status === 422) {
+        var why = ''; try { var jb = await r.json(); why = String((jb && (jb.error || jb.message)) || ''); } catch (e) { why = ''; }
+        schedFail(rec, why ? 'AionCore refused it: ' + why.replace(/\.$/, '') : 'AionCore refused it (' + r.status + ')');
+        return;
+      }
       if (!r.ok) return;   // transient: the next check tries again
       schedRemove(rec.id);
+      if (rec.kept) schedDx('schedsent', { id: rec.id });
       var late = Date.now() - rec.due > SCHED_LATE_MS;
-      notify(t, 'Scheduled message sent' + (late ? ' late (it was due at ' + hhmm(rec.due) + ')' : '') + '.', '"' + quoteOf(rec.text) + '"');
+      notify(t, 'Scheduled message sent' + (late ? ' late (it was due at ' + hhmm(rec.due) + ')' : '') + '.', schedSummary(rec));
       applyUserSent(t, rec.text);
       renderSched();
     } finally {
@@ -11587,7 +11881,7 @@
     var failed = Object.assign({}, rec, { failed: reason, claim: null });
     schedStore[rec.id] = failed;
     schedPut(failed);
-    if (t) notify(t, 'A scheduled message could not be sent: ' + reason + '.', '"' + quoteOf(rec.text) + '"');
+    if (t) notify(t, 'A scheduled message could not be sent: ' + reason + '.', schedSummary(rec));
     renderSched();
   }
   /** Send what is due. Waits for the store to answer first, so a message another window already sent is not sent twice. */
@@ -12088,11 +12382,20 @@
     var named = list.filter(function (j) { return j && String(j.name || '') === btn._name; });
     var job = named.filter(function (j) { return here && (j.conversation_id === here || (j.metadata && j.metadata.conversation_id === here)); })[0] || named[0];
     if (!job) { btn.disabled = false; btn.textContent = 'Run the task now'; toast('The task "' + btn._name + '" was not found.', 'It may have been renamed or deleted: Scheduled Tasks lists them all.'); return; }
-    var res = await sendJson('POST', '/api/cron/jobs/' + encodeURIComponent(job.id) + '/run');
-    if (res && res.ok) { btn.textContent = 'Started'; toast('Running "' + btn._name + '" now.', 'Its result comes into its chat as usual.'); return; }
+    var res = null, body = null;
+    try { res = await sendJson('POST', '/api/cron/jobs/' + encodeURIComponent(job.id) + '/run'); } catch (e) { res = null; }
+    try { body = res ? await res.json() : null; } catch (e) { body = null; }
+    var data = body && body.data !== undefined ? body.data : body;
+    if (res && res.ok) {
+      // 0.28.12 (core-0032): a chat in the middle of a turn runs the task when the turn ends, and says so in the chat
+      if (data && data.runs_after_turn) { btn.textContent = 'Runs after this turn'; toast('"' + btn._name + '" runs as soon as the chat\u2019s current turn ends.', 'Its result comes into its chat as usual.'); return; }
+      btn.textContent = 'Started'; toast('Running "' + btn._name + '" now.', 'Its result comes into its chat as usual.'); return;
+    }
     btn.disabled = false;
     btn.textContent = 'Run the task now';
-    toast('The task did not start (' + (res ? res.status : 'no answer') + ').', 'Scheduled Tasks can run it too.');
+    // AionCore's own reason (core-0032 names the folder and why), not just the status (0.28.12: it said only "(400)")
+    var why = body && (body.error || body.message) ? String(body.error || body.message) : '';
+    toast('The task did not start' + (why ? ': ' + why.replace(/\.$/, '') + '.' : ' (' + (res ? res.status : 'no answer') + ').'), 'Scheduled Tasks can run it too.');
   }
   function renderSched() {
     try { paintMissedTasks(); } catch (e) { console.log('[dx] missed tasks', e); }
@@ -12124,7 +12427,7 @@
       limitNotice(t);
       var btn = wrap.firstChild;
       var box = draftBox(t);
-      var has = !!(box && String(box.value || '').trim());
+      var has = !!(box && String(box.value || '').trim()) || filesAttached(box) > 0;
       var n = schedPending(draftScope(t)).length;
       var ok = has || n > 0;
       btn.disabled = !ok;
@@ -12208,7 +12511,7 @@
     var t = wrap._t;
     var scope = draftScope(t);
     var box = draftBox(t);
-    var has = !!(box && String(box.value || '').trim());
+    var has = !!(box && String(box.value || '').trim()) || filesAttached(box) > 0;
     // A request of 2026-10-13: the fixed times (15 minutes, 1 hour, 3 hours, tomorrow 9:00) were not enough. Two ways to say when:
     // "In" a number of days, hours and minutes typed by hand, or "At" a date (today at first) and a time.
     m.innerHTML = '<div class="arco-dropdown-menu"><div class="arco-dropdown-menu-group-title">Send this message later</div>' +
@@ -12271,10 +12574,12 @@
       ev.stopPropagation();
       var ms = chosen();
       if (!(ms > 0)) { toast(schedMode === 'in' ? 'Type how long to wait first.' : 'Pick a date and time first.'); return; }
-      if (scheduleSend(t, ms)) closeSchedMenu();
+      scheduleSend(t, ms).then(function (done) { if (done) closeSchedMenu(); }, function (e) { console.log('[dx] schedule', e); });
     });
     refreshPick();
-    m.querySelector('.aiondx-sched-note').textContent = has ? 'Text only: attachments in the box are not scheduled.' : 'Type the message in the box first.';
+    var nf = filesAttached(box);
+    m.querySelector('.aiondx-sched-note').textContent = !has ? 'Type the message in the box, or attach a file, first.'
+      : nf ? 'The ' + (nf === 1 ? 'file' : nf + ' files') + ' in the box go' + (nf === 1 ? 'es' : '') + ' with it.' : '';
     var list = m.querySelector('.aiondx-sched-list');
     var items = schedPending(scope);
     m.querySelector('.aiondx-sched-waiting-title').style.display = items.length ? '' : 'none';
@@ -12285,7 +12590,8 @@
       row.innerHTML = '<span class="aiondx-sched-item-when"></span><span class="aiondx-sched-item-text"></span>' +
         '<span class="aiondx-sched-item-btns"><button type="button" class="aiondx-bg-reset aiondx-sched-now">Send now</button><button type="button" class="aiondx-bg-reset aiondx-sched-cancel">Cancel</button></span>';
       row.querySelector('.aiondx-sched-item-when').textContent = r.failed ? 'Failed: ' + r.failed : whenText(r.due);
-      row.querySelector('.aiondx-sched-item-text').textContent = quoteOf(r.text);
+      row.querySelector('.aiondx-sched-item-text').textContent = schedSummary(r);
+      row.querySelector('.aiondx-sched-item-text').title = [r.text].concat(schedFiles(r).map(function (f) { return '\u2022 ' + fileNameOf(f); })).filter(Boolean).join('\n');
       var nowBtn = row.querySelector('.aiondx-sched-now');
       if (r.failed) nowBtn.textContent = 'Try again';
       nowBtn.addEventListener('click', function (ev) {
@@ -12301,6 +12607,7 @@
         ev.preventDefault();
         ev.stopPropagation();
         schedRemove(r.id);
+        if (r.kept) schedDx('scheddrop', { id: r.id });
         renderSched();
         if (schedMenu === m) fillSchedMenu(m, wrap);
       });
@@ -13359,7 +13666,7 @@
         var uc = usageConv[c.conv], id = 'limit:' + (lim.acct || (uc && uc.acct) || c.conv) + ':' + lim.until;
         if (seenLim[id]) return;
         seenLim[id] = 1;
-        list.push({ id: id, kind: 'limit', conv: c.conv, who: '', slot: null, team: null, title: (lim.provider || 'Claude') + ' account at its ' + lim.name + ' limit until ' + hhmm(lim.until),
+        list.push({ id: id, kind: 'limit', conv: c.conv, who: '', slot: null, team: null, title: (lim.provider ? lim.provider + ' account' : 'The agent\u2019s account') + ' at its ' + lim.name + ' limit until ' + hhmm(lim.until),
           text: 'Nothing sent to an agent on this account is answered until then, so the Loop waits. The Loop switches off at the reset and nothing starts without you; another of your accounts can carry on now (the agent button).', action: null });
       });
       // skills waiting in a project are one thing, not one per team member (November 16th, 2026: a card per member)
@@ -15141,12 +15448,19 @@
   // opens on the Welcome screen, marks it seen without showing it.
   var WHATS_NEW = {
     // the release being built: its date is set the day it is released (the Changelog shows it)
-    release: '0.28.11', date: '2026-12-14',
+    release: '0.28.12', date: '2026-12-17',
     items: [
-      ['A new agent in a lane knows its history', 'Swap the agent in a team lane and the one that takes over starts with the lane\u2019s newest messages (60,000 characters, about 15,000 tokens), and searches the rest whenever it needs to. An agent that comes back gets what was said while it was away. A line in the lane marks where it changed hands. Change the amount in Settings > AionDX > Chats and drives > Team lanes.']
+      ['Run now runs', 'Run now in Scheduled Tasks, and Run the task now on a missed task\u2019s notice in its chat, run the task, also when its chat has moved to another folder since the task was made. On a chat in the middle of a turn the button says Runs after this turn, and the task runs as soon as the turn ends. When a task cannot run, the notice gives the reason, such as a drive that is not connected or a folder that is gone.'],
+      ['Send later takes files', 'Send later sends the files and pictures in the message box with your words, at the time you choose, and a file with no words can be scheduled too. AionDX keeps its own copy of each file until the message goes, so a pasted picture still goes after its temporary file is cleaned away, and the list of waiting messages names the files.'],
+      ['ChatGPT picks up where it left off', 'A ChatGPT (Codex) chat no longer reloads its whole history each time it wakes, and the \u201cFull-history hydration is deprecated\u201d notice is gone. When ChatGPT\u2019s plan hits its usage limit, the chat shows ChatGPT\u2019s own message (with the time it resets, when ChatGPT gives one), AionDX stops retrying, and the Loop waits for that time.'],
+      ['One usage meter, on the agent button', 'Claude and ChatGPT agents show their 5-hour and weekly bars in one place: on the agent button beside the model picker, in a chat and in each team column, and on each lane\u2019s tab in a team\u2019s single view. Point at it for the figures and the reset times; click the bars for the usage settings. The separate meter at the top of a chat is gone.'],
+      ['Chats between PCs keep everything', 'A chat or team kept on a drive and used on two PCs keeps what both of them wrote: when both changed it, both sides\u2019 messages are kept, in time order, and a PC never writes over a copy on the drive that has messages it has not seen. A chat that cannot come in is listed in Settings > Chats and drives > Where your chats live with the reason and a Try again button. Name its folder after its chat gives a package folder its chat\u2019s new name.'],
+      ['Fixes', 'A chat moved to another folder or drive is watched there again: its files show up as they change, and a file attached from its folder goes. AionDX no longer asks AionCore about deleted chats every time it starts, or reads every chat one by one for the usage meters. DX Docs no longer leaks a listener each time a chat opens.'],
     ],
     // earlier releases' items, shown to anyone who has not seen them (someone updating from 0.27.4 sees 0.27.5's too)
-    earlier: [{ release: '0.28.10', date: '2026-12-14', items: [
+    earlier: [{ release: '0.28.11', date: '2026-12-14', items: [
+      ['A new agent in a lane knows its history', 'Swap the agent in a team lane and the one that takes over starts with the lane\u2019s newest messages (60,000 characters, about 15,000 tokens), and searches the rest whenever it needs to. An agent that comes back gets what was said while it was away. A line in the lane marks where it changed hands. Change the amount in Settings > AionDX > Chats and drives > Team lanes.']
+    ] }, { release: '0.28.10', date: '2026-12-14', items: [
       ['A lane keeps its chat', 'In a team lane, click the agent button beside the model picker and pick another agent under Swap this member for: the lane keeps every message so far, in order, and swapping back keeps them too. An agent that worked in that lane before picks up its own session, but it has not read what the other agent did there, so tell it. A swap made by an agent (aiondx team replace) works the same way.'],
       ['Add an agent', 'Click + Add agent at the end of the new-chat page\u2019s agent row, in any chat\u2019s agent button, or in Settings > Account. Type a name at the top: it is the name everywhere, exactly as you typed it, brackets and all. Then press Sign in with Browser beside Claude or ChatGPT; Configure permissions opens set to the most that provider gives, and Continue in browser signs it in. The personal and work choice is gone: an agent added here works in every project. Each sign-in stays in its own folder on this PC.'],
       ['ChatGPT accounts', 'Pick ChatGPT in + Add agent to sign in a ChatGPT account through Codex, in your browser, with a code, or with an API key. Each one gets a pill on the new-chat page, ChatGPT (its name), and a Codex chat\u2019s agent button lists them: picking another moves the chat there with its memory. Settings > Account lists them with Sign in again and Remove. The usage bars, usage alerts and the Loop\u2019s wait at a limit read the account the chat runs on. A PC without Codex gets an Install Codex button.'],
@@ -15461,12 +15775,14 @@
     // 'ctx3' (0.27.7, the ring's click menu); 'ctx2' corrected 0.27.2's wording; each new id shows the tip again to those who put it away
     { id: 'ctx3', sel: '.context-usage-indicator', title: 'How full this chat is',
       text: 'The ring fills as the chat\u2019s memory fills; a blue snowflake on it means its cache has expired. Click the ring to compact now, or to switch compaction by itself on or off.' },
-    { id: 'account2', sel: '[data-testid="aiondx-account"]', title: 'Which Claude account',
-      text: 'This chat runs on the account named here. Click it to move the chat to another of your accounts, or + Add agent to sign in another.' },
+    // 'account3' (0.28.12): the button carries the account's usage bars too
+    { id: 'account3', sel: '[data-testid="aiondx-account"]', title: 'Which account, and how much is used',
+      text: 'This chat runs on the account named here; its two bars show how much of the 5-hour and weekly limits is used (point at it for the figures). Click the bars for the usage settings, or the rest of the button to move the chat to another account or + Add agent.' },
     { id: 'answernow', sel: '[data-testid="aiondx-answer-now"]', title: 'Answer it now',
       text: 'The agent has this message but reads it only after the step it is on. Press the bolt to stop that step; your message starts its next turn.' },
-    { id: 'sched', sel: '[data-testid="aiondx-sched-btn"]', title: 'Schedule send',
-      text: 'Type a message, then click this to pick a time; it is sent then. A number on it counts the messages waiting.' },
+    // 'sched2' (0.28.12): files go too
+    { id: 'sched2', sel: '[data-testid="aiondx-sched-btn"]', title: 'Schedule send',
+      text: 'Type a message or attach files, then click this to pick a time; the words and files are sent then. A number on it counts the messages waiting.' },
     { id: 'bolt', sel: '[data-testid="aiondx-solo-bolt"]', title: 'Answer this now',
       text: 'Shows while the agent works and you have typed something. Click it to stop the agent’s current step and have it answer you right away; Enter instead waits for its next step.' },
     { id: 'menu', sel: '[data-testid="aiondx-chat-menu"]', title: 'This chat’s menu',

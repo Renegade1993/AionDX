@@ -15,6 +15,7 @@ const check = (name, ok, detail) => { if (ok) pass++; else fail++; console.log((
     await app.overrideScript('aiondx-ui.js', path.join(__dirname, '..', 'patches', '0001-renderer-dx', 'aiondx-ui.js'));
     for (let i = 0; i < 90; i++) { await sleep(1000); const st = await app.js('({ dx: !!window.__aionDx, build: window.__aionDx && window.__aionDx.build, port: window.__backendPort || null })'); if (st && st.dx && st.port && st.build === '2026-10-09.1') break; }
     console.log('build', await app.js('window.__aionDx && window.__aionDx.build'));
+    await app.firstRunDone();   // the first-run setup and its one page reload, before anything is made
     await app.js(`(() => { const s = document.createElement('style'); s.textContent = '.aiondx-welcome-backdrop{display:none !important}'; document.head.appendChild(s); return 0; })()`);
     await app.js(`window.__t = {
       base: 'http://127.0.0.1:' + window.__backendPort,

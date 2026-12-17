@@ -124,6 +124,44 @@ const root = fs.mkdtempSync(path.join(os.tmpdir(), 'aiondx-dxdocs-main-'));
     await sleep(500);
     check('a folder already there is watched straight away', sent.some(([, p]) => p.kind === 'changed' && p.id === 'later'), JSON.stringify(sent));
     await svc.handle({ op: 'unwatch', docsDir: dir }, wc);
+    // one window watching over and over (each chat it opens) keeps one 'destroyed' listener (December 17th, 2026: Electron warned of a leak
+    // at eleven), and closing it stops every watch it had
+    const wc2 = Object.assign(new EventEmitter(), { isDestroyed: () => false, send: () => {} });
+    const ws2 = path.join(root, 'ws2'); fs.mkdirSync(ws2);
+    const dir2 = (await svc.handle({ op: 'where', convId: 'c2', workspace: ws2 }, wc2)).docsDir;
+    for (let i = 0; i < 12; i++) await svc.handle({ op: 'watch', docsDir: i % 2 ? dir2 : dir }, wc2);
+    check('twelve watches from one window add one listener for its closing, not twelve', wc2.listenerCount('destroyed') === 1, wc2.listenerCount('destroyed'));
+    wc2.emit('destroyed');
+    check('and when the window closes, everything it watched stops', svc.watchers.size === 0, svc.watchers.size);
+
+    // Send later's files (0.28.12): copies kept per message, marked when sent, dropped on cancel, pruned when old
+    const up = path.join(root, 'upload'); fs.mkdirSync(up);
+    const pic = path.join(up, 'shot.png'), doc = path.join(up, 'notes.txt'), bigFile = path.join(up, 'big.bin');
+    fs.writeFileSync(pic, 'png-bytes'); fs.writeFileSync(doc, 'notes');
+    fs.writeFileSync(bigFile, Buffer.alloc(64 * 1024 * 1024, 7));
+    r = await svc.handle({ op: 'schedkeep', id: 'abc123', files: [pic, doc, bigFile] }, wc);
+    const keepDir = path.join(data, M.SCHED_DIR, 'abc123');
+    check('schedkeep copies each file into the message\'s own folder', r.ok && r.paths.length === 3 && r.paths.every((p) => path.dirname(p) === keepDir && fs.existsSync(p)) &&
+      fs.readFileSync(r.paths[0], 'utf8') === 'png-bytes' && fs.statSync(r.paths[2]).size === 64 * 1024 * 1024, JSON.stringify(r));
+    fs.unlinkSync(pic);
+    check('the copy outlives the original (the temp folder emptied)', fs.existsSync(path.join(keepDir, 'shot.png')));
+    r = await svc.handle({ op: 'schedkeep', id: 'gone12', files: [pic] }, wc);
+    check('a file already gone is refused with its name and nothing is kept', r.ok === false && /shot\.png is gone/.test(r.error) && !fs.existsSync(path.join(data, M.SCHED_DIR, 'gone12')), JSON.stringify(r));
+    r = await svc.handle({ op: 'schedkeep', id: '../x', files: [doc] }, wc).catch((e) => ({ ok: false, error: e.message }));
+    check('an id that is not one of Send later\'s is refused', r.ok === false && /Not a scheduled message id/.test(r.error), JSON.stringify(r));
+    await svc.handle({ op: 'schedkeep', id: 'twin01', files: [doc, path.join(up, 'notes.txt')] }, wc).then((x) => { r = x; });
+    check('two files of one name are both kept', r.ok && r.paths.length === 2 && r.paths[0] !== r.paths[1] && r.paths.every((p) => fs.existsSync(p)), JSON.stringify(r));
+    await svc.handle({ op: 'scheddrop', id: 'twin01' }, wc);
+    check('scheddrop (Cancel) removes the copies at once', !fs.existsSync(path.join(data, M.SCHED_DIR, 'twin01')));
+    await svc.handle({ op: 'schedsent', id: 'abc123' }, wc);
+    check('schedsent marks the message as sent', fs.existsSync(path.join(keepDir, '.sent')));
+    r = await svc.handle({ op: 'schedprune', keep: [] }, wc);
+    check('a sent message\'s copies stay a while (the agent reads them during its turn)', r.ok && r.removed === 0 && fs.existsSync(keepDir), JSON.stringify(r));
+    fs.writeFileSync(path.join(keepDir, '.sent'), String(Date.now() - 31 * 86400000));
+    await svc.handle({ op: 'schedkeep', id: 'wait01', files: [doc] }, wc);
+    const old = new Date(Date.now() - 3 * 86400000); fs.utimesSync(path.join(data, M.SCHED_DIR, 'wait01'), old, old);
+    r = await svc.handle({ op: 'schedprune', keep: ['wait01'] }, wc);
+    check('schedprune removes copies sent over 30 days ago and keeps a message still waiting', r.ok && r.removed === 1 && !fs.existsSync(keepDir) && fs.existsSync(path.join(data, M.SCHED_DIR, 'wait01')), JSON.stringify(r));
   } catch (e) {
     check('no exception', false, e.stack);
   } finally {

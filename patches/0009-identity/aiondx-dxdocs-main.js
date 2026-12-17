@@ -16,10 +16,75 @@ const exportAll = (md) => D.MD.exportAll(md);
 const PICTURE_MAX = 400 * 1048576;   // a picture bigger than this is not loaded into the page at all (it is offered to open from its folder)
 const PREVIEW_OVER = 8 * 1048576;    // a picture bigger than this is drawn in a doc from a smaller copy, full size on a click
 const PREVIEW_EDGE = 3000;           // the smaller copy's longest side
+// ---- Send later's files (0.28.12, R-180)
+// A message put on Send later takes the files attached in its box with it. A pasted or dropped file lives in AionCore's upload
+// folder under the system temp folder, which Windows or a cleaner may empty before the message is due, so AionDX keeps its own copy
+// of each one (userData\aiondx-sched-files\<message id>\) and the message sends that copy (a "local" file, which AionCore takes from
+// any path). The copy stays after the send, since the agent reads it during its turn and the chat shows it; schedprune removes a
+// sent message's copies after SCHED_KEEP_SENT_MS, and those of a message no longer waiting that was never sent. Cancel drops them at once.
+const SCHED_DIR = 'aiondx-sched-files';
+const SCHED_KEEP_SENT_MS = 30 * 86400000;
+const SCHED_ORPHAN_MS = 2 * 86400000;
+function schedFolder(dataDir, id) {
+  if (!dataDir || !/^[a-z0-9]{4,40}$/i.test(String(id || ''))) throw new Error('Not a scheduled message id: ' + String(id));
+  return path.join(dataDir, SCHED_DIR, String(id));
+}
+async function schedKeep(dataDir, id, files) {
+  const dir = schedFolder(dataDir, id);
+  const list = (Array.isArray(files) ? files : []).map(String).filter(Boolean);
+  for (const f of list) {
+    const st = await fs.promises.stat(f).catch(() => null);
+    if (!st) return { ok: false, error: 'The file ' + path.basename(f) + ' is gone from where it was attached (' + f + ').' };
+    if (!st.isFile()) return { ok: false, error: path.basename(f) + ' is not a file.' };
+  }
+  await fs.promises.mkdir(dir, { recursive: true });
+  const out = [];
+  try {
+    for (let i = 0; i < list.length; i++) {
+      const name = path.basename(list[i]);
+      let dst = path.join(dir, name);
+      if (out.some((o) => o.toLowerCase() === dst.toLowerCase())) dst = path.join(dir, (i + 1) + '-' + name);
+      await fs.promises.copyFile(list[i], dst);   // async: a big file does not hold up the window
+      out.push(dst);
+    }
+  } catch (e) {
+    await fs.promises.rm(dir, { recursive: true, force: true }).catch(() => {});
+    return { ok: false, error: 'AionDX could not keep a copy of the files: ' + String(e && e.message || e) };
+  }
+  return { ok: true, paths: out };
+}
+async function schedMark(dataDir, id) {
+  const dir = schedFolder(dataDir, id);
+  if (fs.existsSync(dir)) await fs.promises.writeFile(path.join(dir, '.sent'), String(Date.now()));
+  return { ok: true };
+}
+async function schedDrop(dataDir, id) {
+  await fs.promises.rm(schedFolder(dataDir, id), { recursive: true, force: true });
+  return { ok: true };
+}
+async function schedPrune(dataDir, keep) {
+  const root = path.join(dataDir || '', SCHED_DIR);
+  const waiting = new Set((Array.isArray(keep) ? keep : []).map(String));
+  const names = await fs.promises.readdir(root).catch(() => []);
+  let removed = 0;
+  for (const name of names) {
+    if (waiting.has(name) || !/^[a-z0-9]{4,40}$/i.test(name)) continue;
+    const dir = path.join(root, name);
+    const sent = Number(await fs.promises.readFile(path.join(dir, '.sent'), 'utf8').catch(() => '')) || 0;
+    const made = (await fs.promises.stat(dir).catch(() => null) || {}).mtimeMs || 0;
+    const old = sent ? Date.now() - sent > SCHED_KEEP_SENT_MS : Date.now() - made > SCHED_ORPHAN_MS;
+    if (!old) continue;
+    await fs.promises.rm(dir, { recursive: true, force: true }).catch(() => {});
+    removed++;
+  }
+  return { ok: true, removed };
+}
+
 function create(o) {
   const opts = o || {};
   const allowed = new Set();
   const watchers = new Map();   // docsDir -> { w, timer, subs:Set(webContents) }
+  const hooked = new WeakSet();  // windows that have their one 'destroyed' listener
   const dataDir = opts.dataDir || (() => null);
   const ok = (dir) => {
     const d = path.resolve(String(dir || ''));
@@ -67,7 +132,12 @@ function create(o) {
     }
     if (wc) {
       w.subs.add(wc);
-      if (wc.once) wc.once('destroyed', () => unwatch(dir, wc));
+      // One listener per window, whatever it watches: one per watch call passed Electron's limit of ten and it warned of a leak (December
+      // 17th, 2026: "11 destroyed listeners added to [WebContents]").
+      if (wc.once && !hooked.has(wc)) {
+        hooked.add(wc);
+        wc.once('destroyed', () => { for (const d of [...watchers.keys()]) unwatch(d, wc); });
+      }
     }
   }
   function unwatch(dir, wc) {
@@ -100,6 +170,11 @@ function create(o) {
       }
       return { ok: true, folders: out };
     }
+    // Send later's files (0.28.12, R-180), on this channel because it is the page's general one (no preload change)
+    if (op === 'schedkeep') return schedKeep(dataDir(), req.id, req.files);
+    if (op === 'schedsent') return schedMark(dataDir(), req.id);
+    if (op === 'scheddrop') return schedDrop(dataDir(), req.id);
+    if (op === 'schedprune') return schedPrune(dataDir(), req.keep);
     const dir = ok(req.docsDir);
     if (op === 'list') return { ok: true, docs: D.list(dir), deleted: D.recycled(dir).length };
     if (op === 'create') return Object.assign({ ok: true }, D.create(dir, { title: req.title, sections: req.sections, by: 'you' }));
@@ -389,4 +464,4 @@ function install(electron) {
   });
 }
 
-module.exports = { install, create, exportAll, lookService, lookMarkdown, lookPage };
+module.exports = { install, create, exportAll, lookService, lookMarkdown, lookPage, schedKeep, schedMark, schedDrop, schedPrune, SCHED_DIR };
