@@ -162,9 +162,13 @@ const WORK = path.join(os.tmpdir(), 'aiondx-swap-work');
       return text;
     };
     const count = (text, needle) => text.split(needle).length - 1;
-    const started = await call('POST', '/api/teams/' + team.id + '/session');
-    check('core-0034: the team session starts', started[0] >= 200 && started[0] < 300, started[0] + ' ' + JSON.stringify(started[1]).slice(0, 300));
-    await sleep(2500);
+    // A message to the lead starts the team's session (POST .../session alone starts nothing); the lead's agent runs for one turn.
+    const startsBefore = count(coreLog(), 'TeamSession started');
+    const kick = await call('POST', '/api/teams/' + team.id + '/messages', { content: 'Live swap test. No reply is needed.' });
+    let sessionUp = false;
+    for (let i = 0; i < 90 && kick[0] === 200; i++) { if (count(coreLog(), 'TeamSession started') > startsBefore) { sessionUp = true; break; } await sleep(1000); }
+    check('core-0034: a message to the lead starts the team session', kick[0] === 200 && sessionUp, kick[0] + ' ' + JSON.stringify(kick[1]).slice(0, 200));
+    await sleep(1500);
     const stopsBefore = count(coreLog(), 'TeamSession stopping');
     const swap2 = await call('POST', '/api/teams/' + team.id + '/agents/' + worker.slot_id + '/replace', { assistant_id: a1.id, name: 'Worker again' });
     const sd2 = data(swap2);
@@ -172,9 +176,12 @@ const WORK = path.join(os.tmpdir(), 'aiondx-swap-work');
     await sleep(2500);
     const logAfter = coreLog();
     check('core-0034: the swap did not stop the team session', count(logAfter, 'TeamSession stopping') === stopsBefore, 'stops before ' + stopsBefore + ', after ' + count(logAfter, 'TeamSession stopping'));
-    check('core-0034: the log says the swap was live', /team agent replaced[^\n]*"live":true|live=true[^\n]*team agent replaced|"live":true[^\n]*team agent replaced/.test(logAfter), logAfter.split('\n').filter((l) => /team agent replaced/.test(l)).slice(-2).join(' | ').slice(0, 400));
+    const lastReplaced = logAfter.split('\n').filter((l) => /team agent replaced/.test(l)).pop() || '';
+    check('core-0034: the log says the swap was live', /"live":true|live=true/.test(lastReplaced) && lastReplaced.indexOf(swap2[1] && sd2 ? sd2.slot_id : '#') >= 0, lastReplaced.slice(0, 400));
     const r1b = await roster();
     check('core-0034: the lead kept its conversation through the live swap', (r1b.find((m) => m.role === lead.role) || {}).conversation_id === lead.conversation_id);
+    await call('DELETE', '/api/teams/' + team.id + '/session');   // the old behavior from here on: no session until the handover section's message
+    await sleep(1500);
 
     // 2. Swap the lead (a removal is refused, a replacement is not). Three messages in its conversation first (core-0030).
     check('(setup) three messages put in the lead\'s conversation', dbTool(app.profile, ['seed', lead.conversation_id, 'first', '3']) === 'seeded');
@@ -182,7 +189,9 @@ const WORK = path.join(os.tmpdir(), 'aiondx-swap-work');
     let r2 = await roster();
     const lead2 = r2.find((m) => m.slot_id === lead.slot_id);
     check('the lead can be swapped: same slot and name, a new conversation', lswap[0] === 200 && lead2 && lead2.name === lead.name && lead2.conversation_id !== lead.conversation_id && (lead2.role === 'lead' || lead2.role === 'leader'), lswap[0] + ' ' + JSON.stringify(lead2));
-    const moved = idsIn(app.profile, lead2.conversation_id), left = idsIn(app.profile, lead.conversation_id);
+    // the 1b section's message to the lead put a few messages of its own in that conversation: the seeded ones are what this checks
+    const seededOnly = (ids) => ids && ids.filter((id) => /^(first|second)-\d+$/.test(id));
+    const moved = seededOnly(idsIn(app.profile, lead2.conversation_id)), left = idsIn(app.profile, lead.conversation_id);
     check('core-0030: the lane\'s messages moved with it to the new agent\'s conversation', JSON.stringify(moved) === JSON.stringify(['first-0', 'first-1', 'first-2']) && left && left.length === 0, JSON.stringify([moved, left]));
     const ho1 = handoverOf(app.profile, lead2.conversation_id), left1 = leftAtOf(app.profile, lead.conversation_id);
     check('core-0031: the incoming agent\'s conversation has a lane handover waiting, from one agent to the other, with nothing to start from', ho1 && ho1.pending === true && !ho1.since &&
@@ -206,7 +215,7 @@ const WORK = path.join(os.tmpdir(), 'aiondx-swap-work');
     r2 = await roster();
     const lead3 = r2.find((m) => m.slot_id === lead.slot_id);
     check('core-0030: swapped back, the lead has its first conversation again', back[0] === 200 && lead3 && lead3.conversation_id === lead.conversation_id && (lead3.assistant_id === a1.id || lead3.assistant_id === undefined), back[0] + ' ' + JSON.stringify(lead3));
-    const all = idsIn(app.profile, lead.conversation_id), gone = idsIn(app.profile, lead2.conversation_id);
+    const all = seededOnly(idsIn(app.profile, lead.conversation_id)), gone = idsIn(app.profile, lead2.conversation_id);
     check('core-0030: and every message of both agents, in time order', JSON.stringify(all) === JSON.stringify(['first-0', 'first-1', 'first-2', 'second-0', 'second-1']) && gone && gone.length === 0, JSON.stringify([all, gone]));
     const ho2 = handoverOf(app.profile, lead.conversation_id);
     check('core-0031: swapped back, the first agent has a handover of what was said since it left', ho2 && ho2.pending === true && ho2.since === left1, JSON.stringify([ho2, left1]));
