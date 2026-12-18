@@ -256,7 +256,7 @@
     '"Delivery retry limit reached" notice; those can be stale.';
 
   // Shared with agents; see the header.
-  var BUILD = '2026-12-17.4';
+  var BUILD = '2026-12-17.5';
   var PAGE_LOADED_AT = /[?&]dxopen=0(&|$)/.test(String(location.search || '')) ? 0 : Date.now();   // (the test harness passes dxopen=0) 2026-10-31: nothing the Loop does starts within a minute of the page opening, and a resume time that passed before it opened is dropped
   var SHARED_PREFIX = 'aiondx.loop.';
   var STATUS_PREFIX = 'aiondx.loopstatus.';
@@ -14575,6 +14575,51 @@
     if (filling && !fillSoon) fillSoon = setTimeout(function () { fillSoon = 0; try { fillShortLists(); } catch (e) { /* next second */ } }, 250);
   }
 
+  // The Files panel opens only when the user opens it (December 17th, 2026: it popped open again for some chats after every
+  // update). Two panels:
+  // 1. A chat in a project shows AionUi's project explorer, a column of the window. It is open unless "collapsed" is saved under
+  //    the project's id (useProjectPanelCollapse: project-panel-collapse:<id>, default expanded). A moved chat, or a project record
+  //    made again at start after an update, has a new id and no saved choice, so the column opened again. With no saved choice,
+  //    AionDX answers "collapsed"; the user's own toggle still saves "expanded" or "collapsed" under the id as before.
+  // 2. A chat with no project shows the chat's own workspace panel, which AionUi opens by itself when the chat's folder has files,
+  //    unless a choice is saved under the chat's project id (there is none). AionDX keeps the choice itself, under the page's own
+  //    chat or team id, from the user's own toggles, and lets AionUi open the panel only for a page whose last toggle left it open.
+  var PROJECT_PANEL_KEY = 'project-panel-collapse:';
+  (function closedUnlessOpened() {
+    try {
+      var proto = window.Storage && Storage.prototype, get = proto && proto.getItem;
+      if (!get || get.__aionDxFiles) return;
+      var wrapped = function (k) {
+        var v = get.call(this, k);
+        if (v === null && typeof k === 'string' && k.indexOf(PROJECT_PANEL_KEY) === 0 && this === window.localStorage && !disabled()) return 'collapsed';
+        return v;
+      };
+      wrapped.__aionDxFiles = true;
+      proto.getItem = wrapped;
+    } catch (e) { /* storage not reachable: AionUi's default stays */ }
+  })();
+  var FILES_KEY = KEY_PREFIX + 'files-panel-';
+  var filesToggledAt = 0;
+  function filesPageKey() { var m = /#\/(conversation|team)\/([^/?#]+)/.exec(location.hash || ''); return m ? m[1] + '-' + m[2] : ''; }
+  function filesPanelChoice() { var k = filesPageKey(); try { return k ? localStorage.getItem(FILES_KEY + k) : null; } catch (e) { return null; } }
+  function watchFilesPanel() {
+    // capture listeners on window run before AionUi's own (bubble) listeners for an event sent to window
+    window.addEventListener('aionui-workspace-toggle', function () { filesToggledAt = Date.now(); }, true);
+    window.addEventListener('aionui-workspace-state', function (e) {
+      if (!filesToggledAt || Date.now() - filesToggledAt > 1500) return;   // a state change after a toggle is the user's choice
+      filesToggledAt = 0;
+      var k = filesPageKey();
+      if (!k) return;
+      try { localStorage.setItem(FILES_KEY + k, e.detail && e.detail.collapsed ? 'closed' : 'open'); } catch (x) { /* storage full */ }
+    }, true);
+    window.addEventListener('aionui-workspace-has-files', function (e) {
+      if (disabled()) return;
+      var d = e.detail || {};
+      if (!d.hasFiles || filesPanelChoice() === 'open') return;   // closing an empty panel, and a page left open, go as before
+      e.stopImmediatePropagation();
+    }, true);
+  }
+
   // Where a picture came from. AionUi loads a picture from its path as a data URL (POST /api/fs/image-base64), so the page has no path left. The
   // answer of that call is remembered against the picture (its length, and pieces of its start, middle and end), and the right-click menu in the main
   // process asks window.__aionDx.imagePathAt(x, y) for the path of the picture that was clicked ("Open image location").
@@ -20052,6 +20097,7 @@
     watchEmptyPaste();
     setInterval(function () { try { teamLeadRedirect(); } catch (e) { /* next time */ } }, 1500);
     setInterval(function () { try { fillShortLists(); } catch (e) { /* next second */ } }, 1000);   // a short chat on screen loads its older messages
+    watchFilesPanel();   // the Files panel opens only when the user opens it
     // Bubble phase: AionUi's own right-click menus run first and mark the event handled.
     document.addEventListener('contextmenu', onContextMenu);
     render();

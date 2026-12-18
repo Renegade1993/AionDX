@@ -1105,3 +1105,23 @@ Anthropic's cache length for an AionDX chat changed on its side on October 12th,
   team lead's lane: 9 rows, then 49 within 2 s).
 - AionUi fault found on the way, not fixed: in one made-up chat the fourth older page put the list back two pages, every time, also with
   no AionDX renderer (`! LLM Files\2026-12-17_AionUi-short-list-and-older-page-rewind.md`).
+
+## December 17th, 2026 (BUILD `2026-12-17.5`): the Files panel opens only when the user opens it
+
+The user's report: the Files panel at the right popped open again for some chats after every update. Two panels are involved.
+
+- A chat in a project shows AionUi's project explorer, a column of the window (`useProjectPanelCollapse`). It is open unless
+  `project-panel-collapse:<project id>` in localStorage says `collapsed`. A moved chat, or a project record made again at start
+  after an update, has a new project id and no saved choice, so the column opened again. AionDX wraps `Storage.prototype.getItem`
+  so that a missing `project-panel-collapse:` value reads as `collapsed`; a toggle still saves `expanded` or `collapsed` under
+  the id, so a panel the user opened stays open.
+- A chat with no project shows the chat's own workspace panel (`useWorkspaceCollapse`), which opens by itself when the chat's
+  folder has files and saves the user's choice under the chat's project id, which such a chat does not have. AionDX records
+  the user's toggles under the page's own chat or team id and stops AionUi's `aionui-workspace-has-files` event (a capture
+  listener on window) unless that page's last toggle left the panel open.
+
+AionDX's off switch (Settings) turns both back to AionUi's own behavior.
+Check: `node tools\test-live-files-panel.js` (in the release set): the real app, a chat whose folder has files; the built
+0.28.13 renderer opens the column by itself (261 px), the source keeps it closed (0), a real click on the titlebar's panel button
+opens it, it stays open on coming back, the button closes it, it stays closed on coming back, also with AionUi's own saved
+choices removed. 8/8.
