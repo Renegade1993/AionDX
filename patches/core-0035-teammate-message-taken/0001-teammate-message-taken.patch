@@ -1,0 +1,80 @@
+diff --git a/crates/aionui-team/src/work_coordinator/coordinator.rs b/crates/aionui-team/src/work_coordinator/coordinator.rs
+index 41abde16..788cd548 100644
+--- a/crates/aionui-team/src/work_coordinator/coordinator.rs
++++ b/crates/aionui-team/src/work_coordinator/coordinator.rs
+@@ -1037,11 +1037,30 @@ impl SlotWorkCoordinator {
+         true
+     }
+ 
+-    /// AionDX core-0002: take one of the user's queued messages out of the queue because it was handed to the
+-    /// running turn instead. True when it was queued: the caller marks its mailbox row read.
++    /// AionDX core-0035: the queued intent for a mailbox message in any of the slot's four queues. A teammate's message
++    /// waits in the directed or background queue, not the foreground one that holds the user's.
++    fn queued_intent_in_any_queue(state: &CoordinatorState, slot_id: &str, mailbox_message_id: &str) -> Option<String> {
++        let slot = state.slots.get(slot_id)?;
++        [&slot.foreground, &slot.control, &slot.directed, &slot.background]
++            .into_iter()
++            .flat_map(|queue| queue.iter())
++            .find(|intent_id| {
++                state
++                    .intents
++                    .get(*intent_id)
++                    .is_some_and(|intent| intent.mailbox_message_id.as_deref() == Some(mailbox_message_id))
++            })
++            .cloned()
++    }
++
++    /// AionDX core-0002: take one queued message out of the queue because it was handed to the running turn instead. True
++    /// when it was queued: the caller marks its mailbox row read. core-0035: the message may be in any queue. It was looked
++    /// for in the user's queue only, so a teammate's message handed to the running turn (core-0018) was never taken out
++    /// or marked read, and the member's next turn delivered it a second time (seen December 17th, 2026: a report that came
++    /// once inside a running turn and again as a turn of its own).
+     pub(crate) fn take_queued_message(&self, slot_id: &str, mailbox_message_id: &str) -> bool {
+         let mut state = self.lock_state();
+-        let Some(intent_id) = Self::queued_foreground_intent(&state, slot_id, mailbox_message_id) else {
++        let Some(intent_id) = Self::queued_intent_in_any_queue(&state, slot_id, mailbox_message_id) else {
+             return false;
+         };
+         if let Some(intent) = state.intents.get_mut(&intent_id) {
+diff --git a/crates/aionui-team/src/work_coordinator/tests.rs b/crates/aionui-team/src/work_coordinator/tests.rs
+index 177b1873..2803c4a4 100644
+--- a/crates/aionui-team/src/work_coordinator/tests.rs
++++ b/crates/aionui-team/src/work_coordinator/tests.rs
+@@ -1190,6 +1190,37 @@ fn a_taken_message_leaves_the_queue_and_is_not_claimed() {
+     assert_eq!(batch.mailbox_message_ids, vec!["second"]);
+ }
+ 
++/// AionDX core-0035: a teammate's message waits in the directed queue. Handed to the running turn, it is taken out of its
++/// queue (so the next turn does not claim it again) and `take_queued_message` says so, which is what makes the caller mark its
++/// mailbox row read. It was looked for in the user's queue only.
++#[test]
++fn a_teammates_message_handed_to_the_running_turn_is_taken_and_not_claimed_again() {
++    let coordinator = coordinator();
++    coordinator.set_runtime_constraint("lead-1", RuntimeConstraint::Ready);
++    enqueue(&coordinator, WorkSource::McpSendMessage, "report-from-a-teammate");
++    enqueue(&coordinator, WorkSource::UserMessage, "from-the-user");
++
++    assert!(
++        coordinator.take_queued_message("lead-1", "report-from-a-teammate"),
++        "a teammate's queued message must be found in its own queue"
++    );
++    assert!(
++        !coordinator.take_queued_message("lead-1", "report-from-a-teammate"),
++        "a message can only be taken once"
++    );
++    assert!(!coordinator.take_queued_message("lead-1", "nobody"));
++    assert!(!coordinator.take_queued_message("other-slot", "from-the-user"));
++
++    let ReconcileDecision::Claim(batch) = coordinator.next("lead-1") else {
++        panic!("the user's message must still be claimable");
++    };
++    assert_eq!(
++        batch.mailbox_message_ids,
++        vec!["from-the-user"],
++        "the teammate's message was handed over and must not be delivered again"
++    );
++}
++
+ // ── ELECTRON-3RN: recognized slash commands batch alone (FIFO, no preempt) ──
+ 
+ // AC3: when a command shares the queue with other unread messages, it is claimed

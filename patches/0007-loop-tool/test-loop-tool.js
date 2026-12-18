@@ -1280,6 +1280,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   mb = await cli(['member', 'replace', '--member', 'Worker', '--assistant', 'bare:codex', '--name', 'Coder'], 'convL');
   const rep = requests.filter((q) => q.method === 'POST' && q.path === '/api/teams/team1/agents/slotW/replace').pop();
   check('member replace posts the assistant (and name) to the slot and reports the new conversation', mb.status === 0 && rep && rep.body.assistant_id === 'bare:codex' && rep.body.name === 'Coder' && /Worker now runs Replacement in the same slot \(slotW\)/.test(mb.stdout) && /convNEW/.test(mb.stdout), mb.stdout);
+  check('...and tells the lead the other members keep running and the new agent starts in the background (core-0034)', /The other members keep running/.test(mb.stdout) && /aiondx member list/.test(mb.stdout) && !/were stopped/.test(mb.stdout), mb.stdout);
   mb = await cli(['member', 'replace', '--member', 'Lead', '--assistant', 'bare:codex'], 'convL');
   check('the lead cannot replace itself from its own session', mb.status === 1 && /That is you/.test(mb.stdout), mb.stdout);
   mb = await cli(['member', 'replace', '--member', 'Worker'], 'convL');

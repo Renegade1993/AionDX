@@ -1,0 +1,350 @@
+diff --git a/crates/aionui-team/src/service.rs b/crates/aionui-team/src/service.rs
+index d8654a23..f2dc5b92 100644
+--- a/crates/aionui-team/src/service.rs
++++ b/crates/aionui-team/src/service.rs
+@@ -1192,8 +1192,12 @@ impl TeamSessionService {
+ 
+     /// AionDX: put another assistant in a member's slot, the lead's included (a request of 2026-10-20: "completely swap agent types in any team
+     /// slot"). The slot id, name and role stay, so the mailbox, the task owners and the lead marker still point at it; the slot gets the
+-    /// conversation it had on that assistant before, or a new one, and the lane's messages move into it (core-0028). The team's live session is stopped, which
+-    /// ends every member's running process, so the caller does this between turns; the next message starts the session again from the saved roster.
++    /// conversation it had on that assistant before, or a new one, and the lane's messages move into it (core-0028).
++    ///
++    /// core-0034: a teammate's swap is live. Only that lane's runtime stops and starts again on the new conversation; every other member keeps
++    /// running, and the swap is not allowed to cancel their saves. The lead's swap, or a swap the live path cannot do, still stops the whole
++    /// session, which ends every member's running process, so that caller does it between turns; the next message starts the session again
++    /// from the saved roster.
+     pub async fn replace_agent(
+         &self,
+         user_id: &str,
+@@ -1215,22 +1219,114 @@ impl TeamSessionService {
+             .iter()
+             .position(|agent| agent.slot_id == slot_id)
+             .ok_or_else(|| TeamError::AgentNotFound(slot_id.into()))?;
+-        let agent = self
++        let old = team.agents[index].clone();
++
++        // core-0034: take the lane's old runtime down first, so nothing writes into the old conversation while its messages move. A
++        // swap that cannot start this way (the lead's slot, no live session, a removal already running) keeps the old whole-session stop.
++        let mut live: Option<(Arc<TeamSession>, Option<crate::member_runtime::RemoveLease>)> = None;
++        if old.role != crate::types::TeammateRole::Lead
++            && let Some(session) = self.sessions.get(team_id).map(|entry| Arc::clone(&entry.session))
++        {
++            match session.member_runtimes().begin_remove(slot_id) {
++                BeginRemove::Start(lease) => {
++                    session.event_loops().remove(slot_id);
++                    self.task_manager
++                        .kill_and_wait(&old.conversation_id, Some(AgentKillReason::RuntimeRestart))
++                        .await;
++                    live = Some((session, Some(lease)));
++                }
++                // A lane that is not running (dormant until a message wakes it): nothing to take down but a stray process; the new
++                // agent is put in the slot and starts when the lane is next woken.
++                BeginRemove::Absent => {
++                    session.event_loops().remove(slot_id);
++                    self.task_manager
++                        .kill_and_wait(&old.conversation_id, Some(AgentKillReason::RuntimeRestart))
++                        .await;
++                    live = Some((session, None));
++                }
++                BeginRemove::Join(_) | BeginRemove::SessionStopped => {}
++            }
++        }
++
++        let agent = match self
+             .provisioner()
+             .replace_agent(user_id, &row, &mut team, index, req)
+-            .await?;
+-        // The old runtime held the old conversation: stop the session so every member is rebuilt from the saved roster on the next message.
+-        self.stop_session_unchecked(team_id);
++            .await
++        {
++            Ok(agent) => agent,
++            Err(error) => {
++                if live.is_some() {
++                    // The lane's old process is already down and the roster may or may not have changed: rebuild every member from the roster.
++                    self.stop_session_unchecked(team_id);
++                }
++                return Err(error);
++            }
++        };
++
++        let mut swapped_live = false;
++        if let Some((session, lease)) = live {
++            match self.attach_swapped_agent(user_id, team_id, &session, lease.as_ref(), &agent).await {
++                Ok(()) => swapped_live = true,
++                Err(error) => {
++                    warn!(team_id = %team_id, slot_id = %agent.slot_id, error = %error, "live lane swap failed, restarting the team session");
++                    self.stop_session_unchecked(team_id);
++                }
++            }
++        } else {
++            // The old runtime held the old conversation: stop the session so every member is rebuilt from the saved roster on the next message.
++            self.stop_session_unchecked(team_id);
++        }
+         info!(
+             team_id = %team_id,
+             slot_id = %agent.slot_id,
+             assistant_id = %agent.assistant_id.as_deref().unwrap_or(""),
+             role = %agent.role,
++            live = swapped_live,
+             "team agent replaced"
+         );
+         self.build_agent_response(user_id, team_id, &agent).await
+     }
+ 
++    /// core-0034: the second half of a live lane swap. The old runtime is already down; drop the slot from the scheduler, release the
++    /// removal, then register the new agent in the same slot and start its process in the background. The lane's other members are not touched.
++    async fn attach_swapped_agent(
++        &self,
++        user_id: &str,
++        team_id: &str,
++        session: &Arc<TeamSession>,
++        lease: Option<&crate::member_runtime::RemoveLease>,
++        agent: &TeamAgent,
++    ) -> Result<(), TeamError> {
++        match session.scheduler().remove_agent(&agent.slot_id).await {
++            Ok(_) | Err(TeamError::AgentNotFound(_)) => {}
++            Err(error) => return Err(error),
++        }
++        let Some(lease) = lease else {
++            // The lane was not running: it is registered with the new agent and starts when a message next wakes it.
++            session.scheduler().add_agent(agent).await;
++            return Ok(());
++        };
++        session.member_runtimes().finish_remove(lease);
++        let service = self
++            .self_ref
++            .upgrade()
++            .ok_or_else(|| TeamError::InvalidRequest("replace_agent requires a live TeamSessionService".into()))?;
++        let reservation = session.reserve_dynamic_member_attach(agent);
++        session.scheduler().add_agent(agent).await;
++        self.broadcast_agent_runtime_status(user_id, team_id, agent, TeamAgentRuntimeStatus::Pending, None);
++        spawn_attach_agent_process_bg(
++            service,
++            Arc::clone(session),
++            user_id.to_owned(),
++            agent.clone(),
++            self.task_manager.clone(),
++            reservation,
++            // The lead asked for this swap and waits for the lane: a start that fails reaches the lead as a notice.
++            true,
++        );
++        Ok(())
++    }
++
+     pub async fn remove_agent(&self, user_id: &str, team_id: &str, slot_id: &str) -> Result<(), TeamError> {
+         let lock = self
+             .add_agent_locks
+@@ -3534,7 +3630,7 @@ mod tests {
+     use crate::member_runtime::{MemberRuntimeFailure, ReserveAttach};
+     use crate::test_utils::workspace_harness::{
+         setup_with_factory_metadata_team_repo_and_conversation_repo,
+-        setup_with_factory_metadata_team_repo_conversation_repo_and_broadcaster,
++        setup_with_assistants_and_broadcaster, setup_with_factory_metadata_team_repo_conversation_repo_and_broadcaster,
+         setup_with_factory_metadata_team_repo_conversation_repo_broadcaster_and_task_manager,
+         single_agent_team_request,
+     };
+@@ -5011,6 +5107,147 @@ mod tests {
+         );
+     }
+ 
++    // core-0034: swapping a teammate's agent is live. Only that lane's runtime is replaced; the lead's runtime, the session and
++    // the lead's event loop stay as they were, and the slot carries the new conversation.
++    #[tokio::test]
++    async fn replacing_a_teammate_keeps_the_team_session_and_the_other_members_running() {
++        let (svc, _repo, _task_manager, _conv_repo, _broadcaster) =
++            setup_with_assistants_and_broadcaster(&[("other-assistant", "acp")]);
++        let created = svc
++            .create_team("user-test", two_agent_team_request("Live lane swap"))
++            .await
++            .unwrap();
++        svc.ensure_session("user-test", &created.id).await.unwrap();
++        let lead = created.assistants.iter().find(|a| a.role == "lead").expect("lead").clone();
++        let worker = created.assistants.iter().find(|a| a.role == "teammate").expect("worker").clone();
++        // A teammate's lane is dormant until a message wakes it; start its runtime the way a wake does, so the swap has a running lane to replace.
++        let session_before = Arc::clone(&svc.sessions.get(&created.id).expect("session").session);
++        let worker_agent = svc
++            .load_owned_team("user-test", &created.id)
++            .await
++            .unwrap()
++            .agents
++            .into_iter()
++            .find(|a| a.slot_id == worker.slot_id)
++            .expect("worker in the roster");
++        let reservation = session_before.reserve_dynamic_member_attach(&worker_agent);
++        crate::session::spawn_attach_agent_process_bg(
++            Arc::clone(&svc),
++            Arc::clone(&session_before),
++            "user-test".to_owned(),
++            worker_agent,
++            svc.task_manager.clone(),
++            reservation,
++            false,
++        );
++        tokio::time::timeout(std::time::Duration::from_secs(2), async {
++            while session_before.member_runtimes().snapshot(&worker.slot_id) != crate::member_runtime::MemberRuntimeSnapshot::Ready {
++                tokio::task::yield_now().await;
++            }
++        })
++        .await
++        .expect("the worker's runtime should start");
++        assert!(session_before.event_loops().has(&lead.slot_id));
++        assert!(session_before.event_loops().has(&worker.slot_id));
++
++        let replaced = svc
++            .replace_agent(
++                "user-test",
++                &created.id,
++                &worker.slot_id,
++                aionui_api_types::ReplaceAgentRequest {
++                    assistant_id: "other-assistant".to_owned(),
++                    name: None,
++                    model: None,
++                },
++            )
++            .await
++            .unwrap();
++
++        assert_eq!(replaced.slot_id, worker.slot_id, "the slot keeps its id");
++        assert_ne!(replaced.conversation_id, worker.conversation_id, "the slot gets a new conversation");
++        let session_after = Arc::clone(&svc.sessions.get(&created.id).expect("the team session must still be running").session);
++        assert!(Arc::ptr_eq(&session_before, &session_after), "the session is the same one, not a rebuilt one");
++        assert!(session_after.event_loops().has(&lead.slot_id), "the lead's event loop is untouched");
++        tokio::time::timeout(std::time::Duration::from_secs(2), async {
++            while session_after.member_runtimes().snapshot(&worker.slot_id) != crate::member_runtime::MemberRuntimeSnapshot::Ready {
++                tokio::task::yield_now().await;
++            }
++        })
++        .await
++        .expect("the new agent's runtime should become ready");
++        assert!(session_after.event_loops().has(&worker.slot_id), "the swapped lane has an event loop again");
++        assert_eq!(
++            session_after.member_runtimes().snapshot(&lead.slot_id),
++            crate::member_runtime::MemberRuntimeSnapshot::Ready
++        );
++    }
++
++    // core-0034: a lane that is not running is swapped in place too: the session and the lead keep running, the slot has the new
++    // conversation and no runtime until a message wakes it.
++    #[tokio::test]
++    async fn replacing_a_dormant_teammate_leaves_the_session_and_the_lead_alone() {
++        let (svc, _repo, _task_manager, _conv_repo, _broadcaster) =
++            setup_with_assistants_and_broadcaster(&[("other-assistant", "acp")]);
++        let created = svc
++            .create_team("user-test", two_agent_team_request("Dormant lane swap"))
++            .await
++            .unwrap();
++        svc.ensure_session("user-test", &created.id).await.unwrap();
++        let session_before = Arc::clone(&svc.sessions.get(&created.id).expect("session").session);
++        let lead = created.assistants.iter().find(|a| a.role == "lead").expect("lead").clone();
++        let worker = created.assistants.iter().find(|a| a.role == "teammate").expect("worker").clone();
++        assert!(!session_before.event_loops().has(&worker.slot_id), "the worker starts dormant");
++
++        let replaced = svc
++            .replace_agent(
++                "user-test",
++                &created.id,
++                &worker.slot_id,
++                aionui_api_types::ReplaceAgentRequest { assistant_id: "other-assistant".to_owned(), name: None, model: None },
++            )
++            .await
++            .unwrap();
++
++        assert_ne!(replaced.conversation_id, worker.conversation_id);
++        let session_after = Arc::clone(&svc.sessions.get(&created.id).expect("the team session must still be running").session);
++        assert!(Arc::ptr_eq(&session_before, &session_after));
++        assert!(session_after.event_loops().has(&lead.slot_id));
++        // the roster, which a wake builds the runtime from, has the new conversation
++        let saved = svc.load_owned_team("user-test", &created.id).await.unwrap();
++        let saved_worker = saved.agents.iter().find(|a| a.slot_id == worker.slot_id).expect("worker in the roster");
++        assert_eq!(saved_worker.conversation_id, replaced.conversation_id);
++        assert!(!session_after.event_loops().has(&worker.slot_id), "the dormant lane is still dormant");
++    }
++
++    // core-0034: the lead's swap, which has no other lane to protect, still ends the session so the next message rebuilds it.
++    #[tokio::test]
++    async fn replacing_the_lead_still_stops_the_team_session() {
++        let (svc, _repo, _task_manager, _conv_repo, _broadcaster) =
++            setup_with_assistants_and_broadcaster(&[("other-assistant", "acp")]);
++        let created = svc
++            .create_team("user-test", two_agent_team_request("Lead swap"))
++            .await
++            .unwrap();
++        svc.ensure_session("user-test", &created.id).await.unwrap();
++        let lead = created.assistants.iter().find(|a| a.role == "lead").expect("lead").clone();
++
++        svc.replace_agent(
++            "user-test",
++            &created.id,
++            &lead.slot_id,
++            aionui_api_types::ReplaceAgentRequest {
++                assistant_id: "other-assistant".to_owned(),
++                name: None,
++                model: None,
++            },
++        )
++        .await
++        .unwrap();
++
++        assert!(svc.sessions.get(&created.id).is_none(), "the lead's swap stops the session");
++    }
++
+     #[tokio::test]
+     async fn dynamic_member_is_reserved_before_membership_event() {
+         let (svc, _repo, _task_manager, _conv_repo, broadcaster) =
+diff --git a/crates/aionui-team/src/test_utils.rs b/crates/aionui-team/src/test_utils.rs
+index b449239d..6adbd027 100644
+--- a/crates/aionui-team/src/test_utils.rs
++++ b/crates/aionui-team/src/test_utils.rs
+@@ -1752,6 +1752,41 @@ pub(crate) mod workspace_harness {
+ 
+     pub(crate) fn setup_with_factory_metadata_team_repo_conversation_repo_broadcaster_and_task_manager(
+         task_manager: Arc<dyn IWorkerTaskManager>,
++    ) -> ServiceHarness {
++        setup_with_catalog_and_task_manager(Arc::new(EmptyTeamAssistantCatalog), task_manager)
++    }
++
++    /// core-0034: a harness whose assistant catalog lists the given (assistant id, backend) pairs, for tests that replace a slot's agent.
++    pub(crate) fn setup_with_assistants_and_broadcaster(assistants: &[(&str, &str)]) -> ServiceHarness {
++        let task_manager: Arc<dyn IWorkerTaskManager> = Arc::new(NoopTaskManager);
++        let entries = assistants
++            .iter()
++            .map(|(assistant_id, backend)| TeamAssistantCatalogEntry {
++                assistant_id: (*assistant_id).to_owned(),
++                name: (*assistant_id).to_owned(),
++                backend: (*backend).to_owned(),
++                description: String::new(),
++                skills: Vec::new(),
++            })
++            .collect();
++        setup_with_catalog_and_task_manager(Arc::new(FixedTeamAssistantCatalog(entries)), task_manager)
++    }
++
++    struct FixedTeamAssistantCatalog(Vec<TeamAssistantCatalogEntry>);
++
++    #[async_trait]
++    impl TeamAssistantCatalogPort for FixedTeamAssistantCatalog {
++        async fn list_team_selectable_assistants(
++            &self,
++            _user_id: &str,
++        ) -> Result<Vec<TeamAssistantCatalogEntry>, TeamError> {
++            Ok(self.0.clone())
++        }
++    }
++
++    fn setup_with_catalog_and_task_manager(
++        catalog: Arc<dyn TeamAssistantCatalogPort>,
++        task_manager: Arc<dyn IWorkerTaskManager>,
+     ) -> ServiceHarness {
+         let team_repo = Arc::new(FullMockTeamRepo::new());
+         let team_repo_dyn: Arc<dyn ITeamRepository> = team_repo.clone();
+@@ -1764,7 +1799,7 @@ pub(crate) mod workspace_harness {
+         let svc = TeamSessionService::new(
+             team_repo_dyn,
+             Arc::new(EmptyAgentMetadataRepo),
+-            Arc::new(EmptyTeamAssistantCatalog),
++            catalog,
+             Arc::new(EmptyAssistantDefinitionRepo),
+             Arc::new(EmptyAssistantOverlayRepo),
+             Arc::new(EmptyProviderRepo),

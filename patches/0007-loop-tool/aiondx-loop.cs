@@ -107,7 +107,7 @@ namespace AionDx
             return dx;
         }
 
-        const string Version = "1.18.1";
+        const string Version = "1.18.2";
         const long HoldDefault = 45;   // minutes of short replies the Loop keeps the cache warm through (aiondx-ui.js HOLD_MIN)
         const long HoldMax = 240;      // aiondx-ui.js HOLD_MIN_MAX
         const long ResumeWarmMaxMs = 50 * 60000;   // aiondx-ui.js RESUME_WARM_MAX_MS
@@ -2483,7 +2483,10 @@ namespace AionDx
                         if (!string.IsNullOrWhiteSpace(model)) body["model"] = model.Trim();
                         var r = Api("POST", "/api/teams/" + tm + "/agents/" + sl + "/replace", Json.Serialize(body)) as Dictionary<string, object>;
                         o.WriteLine(who + " now runs " + (r != null ? (Str(r, "assistant_name") ?? Str(r, "backend") ?? assistant) : assistant) + " in the same slot (" + t.SlotId + "), with a new conversation" +
-                            (r != null && Str(r, "conversation_id") != null ? " " + Str(r, "conversation_id") : "") + ". The team's running agents were stopped; they start again on the next message. The user's page reloads the team.");
+                            (r != null && Str(r, "conversation_id") != null ? " " + Str(r, "conversation_id") : "") + ". " +
+                            (string.Equals(t.Role, "lead", StringComparison.OrdinalIgnoreCase)
+                                ? "The lead's swap stops the team's running agents; they start again on the next message. The user's page reloads the team."
+                                : "The other members keep running. The new agent starts in the background (aiondx member list shows when it is ready) and is handed the lane's history with its first message."));
                         Log((Ident != null ? "conv=" + Ident.ConvId + " " : "") + "cli member replace ok " + who + " -> " + assistant);
                         return 0;
                     }

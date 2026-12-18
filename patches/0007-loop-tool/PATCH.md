@@ -435,3 +435,9 @@ launcher, router and usage tap in place.
   of `--before`, `--after` and `--around` at a time.
 - `skill\aiondx-loop\SKILL.md`: the new commands, and what an agent gets when it takes over a team lane (core-0031's handover).
 - Tests: `test-loop-tool.js` 319 (six new: search, its limit and `--all`, no words, an older AionCore, `--around`, and one cursor at a time).
+
+## December 17th, 2026: version 1.18.2, the swap text (AionDX 0.28.14)
+
+- `member replace` for a teammate now says the other members keep running, the new agent starts in the background (`aiondx member list` shows
+  when it is ready) and is handed the lane's history with its first message. The lead's swap keeps the old text (the team's agents stop and
+  start again on the next message). Goes with core-0034, which makes a teammate's swap live.

@@ -153,6 +153,29 @@ const WORK = path.join(os.tmpdir(), 'aiondx-swap-work');
       (worker1.assistant_id === a2.id || worker1.assistant_id === undefined), JSON.stringify(worker1));
     check('the lead was not touched', (r1.find((m) => m.role === lead.role) || {}).conversation_id === lead.conversation_id);
 
+    // 1b. core-0034: with the team's session running, swapping a teammate's lane does not stop the session. The log is the profile's own AionCore log.
+    const coreLog = () => {
+      let text = '';
+      const walk = (d, depth) => { if (depth > 6) return; let ents = []; try { ents = fs.readdirSync(d, { withFileTypes: true }); } catch (e) { return; }
+        for (const e of ents) { const f = path.join(d, e.name); if (e.isDirectory()) walk(f, depth + 1); else if (/\.aioncore\.log$/.test(e.name)) { try { text += fs.readFileSync(f, 'utf8'); } catch (e2) { /* in use */ } } } };
+      walk(app.profile, 0);
+      return text;
+    };
+    const count = (text, needle) => text.split(needle).length - 1;
+    const started = await call('POST', '/api/teams/' + team.id + '/session');
+    check('core-0034: the team session starts', started[0] >= 200 && started[0] < 300, started[0] + ' ' + JSON.stringify(started[1]).slice(0, 300));
+    await sleep(2500);
+    const stopsBefore = count(coreLog(), 'TeamSession stopping');
+    const swap2 = await call('POST', '/api/teams/' + team.id + '/agents/' + worker.slot_id + '/replace', { assistant_id: a1.id, name: 'Worker again' });
+    const sd2 = data(swap2);
+    check('core-0034: a teammate swapped in a running team is answered with the new member', swap2[0] === 200 && sd2 && sd2.name === 'Worker again' && sd2.conversation_id, swap2[0] + ' ' + JSON.stringify(swap2[1]).slice(0, 300));
+    await sleep(2500);
+    const logAfter = coreLog();
+    check('core-0034: the swap did not stop the team session', count(logAfter, 'TeamSession stopping') === stopsBefore, 'stops before ' + stopsBefore + ', after ' + count(logAfter, 'TeamSession stopping'));
+    check('core-0034: the log says the swap was live', /team agent replaced[^\n]*"live":true|live=true[^\n]*team agent replaced|"live":true[^\n]*team agent replaced/.test(logAfter), logAfter.split('\n').filter((l) => /team agent replaced/.test(l)).slice(-2).join(' | ').slice(0, 400));
+    const r1b = await roster();
+    check('core-0034: the lead kept its conversation through the live swap', (r1b.find((m) => m.role === lead.role) || {}).conversation_id === lead.conversation_id);
+
     // 2. Swap the lead (a removal is refused, a replacement is not). Three messages in its conversation first (core-0030).
     check('(setup) three messages put in the lead\'s conversation', dbTool(app.profile, ['seed', lead.conversation_id, 'first', '3']) === 'seeded');
     const lswap = await call('POST', '/api/teams/' + team.id + '/agents/' + lead.slot_id + '/replace', { assistant_id: a2.id });

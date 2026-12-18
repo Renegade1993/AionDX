@@ -1,0 +1,138 @@
+diff --git a/crates/aionui-db/src/database.rs b/crates/aionui-db/src/database.rs
+index 16d7e14c..acc2ef16 100644
+--- a/crates/aionui-db/src/database.rs
++++ b/crates/aionui-db/src/database.rs
+@@ -169,6 +169,35 @@ pub async fn init_database_staged_with_options(
+     }
+ }
+ 
++/// AionDX core-0033: a pooled connection that comes back to the pool inside a transaction is rolled back.
++///
++/// `insert_message_once`, `move_messages` and the other writers take the writer lock with `BEGIN IMMEDIATE` on a
++/// connection they acquired, and end it with `COMMIT` or `ROLLBACK`. When the task running one is cancelled between those two
++/// statements (a team stop, a closed request, an aborted turn) the connection goes back to the pool still inside its
++/// transaction: it holds SQLite's one write lock for good, every other writer waits out the 5 s busy timeout and fails with
++/// "database is locked", and the next user of that connection fails with "cannot start a transaction within a transaction".
++/// On December 17th, 2026 this stopped about 1,150 saves in seven chats for 7 minutes, until the app was restarted. A
++/// `ROLLBACK` on release is a no-op ("no transaction is active") for every connection that was used properly.
++fn roll_back_leftover_transaction(options: PoolOptions<Sqlite>) -> PoolOptions<Sqlite> {
++    options.after_release(|connection, _metadata| {
++        Box::pin(async move {
++            match sqlx::query("ROLLBACK").execute(&mut *connection).await {
++                Ok(_) => {
++                    warn!(
++                        "a database connection was released with its transaction still open (a task was cancelled in the middle of a save); rolled it back"
++                    );
++                    Ok(true)
++                }
++                Err(error) if error.to_string().contains("no transaction is active") => Ok(true),
++                Err(error) => {
++                    warn!(%error, "a released database connection could not be checked for an open transaction; closing it");
++                    Ok(false)
++                }
++            }
++        })
++    })
++}
++
+ /// Initialize an in-memory SQLite database (for testing).
+ ///
+ /// Uses a single connection to ensure all queries share the same in-memory database.
+@@ -276,8 +305,7 @@ async fn try_init_file_staged(path: &Path) -> Result<Database, DatabaseInitError
+         .busy_timeout(Duration::from_millis(BUSY_TIMEOUT_MS))
+         .journal_mode(SqliteJournalMode::Wal);
+ 
+-    let pool = PoolOptions::<Sqlite>::new()
+-        .max_connections(MAX_CONNECTIONS)
++    let pool = roll_back_leftover_transaction(PoolOptions::<Sqlite>::new().max_connections(MAX_CONNECTIONS))
+         .connect_with(opts.clone())
+         .await
+         .map_err(|e| DatabaseInitError::new("database.open", DbError::Query(e)))?;
+@@ -296,8 +324,7 @@ async fn try_init_file_staged(path: &Path) -> Result<Database, DatabaseInitError
+     // credential (provider API keys, channel configs) failed to decrypt for
+     // that session (ELECTRON-3T0). A fresh pool has no pre-DDL state.
+     pool.close().await;
+-    let pool = PoolOptions::<Sqlite>::new()
+-        .max_connections(MAX_CONNECTIONS)
++    let pool = roll_back_leftover_transaction(PoolOptions::<Sqlite>::new().max_connections(MAX_CONNECTIONS))
+         .connect_with(opts)
+         .await
+         .map_err(|e| DatabaseInitError::new("database.reopen", DbError::Query(e)))?;
+@@ -805,6 +832,77 @@ mod tests {
+         assert!(!should_attempt_recovery(&err));
+     }
+ 
++    /// AionDX core-0033: a task cancelled between `BEGIN IMMEDIATE` and `COMMIT` must not leave the database locked.
++    /// Without the release hook the connection returns to the pool inside its transaction: the next writer on it fails with
++    /// "cannot start a transaction within a transaction", any other waits the busy timeout and fails with "database is locked".
++    #[tokio::test]
++    async fn a_save_cancelled_inside_its_transaction_does_not_leave_the_database_locked() {
++        let dir = tempfile::tempdir().unwrap();
++        let db = init_database(&dir.path().join("cancelled-save.db")).await.unwrap();
++        let pool = db.pool().clone();
++        for round in 0..3 {
++            let (opened, wait_opened) = tokio::sync::oneshot::channel::<()>();
++            let task_pool = pool.clone();
++            let task = tokio::spawn(async move {
++                let mut connection = task_pool.acquire().await.unwrap();
++                sqlx::query("BEGIN IMMEDIATE").execute(&mut *connection).await.unwrap();
++                let _ = opened.send(());
++                tokio::time::sleep(Duration::from_secs(3600)).await;
++                drop(connection);
++            });
++            wait_opened.await.unwrap();
++            task.abort();
++            let _ = task.await;
++            // the pool takes the connection back in the background
++            tokio::time::sleep(Duration::from_millis(300)).await;
++
++            let started = std::time::Instant::now();
++            let write = tokio::time::timeout(Duration::from_secs(3), async {
++                let mut connection = pool.acquire().await?;
++                sqlx::query("BEGIN IMMEDIATE").execute(&mut *connection).await?;
++                sqlx::query("ROLLBACK").execute(&mut *connection).await?;
++                Ok::<(), sqlx::Error>(())
++            })
++            .await;
++            assert!(
++                matches!(write, Ok(Ok(()))),
++                "round {round}: a write after a cancelled save failed or waited: {write:?} after {:?}",
++                started.elapsed()
++            );
++            assert!(started.elapsed() < Duration::from_secs(2), "round {round}: the write waited for a lock");
++        }
++    }
++
++    /// AionDX core-0033: the release hook leaves a normal commit and a normal rollback alone.
++    #[tokio::test]
++    async fn the_release_hook_leaves_normal_transactions_alone() {
++        let dir = tempfile::tempdir().unwrap();
++        let db = init_database(&dir.path().join("normal-save.db")).await.unwrap();
++        let pool = db.pool().clone();
++        sqlx::query("CREATE TABLE guard_probe (id INTEGER PRIMARY KEY, note TEXT)")
++            .execute(&pool)
++            .await
++            .unwrap();
++        for note in ["kept", "rolled back"] {
++            let mut connection = pool.acquire().await.unwrap();
++            sqlx::query("BEGIN IMMEDIATE").execute(&mut *connection).await.unwrap();
++            sqlx::query("INSERT INTO guard_probe (note) VALUES (?)")
++                .bind(note)
++                .execute(&mut *connection)
++                .await
++                .unwrap();
++            sqlx::query(if note == "kept" { "COMMIT" } else { "ROLLBACK" })
++                .execute(&mut *connection)
++                .await
++                .unwrap();
++        }
++        let notes: Vec<String> = sqlx::query_scalar("SELECT note FROM guard_probe ORDER BY id")
++            .fetch_all(&pool)
++            .await
++            .unwrap();
++        assert_eq!(notes, vec!["kept".to_string()]);
++    }
++
+     #[tokio::test]
+     async fn migration_preserves_fk_references() {
+         let db = init_database_memory().await.unwrap();
