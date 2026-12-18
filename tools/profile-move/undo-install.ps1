@@ -124,7 +124,7 @@ try {
 
   # check what came back
   $node = Find-Node
-  $db = Join-Path $APPDATA_ 'AionUi\aionui\aionui-backend.db'
+  $db = @((Join-Path $APPDATA_ 'AionDX\aionui\aiondx-backend.db'), (Join-Path $APPDATA_ 'AionUi\aionui\aionui-backend.db')) | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
   if ($node -and (Test-Path -LiteralPath $db)) {
     $js = Join-Path $env:TEMP ('aiondx-undo-check-' + $now + '.js')
     Set-Content -LiteralPath $js -Encoding UTF8 -Value "const {DatabaseSync}=require('node:sqlite');const d=new DatabaseSync(process.argv[2],{readOnly:true});const n=(t)=>d.prepare('select count(*) n from '+t).get().n;const l=d.prepare('select max(created_at) m from messages').get().m;console.log('database '+Object.values(d.prepare('pragma quick_check').get())[0]+': teams '+n('teams')+', chats '+n('conversations')+', messages '+n('messages')+', newest message '+new Date(l).toLocaleString());"

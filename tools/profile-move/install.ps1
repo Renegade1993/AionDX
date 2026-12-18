@@ -196,10 +196,18 @@ if (-not $SkipData) {
     }
     $restored += [pscustomobject]@{ id = $c.id; dest = $dest; old = $old; mode = $mode }
   }
-  $dbc = $m.components | Where-Object { $_.database } | Select-Object -First 1
-  $dbDest = if ($dbc) { Expand-Token $dbc.restoreTo } else { $null }
-  if ($dbc -and -not $DryRun) {
-    $dbSrc = Join-Path $pkg 'data\roaming-AionUi\aionui\aionui-backend.db'
+  # the databases (snapshots): where each one came from is in the manifest. A package made before 0.28.13 names no file: its one
+  # database is roaming-AionUi\aionui\aionui-backend.db.
+  $dbDests = @()
+  foreach ($dbc in @($m.components | Where-Object { $_.database })) {
+    $rel = if ($dbc.file) { [string]$dbc.file } else { 'roaming-AionUi\aionui\aionui-backend.db' }
+    $dbSrc = Join-Path $pkg ('data\' + $rel)
+    $dbDest = Expand-Token $dbc.restoreTo
+    if (-not (Test-Path -LiteralPath $dbSrc)) { Warn ("database {0} is missing from the package" -f $rel); continue }
+    Say ("database {0}  ->  {1}" -f $rel, $dbDest)
+    $dbDests += $dbDest
+    if ($DryRun) { continue }
+    New-Item -ItemType Directory -Force (Split-Path $dbDest) | Out-Null
     Copy-Item -LiteralPath $dbSrc -Destination $dbDest -Force
     foreach ($x in '-wal', '-shm') { Remove-Item -LiteralPath ($dbDest + $x) -ErrorAction SilentlyContinue }
   }
@@ -214,7 +222,7 @@ if (-not $SkipData) {
       $rargs = @((Join-Path $pkg 'tools\rehome.js'), '--from', $m.home, '--to', $HOMEDIR)
       foreach ($r in $restored) { if ($r.mode -ne 'files') { $rargs += @('--root', $r.dest) } }
       foreach ($f in @('.claude.json', '.gitconfig')) { if (Test-Path (Join-Path $HOMEDIR $f)) { $rargs += @('--root-file', (Join-Path $HOMEDIR $f)) } }
-      if ($dbDest) { $rargs += @('--db', $dbDest) }
+      foreach ($d in $dbDests) { $rargs += @('--db', $d) }
       if ($DryRun) { $rargs += '--dry' }
       $rn = Run-Node $node $rargs
       $out = $rn.out

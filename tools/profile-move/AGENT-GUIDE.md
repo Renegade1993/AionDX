@@ -14,7 +14,7 @@ If the Claude Code accounts work, the user can fix everything else with an agent
 
 ## If something did not go through
 
-- Paths still pointing at the other PC's user folder: `node tools\rehome.js --from "<old user folder>" --to "%USERPROFILE%" --root <folder> --db "%APPDATA%\AionUi\aionui\aionui-backend.db"` (`--dry` first). The old user folder is `home` in `MANIFEST.json`. Use AionDX's own Node (`%LOCALAPPDATA%\Programs\AionDX\resources\bundled-aioncore\win32-x64\managed-resources\node\...\node.exe`) or any Node 22.13+.
+- Paths still pointing at the other PC's user folder: `node tools\rehome.js --from "<old user folder>" --to "%USERPROFILE%" --root <folder> --db "%APPDATA%\AionDX\aionui\aiondx-backend.db" --db "%APPDATA%\AionDX\aionui\aiondx-bridge.db"` (`--dry` first). The old user folder is `home` in `MANIFEST.json`. (A package made before December 17th, 2026 carries AionDX's data as it was before 0.26.0: `%APPDATA%\AionUi\aionui\aionui-backend.db`.) Use AionDX's own Node (`%LOCALAPPDATA%\Programs\AionDX\resources\bundled-aioncore\win32-x64\managed-resources\node\...\node.exe`) or any Node 22.13+.
 - A folder that was in use and was laid over instead of replaced: the log says which. Close what uses it and run `install.bat -SkipRedist -SkipApp` again.
 - A redistributable that failed: install it by hand from `redist\`.
 - `.pre-restore-<time>` folders are what was there before; once everything works they can be deleted (ask the user).

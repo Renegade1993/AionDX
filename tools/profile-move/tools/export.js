@@ -116,7 +116,7 @@ function backupDb(src, dstRel, id, restoreTo) {
     fs.renameSync(tmp, dst);
     const sz = fs.statSync(dst).size;
     log('database ' + path.basename(src) + ': snapshot ok, ' + tables + ' tables, ' + (sz / 1048576).toFixed(0) + ' MB, ' + Math.round((Date.now() - t0) / 1000) + ' s');
-    manifest.components.push({ id, restoreTo: tokenize(restoreTo), files: 1, bytes: sz, database: true });
+    manifest.components.push({ id, restoreTo: tokenize(restoreTo), files: 1, bytes: sz, database: true, file: dstRel.replace(/\//g, '\\') });
     return sz;
   } catch (e) {
     try { fs.rmSync(tmp, { force: true }); } catch (x) { /* none */ }
@@ -155,11 +155,19 @@ function sweep(dir) {
   log((DRY ? 'DRY RUN  ' : 'EXPORT  ') + 'to ' + OUT + ' (from ' + HOME + ')');
   if (!DRY) { fs.mkdirSync(DATA, { recursive: true }); fs.writeFileSync(MARK, new Date().toISOString()); keepPath(MARK); try { fs.rmSync(path.join(OUT, 'MANIFEST.json'), { force: true }); } catch (e) { /* none */ } }
 
-  // ---- AionDX (AionUi's data folder: the database has the teams, conversations, agents, settings)
-  const aionui = path.join(APPDATA, 'AionUi');
-  backupDb(path.join(aionui, 'aionui', 'aionui-backend.db'), 'roaming-AionUi/aionui/aionui-backend.db', 'roaming-AionUi-db', path.join(aionui, 'aionui', 'aionui-backend.db'));
+  // ---- AionDX's data folder: the database has the teams, conversations, agents, settings.
+  // From 0.26.0 it is %APPDATA%\AionDX with the database aionui\aiondx-backend.db; before that %APPDATA%\AionUi with
+  // aionui\aionui-backend.db. The folder in use is the one exported, under its own name, so install.ps1 puts it back where it was.
+  const dataName = fs.existsSync(path.join(APPDATA, 'AionDX', 'aionui')) || !fs.existsSync(path.join(APPDATA, 'AionUi')) ? 'AionDX' : 'AionUi';
+  const aionui = path.join(APPDATA, dataName);
+  const dataId = 'roaming-' + dataName;
+  const dbNames = ['aiondx-backend.db', 'aionui-backend.db'].filter((n) => fs.existsSync(path.join(aionui, 'aionui', n))).slice(0, 1)
+    .concat(['aiondx-bridge.db'].filter((n) => fs.existsSync(path.join(aionui, 'aionui', n))));
+  log('AionDX data folder: ' + aionui + ' (databases: ' + (dbNames.join(', ') || 'none found') + ')');
+  if (!dbNames.length) manifest.failures.push(path.join(aionui, 'aionui') + ' (no AionDX database found)');
+  for (const n of dbNames) backupDb(path.join(aionui, 'aionui', n), dataId + '/aionui/' + n, dataId + '-db' + (n.includes('bridge') ? '-bridge' : ''), path.join(aionui, 'aionui', n));
   const skipTop = new Set(['logs', 'cache', 'code cache', 'gpucache', 'dawngraphitecache', 'dawnwebgpucache', 'crashpad', 'blob_storage', 'dictionaries', 'sentry', 'dips', 'dips-wal', 'sharedstorage', 'sharedstorage-wal', 'shared dictionary', 'lockfile']);
-  component('roaming-AionUi', aionui, aionui, (r) => {
+  component(dataId, aionui, aionui, (r) => {
     const top = lower(r.split('\\')[0]);
     if (!r.includes('\\') && skipTop.has(top)) return true;
     if (lower(r) === 'network\\cookies' || lower(r) === 'network\\cookies-journal') return true;   // always locked while AionDX runs; the web UI signs in again
@@ -167,7 +175,7 @@ function sweep(dir) {
     if (top === 'aionui' && r.includes('\\')) {
       const leaf = lower(r.split('\\').pop()), depth = r.split('\\').length;
       if (depth === 2 && /(\.bak|\.bak-.*|-shm|-wal|\.lock|\.pre-.*\.bak|\.env-hardwire\.bak)$/.test(leaf)) return true;
-      if (depth === 2 && leaf === 'aionui-backend.db') return true;
+      if (depth === 2 && dbNames.includes(leaf)) return true;          // copied above as snapshots
     }
     return false;
   });
@@ -258,7 +266,7 @@ function sweep(dir) {
   for (const [p, v] of Object.entries(byProfile)) { manifest.components.push({ id: p.slice(1) + '/projects', restoreTo: tokenize(path.join(HOME, p, 'projects')), files: v.files, bytes: v.bytes }); log('synced  ' + (p + '/projects').padEnd(22) + String(v.files).padStart(8) + ' files ' + (v.bytes / 1048576).toFixed(0).padStart(7) + ' MB'); }
 
   // ---- the user's environment
-  manifest.userEnv = userEnv();
+  manifest.userEnv = process.env.AIONDX_EXPORT_NO_ENV ? { vars: {}, path: [] } : userEnv();   // the test sets it: no real sign-in copied
   log('user environment: ' + Object.keys(manifest.userEnv.vars).length + ' variable(s) (' + Object.keys(manifest.userEnv.vars).join(', ') + '), ' + manifest.userEnv.path.length + ' PATH entries inside the user folder');
 
   // ---- finish: remove what is no longer exported, write the manifest, clear the marker

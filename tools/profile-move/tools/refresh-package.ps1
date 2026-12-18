@@ -71,7 +71,10 @@ try {
   $m = Get-Content (Join-Path $pkg 'MANIFEST.json') -Raw | ConvertFrom-Json
   Say ("Export made {0}; {1} folders; failures: {2}; Claude Code transcripts kept {3:N0} MB, older ones left out {4:N0} MB." -f $m.createdAt, @($m.components | Where-Object { $_.id -notmatch '/' -and -not $_.database }).Count, @($m.failures).Count, ($m.conversationCache.claudeKeptBytes / 1MB), ($m.conversationCache.claudeDroppedBytes / 1MB))
   foreach ($f in @($m.failures)) { Say ("   could not copy: {0}" -f $f) 'Yellow' }
-  $db = Join-Path $pkg 'data\roaming-AionUi\aionui\aionui-backend.db'
+  $mainDb = @($m.components | Where-Object { $_.database -and $_.file -and $_.file -notmatch 'bridge' }) | Select-Object -First 1
+  $db = if ($mainDb) { Join-Path $pkg ('data\' + $mainDb.file) } else { Join-Path $pkg 'data\roaming-AionUi\aionui\aionui-backend.db' }
+  if (-not (Test-Path -LiteralPath $db)) { throw ('the package has no AionDX database (' + $db + ')') }
+  Say ('Database in the package: ' + $db)
   $q = "const {DatabaseSync}=require('node:sqlite');const d=new DatabaseSync(process.argv[1],{readOnly:true});const n=(t)=>d.prepare('select count(*) n from '+t).get().n;console.log('database ok: '+Object.values(d.prepare('pragma quick_check').get())[0]+' | teams '+n('teams')+' | conversations '+n('conversations')+' | messages '+n('messages'))"
   & cmd.exe /d /c ('"' + $node + '" -e "' + $q.Replace('"', '\"') + '" "' + $db + '" 2>nul')
   & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $pkg 'install.ps1') -DryRun -SkipRedist -SkipApp -Yes | Select-String -Pattern 'Export made|Paths that|Finished|thing' | ForEach-Object { Say ('   dry run: ' + $_.Line.Substring(10)) }

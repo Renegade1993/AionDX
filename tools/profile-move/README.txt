@@ -36,8 +36,9 @@ What install.bat does, in order
 Switches: -Yes (no questions), -SkipRedist, -SkipApp, -SkipData, -DryRun, -TestRoot <folder> (a rehearsal into a folder).
 
 What is in data\ (MANIFEST.json lists every folder, its file count and size)
-  roaming-AionUi     AionDX's data: the database (teams, chats, agents, assistants, settings, MCP servers, scheduled tasks),
-                     chat working folders, sign-in state
+  roaming-AionDX     AionDX's data (%APPDATA%\AionDX): the database (teams, chats, agents, assistants, settings, MCP servers,
+                     scheduled tasks), chat working folders, sign-in state. A package made before December 17th, 2026 has
+                     roaming-AionUi instead (the folder AionDX used before version 0.26.0); install.bat handles both.
   local-AionDX       the aiondx command line tools and AionDX's user settings
   home-aiondx        .aiondx (AIONDX.md, MCP list, skills)
   home-agents        .agents (the agent registry, ACP tooling, skills)
