@@ -14587,7 +14587,7 @@
   var PROJECT_PANEL_KEY = 'project-panel-collapse:';
   (function closedUnlessOpened() {
     try {
-      var proto = window.Storage && Storage.prototype, get = proto && proto.getItem;
+      var proto = window.Storage && window.Storage.prototype, get = proto && proto.getItem;
       if (!get || get.__aionDxFiles) return;
       var wrapped = function (k) {
         var v = get.call(this, k);
