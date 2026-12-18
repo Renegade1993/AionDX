@@ -256,7 +256,7 @@
     '"Delivery retry limit reached" notice; those can be stale.';
 
   // Shared with agents; see the header.
-  var BUILD = '2026-12-17.5';
+  var BUILD = '2026-12-17.6';
   var PAGE_LOADED_AT = /[?&]dxopen=0(&|$)/.test(String(location.search || '')) ? 0 : Date.now();   // (the test harness passes dxopen=0) 2026-10-31: nothing the Loop does starts within a minute of the page opening, and a resume time that passed before it opened is dropped
   var SHARED_PREFIX = 'aiondx.loop.';
   var STATUS_PREFIX = 'aiondx.loopstatus.';
@@ -15544,17 +15544,21 @@
   // opens on the Welcome screen, marks it seen without showing it.
   var WHATS_NEW = {
     // the release being built: its date is set the day it is released (the Changelog shows it)
-    release: '0.28.12', date: '2026-12-17',
+    release: '0.28.14', date: '2026-12-17',
     items: [
+      ['Swapping one agent leaves the team running', 'Swap the agent in one team lane (the agent button beside the model picker, Swap this member for) and only that lane restarts. The other members keep working and keep saving, and the new agent starts in the background with the lane\u2019s history handed to it with its first message; aiondx member list shows when it is ready. Swapping the lead still restarts the team.'],
+      ['Chats keep saving', 'A save cut off halfway no longer leaves AionDX\u2019s chat database locked. Before, every chat on the PC could stop saving new messages, thinking and tool calls until AionDX was restarted. A message a teammate sends to an agent in the middle of its turn now arrives once, not twice.'],
+      ['Fixes', 'A team lane too short to scroll loads its earlier messages by itself instead of stopping at the newest few. A chat missing from the database starts on the default account instead of failing to start. The Files panel on the right opens only in chats where you opened it, and no longer opens in every chat after an update. The package that moves AionDX to another PC reads AionDX\u2019s own data folder. aiondx member replace tells the lead which members kept running.'],
+    ],
+    // 0.28.12 was the last release before this one (0.28.13 was built but never published; its changes are in 0.28.14)
+    earlier: [{ release: '0.28.12', date: '2026-12-17', items: [
       ['Run now runs', 'Run now in Scheduled Tasks, and Run the task now on a missed task\u2019s notice in its chat, run the task, also when its chat has moved to another folder since the task was made. On a chat in the middle of a turn the button says Runs after this turn, and the task runs as soon as the turn ends. When a task cannot run, the notice gives the reason, such as a drive that is not connected or a folder that is gone.'],
       ['Send later takes files', 'Send later sends the files and pictures in the message box with your words, at the time you choose, and a file with no words can be scheduled too. AionDX keeps its own copy of each file until the message goes, so a pasted picture still goes after its temporary file is cleaned away, and the list of waiting messages names the files.'],
       ['ChatGPT picks up where it left off', 'A ChatGPT (Codex) chat no longer reloads its whole history each time it wakes, and the \u201cFull-history hydration is deprecated\u201d notice is gone. When ChatGPT\u2019s plan hits its usage limit, the chat shows ChatGPT\u2019s own message (with the time it resets, when ChatGPT gives one), AionDX stops retrying, and the Loop waits for that time.'],
       ['One usage meter, on the agent button', 'Claude and ChatGPT agents show their 5-hour and weekly bars in one place: on the agent button beside the model picker, in a chat and in each team column, and on each lane\u2019s tab in a team\u2019s single view. Point at it for the figures and the reset times; click the bars for the usage settings. The separate meter at the top of a chat is gone.'],
       ['Chats between PCs keep everything', 'A chat or team kept on a drive and used on two PCs keeps what both of them wrote: when both changed it, both sides\u2019 messages are kept, in time order, and a PC never writes over a copy on the drive that has messages it has not seen. A chat that cannot come in is listed in Settings > Chats and drives > Where your chats live with the reason and a Try again button. Name its folder after its chat gives a package folder its chat\u2019s new name.'],
       ['Fixes', 'A chat moved to another folder or drive is watched there again: its files show up as they change, and a file attached from its folder goes. AionDX no longer asks AionCore about deleted chats every time it starts, or reads every chat one by one for the usage meters. DX Docs no longer leaks a listener each time a chat opens.'],
-    ],
-    // earlier releases' items, shown to anyone who has not seen them (someone updating from 0.27.4 sees 0.27.5's too)
-    earlier: [{ release: '0.28.11', date: '2026-12-14', items: [
+    ] }, { release: '0.28.11', date: '2026-12-14', items: [
       ['A new agent in a lane knows its history', 'Swap the agent in a team lane and the one that takes over starts with the lane\u2019s newest messages (60,000 characters, about 15,000 tokens), and searches the rest whenever it needs to. An agent that comes back gets what was said while it was away. A line in the lane marks where it changed hands. Change the amount in Settings > AionDX > Chats and drives > Team lanes.']
     ] }, { release: '0.28.10', date: '2026-12-14', items: [
       ['A lane keeps its chat', 'In a team lane, click the agent button beside the model picker and pick another agent under Swap this member for: the lane keeps every message so far, in order, and swapping back keeps them too. An agent that worked in that lane before picks up its own session, but it has not read what the other agent did there, so tell it. A swap made by an agent (aiondx team replace) works the same way.'],

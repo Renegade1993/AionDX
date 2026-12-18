@@ -1125,3 +1125,10 @@ Check: `node tools\test-live-files-panel.js` (in the release set): the real app,
 0.28.13 renderer opens the column by itself (261 px), the source keeps it closed (0), a real click on the titlebar's panel button
 opens it, it stays open on coming back, the button closes it, it stays closed on coming back, also with AionUi's own saved
 choices removed. 8/8.
+
+## December 17th, 2026 (BUILD `2026-12-17.6`): the What's new card and Changelog for 0.28.14
+
+`WHATS_NEW` is release 0.28.14 with three items (Swapping one agent leaves the team running, Chats keep saving, Fixes); 0.28.12 moved into
+`earlier`. 0.28.13 was built but never published, so it has no entry of its own: the lane fill, the Files panel rule and the launcher fallback
+are in 0.28.14's Fixes. The click suite's lists (`NEW2814`, `PRE2812`) and its Changelog check follow the new first item, and `clogShot` calls
+make the three pictures (the swap one on the lane's agent button, the other two on the What's new card). No new control, so no new tip.

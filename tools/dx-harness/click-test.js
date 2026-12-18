@@ -4741,14 +4741,16 @@ async function pageTarget() {
           hows: [...c.querySelectorAll('.aiondx-whatsnew-how')].map((e) => e.textContent) }; })()`);
       await load('theme=light');
       await sleep(2600);
-      check(sc, 'a brand-new install (nothing saved yet) shows no card, and marks this release seen', !(await card()) && (await js(`localStorage.getItem('aionui.dx.whatsnew.seen')`)) === '0.28.12');
+      check(sc, 'a brand-new install (nothing saved yet) shows no card, and marks this release seen', !(await card()) && (await js(`localStorage.getItem('aionui.dx.whatsnew.seen')`)) === '0.28.14');
       await js(`(() => { localStorage.removeItem('aionui.dx.whatsnew.seen'); localStorage.setItem('aionui.dx.someSetting', '1'); return 0; })()`);
       await load('theme=light&keepls=1');
       await sleep(2600);
       const c = await card();
       const NEW28 = ['Tabs in your docs', 'Comments, the Claude Docs way', 'Suggest edits yourself', 'Questions, approvals, dates and statuses', 'Richer writing and tables', 'More charts, and drawings', 'Docs you can find', '@@ and @@@ in every chat', 'Chats where you choose', 'Skills in every chat', 'One set of skills for every agent', 'DX Skills', 'Skills that improve themselves', 'Agents plan before they build'];
       const NEW281 = ['Install Claude Code from AionDX', 'Docs stay as you left them', 'Skill changes your way', 'Projects are optional', 'Your messages go out as you type them', 'Fixes'];
+      const NEW2814 = ['Swapping one agent leaves the team running', 'Chats keep saving', 'Fixes'];
       const NEW2812 = ['Run now runs', 'Send later takes files', 'ChatGPT picks up where it left off', 'One usage meter, on the agent button', 'Chats between PCs keep everything', 'Fixes'];
+      const PRE2812 = NEW2814.concat(NEW2812);   // everything from 0.28.14 on, for the checks of what someone updating from older sees
       const NEW2811 = ['A new agent in a lane knows its history'];
       const NEW2810 = ['A lane keeps its chat', 'Add an agent', 'ChatGPT accounts', 'Usage for Codex teammates', 'Agents cannot act as you'];
       const NEW289 = ['Send a file with no words', 'Pick a model any time', 'A chat becomes the team', 'Fixes'];
@@ -4758,25 +4760,24 @@ async function pageTarget() {
       const NEW285 = ['Lane colours', 'Pictures of any size', 'What changed in your docs', 'Big files go in as links', 'Folders go in as links', 'Archived chats stay where they are kept', 'Chats on a drive work on another PC', 'Usage alerts go off once', 'Claude Code installs with a meter', 'Fixes'];
       const NEW284 = ['Settings, made over', 'The Changelog', 'Tab colours in your docs', 'Pictures full screen', 'Fixes'];
       const NEW283 = ['AionDX settings', 'Chats that share a folder move together', 'Docs go where the chat goes', 'Request notes you can check', 'Ask-first chats are guarded', 'Fixes'];
-      check(sc, 'after an update the card names each new thing and says how to use it', c && c.title === 'New in AionDX 0.28.12' && JSON.stringify(c.names) === JSON.stringify(NEW2812) &&
-        /Run now in Scheduled Tasks/.test(c.hows[0]) && /Runs after this turn/.test(c.hows[0]) && /a drive that is not connected/.test(c.hows[0]) &&
-        /files and pictures in the message box/.test(c.hows[1]) && /a file with no words can be scheduled/.test(c.hows[1]) &&
-        /no longer reloads its whole history/.test(c.hows[2]) && /usage limit/.test(c.hows[2]) &&
-        /on the agent button beside the model picker/.test(c.hows[3]) && /click the bars for the usage settings/.test(c.hows[3]) &&
-        /both sides\u2019 messages are kept/.test(c.hows[4]) && /Where your chats live/.test(c.hows[4]) && /Try again/.test(c.hows[4]) && /Name its folder after its chat/.test(c.hows[4]) &&
-        /watched there again/.test(c.hows[5]), JSON.stringify(c));
+      check(sc, 'after an update the card names each new thing and says how to use it', c && c.title === 'New in AionDX 0.28.14' && JSON.stringify(c.names) === JSON.stringify(NEW2814) &&
+        /only that lane restarts/.test(c.hows[0]) && /handed to it with its first message/.test(c.hows[0]) && /Swapping the lead still restarts the team/.test(c.hows[0]) &&
+        /database locked/.test(c.hows[1]) && /now arrives once, not twice/.test(c.hows[1]) &&
+        /too short to scroll/.test(c.hows[2]) && /Files panel on the right opens only in chats where you opened it/.test(c.hows[2]) && /default account/.test(c.hows[2]), JSON.stringify(c));
       await js(`(() => { localStorage.setItem('aionui.dx.whatsnew.seen', '0.28.5'); return 0; })()`);
       await load('theme=light&keepls=1');
       await sleep(3600);
       const c6 = await card();
-      check(sc, 'someone updating from 0.28.5 sees 0.28.12’s, 0.28.11’s, 0.28.10’s, 0.28.9’s, 0.28.8’s, 0.28.7’s and 0.28.6’s, each saying how to use it', c6 && JSON.stringify(c6.names) === JSON.stringify(NEW2812.concat(NEW2811).concat(NEW2810).concat(NEW289).concat(NEW288).concat(NEW287).concat(NEW286)) &&
-        /Swap this member for/.test(c6.hows[NEW2812.length + 1]) && /every message so far, in order/.test(c6.hows[NEW2812.length + 1]) && /aiondx team replace/.test(c6.hows[NEW2812.length + 1]) &&
-        /\+ Add agent/.test(c6.hows[NEW2812.length + 2]) && /exactly as you typed it/.test(c6.hows[NEW2812.length + 2]) && /Configure permissions/.test(c6.hows[NEW2812.length + 2]) && /ChatGPT \(its name\)/.test(c6.hows[NEW2812.length + 3]) && /Install Codex/.test(c6.hows[NEW2812.length + 3]) &&
-        /5-hour and weekly bars/.test(c6.hows[NEW2812.length + 4]) && /aiondx usage --codex/.test(c6.hows[NEW2812.length + 4]) && /permission prompt/.test(c6.hows[NEW2812.length + 5]) && /pretend to be from you/.test(c6.hows[NEW2812.length + 5]) &&
-        c6.hows.some((h) => /Ctrl\+Z takes back/.test(h)) && !c6.hows.some((h) => /Attached: its name/.test(h)) &&/^Right-click a team member/.test(c6.hows[NEW2812.length + NEW2811.length + NEW2810.length + NEW289.length + NEW288.length + NEW287.length]) && /More colours/.test(c6.hows[NEW2812.length + NEW2811.length + NEW2810.length + NEW289.length + NEW288.length + NEW287.length]) && /your own answer/.test(c6.hows[NEW2812.length + NEW2811.length + NEW2810.length + NEW289.length + NEW288.length + NEW287.length + 1]) && /lightning bolt/.test(c6.hows[NEW2812.length + NEW2811.length + NEW2810.length + NEW289.length + NEW288.length + NEW287.length + 2]) && /\+ Add account/.test(c6.hows[NEW2812.length + NEW2811.length + NEW2810.length + NEW289.length + NEW288.length + NEW287.length + 3]) && /Make this a team/.test(c6.hows[NEW2812.length + NEW2811.length + NEW2810.length + NEW289.length + NEW288.length + NEW287.length + 4]) && /New Chat page/.test(c6.hows[NEW2812.length + NEW2811.length + NEW2810.length + NEW289.length + NEW288.length + NEW287.length + 5]) && /asleep/.test(c6.hows[NEW2812.length + NEW2811.length + NEW2810.length + NEW289.length + NEW288.length + NEW287.length + 6]), JSON.stringify(c6));
+      check(sc, 'someone updating from 0.28.5 sees 0.28.14’s, 0.28.12’s, 0.28.11’s, 0.28.10’s, 0.28.9’s, 0.28.8’s, 0.28.7’s and 0.28.6’s, each saying how to use it', c6 && JSON.stringify(c6.names) === JSON.stringify(PRE2812.concat(NEW2811).concat(NEW2810).concat(NEW289).concat(NEW288).concat(NEW287).concat(NEW286)) &&
+        /Swap this member for/.test(c6.hows[PRE2812.length + 1]) && /every message so far, in order/.test(c6.hows[PRE2812.length + 1]) && /aiondx team replace/.test(c6.hows[PRE2812.length + 1]) &&
+        /\+ Add agent/.test(c6.hows[PRE2812.length + 2]) && /exactly as you typed it/.test(c6.hows[PRE2812.length + 2]) && /Configure permissions/.test(c6.hows[PRE2812.length + 2]) && /ChatGPT \(its name\)/.test(c6.hows[PRE2812.length + 3]) && /Install Codex/.test(c6.hows[PRE2812.length + 3]) &&
+        /5-hour and weekly bars/.test(c6.hows[PRE2812.length + 4]) && /aiondx usage --codex/.test(c6.hows[PRE2812.length + 4]) && /permission prompt/.test(c6.hows[PRE2812.length + 5]) && /pretend to be from you/.test(c6.hows[PRE2812.length + 5]) &&
+        c6.hows.some((h) => /Ctrl\+Z takes back/.test(h)) && !c6.hows.some((h) => /Attached: its name/.test(h)) &&/^Right-click a team member/.test(c6.hows[PRE2812.length + NEW2811.length + NEW2810.length + NEW289.length + NEW288.length + NEW287.length]) && /More colours/.test(c6.hows[PRE2812.length + NEW2811.length + NEW2810.length + NEW289.length + NEW288.length + NEW287.length]) && /your own answer/.test(c6.hows[PRE2812.length + NEW2811.length + NEW2810.length + NEW289.length + NEW288.length + NEW287.length + 1]) && /lightning bolt/.test(c6.hows[PRE2812.length + NEW2811.length + NEW2810.length + NEW289.length + NEW288.length + NEW287.length + 2]) && /\+ Add account/.test(c6.hows[PRE2812.length + NEW2811.length + NEW2810.length + NEW289.length + NEW288.length + NEW287.length + 3]) && /Make this a team/.test(c6.hows[PRE2812.length + NEW2811.length + NEW2810.length + NEW289.length + NEW288.length + NEW287.length + 4]) && /New Chat page/.test(c6.hows[PRE2812.length + NEW2811.length + NEW2810.length + NEW289.length + NEW288.length + NEW287.length + 5]) && /asleep/.test(c6.hows[PRE2812.length + NEW2811.length + NEW2810.length + NEW289.length + NEW288.length + NEW287.length + 6]), /Run now in Scheduled Tasks/.test(c6.hows[NEW2814.length]) && /Runs after this turn/.test(c6.hows[NEW2814.length]) && /files and pictures in the message box/.test(c6.hows[NEW2814.length + 1]) && /no longer reloads its whole history/.test(c6.hows[NEW2814.length + 2]) && /on the agent button beside the model picker/.test(c6.hows[NEW2814.length + 3]) && /both sides\u2019 messages are kept/.test(c6.hows[NEW2814.length + 4]) && /watched there again/.test(c6.hows[NEW2814.length + 5]), JSON.stringify(c6));
       await clogShot('0.28.6', 'Fixes', '[data-testid="aiondx-whatsnew"]');
       await clogShot('0.28.8', 'Fixes', '[data-testid="aiondx-whatsnew"]');
       await clogShot('0.28.7', 'Answer now in a team lane', '[data-testid="aiondx-whatsnew"]');   // a fix in AionCore, with no control of its own
+      await clogShot('0.28.14', 'Chats keep saving', '[data-testid="aiondx-whatsnew"]');   // AionCore's, with no control of its own
+      await clogShot('0.28.14', 'Fixes', '[data-testid="aiondx-whatsnew"]');
       await clogShot('0.28.12', 'ChatGPT picks up where it left off', '[data-testid="aiondx-whatsnew"]');   // AionCore's, with no control of its own
       await clogShot('0.28.12', 'Fixes', '[data-testid="aiondx-whatsnew"]');
       await clogShot('0.28.10', 'Agents cannot act as you', '[data-testid="aiondx-whatsnew"]');   // AionCore's; never had a picture (December 17th)
@@ -4785,7 +4786,7 @@ async function pageTarget() {
       await load('theme=light&keepls=1');
       await sleep(3600);
       const c4 = await card();
-      check(sc, 'someone updating from 0.27.4 sees everything new since, newest first', c4 && JSON.stringify(c4.names) === JSON.stringify(NEW2812.concat(NEW2811).concat(NEW2810).concat(NEW289).concat(NEW288).concat(NEW287).concat(NEW286).concat(NEW285).concat(NEW284).concat(NEW283).concat(NEW281).concat(NEW28).concat(['Type in your docs', 'Suggestions', 'Export to Word', 'Charts and diagrams', 'Ask for a DX Doc', 'Compaction by itself', 'DX Docs', 'More Claude accounts'])), JSON.stringify(c4));
+      check(sc, 'someone updating from 0.27.4 sees everything new since, newest first', c4 && JSON.stringify(c4.names) === JSON.stringify(PRE2812.concat(NEW2811).concat(NEW2810).concat(NEW289).concat(NEW288).concat(NEW287).concat(NEW286).concat(NEW285).concat(NEW284).concat(NEW283).concat(NEW281).concat(NEW28).concat(['Type in your docs', 'Suggestions', 'Export to Word', 'Charts and diagrams', 'Ask for a DX Doc', 'Compaction by itself', 'DX Docs', 'More Claude accounts'])), JSON.stringify(c4));
       const box = await js(`(() => { const r = document.querySelector('[data-testid="aiondx-whatsnew"]').getBoundingClientRect(); return { right: Math.round(innerWidth - r.right), bottom: Math.round(innerHeight - r.bottom), w: Math.round(r.width) }; })()`);
       check(sc, 'it sits in the bottom right corner, small', box.right === 16 && box.bottom === 16 && box.w === 360, JSON.stringify(box));
       // November 16th: with 0.28.0's list the card ran off the top of the window ("CAN'T EVEN SEE THE WHOLE THING"). The whole card must
@@ -4823,7 +4824,7 @@ async function pageTarget() {
       await load('theme=dark&keepls=1');
       await sleep(3600);
       const fd = await js(`(() => { const c = document.querySelector('[data-testid="aiondx-whatsnew"]'); if (!c) return null; const r = c.getBoundingClientRect(); return { top: Math.round(r.top), h: Math.round(r.height), n: c.querySelectorAll('.aiondx-whatsnew-item').length }; })()`);
-      check(sc, 'at 1720 x 1392, dark: the 0.28.12 card (with 0.28.11\'s, 0.28.10\'s, 0.28.9\'s, 0.28.8\'s, 0.28.7\'s, 0.28.6\'s, 0.28.5\'s, 0.28.4\'s, 0.28.3\'s, 0.28.2\'s and 0.28.0\'s) is on screen, at most 520 high', fd && fd.top >= 16 && fd.h <= 520 && fd.n === 77, JSON.stringify(fd));
+      check(sc, 'at 1720 x 1392, dark: the 0.28.14 card (with 0.28.12\'s, 0.28.11\'s, 0.28.10\'s, 0.28.9\'s, 0.28.8\'s, 0.28.7\'s, 0.28.6\'s, 0.28.5\'s, 0.28.4\'s, 0.28.3\'s, 0.28.2\'s and 0.28.0\'s) is on screen, at most 520 high', fd && fd.top >= 16 && fd.h <= 520 && fd.n === 80, JSON.stringify(fd));
       await shot('whatsnew-dark');
       await send('Emulation.clearDeviceMetricsOverride', {});
     }
@@ -7282,7 +7283,7 @@ async function pageTarget() {
           date: c ? (c.querySelector('.aiondx-clog-date') || {}).textContent : '', hidAgents: getComputedStyle(document.getElementById('aionui-agents')).display }; })()`);
       check(sc, 'Settings > About > Changelog: the group renamed About, Changelog after About and marked, every release newest first with all its items, each asking for its picture',
         cl.group === 'About' && cl.next && cl.on && cl.page && JSON.stringify(cl.rels) === JSON.stringify(cl.want) && cl.items === cl.wantItems && cl.items >= 30 &&
-        cl.firstName === 'Run now runs' && /^\.\/aiondx-changelog\/v0-28-12-run-now-runs-(light|dark)\.png$/.test(cl.pic) && /^(January|February|March|April|May|June|July|August|September|October|November|December) \d+(st|nd|rd|th), 20\d\d$/.test(cl.date), JSON.stringify(cl));
+        cl.firstName === 'Swapping one agent leaves the team running' && /^\.\/aiondx-changelog\/v0-28-14-swapping-one-agent-leaves-the-team-running-(light|dark)\.png$/.test(cl.pic) && /^(January|February|March|April|May|June|July|August|September|October|November|December) \d+(st|nd|rd|th), 20\d\d$/.test(cl.date), JSON.stringify(cl));
       await shot('changelog-light');
       await clogShot("0.28.4", "The Changelog", '[data-testid="aiondx-setnav-changelog"]');
       await page('agents');
@@ -7437,6 +7438,7 @@ async function pageTarget() {
       const items = () => js(`[...document.querySelectorAll('.aiondx-acct-menu .arco-dropdown-menu-item')].map(i => ({ assistant: i.getAttribute('data-assistant'), agent: i.getAttribute('data-agent'), group: i.parentElement.getAttribute('data-group'), text: i.textContent }))`);
       check(sc, 'every member column has the agent control, a Claude member with one Claude agent included', (await js(`document.querySelectorAll('[data-testid="aiondx-account"]').length`)) >= 2);
       await clogShot('0.28.10', 'A lane keeps its chat', '[data-slot-id="slotB"] [data-testid="aiondx-account"]');
+      await clogShot('0.28.14', 'Swapping one agent leaves the team running', '[data-slot-id="slotB"] [data-testid="aiondx-account"]');
       await humanClick('[data-slot-id="slotB"] [data-testid="aiondx-account"]');
       await sleep(300);
       const swaps = (await items()).filter((i) => i.group === 'swap');
