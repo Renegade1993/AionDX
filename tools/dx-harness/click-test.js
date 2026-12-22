@@ -87,6 +87,12 @@ const { spawn } = require('child_process');
 const fs = require('fs');
 const path = require('path');
 
+// A name declared twice silently replaces the first, and every check below can still pass: a second every() once turned a repaint
+// throttle into timers with no delay (December 22nd, 2026). Refused before anything runs.
+require('child_process').execFileSync(process.execPath, [path.join(__dirname, '..', 'check-page-script.js'),
+  ...['0001-renderer-dx/aiondx-ui.js', '0011-voice/aiondx-voice-ui.js', '0020-mobile-settings/aiondx-mobile-settings.js'].map((f) => path.join(__dirname, '..', '..', 'patches', f))],
+  { windowsHide: true, stdio: 'inherit' });
+
 const EDGE = 'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe';
 const PORT = 9333;
 const BASE = 'file:///C:/AI%20Projects/AionDX/tools/dx-harness/harness.html';

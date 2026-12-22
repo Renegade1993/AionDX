@@ -1757,6 +1757,8 @@
       label: 'Compact a full chat by itself', desc: 'A chat over half full is compacted just before its prompt cache runs out (5 minutes before an hour-long cache, 30 seconds before a 5-minute one, as measured for its account), while its Loop is off and once its agent has stopped. Also on the context ring\u2019s menu (click the ring).' },
     { id: 'skills.atCompact', group: 'Skills', type: 'bool', default: true,
       label: 'Keep lessons through a compaction', desc: 'A Claude chat’s /compact asks its summary to keep, under “Lessons for skills”, what the session taught that a skill should hold.' },
+    { id: 'loop.idleTeammates', group: 'The Loop', type: 'bool', default: true,
+      label: 'Tell a team lead who is idle', desc: 'A lead’s Loop nudge lists the teammates that are idle or paused, with their open tasks and usage.' },
     { id: 'loop.skillsLine', group: 'The Loop', type: 'bool', default: true,
       label: 'Remind agents of their skills', desc: 'Each Loop nudge to keep working ends with one line: check the project\u2019s skills before a task, and update the matching skill when you learn a better way. Agents rarely open a skill unless told (measured on a team, November 10th).' },
     { id: 'loop.resumeAfterLimit', group: 'The Loop', type: 'bool', default: false,
@@ -4108,7 +4110,7 @@
     // lead switched the Loop off over it. Resume notes already carry "[Loop]".
     var plainContinue = !wakeDue && !limitResume && !holding;
     var text = LOOP_TAG + (wakeDue ? resumeText(s, wake) : limitResume ? limitResumeText(s) : holding ? holdingText(s, wake) : s.msg) +
-      (plainContinue && opt('loop.skillsLine') !== false ? SKILLS_LINE : '') + usageNote(convId);
+      (plainContinue && opt('loop.skillsLine') !== false ? SKILLS_LINE : '') + (plainContinue ? await idleTeamNote(t) : '') + usageNote(convId);
     var fr = await send(text);
     if (fr.status === 401 || fr.status === 403 || fr.status === 404) { setOn(t, false, 'send failed (' + fr.status + ')'); return; }
     if (!fr.ok) return; // transient; the next tick retries
@@ -7806,6 +7808,39 @@
       if (!best || until > best.until) best = { name: p[0], until: until, provider: codex ? 'ChatGPT' : 'Claude', acct: codex ? 'chatgpt:' + codexPlanKey(convId) : '' };
     });
     return best;
+  }
+  /** A lead's plain nudge names the teammates doing nothing, with their open tasks and usage: a rule the lead had to remember did not
+   *  fire for five hours while a teammate with work and a fresh usage window sat idle (December 21st, 2026). */
+  async function idleTeamNote(t) {
+    if (t.kind !== 'team' || !isLeadRole(t.role) || opt('loop.idleTeammates') === false) return '';
+    try {
+      var rs = await getJson('/api/teams/' + t.teamId + '/run-state');
+      var c = teamCache[t.teamId];
+      if (!c || !c.ok) return '';
+      var idle = ((rs.data && rs.data.slot_work) || []).filter(function (w) {
+        return w && w.slot_id !== t.slotId && c.map[w.slot_id] && (w.state === 'idle' || w.state === 'paused');
+      });
+      if (!idle.length) return '';
+      var tk = await getJson('/api/teams/' + t.teamId + '/tasks?limit=200');
+      var open = {};
+      (Array.isArray(tk.data) ? tk.data : []).forEach(function (x) {
+        if (x && x.owner && (x.status === 'pending' || x.status === 'in_progress')) open[x.owner] = (open[x.owner] || 0) + 1;
+      });
+      var lines = idle.slice(0, 12).map(function (w) {
+        var n = open[w.slot_id] || 0, u = usageShort(c.map[w.slot_id]);
+        return (c.names[w.slot_id] || w.slot_id) + ' (' + (w.state === 'paused' ? 'paused, ' : '') +
+          (n ? n + ' open task' + (n > 1 ? 's' : '') : 'no open task') + (u ? ', ' + u : '') + ')';
+      });
+      return '\n[Idle teammates: ' + lines.join('; ') + (idle.length > 12 ? '; and ' + (idle.length - 12) + ' more' : '') + '. Give each its next task, or say why not.]';
+    } catch (e) { return ''; }
+  }
+  function usageShort(convId) {
+    var a = usageOf(convId);
+    if (!a) return '';
+    var five = windowNow(a.five_hour), week = windowNow(a.seven_day), parts = [];
+    if (five) parts.push('5-hour ' + pct(five.u));
+    if (week) parts.push('week ' + pct(week.u));
+    return parts.join(' ');
   }
   /** A line for the end of a nudge, so the agent sees what it is spending: "[Usage: 5-hour 62% (resets 15:10), week 31%.]". */
   function usageNote(convId) {
@@ -20695,11 +20730,11 @@
     document.addEventListener('contextmenu', onContextMenu);
     render();
     pulse().catch(function () {});
-    every(PULSE_MS, pulse);
+    wakeEvery(PULSE_MS, pulse);
     setInterval(function () { try { decorateLocalLinks(); } catch (e) {} }, PULSE_MS);
-    every(4000, scanTeamQueues);
-    every(5000, fireScheduled);
-    every(4000, questionSweep);
+    wakeEvery(4000, scanTeamQueues);
+    wakeEvery(5000, fireScheduled);
+    wakeEvery(4000, questionSweep);
     // Re-insert pills whenever React rebuilds a composer. Throttled to one check
     // per frame, and changes inside our own nodes are ignored.
     new MutationObserver(function (records) {
@@ -20710,7 +20745,7 @@
     window.addEventListener('hashchange', function () { closeMenu(); closeAcctMenu(); hideTip(); schedule(); });
     window.addEventListener('scroll', hideTip, true);
     window.addEventListener('blur', hideTip);
-    every(POLL_MS, function () {
+    wakeEvery(POLL_MS, function () {
       render();
       return tick();
     });
@@ -20719,7 +20754,7 @@
   // Chromium runs a hidden window's timers about once a minute. The main process (patch 0009, aiondx-wake.js) calls __aiondxWake every
   // few seconds, and what is overdue runs then; a window on screen runs on its own timers and ignores the call.
   var wakeJobs = [];
-  function every(ms, fn) {
+  function wakeEvery(ms, fn) {
     var job = { ms: ms, at: Date.now() };
     job.run = function () {
       job.at = Date.now();
