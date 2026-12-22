@@ -1,0 +1,246 @@
+diff --git a/crates/aionui-conversation/src/service.rs b/crates/aionui-conversation/src/service.rs
+index e27d0831..55bbe9a7 100644
+--- a/crates/aionui-conversation/src/service.rs
++++ b/crates/aionui-conversation/src/service.rs
+@@ -3283,8 +3283,8 @@ impl ConversationService {
+     ///
+     /// The chat page's side rail needs one tick per user turn, however long the chat is. It used to get them by
+     /// downloading every message in pages of 200 (177 requests, 48 MB, for a chat of 35,000 messages) and
+-    /// reading the turns out in the browser. This walks the same pages inside AionCore and returns only the
+-    /// previews, a few hundred KB.
++    /// reading the turns out in the browser. This reads only the text messages inside AionCore and returns only
++    /// the previews, a few hundred KB.
+     pub async fn list_anchors(
+         &self,
+         user_id: &str,
+@@ -3297,48 +3297,22 @@ impl ConversationService {
+                 id: conversation_id.to_owned(),
+             })?;
+ 
+-        // Pages arrive newest first; each one is oldest first inside.
+-        let mut pages: Vec<Vec<AnchorSource>> = Vec::new();
+-        let mut direction = MessagePageDirection::InitialLatest;
+-        loop {
+-            let page = self
+-                .conversation_repo
+-                .list_messages_page(
+-                    user_id,
+-                    conversation_id,
+-                    &MessagePageParams {
+-                        limit: MAX_MESSAGE_PAGE_LIMIT,
+-                        direction,
+-                    },
+-                )
+-                .await?;
+-            let oldest = page.items.first().map(MessagePageCursor::from);
+-            let sources = page
+-                .items
+-                .iter()
+-                .filter(|row| !row.hidden && row.r#type == "text")
+-                .filter_map(|row| {
+-                    let from_user = match row.position.as_deref() {
+-                        Some("right") => true,
+-                        Some("left") => false,
+-                        _ => return None,
+-                    };
+-                    Some(AnchorSource {
+-                        id: row.id.clone(),
+-                        msg_id: row.msg_id.clone(),
+-                        from_user,
+-                        preview: anchor_preview(&row.content)?,
+-                    })
+-                })
+-                .collect::<Vec<_>>();
+-            pages.push(sources);
+-            match (page.has_more_before, oldest) {
+-                (true, Some(cursor)) => direction = MessagePageDirection::Before { cursor },
+-                _ => break,
+-            }
+-        }
++        let rows = self.conversation_repo.list_anchor_messages(user_id, conversation_id).await?;
++        let sources = rows.iter().filter(|row| !row.hidden && row.r#type == "text").filter_map(|row| {
++            let from_user = match row.position.as_deref() {
++                Some("right") => true,
++                Some("left") => false,
++                _ => return None,
++            };
++            Some(AnchorSource {
++                id: row.id.clone(),
++                msg_id: row.msg_id.clone(),
++                from_user,
++                preview: anchor_preview(&row.content)?,
++            })
++        });
+ 
+-        let items = fold_anchors(pages.into_iter().rev().flatten());
++        let items = fold_anchors(sources);
+         Ok(ConversationAnchorsResponse { items })
+     }
+ }
+diff --git a/crates/aionui-db/src/repository/conversation.rs b/crates/aionui-db/src/repository/conversation.rs
+index d8949c59..347647ef 100644
+--- a/crates/aionui-db/src/repository/conversation.rs
++++ b/crates/aionui-db/src/repository/conversation.rs
+@@ -201,6 +201,28 @@ pub trait IConversationRepository: Send + Sync {
+         params: &MessagePageParams,
+     ) -> Result<MessagePageResult, DbError>;
+ 
++    /// The conversation's text messages from both sides, oldest first: what the chat's side rail is built from. An
++    /// implementation that can ask the store for just these should. Walking every page, as this default does, also reads
++    /// the tool calls, and in a long chat they are most of the bytes.
++    async fn list_anchor_messages(&self, user_id: &str, conv_id: &str) -> Result<Vec<MessageRow>, DbError> {
++        // Pages arrive newest first; each one is oldest first inside.
++        let mut pages: Vec<Vec<MessageRow>> = Vec::new();
++        let mut direction = MessagePageDirection::InitialLatest;
++        loop {
++            let page = self
++                .list_messages_page(user_id, conv_id, &MessagePageParams { limit: 200, direction })
++                .await?;
++            let oldest = page.items.first().map(MessagePageCursor::from);
++            let more = page.has_more_before;
++            pages.push(page.items);
++            match (more, oldest) {
++                (true, Some(cursor)) => direction = MessagePageDirection::Before { cursor },
++                _ => break,
++            }
++        }
++        Ok(pages.into_iter().rev().flatten().collect())
++    }
++
+     /// Returns a single message scoped to a conversation.
+     async fn get_message(
+         &self,
+diff --git a/crates/aionui-db/src/repository/sqlite_conversation.rs b/crates/aionui-db/src/repository/sqlite_conversation.rs
+index 322e2eee..809fd7f7 100644
+--- a/crates/aionui-db/src/repository/sqlite_conversation.rs
++++ b/crates/aionui-db/src/repository/sqlite_conversation.rs
+@@ -215,7 +215,7 @@ impl SqliteConversationRepository {
+                 INNER JOIN conversations c ON c.id = m.conversation_id \
+                 WHERE c.user_id = ? \
+                   AND m.conversation_id = ? \
+-                  AND (m.created_at < ? OR (m.created_at = ? AND m.id < ?)) \
++                  AND m.created_at <= ? AND (m.created_at < ? OR m.id < ?) \
+                   AND m.type NOT IN ('cron_trigger', 'skill_suggest') \
+              )",
+         )
+@@ -242,7 +242,7 @@ impl SqliteConversationRepository {
+                 INNER JOIN conversations c ON c.id = m.conversation_id \
+                 WHERE c.user_id = ? \
+                   AND m.conversation_id = ? \
+-                  AND (m.created_at > ? OR (m.created_at = ? AND m.id > ?)) \
++                  AND m.created_at >= ? AND (m.created_at > ? OR m.id > ?) \
+                   AND m.type NOT IN ('cron_trigger', 'skill_suggest') \
+              )",
+         )
+@@ -828,7 +828,7 @@ impl IConversationRepository for SqliteConversationRepository {
+                       INNER JOIN conversations c ON c.id = m.conversation_id \
+                       WHERE c.user_id = ? \
+                         AND m.conversation_id = ? \
+-                        AND (m.created_at < ? OR (m.created_at = ? AND m.id < ?)) \
++                        AND m.created_at <= ? AND (m.created_at < ? OR m.id < ?) \
+                         AND m.type NOT IN ('cron_trigger', 'skill_suggest') \
+                       ORDER BY m.created_at DESC, m.id DESC \
+                       LIMIT ?",
+@@ -851,7 +851,7 @@ impl IConversationRepository for SqliteConversationRepository {
+                       INNER JOIN conversations c ON c.id = m.conversation_id \
+                       WHERE c.user_id = ? \
+                         AND m.conversation_id = ? \
+-                        AND (m.created_at > ? OR (m.created_at = ? AND m.id > ?)) \
++                        AND m.created_at >= ? AND (m.created_at > ? OR m.id > ?) \
+                         AND m.type NOT IN ('cron_trigger', 'skill_suggest') \
+                       ORDER BY m.created_at ASC, m.id ASC \
+                       LIMIT ?",
+@@ -889,7 +889,7 @@ impl IConversationRepository for SqliteConversationRepository {
+                       INNER JOIN conversations c ON c.id = m.conversation_id \
+                       WHERE c.user_id = ? \
+                         AND m.conversation_id = ? \
+-                        AND (m.created_at < ? OR (m.created_at = ? AND m.id < ?)) \
++                        AND m.created_at <= ? AND (m.created_at < ? OR m.id < ?) \
+                         AND m.type NOT IN ('cron_trigger', 'skill_suggest') \
+                       ORDER BY m.created_at DESC, m.id DESC \
+                       LIMIT ?",
+@@ -909,7 +909,7 @@ impl IConversationRepository for SqliteConversationRepository {
+                       INNER JOIN conversations c ON c.id = m.conversation_id \
+                       WHERE c.user_id = ? \
+                         AND m.conversation_id = ? \
+-                        AND (m.created_at > ? OR (m.created_at = ? AND m.id > ?)) \
++                        AND m.created_at >= ? AND (m.created_at > ? OR m.id > ?) \
+                         AND m.type NOT IN ('cron_trigger', 'skill_suggest') \
+                       ORDER BY m.created_at ASC, m.id ASC \
+                       LIMIT ?",
+@@ -970,6 +970,20 @@ impl IConversationRepository for SqliteConversationRepository {
+         self.insert_message_once(user_id, message).await
+     }
+ 
++    async fn list_anchor_messages(&self, user_id: &str, conv_id: &str) -> Result<Vec<MessageRow>, DbError> {
++        self.ensure_conversation_for_user(user_id, conv_id).await?;
++        // The unary plus keeps SQLite on the (conversation_id, created_at) index; the type index would walk every chat's text.
++        let rows = sqlx::query_as::<_, MessageRow>(
++            "SELECT m.* FROM messages m \
++              WHERE m.conversation_id = ? AND +m.type = 'text' AND m.hidden = 0 AND m.position IN ('left', 'right') \
++              ORDER BY m.created_at, m.id",
++        )
++        .bind(conv_id)
++        .fetch_all(&self.pool)
++        .await?;
++        Ok(rows)
++    }
++
+     async fn upsert_message(&self, user_id: &str, message: &MessageRow) -> Result<(), DbError> {
+         self.upsert_message_once(user_id, message).await
+     }
+@@ -1076,7 +1090,7 @@ impl IConversationRepository for SqliteConversationRepository {
+             let rows = sqlx::query_as::<_, MessageRow>(
+                 "SELECT m.* FROM messages m \
+                  WHERE m.conversation_id = ? \
+-                   AND (m.created_at < ? OR (m.created_at = ? AND m.id <= ?)) \
++                   AND m.created_at <= ? AND (m.created_at < ? OR m.id <= ?) \
+                  ORDER BY m.created_at ASC, m.id ASC",
+             )
+             .bind(source_conversation_id)
+@@ -1304,7 +1318,7 @@ impl IConversationRepository for SqliteConversationRepository {
+              INNER JOIN conversations c ON c.id = m.conversation_id \
+              WHERE c.user_id = ? AND m.conversation_id = ? \
+                AND m.backend_turn_id IS NOT NULL \
+-               AND (m.created_at < ? OR (m.created_at = ? AND m.id <= ?)) \
++               AND m.created_at <= ? AND (m.created_at < ? OR m.id <= ?) \
+              ORDER BY m.created_at DESC, m.id DESC \
+              LIMIT 1",
+         )
+@@ -1809,6 +1823,36 @@ mod tests {
+ 
+     const SYSTEM_USER_ID: &str = "system_default_user";
+ 
++    #[tokio::test]
++    async fn anchor_messages_are_the_visible_text_of_both_sides_in_order() {
++        let (repo, _db) = setup().await;
++        let conv = sample_conversation(SYSTEM_USER_ID);
++        repo.create(&conv).await.unwrap();
++        let rows = [
++            ("a", "text", Some("right"), false, 1),
++            ("b", "tool_call", Some("left"), false, 2),
++            ("c", "text", Some("left"), false, 3),
++            ("d", "text", Some("left"), true, 4),
++            ("e", "text", Some("center"), false, 5),
++            ("f", "text", Some("right"), false, 6),
++        ];
++        for (id, kind, position, hidden, at) in rows {
++            let mut m = sample_message(&conv.id);
++            m.id = format!("msg_{id}");
++            m.r#type = kind.to_string();
++            m.position = position.map(str::to_string);
++            m.hidden = hidden;
++            m.created_at = at;
++            repo.insert_message(SYSTEM_USER_ID, &m).await.unwrap();
++        }
++
++        let found = repo.list_anchor_messages(SYSTEM_USER_ID, &conv.id).await.unwrap();
++
++        let ids: Vec<&str> = found.iter().map(|m| m.id.as_str()).collect();
++        assert_eq!(ids, ["msg_a", "msg_c", "msg_f"]);
++        assert!(repo.list_anchor_messages("someone_else", &conv.id).await.is_err());
++    }
++
+     // ── Conversation CRUD tests ─────────────────────────────────────
+ 
+     #[tokio::test]
