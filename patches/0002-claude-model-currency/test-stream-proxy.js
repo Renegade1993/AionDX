@@ -18,7 +18,7 @@ const http = require('http');
 const crypto = require('crypto');
 const zlib = require('zlib');
 const { PassThrough } = require('stream');
-const { startProxy, isSideCall } = require('./claude-stream-proxy.js');
+const { startProxy, isSideCall, versionedNames, nameModels } = require('./claude-stream-proxy.js');
 
 const deadline = setTimeout(() => { console.log('DEADLINE'); process.exit(2); }, 150000);
 const scratch = fs.mkdtempSync(path.join(process.env.TEMP || '.', 'aiondx-proxy-test-'));
@@ -151,6 +151,19 @@ const server = http.createServer((req, res) => {
 
 let pass = 0, fail = 0;
 const check = (name, ok, detail) => { if (ok) pass++; else fail++; console.log(`${ok ? 'PASS' : 'FAIL'}  ${name}${ok || detail === undefined ? '' : '   [' + String(detail).slice(0, 300) + ']'}`); };
+// Model names with their version (2026-12-21)
+{
+  const M = [{ value: 'default', resolvedModel: 'claude-opus-5-6', displayName: 'Default (recommended)', description: 'Opus 5.6' },
+    { value: 'opus', resolvedModel: 'claude-opus-5-6', displayName: 'Opus', description: 'x' }, { value: 'sonnet', displayName: 'Sonnet', description: 'Sonnet 5.6 - y' },
+    { value: 'claude-opus-5-5', resolvedModel: 'claude-opus-5-5', displayName: 'Opus 5.5' }, { value: 'fable', displayName: 'Fable' }];
+  check('a bare family name gets its version, from the model id or the description', versionedNames(M).join() === 'Default (recommended),Opus 5.6,Sonnet 5.6,Opus 5.5,Fable', versionedNames(M).join());
+  check('a versioned name another row has is not used twice', versionedNames([M[1], { value: 'z', displayName: 'Opus 5.6' }]).join() === 'Opus,Opus 5.6');
+  const line = Buffer.from(JSON.stringify({ type: 'control_response', response: { subtype: 'success', request_id: 'i', response: { commands: [], models: M } } }) + '\n');
+  const got = JSON.parse(nameModels(line).toString());
+  check('the initialize answer carries the versioned names and the same values', got.response.response.models[1].displayName === 'Opus 5.6' && got.response.response.models.map((m) => m.value).join() === M.map((m) => m.value).join());
+  const other = Buffer.from('{"type":"control_response","response":{"models" broken\n'), plain = Buffer.from('{"type":"control_response","response":{"subtype":"success"}}\n');
+  check('a line that cannot be read, or has no models, passes as the same bytes', nameModels(other) === other && nameModels(plain) === plain);
+}
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 function run(extra) {

@@ -35,8 +35,11 @@
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { spawnSync } = require('child_process');
+const { spawn, spawnSync } = require('child_process');
 const catalog = require('./claude-model-catalog.js');
+// "Opus 5.6" for a row Claude Code calls "Opus" (2026-12-21): the same names a running chat gets from the stream proxy.
+let namesOf = (models) => models.map((m) => m.displayName || m.value);
+try { const p = require('./claude-stream-proxy.js'); if (typeof p.versionedNames === 'function') namesOf = p.versionedNames; } catch (e) { /* the plain names */ }
 
 const DEADLINE_MS = 4 * 60000;
 const EFFORT_ORDER = ['low', 'medium', 'high', 'xhigh', 'max', 'ultracode'];
@@ -133,30 +136,36 @@ function effortsOf(m) { return Array.isArray(m.supportedEffortLevels) ? m.suppor
 function withUltra(list) { return list.indexOf('xhigh') >= 0 && list.indexOf('ultracode') < 0 ? list.concat(['ultracode']) : list; }
 function orderEfforts(set) { return EFFORT_ORDER.filter((e) => set.has(e)).concat([...set].filter((e) => EFFORT_ORDER.indexOf(e) < 0)); }
 
-/** The two new column values for one row, from the models a chat of it would get; null when the old values are not the expected shape. */
-function shapeRow(row, models) {
+/** The two new column values for one row, from the models a chat of it would get; null when the old values are not the expected shape.
+ *  o: { ultra: false } adds no synthetic level; fallback is the model picked when the remembered one is gone. */
+function shapeRow(row, models, o) {
+  o = o || {};
+  const levels = (m) => (o.ultra === false ? effortsOf(m) : withUltra(effortsOf(m)));
   const am = parse(row.available_models || 'null');
   const co = parse(row.config_options || '[]');
   if (am !== null && (typeof am !== 'object' || (am.available_models !== undefined && !Array.isArray(am.available_models)))) return null;
   if (!Array.isArray(co)) return null;
   const ids = models.map((m) => m.value);
-  const current = am && ids.indexOf(am.current_model_id) >= 0 ? am.current_model_id : 'default';
+  const names = o.ultra === false ? models.map((m) => m.displayName || m.value) : namesOf(models);
+  const current = am && ids.indexOf(am.current_model_id) >= 0 ? am.current_model_id : (o.fallback || 'default');
   const nextAm = {
-    available_models: models.map((m) => {
-      const e = withUltra(effortsOf(m));
-      const o = { id: m.value, label: m.displayName || m.value };
-      if (e.length) o.reasoning_efforts = e;
-      return o;
+    available_models: models.map((m, i) => {
+      const e = levels(m);
+      const out = { id: m.value, label: names[i] };
+      if (e.length) out.reasoning_efforts = e;
+      return out;
     }),
     current_model_id: current,
   };
   const nextCo = co.map((o) => Object.assign({}, o));
   let modelSel = nextCo.find((o) => o && o.id === 'model');
   if (!modelSel) { modelSel = { id: 'model', category: 'model', type: 'select', currentValue: current, options: [] }; nextCo.push(modelSel); }
-  modelSel.options = models.map((m) => Object.assign({ value: m.value, name: m.displayName || m.value }, m.description ? { description: m.description } : {}));
+  modelSel.options = models.map((m, i) => Object.assign({ value: m.value, name: names[i] }, m.description ? { description: m.description } : {}));
   if (ids.indexOf(modelSel.currentValue) < 0) modelSel.currentValue = current;
   const all = new Set();
-  models.forEach((m) => withUltra(effortsOf(m)).forEach((e) => all.add(e)));
+  // Codex: as AionCore builds it, from the current model (writing every model's levels would be undone by the next chat start)
+  const cur = o.ultra === false ? models.find((m) => m.value === modelSel.currentValue) : null;
+  (cur && levels(cur).length ? [cur] : models).forEach((m) => levels(m).forEach((e) => all.add(e)));
   let effSel = nextCo.find((o) => o && o.id === 'reasoning_effort');
   if (all.size) {
     if (!effSel) { effSel = { id: 'reasoning_effort', category: 'thought_level', type: 'select', currentValue: null, options: [] }; nextCo.push(effSel); }
@@ -357,7 +366,7 @@ const claudeProvider = {
       const names = g.rows.map((r) => r.name || r.agent_id).join(', ');
       try {
         const thawedHere = thawed.some((t) => path.resolve(t.dir).toLowerCase() === path.resolve(g.dir).toLowerCase());
-        const c = await catalog.refresh({ configDir: g.dir, exe: found.exe, env: g.env, force: FORCE || thawedHere, dryRun: DRY, exeArgs: ctx.exeArgs });
+        const c = await catalog.refresh({ configDir: g.dir, exe: found.exe, env: g.env, force: FORCE || thawedHere || args.includes('--at-start'), dryRun: DRY, exeArgs: ctx.exeArgs });
         if (c.skipped) log('claude: catalog for ' + g.dir + ' ' + c.skipped);
         else log('claude: catalog for ' + g.dir + (c.changed ? ', new in the picker list: ' + c.added.join(', ') : ', no new models'));
       } catch (e) { log('claude: catalog for ' + g.dir + ' failed: ' + e.message); }
@@ -398,7 +407,89 @@ const claudeProvider = {
     return { updates };
   },
 };
-const PROVIDERS = [claudeProvider];
+// ---- the Codex (ChatGPT) provider: Codex's own `model/list`, asked on every ChatGPT sign-in on this PC (a request of 2026-12-21: every start gets
+// each plan's current models). No model is called; a plan with a model the others lack adds it to the one Codex picker.
+function findCodex() {
+  if (process.env.AIONDX_CODEX !== undefined) return process.env.AIONDX_CODEX || null;   // the tests' stand-in (a script run with node)
+  const dirs = String(process.env.PATH || process.env.Path || '').split(path.delimiter).map((d) => d.replace(/^"|"$/g, '')).filter(Boolean);
+  dirs.push(path.join(APPDATA, 'npm'));
+  const vendor = (d) => path.join(d, 'node_modules', '@openai', 'codex', 'node_modules', '@openai', 'codex-win32-x64', 'vendor', 'x86_64-pc-windows-msvc', 'bin', 'codex.exe');
+  for (const d of dirs) {
+    try {
+      if (fs.existsSync(path.join(d, 'aiondx.exe'))) continue;   // an AionDX bin folder: there codex.exe is AionDX's launcher
+      if (fs.statSync(path.join(d, 'codex.exe')).isFile()) return path.join(d, 'codex.exe');
+    } catch (e) { /* next */ }
+    try { if (fs.existsSync(path.join(d, 'codex.cmd')) && fs.statSync(vendor(d)).isFile()) return vendor(d); } catch (e) { /* next */ }
+  }
+  return null;
+}
+/** Every ChatGPT sign-in folder: this PC's own, then the accounts AionDX added; only those that are signed in. */
+function codexHomes() {
+  const user = process.env.USERPROFILE || os.homedir();
+  const own = (process.env.CODEX_HOME && process.env.CODEX_HOME.trim()) || path.join(user, '.codex');
+  const rec = readJson(path.join(path.dirname(path.dirname(DB)), 'aiondx-codex-accounts.json')) || {};
+  const added = Object.entries(rec.accounts || {}).map(([name, a]) => (a && a.home) || path.join(user, '.codex-' + name));
+  return [own, ...added].filter((d, i, all) => all.indexOf(d) === i && fs.existsSync(path.join(d, 'auth.json')));
+}
+/** One `model/list` from a `codex app-server` started on this sign-in. */
+function askCodex(exe, home, ms) {
+  return new Promise((resolve, reject) => {
+    const env = Object.assign({}, process.env, { CODEX_HOME: home });
+    for (const k of ['ELECTRON_RUN_AS_NODE', 'OPENAI_API_KEY', 'CODEX_API_KEY', 'AIONUI_CONVERSATION_ID', 'AIONDX_CONVERSATION_ID']) delete env[k];
+    const script = /\.js$/i.test(exe);
+    const child = spawn(script ? process.execPath : exe, script ? [exe, 'app-server'] : ['app-server'], { cwd: os.tmpdir(), env, windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'] });
+    let buf = '', done = false;
+    const end = (err, v) => { if (done) return; done = true; clearTimeout(t); try { child.kill(); } catch (e) { /* gone */ } if (err) reject(err); else resolve(v); };
+    const t = setTimeout(() => end(new Error('no answer in ' + Math.round(ms / 1000) + ' s')), ms);
+    const send = (o) => { try { child.stdin.write(JSON.stringify(o) + '\n'); } catch (e) { end(e); } };
+    child.on('error', (e) => end(e));
+    child.on('exit', (code) => end(new Error('it ended (' + code + ') without a list')));
+    child.stdin.on('error', () => {});
+    child.stdout.on('data', (d) => {
+      buf += d;
+      for (let i = buf.indexOf('\n'); i >= 0; i = buf.indexOf('\n')) {
+        const m = parse(buf.slice(0, i));
+        buf = buf.slice(i + 1);
+        if (!m) continue;
+        if (m.id === 1) { send({ method: 'initialized' }); send({ id: 2, method: 'model/list', params: { includeHidden: false } }); }
+        if (m.id === 2) {
+          const data = m.result && (m.result.data || m.result.models);
+          if (!Array.isArray(data)) return end(new Error((m.error && m.error.message) || 'an answer without models'));
+          end(null, data.filter((x) => x && typeof x.id === 'string' && !x.hidden).map((x) => ({
+            value: x.id, displayName: x.displayName || x.id, description: x.description || '', isDefault: !!x.isDefault,
+            supportedEffortLevels: (x.supportedReasoningEfforts || []).map((v) => (typeof v === 'string' ? v : v && v.reasoningEffort)).filter(Boolean),
+          })));
+        }
+      }
+    });
+    send({ id: 1, method: 'initialize', params: { clientInfo: { name: 'aiondx', title: 'AionDX', version: '1' } } });
+  });
+}
+const codexProvider = {
+  id: 'codex',
+  backends: ['codex'],
+  async refresh(ctx) {
+    if (args.includes('--quick')) return { updates: [] };   // the full runs (AionDX's start and every 12 hours) ask Codex
+    const exe = findCodex(), homes = codexHomes();
+    if (!exe || !homes.length) { log('codex: ' + (!exe ? 'no Codex on this PC' : 'no ChatGPT sign-in') + '; nothing to refresh'); return { updates: [] }; }
+    const models = [];
+    for (const home of homes) {
+      try { for (const m of await askCodex(exe, home, 40000)) if (!models.some((x) => x.value === m.value)) models.push(m); }
+      catch (e) { log('codex: the list for ' + path.basename(home) + ' could not be read: ' + e.message); }
+    }
+    if (!models.length) return { updates: [] };
+    const updates = [];
+    const fallback = (models.find((m) => m.isDefault) || models[0]).value;
+    for (const row of ctx.rows) {
+      const next = shapeRow(row, models, { ultra: false, fallback });
+      if (!next) { log('codex: ' + (row.name || row.agent_id) + ': its stored picker is not in the expected shape; left alone'); continue; }
+      if (sameJson(next.available_models, row.available_models) && sameJson(next.config_options, row.config_options)) { log('codex: ' + (row.name || row.agent_id) + ': picker already current (' + models.length + ' models)'); continue; }
+      updates.push({ id: row.id, name: row.name || row.agent_id, available_models: next.available_models, config_options: next.config_options, count: models.length });
+    }
+    return { updates };
+  },
+};
+const PROVIDERS = [claudeProvider, codexProvider];
 
 function db(readOnly) { const { DatabaseSync } = require('node:sqlite'); const d = new DatabaseSync(DB, { readOnly }); if (!readOnly) d.exec('PRAGMA busy_timeout = 10000'); return d; }
 
@@ -569,7 +660,7 @@ async function main(opts) {
   }
 }
 
-module.exports = { main, shapeRow, envFor, claudeCandidates, updateNpmClaude, npmPrefixes, thawModelOffer, skillRepair, PROVIDERS };
+module.exports = { main, shapeRow, askCodex, findCodex, envFor, claudeCandidates, updateNpmClaude, npmPrefixes, thawModelOffer, skillRepair, PROVIDERS };
 
 if (require.main === module) {
   const hard = setTimeout(() => { log('stopped at the 4-minute deadline'); process.exit(4); }, DEADLINE_MS);

@@ -753,7 +753,7 @@ function startProxy(opts) {
             if (mode === 'swallow') {
               const whole = Buffer.concat(swallow);
               swallow = [];
-              if (swallowKind === 'perm') permLine(whole, out); else answer(whole);
+              if (swallowKind === 'perm') permLine(whole, out); else if (swallowKind === 'names') out.push(nameModels(whole)); else answer(whole);
             }
             mode = 'start';
           }
@@ -779,6 +779,9 @@ function startProxy(opts) {
         if (h.indexOf(CONTROL) >= 0 && h.indexOf(OURS) >= 0) {
           swallowKind = 'ours';
           if (complete) answer(h); else { swallow = [h]; mode = 'swallow'; }
+        } else if (h.indexOf(CONTROL) >= 0) {   // an answer AionCore asked for: the one to `initialize` carries the model list
+          swallowKind = 'names';
+          if (complete) out.push(nameModels(h)); else { swallow = [h]; mode = 'swallow'; }
         } else if (approver && h.indexOf(CANUSE) >= 0 && approver.yolo()) {
           swallowKind = 'perm';
           if (complete) permLine(h, out); else { swallow = [h]; mode = 'swallow'; }
@@ -852,4 +855,41 @@ function isStreamSession(args) {
   return i >= 0 && args[i + 1] === 'stream-json';
 }
 
-module.exports = { isSideCall, usageModel, startProxy, isStreamSession, startTap, readUsage, watchStart, startCache };
+// ---------------------------------------------------------------------------
+// Model names with their version (2026-12-21)
+// ---------------------------------------------------------------------------
+/*
+ * Claude Code names its newest models by family alone ("Opus", "Sonnet") and puts the version in resolvedModel and the description, so on the
+ * day Opus 5.6 came out the pickers said "Opus" above rows that said "Opus 5.5", and nobody could see that the plain choice was the new model.
+ * A one-word name gets its version ("Opus 5.6"), read from resolvedModel, else from the description's first words, when no other row has that
+ * name. The value AionDX sends back ("opus") is unchanged, so a chat on the plain choice follows the next model too. The rule is the ACP
+ * bridge's own (versionedModelDisplayName in its session-model.js). aiondx-model-refresh.js uses the same function for the stored pickers.
+ */
+function versionedName(m) {
+  const name = String((m && (m.displayName || m.value)) || '');
+  if (!m || !m.displayName || !/^[A-Za-z]+$/.test(name)) return name;
+  const id = String(m.resolvedModel || '').match(new RegExp('^claude-' + name + '-(\\d{1,2})(?:-(\\d{1,2}))?(?![\\d])', 'i'));
+  if (id) return name + ' ' + id[1] + (id[2] ? '.' + id[2] : '');
+  const d = String(m.description || '').match(new RegExp('^' + name + ' (\\d+(?:\\.\\d+)?)(?![\\d.])', 'i'));
+  return d ? name + ' ' + d[1] : name;
+}
+/** The names for a whole list, in order: a versioned name another row already has is not used. */
+function versionedNames(models) {
+  const plain = models.map((m) => String((m && (m.displayName || m.value)) || ''));
+  const names = models.map(versionedName);
+  return names.map((n, i) => (n !== plain[i] && (plain.includes(n) || names.indexOf(n) !== names.lastIndexOf(n)) ? plain[i] : n));
+}
+/** Claude's answer to `initialize` with those names; any other line, and any line that cannot be read, comes back as the same bytes. */
+function nameModels(buf) {
+  try {
+    if (buf.indexOf('"models"') < 0) return buf;
+    const j = JSON.parse(buf.toString('utf8'));
+    const models = j && j.type === 'control_response' && j.response && j.response.response && j.response.response.models;
+    if (!Array.isArray(models) || !models.length || !models.every((m) => m && typeof m === 'object')) return buf;
+    let changed = false;
+    versionedNames(models).forEach((n, i) => { if (models[i].displayName && n !== models[i].displayName) { models[i].displayName = n; changed = true; } });
+    return changed ? Buffer.from(JSON.stringify(j) + '\n', 'utf8') : buf;
+  } catch { return buf; }
+}
+
+module.exports = { versionedNames, nameModels, isSideCall, usageModel, startProxy, isStreamSession, startTap, readUsage, watchStart, startCache };

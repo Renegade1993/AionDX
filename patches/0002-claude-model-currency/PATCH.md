@@ -421,3 +421,13 @@ was read (a busy or unreadable database guesses nothing) and the launch came wit
 profile folder is the real one (a Work agent, started with its own home, is left alone). `readChat` now says whether it read the database
 (`read`) and found the chat (`found`). On a PC without a launcher config (everyone else) nothing changes.
 Verify: `node patches\0002-claude-model-currency\test-unknown-chat.js` (5 checks; the 0.28.12 launcher fails the first).
+
+## Model names with their version (2026-12-21)
+
+claude-stream-proxy.js and aiondx-model-refresh.js show "Opus 5.6" where Claude Code sends the bare name "Opus" (version from resolvedModel, else the description). Values unchanged. Why, tests and the install note: `! LLM Files/2026-12-21_New-model-ids-not-in-picker-fall-back.md`.
+
+## Every start gets the current models (December 21st, 2026)
+
+The run at AionDX's start asks each account's Claude catalog again (before, one under six hours old was reused, so a model released since was
+missed). A Codex provider asks `codex app-server` for `model/list` on every ChatGPT sign-in on the PC and writes the Codex picker: the models
+of all sign-ins, effort levels from the current model, as AionCore builds it. Test: `test-model-refresh.js` (41, two for Codex).

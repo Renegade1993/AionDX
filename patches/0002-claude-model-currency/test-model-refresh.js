@@ -54,17 +54,32 @@ const script = path.join(__dirname, 'aiondx-model-refresh.js');
 const shim = path.join(root, 'run.js');
 fs.writeFileSync(shim, `process.removeAllListeners('warning'); const m = require(${JSON.stringify(script)}); m.main({ exe: process.execPath, exeArgs: [${JSON.stringify(fake)}], noUpdate: true }).then((c) => process.exit(c), (e) => { console.error(e); process.exit(1); });`);
 const run = (extraArgs, extraEnv) => spawnSync(process.execPath, [shim, '--db', dbFile, '--config', cfgFile].concat(extraArgs || []),
-  { encoding: 'utf8', windowsHide: true, timeout: 120000, env: Object.assign({}, process.env, { AIONDX_REFRESH_LOG_DIR: path.join(root, 'logs'), FAKE_LOG: LOG, FAKE_MODELS: JSON.stringify(MODELS), AIONDX_CONVERSATION_ID: 'leaked', ANTHROPIC_AUTH_TOKEN: 'leaked' }, extraEnv || {}) });
+  { encoding: 'utf8', windowsHide: true, timeout: 120000, env: Object.assign({}, process.env, { AIONDX_CODEX: '', AIONDX_REFRESH_LOG_DIR: path.join(root, 'logs'), FAKE_LOG: LOG, FAKE_MODELS: JSON.stringify(MODELS), AIONDX_CONVERSATION_ID: 'leaked', ANTHROPIC_AUTH_TOKEN: 'leaked' }, extraEnv || {}) });
 const rows = () => { const d = new DatabaseSync(dbFile, { readOnly: true }); try { return Object.fromEntries(d.prepare('SELECT * FROM agent_metadata').all().map((r) => [r.id, r])); } finally { d.close(); } };
 
 try {
   let r = run(['--dry-run']);
   check('a dry run writes nothing', rows().r1.available_models === oldAm && /would rewrite Claude A/.test(fs.readFileSync(path.join(root, 'logs', 'model-refresh.log'), 'utf8')), r.stdout + r.stderr);
   fs.writeFileSync(LOG, '');
-  r = run([]);
+  // Codex (a request of 2026-12-21): a stand-in app-server answers model/list on this sign-in folder.
+  const codexHome = path.join(root, 'codexhome');
+  fs.mkdirSync(codexHome); fs.writeFileSync(path.join(codexHome, 'auth.json'), '{}');
+  const fakeCodex = path.join(root, 'fake-codex.js');
+  fs.writeFileSync(fakeCodex, `let b = ''; process.stdin.on('data', (d) => { b += d; for (let i = b.indexOf('\\n'); i >= 0; i = b.indexOf('\\n')) { const m = JSON.parse(b.slice(0, i)); b = b.slice(i + 1);
+  if (m.id === 1) process.stdout.write(JSON.stringify({ id: 1, result: {} }) + '\\n');
+  if (m.id === 2) process.stdout.write(JSON.stringify({ id: 2, result: { data: [
+    { id: 'gpt-new', displayName: 'GPT-New', description: 'newest', isDefault: true, supportedReasoningEfforts: [{ reasoningEffort: 'low' }, { reasoningEffort: 'xhigh' }] },
+    { id: 'gpt-old', displayName: 'GPT-Old', supportedReasoningEfforts: ['low'] }, { id: 'gpt-hidden', hidden: true }] } }) + '\\n'); } });`);
+  const oldCx = JSON.stringify({ available_models: [{ id: 'gpt-gone', label: 'Gone' }], current_model_id: 'gpt-gone' });
+  const cxCo = JSON.stringify([{ id: 'mode', category: 'mode', type: 'select', currentValue: 'auto', options: [] }, { id: 'model', category: 'model', type: 'select', currentValue: 'gpt-gone', options: [] }]);
+  { const d = new DatabaseSync(dbFile); d.prepare('INSERT INTO agent_metadata VALUES (?,?,?,?,?,?,?,?,?,?)').run('cx', 'codexA', 'Codex CLI', 'codex', 1, '[]', null, oldCx, cxCo, 1); d.close(); }
+  r = run([], { AIONDX_CODEX: fakeCodex, CODEX_HOME: codexHome });
   const R = rows();
+  { const cam = JSON.parse(R.cx.available_models), cco = JSON.parse(R.cx.config_options);
+    check('Codex gets the models its app-server lists (hidden ones left out), without the Claude-only level', cam.available_models.map((m) => m.id).join() === 'gpt-new,gpt-old' && cam.available_models[0].reasoning_efforts.join() === 'low,xhigh', JSON.stringify(cam));
+    check('a Codex model that is gone gives way to Codex\u2019s default, and the mode stays', cam.current_model_id === 'gpt-new' && cco.find((o) => o.id === 'model').currentValue === 'gpt-new' && cco.find((o) => o.id === 'mode').currentValue === 'auto', JSON.stringify(cco)); }
   const am = JSON.parse(R.r1.available_models), co = JSON.parse(R.r1.config_options);
-  check('the list is the one Claude Code gives, in AionCore\'s shape', am.available_models.map((m) => m.id).join() === MODELS.map((m) => m.value).join() && am.available_models[1].label === 'Opus', R.r1.available_models);
+  check('the list is the one Claude Code gives, in AionCore\'s shape', am.available_models.map((m) => m.id).join() === MODELS.map((m) => m.value).join() && am.available_models[1].label === 'Opus 5.5' && am.available_models[2].label === 'Haiku 5.5' && am.available_models[0].label === 'Default (recommended)', R.r1.available_models);
   check('ultracode is added to a model with xhigh, and only there (as AionCore does)', am.available_models[1].reasoning_efforts.join() === 'low,medium,high,xhigh,max,ultracode' && am.available_models[3].reasoning_efforts.join() === 'low,medium,high,max' && am.available_models[4].reasoning_efforts === undefined, JSON.stringify(am.available_models));
   check('the remembered model stays when it still exists', am.current_model_id === 'haiku' && co.find((o) => o.id === 'model').currentValue === 'haiku');
   check('the model select gets every model with its name and description', co.find((o) => o.id === 'model').options.length === 5 && co.find((o) => o.id === 'model').options[2].description === 'Haiku 5.5' && !('description' in co.find((o) => o.id === 'model').options[3]), JSON.stringify(co.find((o) => o.id === 'model').options));
