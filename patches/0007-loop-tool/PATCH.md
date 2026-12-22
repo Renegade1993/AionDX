@@ -441,3 +441,9 @@ launcher, router and usage tap in place.
 - `member replace` for a teammate now says the other members keep running, the new agent starts in the background (`aiondx member list` shows
   when it is ready) and is handed the lane's history with its first message. The lead's swap keeps the old text (the team's agents stop and
   start again on the next message). Goes with core-0034, which makes a teammate's swap live.
+
+## December 21st, 2026: version 1.19.0 (AionDX 0.28.15)
+
+- `team wake`: what wakes a team lead (core-0036): quiet, idle, per member messages, requests or off.
+- `browser list|tabs|open|read|click|type|screenshot|close`: the browser connector (patch 0026).
+- DX Docs commands ask with the chat's own folder (the lead's in a team), as the panel does.

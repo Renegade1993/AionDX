@@ -66,6 +66,19 @@
     if (q.get('keepls') !== '1') localStorage.clear();   // keepls=1: a reload that keeps what the app saved
     // ?meters=agent: the per-agent usage meters, a choice since December 21st, 2026 (the default is one per plan in the top bar)
     if (q.get('meters') === 'agent') localStorage.setItem('aionui.dx.options', JSON.stringify({ values: { 'meters.place': 'agent' }, at: 1 }));
+    // ?browser=1: a stand-in for the browser connector (patch 0026) with one paired, connected browser and no grants
+    if (q.get('browser') === '1') {
+      var bstate = { browsers: [{ id: 'b1', name: 'Opera GX', online: true }], grants: [] };
+      window.__browserCalls = [];
+      window.aiondxBrowser = { call: function (op, a) {
+        window.__browserCalls.push(Object.assign({ op: op }, a || {}));
+        if (op === 'grant') bstate.grants.push({ lane: a.lane, account: a.account, browser: a.browser });
+        if (op === 'revoke') bstate.grants = bstate.grants.filter(function (g) { return !(g.lane === a.lane && g.account === a.account && g.browser === a.browser); });
+        if (op === 'remove') { bstate.browsers = []; bstate.grants = []; }
+        if (op === 'pair') return Promise.resolve({ ok: true, code: '123456', port: 47815, extension: 'D:\\aiondx\\browser-extension' });
+        return Promise.resolve({ ok: true, browsers: bstate.browsers.slice(), grants: bstate.grants.slice() });
+      } };
+    }
     if (q.get('on') === '1') {
       localStorage.setItem('aionui.dx.harness1', JSON.stringify({ on: true, fires: 2, lastFired: Date.now() - 180000 }));
     }

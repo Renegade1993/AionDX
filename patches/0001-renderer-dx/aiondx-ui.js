@@ -1022,7 +1022,7 @@
       list.appendChild(box);
       el.appendChild(list);
       dxAgentsList(box);
-      el.appendChild(buildDxCards(['signin', 'setup', 'caches']));
+      el.appendChild(buildDxCards(['signin', 'setup', 'caches', 'browser']));
       addOpts(['Usage meters', 'Stop', 'The Loop']);
       var adv = dxlCard('gear', 'Advanced', 'Environment variables (API keys), custom agents and repairs are in AionUi\u2019s own agent list.', 'aiondx-dxset-advcard');
       var ab = gEl('button', 'aiondx-dxl-btn aiondx-dxset-adv', 'Show the advanced agent list');
@@ -1152,12 +1152,17 @@
         (placesBridge() ? '<button type="button" class="aiondx-dxl-btn aiondx-dxl-btn--main aiondx-places-open" data-testid="aiondx-places-open">Choose where chats live...</button>' : '') +
         '</div></div>' +
         '</div>' : '<div data-card="places"></div>') +
+      (window.aiondxBrowser ? '<div data-card="browser" class="aiondx-dxl-card" data-testid="aiondx-browser-card">' +
+        head('globe', 'aiondx-browser-title', 'Browser connector', 'Let agents use your own browser (Opera GX, Chrome, Edge and other Chromium browsers), only the chats and accounts you allow.') +
+        '<div class="aiondx-dxl-card-body"></div></div>' : '<div data-card="browser"></div>') +
       (cacheBridge() ? '<div data-card="caches" class="aiondx-dxl-card">' +
         head('trash', 'aiondx-cache-title', 'Agent caches', 'See what Claude Code, Devin and AionDX keep on this PC, and clear the caches, or the history older than a week, a month or more.') +
         '<div class="aiondx-dxl-card-body aiondx-dxl-card-foot"><button type="button" class="aiondx-dxl-btn aiondx-cache-open" data-testid="aiondx-cache-open">Clear agent caches</button></div>' +
         '</div>' : '<div data-card="caches"></div>') +
       '';
     Array.prototype.forEach.call(el.querySelectorAll('[data-card]'), function (c) { if (which.indexOf(c.getAttribute('data-card')) < 0) c.parentNode.removeChild(c); });
+    var browserEl = el.querySelector('[data-testid="aiondx-browser-card"]');
+    if (browserEl) browserCard(browserEl);
     var setupOpen = el.querySelector('.aiondx-setup-open');
     if (setupOpen) setupOpen.addEventListener('click', function (ev) { ev.preventDefault(); welcome.opened = true; showWelcome(1); });
     var cacheOpen = el.querySelector('.aiondx-cache-open');
@@ -1713,6 +1718,7 @@
     takeOptions(g.data);
     takeAccounts(g.data);
     takeUsage(g.data);
+    takeTeamNotify(g.data);
     takeGroups(g.data);
     notifyOff = g.data['system.notificationEnabled'] === false;
     takeMcpLog(g.data);
@@ -3473,7 +3479,8 @@
       if (n.tagName === 'A' && /^(?:https?|mailto):/i.test(n.href || '')) return;
       if (n.tagName === 'IMG') return;
     }
-    var items = (mine ? [] : colourItemsFor(path)).concat(settings);
+    var items = (mine ? [] : colourItemsFor(path));
+    items = items.concat(wakeItemsFor(items), settings);
     if (!items.length) return;
     ev.preventDefault();
     var sel = selectedText(path);
@@ -3502,12 +3509,14 @@
       el.setAttribute('role', 'menuitem');
       if (it.key) el.setAttribute('data-colour-key', it.key);
       if (it.setting) el.setAttribute('data-setting', it.setting.opt);
+      if (it.wake) el.setAttribute('data-wake', it.wake);
       el.textContent = it.label;
       el.addEventListener('click', function (ev) {
         ev.preventDefault();
         ev.stopPropagation();
         closeColourMenu();
         if (it.setting) { openSettingAt(it.setting.page, it.setting.opt); return; }
+        if (it.run) { it.run(); return; }
         if (it.copy) {
           var done = function () {};
           if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(it.copy).then(done, function () { try { document.execCommand('copy'); } catch (e) {} });
@@ -3524,6 +3533,9 @@
       }
     });
     document.body.appendChild(colourMenu);
+    // a lane menu (colour, swatches, wake choices, settings) can be taller than a short window: it scrolls inside it
+    colourMenu.style.maxHeight = Math.max(160, window.innerHeight - 8) + 'px';
+    colourMenu.style.overflowY = 'auto';
     var w = colourMenu.offsetWidth || 220, h = colourMenu.offsetHeight || 80;
     colourMenu.style.left = Math.max(4, Math.min(x, window.innerWidth - w - 4)) + 'px';
     colourMenu.style.top = Math.max(4, Math.min(y, window.innerHeight - h - 4)) + 'px';
@@ -6361,6 +6373,7 @@
     });
     renderTabUsage(liveUsage);
     try { renderPlanBar(); } catch (e) { console.log('[dx] plan meters', e); }
+    try { renderLeadWake(); } catch (e) { console.log('[dx] lead wake switch', e); }
     Object.keys(acctEls).forEach(function (k) {
       if (live[k]) return;
       var el = acctEls[k];
@@ -6370,6 +6383,73 @@
       if (acctMenu && acctMenu._key === k) closeAcctMenu();
     });
     Object.keys(usageEls).forEach(function (k) { if (!liveUsage[k]) dropUsage(k); });
+  }
+
+  // What wakes a team's lead (December 21st, 2026: the lead was woken by every teammate message and idle notice, also while the user worked
+  // with that teammate). The settings are the client preference aiondx.teamnotify.<team>, which AionCore (core-0036) reads and
+  // `aiondx team wake` writes. By default a teammate's message or failure wakes the lead and an idle notice never does.
+  var teamNotify = {};
+  var NOTIFY_PREFIX = 'aiondx.teamnotify.';
+  function takeTeamNotify(data) {
+    var next = {};
+    Object.keys(data || {}).forEach(function (k) { if (k.indexOf(NOTIFY_PREFIX) === 0 && data[k] && typeof data[k] === 'object') next[k.slice(NOTIFY_PREFIX.length)] = data[k]; });
+    teamNotify = next;
+  }
+  function notifyOf(teamId) { var r = teamNotify[teamId] || {}; return { quiet: r.quiet === true, idle: r.idle === true, members: Object.assign({}, r.members || {}) }; }
+  function saveNotify(teamId, rec) {
+    teamNotify[teamId] = rec;
+    var body = {};
+    body[NOTIFY_PREFIX + teamId] = rec;
+    putPrefs(body);
+    schedule();
+  }
+  /** The wake choices for a lane's menu (opened on its tab or name): a teammate's three, the lead's two switches for the whole team. */
+  function wakeItemsFor(items) {
+    var key = '';
+    for (var i = 0; i < items.length; i++) if (items[i].key && items[i].key.indexOf('member:') === 0) { key = items[i].key.slice(7); break; }
+    if (!key) return [];
+    var teamId = key.split('/')[0], slot = key.split('/')[1], team = teamCache[teamId];
+    var n = notifyOf(teamId);
+    var tick = function (on) { return on ? '\u2713 ' : '\u2003'; };
+    var set = function (change) { var r = notifyOf(teamId); change(r); saveNotify(teamId, r); };
+    if (team && isLeadRole(team.roles[slot])) {
+      return [
+        { label: tick(n.quiet) + 'Quiet: my teammates do not wake the lead', wake: 'quiet', run: function () { set(function (r) { r.quiet = !r.quiet; }); } },
+        { label: tick(n.idle) + 'Wake the lead when every teammate is idle', wake: 'idle', run: function () { set(function (r) { r.idle = !r.idle; }); } }
+      ];
+    }
+    var mine = n.members[slot] || 'messages';
+    return [['messages', 'Wakes the lead: its messages and failures'], ['requests', 'Wakes the lead: only failures, and messages it marks for the lead'], ['off', 'Never wakes the lead']].map(function (c) {
+      return { label: tick(mine === c[0]) + c[1], wake: c[0], run: function () { set(function (r) { if (c[0] === 'messages') delete r.members[slot]; else r.members[slot] = c[0]; }); } };
+    });
+  }
+  /** The team's quiet switch, in the top bar. */
+  var wakeChip = null;
+  function renderLeadWake() {
+    var r = route(), team = !disabled() && r && r.kind === 'team' ? teamCache[r.id] : null;
+    var header = team && Object.keys(team.roles).length > 1 ? document.querySelector('.chat-layout-header') : null;
+    var right = header ? header.querySelector(':scope > .shrink-0') : null;
+    if (!right) { if (wakeChip && wakeChip.parentNode) wakeChip.parentNode.removeChild(wakeChip); return; }
+    if (!wakeChip) {
+      wakeChip = document.createElement('button');
+      wakeChip.type = 'button';
+      wakeChip.className = 'aiondx-plan aiondx-leadwake';
+      wakeChip.setAttribute('data-testid', 'aiondx-leadwake');
+      wakeChip.addEventListener('click', function (ev) {
+        ev.preventDefault(); ev.stopPropagation();
+        var rr = route();
+        if (!rr || rr.kind !== 'team') return;
+        var n = notifyOf(rr.id); n.quiet = !n.quiet; saveNotify(rr.id, n);
+      });
+    }
+    if (wakeChip.parentNode !== header || wakeChip.nextElementSibling !== right) header.insertBefore(wakeChip, right);
+    var quiet = notifyOf(r.id).quiet;
+    var label = quiet ? 'Lead quiet' : 'Lead wakes';
+    if (wakeChip.textContent !== label) wakeChip.textContent = label;
+    if (wakeChip.getAttribute('aria-pressed') !== String(quiet)) wakeChip.setAttribute('aria-pressed', String(quiet));
+    var tip = quiet ? 'Quiet: nothing your teammates do wakes the lead; it reads what they sent with its next turn. Click to let their messages wake it again.'
+      : 'Teammates\u2019 messages and failures wake the lead; idle notices do not. Click for quiet while you work with a teammate. Right-click a teammate\u2019s tab for that one.';
+    if (wakeChip.title !== tip) wakeChip.title = tip;
   }
 
   // Usage meters in the top bar, one for each plan the chat or team uses (December 21st, 2026: "one usage meter per plan being used in the
@@ -6452,7 +6532,10 @@
         ev.preventDefault(); ev.stopPropagation(); openUsagePanel(item._e.target);
       });
     }
-    if (planBar.parentNode !== header || planBar.nextElementSibling !== right) header.insertBefore(planBar, right);
+    // before the lead switch when that is there: two controls each wanting to sit just before the right-hand buttons would trade places on
+    // every repaint, and a button that moves under the pointer gets no click
+    var after = wakeChip && wakeChip.parentNode === header ? wakeChip : right;
+    if (planBar.parentNode !== header || planBar.nextElementSibling !== after) header.insertBefore(planBar, after);
     // narrower header: first the words go, then the figures
     var width = header.clientWidth;
     var size = width && width < 700 ? 'small' : width && width < 1100 ? 'mid' : 'full';
@@ -6669,7 +6752,98 @@
         note.textContent += ' A swap puts another agent in this slot.';
       }
     }
+    try { fillBrowserGroup(m, t, convId, info, pill); } catch (e) { console.log('[dx] browser group', e); }
     placeAcctMenu(pill);
+  }
+  // The browser connector (December 21st, 2026: the user's browser, starting with Opera GX, given to agents per chat or lane AND per account). Only this
+  // window grants it (patch 0026); another account in the same lane has nothing until granted.
+  function browserBridge() { return window.aiondxBrowser && window.aiondxBrowser.call ? window.aiondxBrowser : null; }
+  function browserLane(t, convId) { return t.kind === 'team' ? 'team:' + t.teamId + ':' + t.slotId : 'conv:' + convId; }
+  function browserAccount(convId, info) {
+    if (info.backend === 'codex') return 'chatgpt:' + codexAccountOf(convId).id;
+    var cur = info.backend === 'claude' ? chatAgent(convId, info).id : info.agentId;
+    return String(info.backend || '') + ':' + (cur || '');
+  }
+  function fillBrowserGroup(m, t, convId, info, pill) {
+    var bridge = browserBridge();
+    if (!bridge) return;
+    var menu = m.querySelector('.arco-dropdown-menu');
+    var group = m.querySelector('.aiondx-acct-browser');
+    if (!group) {
+      group = document.createElement('div');
+      group.className = 'aiondx-acct-browser';
+      menu.insertBefore(group, m.querySelector('.aiondx-acct-note'));
+    }
+    var lane = browserLane(t, convId), account = browserAccount(convId, info);
+    bridge.call('status').then(function (st) {
+      if (acctMenu !== m || !st || !st.ok) return;
+      group.innerHTML = '<div class="arco-dropdown-menu-group-title">Browser this ' + (t.kind === 'team' ? 'lane' : 'chat') + ' may use, on this account</div>';
+      (st.browsers || []).forEach(function (b) {
+        var on = (st.grants || []).some(function (g) { return g.lane === lane && g.account === account && g.browser === b.id; });
+        var it = menuItem(b.name, (on ? 'Allowed. Click to take it away.' : 'Click to allow.') + (b.online ? '' : ' Not connected now.'), 'data-browser', b.id);
+        markCurrent(it, on);
+        it.addEventListener('click', function (ev) {
+          ev.preventDefault(); ev.stopPropagation();
+          bridge.call(on ? 'revoke' : 'grant', { lane: lane, account: account, browser: b.id }).then(function () { if (acctMenu === m) fillBrowserGroup(m, t, convId, info, pill); });
+        });
+        group.appendChild(it);
+      });
+      if (!(st.browsers || []).length) {
+        var none = menuItem('Pair a browser\u2026', 'Settings > Agents > Browser connector', 'data-browser', 'pair');
+        none.addEventListener('click', function (ev) { ev.preventDefault(); ev.stopPropagation(); closeAcctMenu(); location.hash = '#/settings/agent?aiondx=agents'; });
+        group.appendChild(none);
+      }
+      placeAcctMenu(pill);
+    });
+  }
+  /** Settings > Agents > Browser connector: pair, the paired browsers, and which chats may use them. */
+  function browserCard(card) {
+    var body = card.querySelector('.aiondx-dxl-card-body');
+    var bridge = browserBridge();
+    var line = function (text, cls) { var d = gEl('div', cls || 'aiondx-accent-desc', text); body.appendChild(d); return d; };
+    var button = function (text, run, id) { var b = gEl('button', 'aiondx-dxl-btn', text); b.type = 'button'; if (id) b.setAttribute('data-testid', id); b.addEventListener('click', function (ev) { ev.preventDefault(); run(); }); return b; };
+    var names = {};
+    var draw = function (st, pair) {
+      body.textContent = '';
+      if (!st || !st.ok) { line('The browser connector did not answer' + (st && st.error ? ': ' + st.error : '') + '.'); return; }
+      if (pair) {
+        var box = gEl('div', 'aiondx-browser-pair');
+        box.setAttribute('data-testid', 'aiondx-browser-pair');
+        box.appendChild(gEl('div', 'aiondx-browser-code', pair.code));
+        [ 'In Opera GX, open opera://extensions, switch on Developer mode, press Load unpacked and pick this folder:',
+          pair.extension,
+          'Click the AionDX Browser button in the toolbar, type the code above and port ' + pair.port + ', and press Pair. The code lasts five minutes.' ].forEach(function (x) { box.appendChild(gEl('div', 'aiondx-accent-desc', x)); });
+        box.appendChild(button('Done', function () { bridge.call('status').then(function (s2) { draw(s2); }); }, 'aiondx-browser-done'));
+        body.appendChild(box);
+        return;
+      }
+      if (!(st.browsers || []).length) line('No browser is paired.');
+      (st.browsers || []).forEach(function (b) {
+        var row = gEl('div', 'aiondx-browser-row');
+        row.appendChild(gEl('span', 'aiondx-browser-dot' + (b.online ? ' aiondx-browser-dot--on' : '')));
+        row.appendChild(gEl('span', 'aiondx-browser-name', b.name + (b.online ? ', connected' : ', not connected')));
+        row.appendChild(button('Remove', function () { bridge.call('remove', { browser: b.id }).then(function (s2) { draw(s2); }); }, 'aiondx-browser-remove'));
+        body.appendChild(row);
+        (st.grants || []).filter(function (g) { return g.browser === b.id; }).forEach(function (g) {
+          var gr = gEl('div', 'aiondx-browser-grant');
+          var parts = g.lane.split(':');
+          var label = gEl('span', 'aiondx-accent-desc', (parts[0] === 'team' ? 'Team lane ' : 'Chat ') + (names[g.lane] || parts.slice(1).join(' ')) + ', ' + g.account.replace(':', ' account '));
+          gr.appendChild(label);
+          gr.appendChild(button('Take away', function () { bridge.call('revoke', g).then(function (s2) { draw(s2); }); }));
+          body.appendChild(gr);
+          if (!names[g.lane]) {
+            var cid = parts[0] === 'conv' ? parts[1] : (teamCache[parts[1]] && teamCache[parts[1]].map[parts[2]]);
+            var team = parts[0] === 'team' && teamCache[parts[1]];
+            if (cid) getJson('/api/conversations/' + cid).then(function (j) { var n = j && j.data && j.data.name; if (n) { names[g.lane] = (team ? team.names[parts[2]] + ' in ' + team.name : n); label.textContent = (parts[0] === 'team' ? 'Team lane ' : 'Chat ') + names[g.lane] + ', ' + g.account.replace(':', ' account '); } });
+          }
+        });
+      });
+      var foot = gEl('div', 'aiondx-dxl-card-foot');
+      foot.appendChild(button('Pair a browser', function () { bridge.call('pair').then(function (p) { if (p && p.ok) draw(st, p); else draw(p); }); }, 'aiondx-browser-pairbtn'));
+      body.appendChild(foot);
+      line('Allow a chat or team lane from its agent button (beside the model picker). Each account is allowed on its own. Agents use it with aiondx browser.');
+    };
+    bridge.call('status').then(function (st) { draw(st); });
   }
   /** A Codex chat's ChatGPT accounts in its agent menu: this PC's own sign-in and the ones added, the current one ticked; a signed-out
    *  one offers Sign in again. Picking another moves the chat there at its next turn, its Codex session carried to that account's folder. */
@@ -10265,6 +10439,13 @@
     '.aiondx-usage[data-stale="1"]{opacity:.55}',
     '.aiondx-usage--compact{margin-inline-end:4px}',
     '.aiondx-usage{cursor:pointer}',
+    '.aiondx-browser-row,.aiondx-browser-grant{display:flex;align-items:center;gap:8px;margin:6px 0}',
+    '.aiondx-browser-grant{margin-left:18px}',
+    '.aiondx-browser-name{flex:1 1 auto}',
+    '.aiondx-browser-dot{width:8px;height:8px;border-radius:50%;background:var(--color-fill-4,#999)}',
+    '.aiondx-browser-dot--on{background:rgb(var(--success-6))}',
+    '.aiondx-browser-code{font-size:28px;font-weight:700;letter-spacing:.18em;margin:4px 0 8px;font-variant-numeric:tabular-nums}',
+    '.aiondx-leadwake{flex:0 0 auto}.aiondx-leadwake[aria-pressed="true"]{color:rgb(var(--warning-6));border-color:rgb(var(--warning-6))}',
     '.aiondx-planbar{display:flex;align-items:center;gap:6px;flex:0 1 auto;min-width:0;overflow:hidden;-webkit-app-region:no-drag}',
     '.aiondx-plan{display:inline-flex;align-items:center;gap:10px;flex:0 1 auto;min-width:0;height:28px;padding:0 10px;border:1px solid var(--color-border-2,rgba(127,127,127,.25));border-radius:14px;background:transparent;color:var(--color-text-2);font:inherit;font-size:12px;white-space:nowrap;cursor:pointer;-webkit-app-region:no-drag}',
     '.aiondx-plan:hover{background:var(--color-fill-2,rgba(127,127,127,.12))}',

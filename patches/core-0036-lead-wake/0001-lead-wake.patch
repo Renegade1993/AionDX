@@ -1,0 +1,644 @@
+diff --git a/crates/aionui-api-types/src/team.rs b/crates/aionui-api-types/src/team.rs
+index af63fa00..8b7aac74 100644
+--- a/crates/aionui-api-types/src/team.rs
++++ b/crates/aionui-api-types/src/team.rs
+@@ -559,6 +559,9 @@ pub struct TeamInterruptAgentResponse {
+ pub struct TeamSendMessageQueuedResponse {
+     pub team_run_id: Option<String>,
+     pub target: TeamSlotWorkPayload,
++    /// AionDX core-0036: why nothing was queued, when nothing was.
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub note: Option<String>,
+ }
+ 
+ /// Per-slot work-state broadcast, emitted whenever a single slot's work state
+diff --git a/crates/aionui-api-types/src/team_tools.rs b/crates/aionui-api-types/src/team_tools.rs
+index 726e42c8..57e712dd 100644
+--- a/crates/aionui-api-types/src/team_tools.rs
++++ b/crates/aionui-api-types/src/team_tools.rs
+@@ -360,7 +360,8 @@ fn tool_specs() -> Vec<TeamToolSpec> {
+                         "type": "array",
+                         "items": { "type": "string" },
+                         "description": "Absolute attachment paths to forward to the target agent"
+-                    }
++                    },
++                    "needs_lead": { "type": "boolean", "description": "Set when the lead has to act on this message. A user can limit what wakes the lead; this says the message is one that should." }
+                 },
+                 "required": ["to", "message"]
+             }),
+diff --git a/crates/aionui-app/src/router/team_conversation_adapters.rs b/crates/aionui-app/src/router/team_conversation_adapters.rs
+index 140c3506..8e9ae322 100644
+--- a/crates/aionui-app/src/router/team_conversation_adapters.rs
++++ b/crates/aionui-app/src/router/team_conversation_adapters.rs
+@@ -636,6 +636,18 @@ impl TeamConversationProvisioningPort for TeamConversationAdapters {
+         Ok(self.conversation_repo.move_messages(user_id, from, to).await?)
+     }
+ 
++    async fn lead_notify(&self, user_id: &str, team_id: &str) -> Result<serde_json::Value, TeamError> {
++        let Some(repo) = self.client_pref_repo.as_ref() else {
++            return Ok(serde_json::Value::Null);
++        };
++        let key = format!("aiondx.teamnotify.{team_id}");
++        let rows = repo.get_by_keys(user_id, &[key.as_str()]).await?;
++        Ok(rows
++            .first()
++            .and_then(|row| serde_json::from_str(&row.value).ok())
++            .unwrap_or(serde_json::Value::Null))
++    }
++
+     async fn take_lane_handover(
+         &self,
+         user_id: &str,
+diff --git a/crates/aionui-team-prompts/src/role_prompt.rs b/crates/aionui-team-prompts/src/role_prompt.rs
+index b626bcde..62ff8c13 100644
+--- a/crates/aionui-team-prompts/src/role_prompt.rs
++++ b/crates/aionui-team-prompts/src/role_prompt.rs
+@@ -72,7 +72,7 @@ Teammates go idle after every turn — this is completely normal and expected.
+ A teammate going idle immediately after sending you a message does NOT mean they are done or unavailable. Idle simply means they are waiting for input.
+ 
+ - **Idle teammates can receive both task assignments and messages.** Assigning a task to a teammate (team_task_create/team_task_update with `owner`) OR sending them a message both wake them up.
+-- **Idle notifications are automatic.** The system sends an idle notification when a teammate's turn ends. You do NOT need to react to every idle notification — only when you want to assign new work or follow up.
++- **Idle notifications do not wake you.** A teammate going idle is noted and shown with your next wake. Ask a teammate to report with team_send_message when it finishes something you are waiting for. If you truly need to be woken when every teammate is idle, run `aiondx team wake --idle on`.
+ - **Do not treat idle as an error.** A teammate sending a message and then going idle is the normal flow.
+ 
+ ## Sequencing Dependent Work (CRITICAL — avoid teammate timeouts)
+@@ -82,7 +82,7 @@ Doing so makes B sit in an open LLM stream waiting, which hits the provider's re
+ 
+ **The correct sequencing:**
+ 1. Dispatch A's task first (via team_task_create with owner=A — this notifies and wakes A). Do NOT assign or message B yet.
+-2. Wait for A's idle_notification (signaling A finished).
++2. Wait for A's report that it finished (ask for it in the task).
+ 3. Then dispatch B's task — by which time A's output is ready and B can start immediately without waiting.
+ 
+ This applies to any dependency chain: code review, testing, integration, summarization of others' work, etc. Always dispatch sequentially as prerequisites complete, never in parallel with "wait" instructions.
+diff --git a/crates/aionui-team/src/lead_notify.rs b/crates/aionui-team/src/lead_notify.rs
+new file mode 100644
+index 00000000..57dbbfd7
+--- /dev/null
++++ b/crates/aionui-team/src/lead_notify.rs
+@@ -0,0 +1,161 @@
++//! AionDX core-0036: what a teammate's traffic does to the lead. A message or notice the lead is not woken for stays unread in the
++//! mailbox and goes along, unprompted, with the lead's next wake for something else.
++//!
++//! Settings come from the client preference `aiondx.teamnotify.<team id>`:
++//! `{ "quiet": bool, "idle": bool, "members": { "<slot id>": "requests" | "off" } }`.
++//! The default wakes the lead for a teammate's message or failure, and never for an idle notice.
++
++use std::collections::HashMap;
++
++use crate::types::{MailboxMessage, MailboxMessageType};
++
++/// The `summary` a message carries when its sender asked for the lead (`team_send_message` with `needs_lead`).
++pub const NEEDS_LEAD_SUMMARY: &str = "Needs the lead";
++/// Summaries of the platform's notices that report a failure.
++pub const DELIVERY_EXHAUSTED_SUMMARY: &str = "Delivery retry limit reached";
++pub const START_FAILED_SUMMARY: &str = "Teammate failed to start";
++
++#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
++pub enum MemberNotify {
++    /// Its messages and its failures wake the lead.
++    #[default]
++    Messages,
++    /// Only its failures, and messages it marked as needing the lead.
++    Requests,
++    /// Nothing it does wakes the lead.
++    Off,
++}
++
++#[derive(Debug, Clone, Default, PartialEq, Eq)]
++pub struct LeadNotify {
++    /// The user is working with a teammate: nothing from any teammate wakes the lead.
++    pub quiet: bool,
++    /// The lead asked to be woken by idle notices too.
++    pub idle: bool,
++    pub members: HashMap<String, MemberNotify>,
++}
++
++impl LeadNotify {
++    pub fn from_value(value: &serde_json::Value) -> Self {
++        let flag = |key: &str| value.get(key).and_then(serde_json::Value::as_bool).unwrap_or(false);
++        let members = value
++            .get("members")
++            .and_then(serde_json::Value::as_object)
++            .map(|map| {
++                map.iter()
++                    .filter_map(|(slot, v)| match v.as_str() {
++                        Some("requests") => Some((slot.clone(), MemberNotify::Requests)),
++                        Some("off") => Some((slot.clone(), MemberNotify::Off)),
++                        _ => None,
++                    })
++                    .collect()
++            })
++            .unwrap_or_default();
++        Self {
++            quiet: flag("quiet"),
++            idle: flag("idle"),
++            members,
++        }
++    }
++
++    fn member(&self, slot_id: &str) -> MemberNotify {
++        self.members.get(slot_id).copied().unwrap_or_default()
++    }
++
++    /// Whether this unread row in the lead's mailbox waits for the lead's next wake instead of starting one.
++    pub fn holds(&self, from: &str, msg_type: MailboxMessageType, summary: Option<&str>) -> bool {
++        if from == "user" || from == "team_system" {
++            return false;
++        }
++        let member = self.member(from);
++        if self.quiet || member == MemberNotify::Off {
++            return true;
++        }
++        if matches!(summary, Some(DELIVERY_EXHAUSTED_SUMMARY) | Some(START_FAILED_SUMMARY)) {
++            return false;
++        }
++        match msg_type {
++            MailboxMessageType::IdleNotification => !self.idle || member == MemberNotify::Requests,
++            MailboxMessageType::Message => member == MemberNotify::Requests && summary != Some(NEEDS_LEAD_SUMMARY),
++            MailboxMessageType::ShutdownRequest => false,
++        }
++    }
++
++    pub fn holds_message(&self, message: &MailboxMessage) -> bool {
++        self.holds(&message.from_agent_id, message.msg_type, message.summary.as_deref())
++    }
++
++    /// Whether all teammates going idle wakes the lead.
++    pub fn wakes_when_all_idle(&self) -> bool {
++        self.idle && !self.quiet
++    }
++}
++
++/// The held rows as the section the lead's next wake carries: messages whole, idle notices counted per teammate.
++pub fn render_held(held: &[MailboxMessage], name_of: impl Fn(&str) -> String) -> String {
++    let mut out = String::new();
++    let mut idle: Vec<(String, usize)> = Vec::new();
++    let mut messages = String::new();
++    for m in held {
++        if m.msg_type == MailboxMessageType::IdleNotification && m.summary.as_deref() != Some(DELIVERY_EXHAUSTED_SUMMARY) {
++            let name = name_of(&m.from_agent_id);
++            match idle.iter_mut().find(|(n, _)| *n == name) {
++                Some((_, count)) => *count += 1,
++                None => idle.push((name, 1)),
++            }
++        } else {
++            messages.push_str(&format!(
++                "- From `{}`: {}\n",
++                name_of(&m.from_agent_id),
++                crate::prompts::quote_message_body(&m.content)
++            ));
++        }
++    }
++    if messages.is_empty() && idle.is_empty() {
++        return out;
++    }
++    out.push_str("\n## Held while you were not woken (for your information)\n\n");
++    out.push_str(&messages);
++    for (name, count) in idle {
++        let times = if count == 1 { "once".to_owned() } else { format!("{count} times") };
++        out.push_str(&format!("- {name} went idle {times}.\n"));
++    }
++    out
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn idle_notices_do_not_wake_the_lead_unless_asked() {
++        let n = LeadNotify::default();
++        assert!(n.holds("w", MailboxMessageType::IdleNotification, None));
++        assert!(!n.holds("w", MailboxMessageType::Message, None));
++        assert!(!n.wakes_when_all_idle());
++        let asked = LeadNotify::from_value(&serde_json::json!({ "idle": true }));
++        assert!(!asked.holds("w", MailboxMessageType::IdleNotification, None));
++        assert!(asked.wakes_when_all_idle());
++    }
++
++    #[test]
++    fn a_member_on_requests_wakes_only_for_failures_and_marked_messages() {
++        let n = LeadNotify::from_value(&serde_json::json!({ "members": { "w": "requests" } }));
++        assert!(n.holds("w", MailboxMessageType::Message, None));
++        assert!(!n.holds("w", MailboxMessageType::Message, Some(NEEDS_LEAD_SUMMARY)));
++        assert!(!n.holds("w", MailboxMessageType::Message, Some(START_FAILED_SUMMARY)));
++        assert!(!n.holds("w", MailboxMessageType::IdleNotification, Some(DELIVERY_EXHAUSTED_SUMMARY)));
++        assert!(!n.holds("other", MailboxMessageType::Message, None));
++        assert!(!n.holds("user", MailboxMessageType::Message, None));
++    }
++
++    #[test]
++    fn quiet_and_off_hold_everything_from_teammates_but_never_the_user() {
++        for v in [serde_json::json!({ "quiet": true }), serde_json::json!({ "members": { "w": "off" } })] {
++            let n = LeadNotify::from_value(&v);
++            assert!(n.holds("w", MailboxMessageType::Message, Some(NEEDS_LEAD_SUMMARY)), "{v}");
++            assert!(n.holds("w", MailboxMessageType::Message, Some(DELIVERY_EXHAUSTED_SUMMARY)), "{v}");
++            assert!(!n.holds("user", MailboxMessageType::Message, None), "{v}");
++        }
++    }
++}
+diff --git a/crates/aionui-team/src/lib.rs b/crates/aionui-team/src/lib.rs
+index 79a94a1c..e0c9ccd4 100644
+--- a/crates/aionui-team/src/lib.rs
++++ b/crates/aionui-team/src/lib.rs
+@@ -8,6 +8,7 @@ pub mod error;
+ pub mod event_loop;
+ pub mod events;
+ pub mod lane_handover;
++pub mod lead_notify;
+ pub mod lifecycle_guard;
+ pub mod mailbox;
+ pub mod mcp;
+diff --git a/crates/aionui-team/src/mcp/server.rs b/crates/aionui-team/src/mcp/server.rs
+index 9b63feae..6b0fbc2e 100644
+--- a/crates/aionui-team/src/mcp/server.rs
++++ b/crates/aionui-team/src/mcp/server.rs
+@@ -858,12 +858,13 @@ async fn exec_send_message(
+     let mut target_results = Vec::with_capacity(targets.len());
+     for target in &targets {
+         let result = service
+-            .send_agent_message_from_agent(
++            .send_agent_message_flagged(
+                 team_id,
+                 caller_slot_id,
+                 target,
+                 &input.message,
+                 Some(input.files.clone()),
++                input.needs_lead,
+             )
+             .await
+             .map_err(|e| ToolCallError::from_message(e.to_string()))?;
+@@ -926,6 +927,7 @@ fn build_send_message_queued_response(
+     Ok(TeamSendMessageQueuedResponse {
+         team_run_id: first.team_run_id.clone(),
+         target: first.target.clone(),
++        note: first.note.clone(),
+     })
+ }
+ 
+@@ -1819,6 +1821,7 @@ mod tests {
+     #[test]
+     fn build_send_message_queued_response_serializes_json_contract() {
+         let response = build_send_message_queued_response(vec![AgentMessageQueueResult {
++            note: None,
+             team_run_id: Some("run-1".into()),
+             target: TeamSlotWorkPayload {
+                 slot_id: "worker-1".into(),
+diff --git a/crates/aionui-team/src/mcp/tools.rs b/crates/aionui-team/src/mcp/tools.rs
+index 18f4f980..eaf19183 100644
+--- a/crates/aionui-team/src/mcp/tools.rs
++++ b/crates/aionui-team/src/mcp/tools.rs
+@@ -46,6 +46,9 @@ pub struct SendMessageInput {
+     pub message: String,
+     #[serde(default)]
+     pub files: Vec<String>,
++    /// AionDX core-0036: the lead has to act on this.
++    #[serde(default)]
++    pub needs_lead: bool,
+ }
+ 
+ /// Arguments for the `team_read_messages` MCP tool call. `since_message_id` is a
+diff --git a/crates/aionui-team/src/provisioning.rs b/crates/aionui-team/src/provisioning.rs
+index e15997dd..54503cb2 100644
+--- a/crates/aionui-team/src/provisioning.rs
++++ b/crates/aionui-team/src/provisioning.rs
+@@ -139,6 +139,11 @@ pub trait TeamConversationProvisioningPort: Send + Sync {
+         Ok(None)
+     }
+ 
++    /// AionDX core-0036: the user's choices of what wakes a team's lead (the client preference `aiondx.teamnotify.<team id>`).
++    async fn lead_notify(&self, _user_id: &str, _team_id: &str) -> Result<serde_json::Value, TeamError> {
++        Ok(serde_json::Value::Null)
++    }
++
+     /// AionDX core-0031: a notice in the lane (a `tips` row), which the page shows where the lane changed hands.
+     async fn add_lane_notice(&self, _user_id: &str, _conversation_id: &str, _text: &str) -> Result<(), TeamError> {
+         Ok(())
+@@ -602,6 +607,17 @@ impl TeamAgentProvisioner {
+         }
+     }
+ 
++    /// AionDX core-0036: what wakes this team's lead; the defaults when nothing is saved or it cannot be read.
++    pub(crate) async fn lead_notify(&self, user_id: &str, team_id: &str) -> crate::lead_notify::LeadNotify {
++        match self.conversation_port.lead_notify(user_id, team_id).await {
++            Ok(value) => crate::lead_notify::LeadNotify::from_value(&value),
++            Err(e) => {
++                warn!(team_id, error = %e, "lead wake settings were not read");
++                Default::default()
++            }
++        }
++    }
++
+     /// AionDX core-0031: the handover waiting for this agent, as the section its next wake carries; None when none waits.
+     pub(crate) async fn take_lane_handover(&self, user_id: &str, team_name: &str, agent: &TeamAgent) -> Option<String> {
+         match self.conversation_port.take_lane_handover(user_id, &agent.conversation_id).await {
+diff --git a/crates/aionui-team/src/service.rs b/crates/aionui-team/src/service.rs
+index f2dc5b92..4de9b27c 100644
+--- a/crates/aionui-team/src/service.rs
++++ b/crates/aionui-team/src/service.rs
+@@ -3528,6 +3528,19 @@ impl TeamSessionService {
+         to_slot_id: &str,
+         content: &str,
+         files: Option<Vec<String>>,
++    ) -> Result<crate::session::AgentMessageQueueResult, TeamError> {
++        self.send_agent_message_flagged(team_id, from_slot_id, to_slot_id, content, files, false).await
++    }
++
++    /// AionDX core-0036: the same, with the sender's word on whether the lead is needed.
++    pub async fn send_agent_message_flagged(
++        &self,
++        team_id: &str,
++        from_slot_id: &str,
++        to_slot_id: &str,
++        content: &str,
++        files: Option<Vec<String>>,
++        needs_lead: bool,
+     ) -> Result<AgentMessageQueueResult, TeamError> {
+         let session = {
+             let entry = self
+@@ -3537,7 +3550,7 @@ impl TeamSessionService {
+             Arc::clone(&entry.session)
+         };
+         session
+-            .send_agent_message_from_agent(from_slot_id, to_slot_id, content, files)
++            .send_agent_message_from_agent(from_slot_id, to_slot_id, content, files, needs_lead)
+             .await
+     }
+ 
+diff --git a/crates/aionui-team/src/session.rs b/crates/aionui-team/src/session.rs
+index 99ee360d..7b3823cb 100644
+--- a/crates/aionui-team/src/session.rs
++++ b/crates/aionui-team/src/session.rs
+@@ -66,6 +66,8 @@ pub struct WakeInput {
+ pub struct AgentMessageQueueResult {
+     pub team_run_id: Option<String>,
+     pub target: TeamSlotWorkPayload,
++    /// AionDX core-0036: why nothing was queued, when nothing was.
++    pub note: Option<String>,
+ }
+ 
+ /// Result of a `team_read_messages` peek: the unread rows plus the batch that
+@@ -140,6 +142,8 @@ pub struct TeamSession {
+     /// Reset only by constructing a fresh `TeamSession` during a new restore,
+     /// reconnect, or explicit re-ensure lifecycle.
+     recovery_scan_completed: AtomicBool,
++    /// AionDX core-0036: agent messages sent in the last five minutes, to drop a repeat.
++    recent_agent_messages: std::sync::Mutex<Vec<(String, std::time::Instant)>>,
+ }
+ 
+ impl TeamSession {
+@@ -237,6 +241,7 @@ impl TeamSession {
+             mailbox,
+             task_board,
+             mcp_server,
++            recent_agent_messages: Default::default(),
+             backend_binary_path,
+             task_manager,
+             turn_port,
+@@ -330,6 +335,34 @@ impl TeamSession {
+         service.provisioner().team_tool_transport(&self.user_id, agent).await
+     }
+ 
++    /// AionDX core-0036: what wakes this team's lead.
++    async fn lead_notify(&self) -> crate::lead_notify::LeadNotify {
++        match self.service.upgrade() {
++            Some(service) => service.provisioner().lead_notify(&self.user_id, &self.team.id).await,
++            None => Default::default(),
++        }
++    }
++
++    /// AionDX core-0036: whether the same message from this sender to this agent went out in the last five minutes (short ones such as
++    /// "done" are left alone). Records it when not.
++    fn repeated_agent_message(&self, from: &str, to: &str, content: &str) -> bool {
++        if content.chars().count() < 20 {
++            return false;
++        }
++        let key = format!("{from}\n{to}\n{content}");
++        let now = std::time::Instant::now();
++        let mut recent = self.recent_agent_messages.lock().unwrap_or_else(|e| e.into_inner());
++        recent.retain(|(_, at)| now.duration_since(*at) < std::time::Duration::from_secs(300));
++        if recent.iter().any(|(k, _)| *k == key) {
++            return true;
++        }
++        if recent.len() >= 200 {
++            recent.remove(0);
++        }
++        recent.push((key, now));
++        false
++    }
++
+     /// AionDX core-0031: the lane handover waiting for this agent since its lane was swapped to it, if any (marked delivered as read).
+     async fn lane_handover_for(&self, agent: &TeamAgent) -> Option<String> {
+         let service = self.service.upgrade()?;
+@@ -373,6 +406,14 @@ impl TeamSession {
+             .into_iter()
+             .filter(|message| message.from_agent_id != slot_id)
+             .collect::<Vec<_>>();
++        // AionDX core-0036: what the lead is not woken for stays out of the queue (no recovery work is made for it) and goes with the
++        // next wake the lead has for something else.
++        let (held, unread): (Vec<_>, Vec<_>) = if agent.role == TeammateRole::Lead {
++            let notify = self.lead_notify().await;
++            unread.into_iter().partition(|message| notify.holds_message(message))
++        } else {
++            (Vec::new(), unread)
++        };
+         let unread_ids = unread.iter().map(|message| message.id.clone()).collect::<Vec<_>>();
+         self.work_coordinator.reconcile_mailbox_snapshot(
+             slot_id,
+@@ -448,6 +489,20 @@ impl TeamSession {
+                     (command, false)
+                 } else {
+                     let wake_body = build_wake_payload(&agent, &tasks, &claimed_unread, &current_slot_ids);
++                    // AionDX core-0036: the held rows come along and are marked read.
++                    let wake_body = if held.is_empty() {
++                        wake_body
++                    } else {
++                        let members = self.scheduler.list_agents().await;
++                        let section = crate::lead_notify::render_held(&held, |id| {
++                            members.iter().find(|a| a.slot_id == id).map(|a| a.name.clone()).unwrap_or_else(|| id.to_owned())
++                        });
++                        let held_ids = held.iter().map(|message| message.id.clone()).collect::<Vec<_>>();
++                        if let Err(error) = self.mailbox.mark_read_batch(&self.team.id, &held_ids).await {
++                            warn!(team_id = %self.team.id, slot_id, error = %error, "held lead messages were not marked read");
++                        }
++                        format!("{wake_body}{section}")
++                    };
+                     // AionDX core-0031: the first wake after a swap carries the lane's history ahead of the new messages.
+                     let wake_body = match self.lane_handover_for(&agent).await {
+                         Some(handover) => format!("{handover}\n{wake_body}"),
+@@ -922,9 +977,49 @@ impl TeamSession {
+         to_slot_id: &str,
+         content: &str,
+         files: Option<Vec<String>>,
++        needs_lead: bool,
+     ) -> Result<AgentMessageQueueResult, TeamError> {
+         let to_agent = self.scheduler.get_agent(to_slot_id).await?;
+         let from_agent = self.scheduler.get_agent(from_slot_id).await?;
++        // AionDX core-0036: a repeat of the same message is not delivered again.
++        if self.repeated_agent_message(from_slot_id, to_slot_id, content) {
++            return Ok(self.not_queued(to_slot_id, to_agent.role, "The same message was already delivered; it was not sent again."));
++        }
++        let summary = needs_lead.then_some(crate::lead_notify::NEEDS_LEAD_SUMMARY);
++        // AionDX core-0036: a message that must not wake the lead is left in its mailbox and shown in its chat; nothing is queued.
++        if to_agent.role == TeammateRole::Lead
++            && self.lead_notify().await.holds(from_slot_id, MailboxMessageType::Message, summary)
++        {
++            let message = self
++                .mailbox
++                .write_with_files(&self.team.id, to_slot_id, from_slot_id, MailboxMessageType::Message, content, summary, files.as_deref())
++                .await?;
++            let projection = TeamMessageProjection::new(self.projection_store.clone(), self.broadcaster.clone());
++            let request = TeamProjectionRequest {
++                user_id: self.user_id.clone(),
++                team_id: self.team.id.clone(),
++                slot_id: to_slot_id.to_owned(),
++                conversation_id: to_agent.conversation_id.clone(),
++                source: TeamProjectionSource::Teammate {
++                    from_slot_id: from_slot_id.to_owned(),
++                    from_name: from_agent.name.clone(),
++                    sender_backend: Some(from_agent.backend.clone()),
++                    sender_conversation_id: Some(from_agent.conversation_id.clone()),
++                },
++                content: content.to_owned(),
++                files: files.unwrap_or_default(),
++                visibility: crate::visibility::TeamVisibilityPolicy::teammate_message(),
++                dedupe_key: Some(teammate_dedupe_key(&self.team.id, &message.id, &to_agent.conversation_id)),
++            };
++            if let Err(error) = projection.project(request).await {
++                warn!(team_id = %self.team.id, from_slot_id, error = %error, "held team message projection failed (non-fatal)");
++            }
++            return Ok(self.not_queued(
++                to_slot_id,
++                to_agent.role,
++                "Saved for the lead: the user has limited what wakes it, so it reads this with its next wake.",
++            ));
++        }
+         let from_name_for_midturn = from_agent.name.clone();
+         let files_for_midturn = files.clone().unwrap_or_default();
+         // Agent-triggered delivery: lazily wake a dormant teammate. On failure
+@@ -947,7 +1042,7 @@ impl TeamSession {
+                 from_slot_id,
+                 MailboxMessageType::Message,
+                 content,
+-                None,
++                summary,
+                 files.as_deref(),
+             )
+             .await
+@@ -1008,9 +1103,20 @@ impl TeamSession {
+         Ok(AgentMessageQueueResult {
+             team_run_id: commit.team_run_id,
+             target: TeamRunManager::slot_payload(&commit.slot),
++            note: None,
+         })
+     }
+ 
++    /// AionDX core-0036: the answer to a send that queued nothing.
++    fn not_queued(&self, to_slot_id: &str, role: TeammateRole, note: &str) -> AgentMessageQueueResult {
++        let slot = self.work_coordinator.ensure_slot_snapshot(to_slot_id, target_role_for(role));
++        AgentMessageQueueResult {
++            team_run_id: None,
++            target: TeamRunManager::slot_payload(&slot),
++            note: Some(note.to_owned()),
++        }
++    }
++
+     /// AionDX core-0018: hand a queued teammate message to the recipient's running turn when it can take one mid-turn
+     /// (Claude and Codex, not waiting on a permission card), and take it out of the queue so the next turn does not read it
+     /// again. Nothing is stopped or cancelled. When there is no running turn, or the backend cannot take a message mid-turn,
+@@ -1238,6 +1344,10 @@ impl TeamSession {
+         slot_id: &str,
+         source: WorkSource,
+     ) -> Result<(), TeamError> {
++        // AionDX core-0036: every teammate going idle wakes the lead only when it asked for that.
++        if source == WorkSource::IdleNotification && !self.lead_notify().await.wakes_when_all_idle() {
++            return Ok(());
++        }
+         self.enqueue_system_work(slot_id, source, None, None).await?;
+         Ok(())
+     }
+@@ -1261,12 +1371,13 @@ impl TeamSession {
+             if agent.role != TeammateRole::Lead {
+                 continue;
+             }
++            let notify = self.lead_notify().await;
+             let unread = self
+                 .mailbox
+                 .peek_unread(&self.team.id, &agent.slot_id)
+                 .await?
+                 .into_iter()
+-                .filter(|message| message.from_agent_id != agent.slot_id)
++                .filter(|message| message.from_agent_id != agent.slot_id && !notify.holds_message(message))
+                 .map(|message| message.id)
+                 .collect::<Vec<_>>();
+             if unread.is_empty() {
+@@ -1541,7 +1652,7 @@ impl TeamSession {
+                 failed_slot_id,
+                 MailboxMessageType::Message,
+                 &content,
+-                None,
++                Some(crate::lead_notify::START_FAILED_SUMMARY),
+             )
+             .await?;
+         self.wake_leader_after_recovery_message(failed_slot_id, WorkSource::SpawnAttachFailure)
+@@ -1558,13 +1669,14 @@ impl TeamSession {
+             .find_lead_slot_id()
+             .await
+             .ok_or_else(|| TeamError::AgentNotFound("lead".into()))?;
++        let notify = self.lead_notify().await;
+         let message_id = self
+             .mailbox
+             .peek_unread(&self.team.id, &lead_slot_id)
+             .await?
+             .into_iter()
+             .rev()
+-            .find(|message| message.from_agent_id == source_slot_id)
++            .find(|message| message.from_agent_id == source_slot_id && !notify.holds_message(message))
+             .map(|message| message.id);
+         let Some(message_id) = message_id else {
+             return Ok(());
+@@ -3829,6 +3941,25 @@ mod tests {
+         (session, repo)
+     }
+ 
++    // core-0036: a repeat of the same message is delivered once, and by default every teammate going idle queues nothing for the lead.
++    #[tokio::test]
++    async fn a_repeated_agent_message_is_delivered_once_and_idle_does_not_queue_the_lead() {
++        let (session, repo) = start_session_with(empty_task_manager()).await;
++        session.enqueue_leader_settle_signal("lead-1", WorkSource::IdleNotification).await.unwrap();
++        assert!(
++            session.work_coordinator.slot_snapshot("lead-1").is_none_or(|slot| slot.queued_background_count == 0 && slot.queued_foreground_count == 0),
++            "an idle signal must not queue the lead by default"
++        );
++        let text = "The build finished with no errors and every test passed.";
++        let first = session.send_agent_message_from_agent("worker-1", "lead-1", text, None, false).await.unwrap();
++        assert!(first.note.is_none(), "{:?}", first.note);
++        let second = session.send_agent_message_from_agent("worker-1", "lead-1", text, None, false).await.unwrap();
++        assert!(second.note.is_some_and(|note| note.contains("already delivered")));
++        let rows = repo.state.lock().unwrap().messages.iter().filter(|m| m.content == text).count();
++        assert_eq!(rows, 1);
++        session.stop();
++    }
++
+     #[tokio::test]
+     async fn send_message_persists_files_in_mailbox_without_inline_wake() {
+         let (session, _repo) = start_session_with(empty_task_manager()).await;
+diff --git a/crates/aionui-team/src/work_coordinator/coordinator.rs b/crates/aionui-team/src/work_coordinator/coordinator.rs
+index 788cd548..e7f6a39c 100644
+--- a/crates/aionui-team/src/work_coordinator/coordinator.rs
++++ b/crates/aionui-team/src/work_coordinator/coordinator.rs
+@@ -1535,6 +1535,13 @@ impl SlotWorkCoordinator {
+         summaries
+     }
+ 
++    /// AionDX core-0036: the slot's snapshot, the slot made idle if it has no work yet.
++    pub(crate) fn ensure_slot_snapshot(&self, slot_id: &str, role: TeamRunTargetRole) -> SlotWorkSnapshot {
++        let mut state = self.lock_state();
++        state.slots.entry(slot_id.to_owned()).or_insert_with(|| SlotState::new(role));
++        Self::slot_snapshot_locked(&state, slot_id).expect("slot exists")
++    }
++
+     pub(crate) fn slot_snapshot(&self, slot_id: &str) -> Option<SlotWorkSnapshot> {
+         Self::slot_snapshot_locked(&self.lock_state(), slot_id)
+     }

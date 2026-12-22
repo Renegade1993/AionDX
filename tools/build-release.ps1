@@ -267,6 +267,8 @@ Set-Content -Path (Join-Path $bin "aiondx-data-move.cmd") -Encoding Ascii -Value
 Copy-Item "$root\patches\0009-identity\icon\aiondx.ico" "$payload\icons\aiondx.ico"
 Copy-Item "$root\patches\0007-loop-tool\skill\aiondx-loop" "$payload\skills\aiondx-loop" -Recurse
 Copy-Item "$root\patches\0004-setup-butler\skill\aiondx-setup" "$payload\skills\aiondx-setup" -Recurse
+# the browser connector's extension, loaded by the user into their browser (patch 0026)
+Copy-Item "$root\patches\0026-browser-connector\extension" "$payload\browser-extension" -Recurse
 Copy-Item "$root\patches\0024-codex-usage\codex-usage.js" $bin
 Say "payload: $((Get-ChildItem $bin | ForEach-Object Name) -join ', '); skills aiondx-loop, aiondx-setup"
 

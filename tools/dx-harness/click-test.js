@@ -7478,7 +7478,7 @@ async function pageTarget() {
     {
       const sc = 'planbar';
       const header = () => js(`(() => { if (document.querySelector('.chat-layout-header')) return 0; const h = document.createElement('header'); h.className = 'chat-layout-header';
-        h.style.cssText = 'display:flex;align-items:center;gap:16px;height:44px;width:1200px';
+        h.style.cssText = 'display:flex;align-items:center;gap:16px;height:44px;width:100%;box-sizing:border-box';
         h.innerHTML = '<div style="flex:1;min-width:0">A team</div><div class="shrink-0" style="display:flex">Docs</div>';
         document.body.insertBefore(h, document.body.firstChild); return 1; })()`);
       const plans = () => js(`[...document.querySelectorAll('[data-testid="aiondx-plan"]')].map((e) => ({ plan: e.getAttribute('data-plan'), text: e.textContent, title: e.title,
@@ -7516,6 +7516,25 @@ async function pageTarget() {
       items = await menuAt('[data-testid="team-tab-name-slotB"]');
       check(sc, 'a lane tab\u2019s menu keeps its colours and adds the meter and lane history settings',
         Array.isArray(items) && items.length === 2 && /^meters\.place/.test(items[0]) && /^lanes\.handover/.test(items[1]) && (await js(`document.querySelectorAll('[data-testid="aiondx-colour-menu"] [data-colour-key]').length`)) > 0, JSON.stringify(items));
+      // the lead's wake: the top bar switch, and each lane's choices (core-0036)
+      await load('team=1&single=1&front=slotB&theme=light'); await header(); await paint();
+      const note = () => js(`window.__stub.store['aiondx.teamnotify.team1'] || null`);
+      const chip = () => js(`(() => { const c = document.querySelector('[data-testid="aiondx-leadwake"]'); return c ? [c.textContent, c.getAttribute('aria-pressed')] : null; })()`);
+      check(sc, 'a team page shows the lead-wake switch in the top bar', JSON.stringify(await chip()) === '["Lead wakes","false"]', JSON.stringify(await chip()));
+      await humanClick('[data-testid="aiondx-leadwake"]');
+      await sleep(500);
+      check(sc, 'a click makes the lead quiet and saves it for AionCore', (await note() || {}).quiet === true && JSON.stringify(await chip()) === '["Lead quiet","true"]', JSON.stringify([await note(), await chip()]));
+      await humanClick('[data-testid="aiondx-leadwake"]');
+      await sleep(300);
+      const wakes = (sel) => menuAt(sel).then(() => js(`[...document.querySelectorAll('[data-testid="aiondx-colour-menu"] [data-wake]')].map((i) => i.getAttribute('data-wake'))`));
+      let w = await wakes('[data-testid="team-tab-name-slotB"]');
+      check(sc, 'a teammate\u2019s tab offers what it may wake the lead with', JSON.stringify(w) === '["messages","requests","off"]', JSON.stringify(w));
+      await humanClick('[data-testid="aiondx-colour-menu"] [data-wake="off"]');
+      await sleep(300);
+      check(sc, 'choosing never saves it for that member', ((await note() || {}).members || {}).slotB === 'off', JSON.stringify(await note()));
+      w = await wakes('[data-testid="team-tab-name-slotA"]');
+      check(sc, 'the lead\u2019s tab offers quiet and waking on idle for the whole team', JSON.stringify(w) === '["quiet","idle"]', JSON.stringify(w));
+      await js(`document.dispatchEvent(new MouseEvent('mousedown', { bubbles: true })); 0`);
       items = await menuAt('.aiondx-loop button');
       check(sc, 'right-click on the Loop button offers its settings', Array.isArray(items) && items.indexOf('loop.resumeAfterLimit:Loop settings') >= 0, JSON.stringify(items));
       await js(`document.dispatchEvent(new MouseEvent('mousedown', { bubbles: true })); 0`);
@@ -7524,6 +7543,39 @@ async function pageTarget() {
       await header();
       await paint(); await paint();
       check(sc, 'set to per agent, the top bar is gone and the bars are on the agent buttons again', (await plans()).length === 0 && (await js(`document.querySelectorAll('[data-testid="aiondx-usage"]').length`)) >= 1);
+    }
+    // ---- the browser connector's controls (patch 0026): grants from the agent button, pairing in Settings ----
+    {
+      const sc = 'browser';
+      await load('browser=1&theme=light');
+      await sleep(900);
+      await humanClick('[data-testid="aiondx-account"]');
+      await sleep(600);
+      const row = () => js(`(() => { const it = document.querySelector('.aiondx-acct-browser [data-browser="b1"]'); return it ? [it.querySelector('.aiondx-item-title').textContent, it.getAttribute('aria-checked')] : null; })()`);
+      check(sc, 'the agent button lists the browsers this chat may use, none allowed at first', JSON.stringify(await row()) === '["Opera GX","false"]', JSON.stringify(await row()));
+      await humanClick('.aiondx-acct-browser [data-browser="b1"]');
+      await sleep(500);
+      const g = await js(`window.__browserCalls.filter((x) => x.op === 'grant')`);
+      check(sc, 'a click allows it for this chat on this account', g.length === 1 && g[0].lane === 'conv:harness1' && /^claude:.+/.test(g[0].account) && g[0].browser === 'b1' && JSON.stringify(await row()) === '["Opera GX","true"]', JSON.stringify([g, await row()]));
+      await shot('click-test-browser-menu');
+      await clogShot('0.28.15', 'Agents can use your browser', '.aiondx-acct-browser');
+      await js(`document.dispatchEvent(new MouseEvent('mousedown', { bubbles: true })); location.hash = '#/settings/agent?aiondx=agents'; 0`);
+      await sleep(900);
+      await js(`(() => { if (!document.querySelector('.settings-page-content')) { const h = document.createElement('div'); h.className = 'settings-page-content'; document.body.appendChild(h); } return 0; })()`);
+      await js('window.__aionDx.repaint()');
+      await sleep(900);
+      const card = () => js(`(() => { const c = document.querySelector('[data-testid="aiondx-browser-card"]'); return c ? c.textContent : ''; })()`);
+      const t = await card();
+      if (!t) console.log('PROBE settings', await js(`location.hash + ' ' + !!document.querySelector('.settings-page-content')`));
+      else {
+        check(sc, 'Settings shows the paired browser and the chat it is allowed for', /Opera GX, connected/.test(t) && /Chat /.test(t) && /Take away/.test(t), t.slice(0, 400));
+        await js(`(() => { document.querySelector('[data-testid="aiondx-browser-pairbtn"]').scrollIntoView({ block: 'center' }); return 0; })()`);
+        await sleep(300);
+        await js(`document.querySelector('[data-testid="aiondx-browser-pairbtn"]').click(); 0`);
+        await sleep(500);
+        const p2 = await card();
+        check(sc, 'Pair a browser shows the code, the port and the folder to load', /123456/.test(p2) && /47815/.test(p2) && /browser-extension/.test(p2) && /opera:\/\/extensions/.test(p2), p2.slice(0, 500));
+      }
     }
     {
       const sc = 'codexusage';

@@ -1,0 +1,10 @@
+{
+  "manifest_version": 3,
+  "name": "AionDX Browser",
+  "version": "0.1.0",
+  "description": "Lets agents in AionDX use this browser, for the chats and accounts you allow in AionDX.",
+  "permissions": ["tabs", "scripting", "storage", "alarms"],
+  "host_permissions": ["<all_urls>"],
+  "background": { "service_worker": "background.js" },
+  "action": { "default_title": "AionDX Browser", "default_popup": "popup.html" }
+}

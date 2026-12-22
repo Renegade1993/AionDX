@@ -182,6 +182,12 @@ function __aiondxIconFile(name) {
     require(path__namespace.join(__dirname, "..", "aiondx", "aiondx-accounts.js")).install(require$$0$2);
   } catch {}
 })();
+/** The browser connector (patches/0026-browser-connector): a browser extension pairs with AionDX, agents use it through `aiondx browser`. */
+(function __aiondxBrowser() {
+  try {
+    require(path__namespace.join(__dirname, "..", "aiondx", "aiondx-browser-main.js")).install(require$$0$2);
+  } catch {}
+})();
 /** DX Docs (R-121): AionDX's own living documents in the chat's right-hand sidebar. The work is aiondx-dxdocs-main.js with the engine
  *  dxdocs.js (patches/0009-identity); the page draws the sidebar and asks through the preload's aiondxDx. */
 (function __aiondxDxDocs() {
@@ -857,6 +863,19 @@ else {
   notes.push('preload: aiondxDx');
 }
 
+// The browser connector's controls (main process aiondx:browser): pairing and the grants.
+if (/aiondxBrowser/.test(preload)) notes.push('preload: aiondxBrowser already there');
+else {
+  const anchor = 'const backendPort = electron.ipcRenderer.sendSync("get-backend-port");';
+  const n = count(preload, anchor);
+  if (n !== 1) { console.error(`0009: preload (browser): expected 1 match, found ${n}. Nothing written.`); process.exit(1); }
+  preload = preload.replace(anchor, '/* AIONDX-0026: the browser connector (patches/0026-browser-connector, main process aiondx:browser) */\n' +
+    'electron.contextBridge.exposeInMainWorld("aiondxBrowser", {\n' +
+    '  call: (op, args) => electron.ipcRenderer.invoke("aiondx:browser", Object.assign({}, args, { op }))\n' +
+    '});\n' + anchor);
+  notes.push('preload: aiondxBrowser');
+}
+
 // ... and "+ Add account" (main process aiondx:accounts, R-119).
 if (/aiondxAccounts/.test(preload)) notes.push('preload: aiondxAccounts already there');
 else {
@@ -1017,6 +1036,8 @@ notes.push('out/aiondx/aiondx-accounts.js');
 fs.copyFileSync(path.join(__dirname, 'aiondx-codex-accounts.js'), path.join(ext, 'out', 'aiondx', 'aiondx-codex-accounts.js'));   // ChatGPT accounts (0.28.10)
 notes.push('out/aiondx/aiondx-codex-accounts.js');
 for (const f of ['dxdocs.js', 'dxcharts.js', 'dxdocs-md.js', 'dxdocs-word.js', 'aiondx-dxdocs-main.js', 'aiondx-places-main.js', 'aiondx-skills-main.js', 'aiondx-skillhub.js']) { fs.copyFileSync(path.join(__dirname, f), path.join(ext, 'out', 'aiondx', f)); notes.push('out/aiondx/' + f); }
+fs.copyFileSync(path.join(__dirname, '..', '0026-browser-connector', 'aiondx-browser-main.js'), path.join(ext, 'out', 'aiondx', 'aiondx-browser-main.js'));
+notes.push('out/aiondx/aiondx-browser-main.js');
 // DX Docs' Markdown renderer, loaded in the page before aiondx-ui.js
 fs.copyFileSync(path.join(__dirname, 'dxdocs-md.js'), path.join(ext, 'out', 'renderer', 'aiondx-dxdocs-md.js'));
 notes.push('out/renderer/aiondx-dxdocs-md.js');

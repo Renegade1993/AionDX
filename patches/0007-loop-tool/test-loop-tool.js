@@ -1148,6 +1148,26 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     try { fs.rmSync(pd, { recursive: true, force: true }); } catch (e) { /* temp */ }
   }
 
+  // ---- the browser connector's command (patch 0026): the chat and account it asks as, and the connector's secret ----
+  {
+    const os = require('os');
+    const bdata = fs.mkdtempSync(path.join(os.tmpdir(), 'aiondx-loop-browser-'));
+    let got = null;
+    const conn = require('http').createServer((q, res) => { let b = ''; q.on('data', (d) => { b += d; }); q.on('end', () => { got = { secret: q.headers['x-aiondx-browser-secret'], body: JSON.parse(b) };
+      res.writeHead(200, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ ok: true, value: [{ id: 7, title: 'Orders', url: 'https://example.com/' }] })); }); });
+    await new Promise((r) => conn.listen(0, '127.0.0.1', r));
+    fs.writeFileSync(path.join(bdata, 'aiondx-browser.json'), JSON.stringify({ port: conn.address().port, secret: 's3cret' }));
+    const br = await new Promise((resolve) => {
+      const ch = spawn(CLI, ['browser', 'tabs'], { env: Object.assign({}, cliEnv('convS'), { AIONDX_DATA_DIR: bdata }), windowsHide: true });
+      children.push(ch); let out = '';
+      ch.stdout.on('data', (d) => { out += d; }); ch.stderr.on('data', (d) => { out += d; });
+      ch.on('close', (code) => resolve({ status: code, stdout: out }));
+    });
+    conn.close();
+    check('browser tabs asks the connector as this chat and lists the tabs', br.status === 0 && /^7 {2}Orders {2}https:\/\/example\.com\//.test(br.stdout) && got && got.secret === 's3cret' && got.body.lane === 'conv:convS' && got.body.action === 'tabs' && typeof got.body.account === 'string', br.stdout + JSON.stringify(got));
+    try { fs.rmSync(bdata, { recursive: true, force: true }); } catch (e) { /* temp */ }
+  }
+
   // ---- DX Docs (R-121, 2026-11-13): the agents' doc commands run the engine in the chat's project or working folder ----
   {
     const os = require('os');
@@ -1287,6 +1307,11 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   viewerStarted = false;
   mb = await cli(['member', 'set', '--member', 'Worker'], 'convL');
   check('set with nothing to set says so', mb.status === 1 && /Give --model, --effort or --mode/.test(mb.stdout), mb.stdout);
+  // core-0036 (R-191): what wakes the lead
+  let tw = await cli(['team', 'wake', '--quiet', 'on'], 'convL');
+  check('team wake --quiet on saves the team preference and says nothing wakes the lead', tw.status === 0 && kv['aiondx.teamnotify.team1'] && kv['aiondx.teamnotify.team1'].quiet === true && /nothing from a teammate/.test(tw.stdout), tw.stdout);
+  tw = await cli(['team', 'wake', '--quiet', 'off', '--member', 'Worker', 'requests'], 'convL');
+  check('team wake --member sets one teammate, by name', tw.status === 0 && kv['aiondx.teamnotify.team1'].quiet === false && kv['aiondx.teamnotify.team1'].members.slotW === 'requests' && /only failures and messages marked for the lead/.test(tw.stdout), tw.stdout);
   mb = await cli(['member', 'replace', '--member', 'Worker', '--assistant', 'bare:codex', '--name', 'Coder'], 'convL');
   const rep = requests.filter((q) => q.method === 'POST' && q.path === '/api/teams/team1/agents/slotW/replace').pop();
   check('member replace posts the assistant (and name) to the slot and reports the new conversation', mb.status === 0 && rep && rep.body.assistant_id === 'bare:codex' && rep.body.name === 'Coder' && /Worker now runs Replacement in the same slot \(slotW\)/.test(mb.stdout) && /convNEW/.test(mb.stdout), mb.stdout);
