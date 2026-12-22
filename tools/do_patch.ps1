@@ -48,6 +48,10 @@ if ($LASTEXITCODE -ne 0) { throw 'patch 0009-identity did not apply; see its mes
 & $node "$root\patches\0027-fast-streams\apply.js" $ext
 if ($LASTEXITCODE -ne 0) { throw 'patch 0027-fast-streams did not apply; see its message above' }
 
+# Patch 0028-upstream-fixes: AionUi's own fixes made after 2.2.2.
+& $node "$root\patches\0028-upstream-fixes\apply.js" $ext
+if ($LASTEXITCODE -ne 0) { throw 'patch 0028-upstream-fixes did not apply; see its message above' }
+
 Write-Host "repacking..."
 & "$work\node_modules\.bin\asar.cmd" pack $ext "$work\app.asar.patched"
 Write-Host "done -> $work\app.asar.patched"

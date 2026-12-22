@@ -148,7 +148,7 @@ if ($idx -notmatch 'aiondx-mobile-settings\.js') {
 Copy-Item "$root\patches\0020-mobile-settings\qrcodegen.js" "$ext\out\renderer\aiondx-qrcodegen.js" -Force
 Copy-Item "$root\patches\0020-mobile-settings\aiondx-mobile-settings.js" "$ext\out\renderer\aiondx-mobile-settings.js" -Force
 Say "patch 0020: aiondx-qrcodegen.js, aiondx-mobile-settings.js and their script tags"
-foreach ($p in @('0003-local-account', '0006-butler-to-antigravity', '0009-identity', '0012-no-builtin-browser', '0013-chat-anchors', '0014-mcp-oauth-ui-state', '0017-dollar-text', '0018-reply-lane', '0019-question-notice', '0021-send-files-only', '0027-fast-streams')) {
+foreach ($p in @('0003-local-account', '0006-butler-to-antigravity', '0009-identity', '0012-no-builtin-browser', '0013-chat-anchors', '0014-mcp-oauth-ui-state', '0017-dollar-text', '0018-reply-lane', '0019-question-notice', '0021-send-files-only', '0027-fast-streams', '0028-upstream-fixes')) {
   Run $node @("$root\patches\$p\apply.js", $ext) "patch $p"
   Say "patch $p applied"
 }
@@ -310,6 +310,8 @@ Files AionDX changed or added:
   0019 every question an agent asks raises a notice (renderer chunks)
   0021 Send works with files attached and no words (renderer chunks)
   0027 many agents replying at once no longer freeze the window (renderer chunks)
+  0028 AionUi's own fixes made after 2.2.2: Enter while typing with an input method or on a touch screen, copying when the
+       clipboard refuses, slash commands for a running chat (renderer chunks)
   0020 mobile settings: Settings > Mobile, the PC side of the AionDX phone app - turning phone access on,
        pairing a phone (a QR code, then a code to compare), paired phones, the bridge's options
        (out/renderer/aiondx-qrcodegen.js, out/renderer/aiondx-mobile-settings.js and two script tags)
@@ -344,7 +346,7 @@ $release = [ordered]@{
   files = [ordered]@{ 'AionDX.exe' = $exeSha; 'resources/app.asar' = $asarSha; 'resources/bundled-aioncore/win32-x64/aioncore.exe' = $coreSha }
   appBytes = $stageBytes
   patches = @('0001-renderer-dx', '0002-claude-model-currency', '0003-local-account', '0004-setup-butler', '0005-claude-exe-shim',
-    '0006-butler-to-antigravity', '0007-loop-tool', '0008-agy-signin', '0009-identity', '0010-official-identity', '0011-voice', '0020-mobile-settings', '0024-codex-usage', '0025-chatgpt', '0026-browser-connector', '0027-fast-streams') + @($(if ($coreRec) { @($coreRec.patches) } else { @() }))
+    '0006-butler-to-antigravity', '0007-loop-tool', '0008-agy-signin', '0009-identity', '0010-official-identity', '0011-voice', '0020-mobile-settings', '0024-codex-usage', '0025-chatgpt', '0026-browser-connector', '0027-fast-streams', '0028-upstream-fixes') + @($(if ($coreRec) { @($coreRec.patches) } else { @() }))
   userFiles = @($userFiles)
 }
 [IO.File]::WriteAllText("$payload\release.json", ($release | ConvertTo-Json -Depth 6), $utf8)
