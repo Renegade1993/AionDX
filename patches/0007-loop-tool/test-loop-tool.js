@@ -34,7 +34,7 @@ function finish(code, msg) {
   try { server && server.close(); } catch { /* closed */ }
   process.exit(code);
 }
-setTimeout(() => finish(2, 'DEADLINE: suite did not finish within 90 s'), 90000).unref();
+setTimeout(() => finish(2, 'DEADLINE: suite did not finish within 180 s'), 180000).unref();
 
 const results = [];
 const check = (name, ok, detail) => results.push({ name, ok: !!ok, detail: detail === undefined ? '' : String(detail).slice(0, 400) });
@@ -158,6 +158,9 @@ server = http.createServer((req, res) => {
     if (req.method === 'POST' && (m = url.pathname.match(/^\/api\/teams\/team1\/agents\/([^/]+)\/replace$/))) {
       if (!entry.body || !entry.body.assistant_id) return reply(res, 400, { success: false, message: 'assistant_id is required' });
       return reply(res, 200, { success: true, data: { slot_id: m[1], assistant_name: 'Replacement', conversation_id: 'convNEW', name: entry.body.name || 'Worker', role: 'teammate', backend: 'codex' } });
+    }
+    if (req.method === 'GET' && url.pathname === '/api/agents/management') {
+      return reply(res, 200, { success: true, data: [{ id: 'agentWork', name: 'Claude (Work)' }, { id: 'agentV', name: 'Viewer agent', available_models: { available_models: [{ id: 'default' }, { id: 'sonnet' }], current_model_id: 'default' } }] });
     }
     if (req.method === 'GET' && url.pathname === '/api/assistants') {
       return reply(res, 200, { success: true, data: [{ id: 'bare:claude', name: 'Claude Code', enabled: true, agent: { type: 'acp' } }, { id: 'bare:codex', name: 'Codex', enabled: false, agent: { type: 'acp' } }] });
@@ -410,6 +413,12 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   check('another change keeps the resume time', rec.wakeAt > Date.now() && rec.wakeMsg === 'Back to the map.' && rec.holdMin === 90, JSON.stringify(rec));
   r = await solo.call('loop_set', { resume_at: '+120' });
   check('two hours off: the cache is left to run out', !r.isError && /the cache is left to run out/.test(r.text) && kv['aiondx.loop.conv.convS'].wakeMsg === '', r.text);
+  // on the hour cache the engine keeps it warm up to three cache lives away, and the status says so
+  const wasStatus = kv['aiondx.loopstatus.conv.convS'];
+  kv['aiondx.loopstatus.conv.convS'] = { on: true, lastAt: Date.now() - 60000, warmUntil: Date.now() + 59 * 60000 };
+  r = await solo.call('loop_set', { resume_at: '+52' });
+  check('52 minutes off on the hour cache: kept warm', !r.isError && /the cache is kept warm, past the hold if need be/.test(r.text), r.text);
+  if (wasStatus) kv['aiondx.loopstatus.conv.convS'] = wasStatus; else delete kv['aiondx.loopstatus.conv.convS'];
   const soon = new Date(Date.now() + 3 * 60000);
   r = await solo.call('loop_set', { resume_at: clock(soon) });
   check('a clock time a few minutes ahead is today', !r.isError && kv['aiondx.loop.conv.convS'].wakeAt === new Date(soon).setSeconds(0, 0), JSON.stringify([kv['aiondx.loop.conv.convS'].wakeAt, clock(soon)]));
@@ -1204,6 +1213,17 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
       ch.on('close', (code) => resolve({ status: code, stdout: out }));
     });
     check('doc where asks with the chat\'s own folder, not the shell\'s', other.status === 0 && other.stdout.indexOf(path.join(showWorkspace, 'DX Docs')) >= 0, other.stdout);
+    // December 22nd, 2026: docs written before in the folder the agent works in are still found by id, and named by list and where
+    const moved = (cmd) => new Promise((resolve) => {
+      const ch = spawn(CLI, cmd, { env: Object.assign({}, dxEnv, cliEnv('convShow'), { AIONDX_DXDOCS: dxEnv.AIONDX_DXDOCS, AIONDX_DATA_DIR: dxData, PATH: process.env.PATH }), cwd: dxWs, windowsHide: true });
+      children.push(ch); let out = '';
+      ch.stdout.on('data', (d) => { out += d; }); ch.stderr.on('data', (d) => { out += d; });
+      ch.on('close', (code) => resolve({ status: code, stdout: out }));
+    });
+    const there = await moved(['doc', 'list']);
+    check('doc list names the docs in the folder the shell is in', there.status === 0 && there.stdout.indexOf('Also in ' + path.join(dxWs, 'DX Docs')) >= 0 && /: plan\b/.test(there.stdout), there.stdout);
+    const byId = await moved(['doc', 'read', '--json', JSON.stringify({ doc: 'plan' })]);
+    check('doc read finds it there by id', byId.status === 0 && /## Goals/.test(byId.stdout), byId.stdout.slice(0, 300));
     showWorkspace = null;
     fs.writeFileSync(path.join(dxRoot, 'b.json'), JSON.stringify({ doc: 'plan', ops: [{ op: 'replace_section', heading: 'Nope', body: 'x' }] }));
     dr = await dxRun(['doc', 'update', '--json-file', path.join(dxRoot, 'b.json')]);
@@ -1289,6 +1309,10 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   let mb = await cli(['member', 'list'], 'convL');
   check('member list shows every member: agent, model, effort, mode and slot (effort and mode only where its agent runs)', mb.status === 0 && /Worker: agent Worker agent \[bare:slotW\], model default, effort medium, mode default, slot slotW/.test(mb.stdout) &&
     /Viewer: agent Viewer agent \[bare:slotV\], model default \(saved; not running\), effort not available \(agent not running\), mode not available, slot slotV/.test(mb.stdout) && /Lead \(lead\):/.test(mb.stdout), mb.stdout);
+  kv['aiondx.agent.conv.convW'] = { agent: 'agentWork', at: 1 };
+  mb = await cli(['member', 'list'], 'convL');
+  check('member list names the agent chosen with the agent button, and what the slot was made with', /Worker: agent Claude \(Work\) \(chosen with the agent button; the slot was made as Worker agent \[bare:slotW\]\),/.test(mb.stdout), mb.stdout);
+  delete kv['aiondx.agent.conv.convW'];
   mb = await cli(['member', 'set', '--member', 'Worker', '--model', 'haiku', '--effort', 'LOW', '--mode', 'acceptEdits'], 'convL');
   check('member set saves the model with the roster and switches it in the running agent (2026-12-10: the roster alone did not take), then effort and mode', mb.status === 0 && memberModels.slotW === 'haiku' && memberOpts.model === 'haiku' && memberOpts.effort === 'low' && memberOpts.mode === 'acceptEdits' &&
     /Worker: model haiku \(switched in its running agent\), effort low, mode acceptEdits/.test(mb.stdout), mb.stdout + JSON.stringify([memberModels, memberOpts]));
@@ -1305,6 +1329,12 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     /Viewer: model sonnet \(its agent is not running: it starts on it\), its agent was started to take it \(no message was sent\), effort high/.test(mb.stdout) &&
     !requests.some((q) => q.method === 'POST' && /\/messages$/.test(q.path) && /slotV|convV/.test(q.path)), mb.stdout);
   viewerStarted = false;
+  kv['aiondx.agent.conv.convV'] = { agent: 'agentV', at: 1 };
+  mb = await cli(['member', 'set', '--member', 'Viewer', '--model', 'claude-sonnet-5-6'], 'convL');
+  check('a model a stopped member\'s agent does not list is refused, naming what it lists', mb.status === 1 && /model for Viewer must be one of: default, sonnet \(its agent is not running/.test(mb.stdout) && memberModels.slotV !== 'claude-sonnet-5-6', mb.stdout);
+  mb = await cli(['member', 'set', '--member', 'Viewer', '--model', 'SONNET'], 'convL');
+  check('...and one it lists is saved, spelled as it lists it', mb.status === 0 && memberModels.slotV === 'sonnet', mb.stdout);
+  delete kv['aiondx.agent.conv.convV'];
   mb = await cli(['member', 'set', '--member', 'Worker'], 'convL');
   check('set with nothing to set says so', mb.status === 1 && /Give --model, --effort or --mode/.test(mb.stdout), mb.stdout);
   // core-0036 (R-191): what wakes the lead

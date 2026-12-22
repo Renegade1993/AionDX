@@ -134,6 +134,35 @@ function resolveRoot(o) {
   return { root, project, placed: placed || null, docsDir: path.join(root, DOCS_FOLDER) };
 }
 
+/** Docs a chat already wrote elsewhere: the DX Docs folders at or above the agent's shell, and its bound project's. A chat's own folder
+ *  is where new docs go (the panel looks there); a team chat bound to no project, whose agent works in a project folder, had written there
+ *  before and lost them (December 22nd, 2026). Each with its doc ids, the chat's own folder left out. */
+function otherDocs(o) {
+  const opts = o || {};
+  const dirs = [];
+  let d = opts.cwd && fs.existsSync(opts.cwd) ? path.resolve(opts.cwd) : null;
+  for (let i = 0; d && i < 6; i++) { dirs.push(path.join(d, DOCS_FOLDER)); const up = path.dirname(d); d = up === d ? null : up; }
+  const reg = opts.dataDir ? readJson(path.join(opts.dataDir, 'aiondx-projects.json')) : null;
+  if (reg) {
+    const b = reg.bindings || {};
+    const key = (opts.convId && b['conv:' + opts.convId]) || (opts.teamId && b['team:' + opts.teamId]) || null;
+    const p = key && reg.projects && reg.projects[key];
+    if (p && p.root) dirs.push(path.join(p.root, DOCS_FOLDER));
+  }
+  const skip = opts.docsDir ? path.resolve(opts.docsDir).toLowerCase() : '';
+  const seen = new Set([skip]);
+  const out = [];
+  for (const dir of dirs) {
+    const k = path.resolve(dir).toLowerCase();
+    if (seen.has(k)) continue;
+    seen.add(k);
+    let ids = [];
+    try { ids = fs.readdirSync(dir).filter((f) => f.endsWith('.md') && ID_RE.test(f.slice(0, -3))).map((f) => f.slice(0, -3)).sort(); } catch { continue; }
+    if (ids.length) out.push({ docsDir: dir, docs: ids });
+  }
+  return out;
+}
+
 // ---------------------------------------------------------------- the Markdown, as a title and sections
 
 /** { title, lead, sections:[{heading, level, body}] }: lines up to the first heading below the title are the lead. Code fences are kept whole. */
@@ -601,7 +630,7 @@ function replyComment(docsDir, id, commentId, o) {
 }
 
 module.exports = { csvLoader, suggest, suggestions, decide, author, drawProblems, DOCS_FOLDER, resolveRoot, parse, render, pendingOf, list, info, create, read, update, save, history, readVersion, restore,
-  comments, addComment, replyComment, slugOf, ID_RE, PENDING_RE, rename, remove, recycled, undelete, allSections, MD, look };
+  comments, addComment, replyComment, slugOf, ID_RE, PENDING_RE, rename, remove, recycled, undelete, allSections, MD, look, otherDocs };
 
 // ---------------------------------------------------------------- command line: node dxdocs.js <command> --json '<args>' | --json-file F
 // Every command needs where the docs are: --docs-dir DIR, or --data-dir DIR --conv ID [--team ID] --workspace DIR. Prints one JSON answer.
@@ -644,8 +673,15 @@ if (require.main === module) {
       if (!where) done({ ok: false, error: 'No folder for docs: the chat has no project and no working folder.' }, 1);
       docsDir = where.docsDir;
     }
-    const r = cmd === 'where' ? { docsDir, root: where && where.root, project: where && where.project }
-      : cmd === 'list' ? { docs: list(docsDir) }
+    // a doc named by its id that is not in the chat's folder is looked for where the chat wrote before
+    const others = opt('--docs-dir') ? [] : otherDocs({ dataDir: opt('--data-dir'), convId: opt('--conv'), teamId: opt('--team'), cwd: opt('--cwd'), docsDir });
+    if (cmd !== 'create' && typeof args.doc === 'string' && ID_RE.test(args.doc) && !fs.existsSync(path.join(docsDir, args.doc + '.md'))) {
+      const hit = others.find((x) => x.docs.includes(args.doc));
+      if (hit) docsDir = hit.docsDir;
+    }
+    const also = others.length ? { also: others } : {};
+    const r = cmd === 'where' ? Object.assign({ docsDir, root: where && where.root, project: where && where.project }, also)
+      : cmd === 'list' ? Object.assign({ docs: list(docsDir) }, also)
       : cmd === 'create' ? create(docsDir, args)
       : cmd === 'read' ? read(docsDir, args.doc, { tab: args.tab })
       : cmd === 'update' ? update(docsDir, args.doc, args.ops)

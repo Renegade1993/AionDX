@@ -107,7 +107,7 @@ namespace AionDx
             return dx;
         }
 
-        const string Version = "1.19.0";
+        const string Version = "1.20.0";
         const long HoldDefault = 45;   // minutes of short replies the Loop keeps the cache warm through (aiondx-ui.js HOLD_MIN)
         const long HoldMax = 240;      // aiondx-ui.js HOLD_MIN_MAX
         const long ResumeWarmMaxMs = 50 * 60000;   // aiondx-ui.js RESUME_WARM_MAX_MS
@@ -1607,12 +1607,70 @@ namespace AionDx
             var mo = FindOptionOf(arr, "model", "model");
             string exact = mo != null ? PickChoice(mo, model.Trim()) : null;
             if (mo != null && exact == null) throw new ToolError("model for " + (t.Name ?? t.SlotId) + " must be one of: " + OptionChoices(mo) + ".");
+            if (mo == null)
+            {
+                // a stopped member: checked against the list its agent last reported. An id it does not list was saved, and the member
+                // then started on an older model (December 21st, 2026).
+                var known = StoredModels(t);
+                if (known.Count > 0 && !known.Any(k => string.Equals(k, model.Trim(), StringComparison.OrdinalIgnoreCase)) && !string.Equals(model.Trim(), "default", StringComparison.OrdinalIgnoreCase))
+                    throw new ToolError("model for " + (t.Name ?? t.SlotId) + " must be one of: " + string.Join(", ", known.ToArray()) + " (its agent is not running; these are the models it listed last).");
+                exact = known.FirstOrDefault(k => string.Equals(k, model.Trim(), StringComparison.OrdinalIgnoreCase));
+            }
             Api("PATCH", "/api/teams/" + tm + "/agents/" + sl + "/model", Json.Serialize(new Dictionary<string, object> { { "model_id", exact ?? model.Trim() } }));
             if (mo == null) { done.Add("model " + model.Trim() + " (its agent is not running: it starts on it)"); return; }
             var r = Api("PUT", "/api/teams/" + tm + "/conversations/" + Uri.EscapeDataString(t.ConvId) + "/config-options/" + Uri.EscapeDataString(Str(mo, "id")),
                 Json.Serialize(new Dictionary<string, object> { { "value", exact } }), 60000) as Dictionary<string, object>;
             string conf = r != null ? Str(r, "confirmation") ?? "" : "";
             done.Add("model " + exact + (conf == "pending_next_turn" ? " (from its next turn)" : " (switched in its running agent)"));
+        }
+
+        static Dictionary<string, Dictionary<string, object>> ManagedAgents()
+        {
+            var map = new Dictionary<string, Dictionary<string, object>>();
+            var all = Api("GET", "/api/agents/management", null) as object[];
+            if (all != null) foreach (var x in all) { var d = x as Dictionary<string, object>; if (d != null && Str(d, "id") != null) map[Str(d, "id")] = d; }
+            return map;
+        }
+
+        /** Each assistant's own agent id: a team's roster names assistants, the agent button chooses agents. */
+        static Dictionary<string, string> AssistantAgents()
+        {
+            var map = new Dictionary<string, string>();
+            var all = Api("GET", "/api/assistants", null) as object[];
+            if (all != null) foreach (var x in all) { var d = x as Dictionary<string, object>; if (d != null && Str(d, "id") != null && Str(d, "agent_id") != null) map[Str(d, "id")] = Str(d, "agent_id"); }
+            return map;
+        }
+
+        static string ChosenAgent(Dictionary<string, object> prefs, string convId)
+        {
+            object pick = null;
+            if (prefs != null && convId != null) prefs.TryGetValue("aiondx.agent.conv." + convId, out pick);
+            return pick as string ?? (pick is Dictionary<string, object> ? Str((Dictionary<string, object>)pick, "agent") : null);
+        }
+
+        /** The model ids a member's agent listed last (its stored picker); empty when nothing is known. */
+        static List<string> StoredModels(Target t)
+        {
+            var ids = new List<string>();
+            try
+            {
+                var prefs = Api("GET", "/api/settings/client", null) as Dictionary<string, object>;
+                string agent = ChosenAgent(prefs, t.ConvId);
+                if (string.IsNullOrEmpty(agent))
+                {
+                    var team = TeamRow(t.TeamId);
+                    var rows = team != null && team.ContainsKey("assistants") ? team["assistants"] as object[] : (team != null && team.ContainsKey("agents") ? team["agents"] as object[] : null);
+                    var row = rows == null ? null : rows.OfType<Dictionary<string, object>>().FirstOrDefault(d => Str(d, "slot_id") == t.SlotId);
+                    if (row != null && Str(row, "assistant_id") != null) AssistantAgents().TryGetValue(Str(row, "assistant_id"), out agent);
+                }
+                Dictionary<string, object> found;
+                if (string.IsNullOrEmpty(agent) || !ManagedAgents().TryGetValue(agent, out found) || !found.ContainsKey("available_models")) return ids;
+                var box = found["available_models"] as Dictionary<string, object>;
+                var list = (box != null && box.ContainsKey("available_models") ? box["available_models"] : found["available_models"]) as object[];
+                if (list != null) foreach (var x in list.OfType<Dictionary<string, object>>()) if (Str(x, "id") != null) ids.Add(Str(x, "id"));
+            }
+            catch (ToolError) { }
+            return ids;
         }
 
         static Dictionary<string, object> FindOption(Dictionary<string, object> opts, params string[] ids)
@@ -2380,7 +2438,7 @@ namespace AionDx
                 var psi = new System.Diagnostics.ProcessStartInfo(eng.Item2) { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true,
                     StandardOutputEncoding = Encoding.UTF8, WorkingDirectory = Environment.CurrentDirectory };
                 psi.Arguments = Q(eng.Item1) + " " + cmd + " --data-dir " + Q(DxDataDir()) + " --conv " + Q(conv) + (team != null ? " --team " + Q(team) : "") +
-                    " --workspace " + Q(ws) + " --json-file " + Q(tmp);
+                    " --workspace " + Q(ws) + " --cwd " + Q(Environment.CurrentDirectory) + " --json-file " + Q(tmp);
                 psi.EnvironmentVariables["ELECTRON_RUN_AS_NODE"] = "1";
                 using (var p = System.Diagnostics.Process.Start(psi))
                 {
@@ -2475,6 +2533,10 @@ namespace AionDx
                         o.WriteLine(Str(d, "id") + "  " + Str(d, "title") + (Long(d, "pending") > 0 ? "  (" + Long(d, "pending") + " to write)" : "") + (Long(d, "openComments") > 0 ? "  (" + Long(d, "openComments") + " open comments)" : ""));
                 }
                 else o.WriteLine(Json.Serialize(r));
+                // docs the chat wrote before in another folder: named, and read and changed by their id like the rest
+                if ((cmd == "where" || cmd == "list") && r.ContainsKey("also"))
+                    foreach (var x in ((r["also"] as object[]) ?? new object[0]).OfType<Dictionary<string, object>>())
+                        o.WriteLine("Also in " + Str(x, "docsDir") + " (doc read and doc update take these ids): " + string.Join(", ", ((x["docs"] as object[]) ?? new object[0]).Select(Convert.ToString).ToArray()));
                 return 0;
             }
             catch (ToolError e) { o.WriteLine(e.Message); return 1; }
@@ -2658,6 +2720,11 @@ namespace AionDx
                 if (rows != null) foreach (var x in rows) { var d = x as Dictionary<string, object>; if (d != null) bySlot[Str(d, "slot_id") ?? ""] = d; }
                 if (sub == "list")
                 {
+                    // The agent button's choice for a lane (which account it runs on) is kept beside the team, not in the roster: without it the
+                    // list named the account the slot was made with, after the lane had moved (December 22nd, 2026).
+                    var prefs = Api("GET", "/api/settings/client", null) as Dictionary<string, object>;
+                    var managed = ManagedAgents();
+                    var agentOf = AssistantAgents();
                     foreach (var m in ctx.Members)
                     {
                         Dictionary<string, object> row;
@@ -2672,7 +2739,13 @@ namespace AionDx
                         string inUse = runM != null ? Str(runM, "current_value") : null;
                         string modelText = inUse == null ? saved + (opts == null ? " (saved; not running)" : "") :
                             (string.Equals(inUse, saved, StringComparison.OrdinalIgnoreCase) ? inUse : inUse + " (saved for its next start: " + saved + ")");
-                        string line = (m.Name ?? m.SlotId) + (m.Role == "lead" ? " (lead)" : "") + ": agent " + (row != null ? (Str(row, "assistant_name") ?? Str(row, "backend") ?? "?") : "?") + " [" + (row != null ? Str(row, "assistant_id") ?? "" : "") + "]" +
+                        string rosterName = row != null ? (Str(row, "assistant_name") ?? Str(row, "backend") ?? "?") : "?", rosterId = row != null ? Str(row, "assistant_id") ?? "" : "";
+                        // the pick is the agent's id (the account); the roster names an assistant, which has an agent of its own
+                        string chosen = ChosenAgent(prefs, m.ConvId), rosterAgent = null;
+                        if (rosterId.Length > 0) agentOf.TryGetValue(rosterId, out rosterAgent);
+                        string agentText = string.IsNullOrEmpty(chosen) || chosen == rosterAgent ? rosterName + " [" + rosterId + "]"
+                            : (managed.ContainsKey(chosen) ? Str(managed[chosen], "name") ?? chosen : chosen) + " (chosen with the agent button; the slot was made as " + rosterName + " [" + rosterId + "])";
+                        string line = (m.Name ?? m.SlotId) + (m.Role == "lead" ? " (lead)" : "") + ": agent " + agentText +
                             ", model " + modelText +
                             ", effort " + (eff != null ? Str(eff, "current_value") ?? "?" : "not available (agent not running)") +
                             ", mode " + (mode != null ? Str(mode, "current_value") ?? "?" : "not available") + ", slot " + m.SlotId;
@@ -3075,9 +3148,10 @@ namespace AionDx
         {
             Api("PUT", "/api/settings/client", Json.Serialize(new Dictionary<string, object> { { "aiondx.accounts.req." + id, req } }));
             string resKey = "aiondx.accounts.res." + id;
-            int waitMs = 20000;
+            // longer than a minute: a minimized window of an older AionDX ran its timers once a minute, and answered after the CLI had given up
+            int waitMs;
             int.TryParse(Environment.GetEnvironmentVariable("AIONDX_ACCOUNTS_WAIT_MS") ?? "", out waitMs);
-            if (waitMs <= 0) waitMs = 20000;
+            if (waitMs <= 0) waitMs = 65000;
             for (int n = 0; n * 500 < waitMs; n++)
             {
                 Thread.Sleep(500);
@@ -7469,7 +7543,7 @@ namespace AionDx
                 sb.Append(": one nudge saying the time has come, with ")
                   .Append(string.IsNullOrEmpty(wakeMsg) ? "the continue message" : "\"" + wakeMsg + "\"").Append(". Until then its nudges say ")
                   .Append(self ? "you are" : "it is").Append(" holding; ")
-                  .Append(ahead > ResumeWarmMaxMs ? "the cache is left to run out, which costs less than keeping it warm that long"
+                  .Append(ahead > ResumeWarmMax(st) ? "the cache is left to run out, which costs less than keeping it warm that long"
                                                   : "the cache is kept warm, past the hold if need be").Append(".\n");
             }
             long wokeAt = st != null ? Long(st, "wokeAt") : 0;
@@ -7482,6 +7556,15 @@ namespace AionDx
                 else sb.Append("  Compaction: requested at ").Append(Hhmm(compactAt)).Append(", goes out when ").Append(self ? "you stop" : "it stops").Append(".\n");
             }
             sb.Append('\n');
+        }
+
+        /** How far off a resume time may be with the cache still kept warm: aiondx-ui.js resumeWarmMax. Three cache lives or 50 minutes,
+         *  whichever is longer; the cache life is read from the window the engine saved (an hour's cache ends long after its last message).
+         *  A fixed 50 minutes told an agent on the hour cache that its cache was left to run out when it was kept (December 20th, 2026). */
+        static long ResumeWarmMax(Dictionary<string, object> st)
+        {
+            long life = st != null ? Long(st, "warmUntil") - Long(st, "lastAt") : 0;
+            return Math.Max(ResumeWarmMaxMs, life > 30 * 60000L ? 3 * 3600000L : 0);
         }
 
         static string EngineLine(Dictionary<string, object> prefs)
