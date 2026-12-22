@@ -256,7 +256,7 @@
     '"Delivery retry limit reached" notice; those can be stale.';
 
   // Shared with agents; see the header.
-  var BUILD = '2026-12-21.2';
+  var BUILD = '2026-12-21.3';
   var PAGE_LOADED_AT = /[?&]dxopen=0(&|$)/.test(String(location.search || '')) ? 0 : Date.now();   // (the test harness passes dxopen=0) 2026-10-31: nothing the Loop does starts within a minute of the page opening, and a resume time that passed before it opened is dropped
   var SHARED_PREFIX = 'aiondx.loop.';
   var STATUS_PREFIX = 'aiondx.loopstatus.';
@@ -7805,12 +7805,16 @@
   }
   function usageColour(u) { return u >= 0.9 ? 'rgb(var(--danger-6))' : u >= 0.7 ? 'rgb(var(--warning-6))' : 'rgb(var(--success-6))'; }
   function pct(u) { return Math.round(Math.max(0, Number(u) || 0) * 100) + '%'; }
+  var clockFormat = null, dayFormat = null;
+  function clockTime(d) { if (!clockFormat) clockFormat = new window.Intl.DateTimeFormat([], { hour: 'numeric', minute: '2-digit' }); return clockFormat.format(d); }
   function resetText(sec) {
     var n = Number(sec);
     if (!n) return '';
     var d = new Date(n * 1000), now = new Date();
-    var time = d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
-    return d.toDateString() === now.toDateString() ? time : d.toLocaleDateString([], { weekday: 'short' }) + ' ' + time;
+    var time = clockTime(d);
+    if (d.toDateString() === now.toDateString()) return time;
+    if (!dayFormat) dayFormat = new window.Intl.DateTimeFormat([], { weekday: 'short' });
+    return dayFormat.format(d) + ' ' + time;
   }
   function windowText(name, raw) {
     var w = windowNow(raw);
@@ -7883,7 +7887,7 @@
     var tip = (codex ? 'ChatGPT / Codex usage' + (a.account && a.accountId && a.accountId !== 'default' ? ', ' + a.account : '') : 'Claude usage' + acctName(a)) + ': ' +
       [windowText('5-hour window', fiveRaw), windowText('week', weekRaw)].filter(Boolean).join('; ') +
       (!codex && !has5 ? ' (this plan has no 5-hour limit)' : '') +
-      '. Read at ' + new Date(Number(a.at) || Date.now()).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }) +
+      '. Read at ' + clockTime(new Date(Number(a.at) || Date.now())) +
       (stale ? ' (' + ageText(Date.now() - (Number(a.at) || 0)) + '; it may be higher now)' : '') + '.';
     // inside the agent button its hover card says this (two tooltips at once otherwise); the words stay for a screen reader
     if (el.getAttribute('aria-label') !== tip) el.setAttribute('aria-label', tip);
@@ -10072,6 +10076,15 @@
   // The team icon shown in place of an idle team's spinner (see reconcileSpinners), as a CSS mask.
   var SPIN_ICON = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 48 48' fill='none' stroke='black' stroke-width='4' stroke-linecap='round'>" +
     "<circle cx='19' cy='15' r='7'/><path d='M5 41c0-8 6-13 14-13s14 5 14 13'/><circle cx='35' cy='16' r='5'/><path d='M36 28c5 0 8 4 8 10'/></svg>";
+  // AionUi's working Stop button pulses its background colour by animating the colours and a shadow (which its own `box-shadow: none !important`
+  // hides), so the window restyles and repaints it on every frame: two pulsing buttons on a team page cost about 10% of a core and 125 style
+  // passes a second, and in a live team window that was most of the style work (December 21st, 2026, tools\perf-animations.js). The same pulse
+  // here is the brighter colour on a layer behind the icon whose opacity alone changes, which the graphics card draws without repainting.
+  var PERF_CSS = [
+    '.sendbox-stop-button.sendbox-stop-button.bg-animate{animation:none !important;position:relative;z-index:0;background-color:var(--aou-2) !important}',
+    '.sendbox-stop-button.bg-animate::before{content:"";position:absolute;inset:0;border-radius:inherit;background:var(--aou-5);z-index:-1;pointer-events:none;opacity:0;will-change:opacity;animation:aiondx-stop-fade 1.4s ease-in-out infinite alternate}',
+    '@keyframes aiondx-stop-fade{from{opacity:0}to{opacity:1}}'
+  ].join('');
   var CSS = [
     '.aiondx-loop{display:inline-flex;flex:0 0 auto;margin-inline-end:4px}',
     '.aiondx-loop .aiondx-loop-btn{display:inline-flex;align-items:center;justify-content:center;',
@@ -10884,7 +10897,7 @@
     '[data-aiondx-grouped="1"]{display:none !important}',
     // while AionUi's menu is open for a hidden row, the row is back where the pointer is, out of sight
     // AionUi caps a menu at 200 px and scrolls the rest: one with AionDX's lines grows to fit them (they were below the fold)
-    '.arco-dropdown-menu:has(> .arco-dropdown-menu-inner > .aiondx-gitem){max-height:none !important;overflow:visible !important}',
+    '.arco-dropdown-menu:has(> .arco-dropdown-menu-inner > .aiondx-gitem){max-height:none !important;overflow:visible !important;background-color:var(--aou-2) !important;border-color:var(--aou-2) !important}',
     '.aiondx-xsep{height:1px;margin:4px 8px;background:var(--color-border-2)}',
     '.aiondx-xitem--danger .aiondx-gitem-text{color:rgb(var(--danger-6))}',
     '.aiondx-xitem--armed{background:rgba(var(--danger-6),.12) !important}',
@@ -10922,7 +10935,7 @@
     '.aiondx-gempty{padding:4px 12px 4px 34px;font-size:12px;color:var(--color-text-4)}',
     '.aiondx-gnew{font-size:14px;font-weight:500;color:var(--color-text-3)}',
     '.aiondx-gnew:hover{color:var(--color-text-2)}',
-    '.aiondx-gmenu{position:fixed;z-index:10070;min-width:180px;max-width:360px;max-height:none !important;overflow:visible !important}',
+    '.aiondx-gmenu{position:fixed;z-index:10070;min-width:180px;max-width:360px;max-height:none !important;overflow:visible !important;background-color:var(--aou-2) !important;border-color:var(--aou-2) !important}',
     '.aiondx-gdlg{position:fixed;inset:0;z-index:10080;display:flex;align-items:center;justify-content:center;background:rgba(0,0,0,.45)}',
     '.aiondx-gdlg-card{width:340px;max-width:calc(100vw - 32px);padding:18px 18px 14px;border-radius:12px;border:1px solid var(--color-border-2);',
     '  background:var(--color-bg-popup);color:var(--color-text-1);box-shadow:0 12px 40px rgba(0,0,0,.4)}',
@@ -11028,7 +11041,7 @@
     if (document.getElementById('aiondx-style')) return;
     var st = document.createElement('style');
     st.id = 'aiondx-style';
-    st.textContent = CSS;
+    st.textContent = CSS + '\n' + PERF_CSS;
     document.head.appendChild(st);
   }
 
@@ -11765,6 +11778,7 @@
     return bigVal;
   }
   var scheduled = false, lastRenderMs = 0, lastRenderAt = 0;
+  var RENDER_GAP_MS = 100;
   function timedRender() {
     var t0 = performance.now();
     render();
@@ -11775,7 +11789,10 @@
   function schedule() {
     if (scheduled) return;
     scheduled = true;
-    var wait = lastRenderMs > 8 && bigPage() ? Math.min(750, lastRenderMs * 8) - (Date.now() - lastRenderAt) : 0;
+    // At most ten repaints a second (December 21st, 2026): a streaming reply changes the page on every frame, and each repaint looks the page
+    // over; nothing AionDX draws needs to follow faster than that. A long chat's page waits longer still.
+    var gap = lastRenderMs > 8 && bigPage() ? Math.min(750, Math.max(RENDER_GAP_MS, lastRenderMs * 8)) : RENDER_GAP_MS;
+    var wait = gap - (Date.now() - lastRenderAt);
     if (wait > 0) setTimeout(function () { scheduled = false; timedRender(); }, wait);
     else requestAnimationFrame(function () { scheduled = false; timedRender(); });
   }
@@ -13114,12 +13131,20 @@
   }
   /** An icon kept from an earlier launch names the backend's port: point it at this one. */
   function freshIcon(html) { return String(html || '').replace(/src="http:\/\/127\.0\.0\.1:\d+(\/[^"]*)"/g, function (m, p) { return 'src="' + apiUrl(p) + '"'; }); }
+  /** A sidebar row's parts, its icon and copy made only when a group draws it: copying every row on every repaint cost about 1% of a core
+   *  on a long sidebar (December 21st, 2026). */
+  function lazyRow(hide, drag, name, noIcon) {
+    var icon = noIcon ? '' : null, html = null;
+    return { hide: hide, drag: drag, name: name,
+      get icon() { if (icon === null) icon = iconHtml(drag.firstElementChild); return icon; },
+      get html() { if (html === null) html = mirrorHtml(drag); return html; } };
+  }
   function sideIndex(scroll) {
     var idx = {};
     var rows = scroll.querySelectorAll('.chat-history__item[id^="c-"]');
     for (var i = 0; i < rows.length; i++) {
       var r = rows[i], nm = r.querySelector('.chat-history__item-name');
-      idx['c:' + r.id.slice(2)] = { hide: r, drag: r, name: nm ? nm.textContent.trim() : '', icon: iconHtml(r.firstElementChild), html: mirrorHtml(r) };
+      idx['c:' + r.id.slice(2)] = lazyRow(r, r, nm ? nm.textContent.trim() : '');
     }
     // a team's icon, or its spinner while it has a run in progress
     var ti = scroll.querySelectorAll('[data-testid^="team-icon-"], [data-testid^="team-spinner-"]');
@@ -13127,7 +13152,7 @@
       var row = ti[j].closest('.h-34px');
       if (!row || !row.parentElement || row.closest('.aiondx-groups')) continue;
       var nameEl = row.children[1];
-      idx['t:' + String(ti[j].getAttribute('data-testid')).replace(/^team-(?:icon|spinner)-/, '')] = { hide: row.parentElement, drag: row, name: nameEl ? nameEl.textContent.trim() : '', icon: '', html: mirrorHtml(row) };
+      idx['t:' + String(ti[j].getAttribute('data-testid')).replace(/^team-(?:icon|spinner)-/, '')] = lazyRow(row.parentElement, row, nameEl ? nameEl.textContent.trim() : '', true);
     }
     return idx;
   }
