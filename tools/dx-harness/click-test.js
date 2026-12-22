@@ -210,6 +210,12 @@ async function pageTarget() {
     const load = async (query) => {
       await send('Page.navigate', { url: `${BASE}?${query}&dxopen=0` });
       await sleep(1600);
+      // On a busy PC the page can take longer to draw (December 22nd, 2026: a section found no Loop button at all). Wait until the
+      // script is up and, where there is a message box, its Loop button too; a section that expects neither is not held past this.
+      for (let i = 0; i < 40; i++) {
+        if (await js(`!!window.__aionDx && (!document.querySelector('.sendbox-actions') || !!document.querySelector('.aiondx-loop button'))`)) break;
+        await sleep(250);
+      }
     };
     const shot = async (name) => {
       const s = await send('Page.captureScreenshot', { format: 'png' });
