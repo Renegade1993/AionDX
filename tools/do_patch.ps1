@@ -44,6 +44,10 @@ if ($LASTEXITCODE -ne 0) { throw 'patch 0006-butler-to-antigravity did not apply
 & $node "$root\patches\0009-identity\apply.js" $ext
 if ($LASTEXITCODE -ne 0) { throw 'patch 0009-identity did not apply; see its message above' }
 
+# Patch 0027-fast-streams: live replies handed to the app together, so the window stays usable with many agents replying.
+& $node "$root\patches\0027-fast-streams\apply.js" $ext
+if ($LASTEXITCODE -ne 0) { throw 'patch 0027-fast-streams did not apply; see its message above' }
+
 Write-Host "repacking..."
 & "$work\node_modules\.bin\asar.cmd" pack $ext "$work\app.asar.patched"
 Write-Host "done -> $work\app.asar.patched"

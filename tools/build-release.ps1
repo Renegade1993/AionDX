@@ -148,7 +148,7 @@ if ($idx -notmatch 'aiondx-mobile-settings\.js') {
 Copy-Item "$root\patches\0020-mobile-settings\qrcodegen.js" "$ext\out\renderer\aiondx-qrcodegen.js" -Force
 Copy-Item "$root\patches\0020-mobile-settings\aiondx-mobile-settings.js" "$ext\out\renderer\aiondx-mobile-settings.js" -Force
 Say "patch 0020: aiondx-qrcodegen.js, aiondx-mobile-settings.js and their script tags"
-foreach ($p in @('0003-local-account', '0006-butler-to-antigravity', '0009-identity', '0012-no-builtin-browser', '0013-chat-anchors', '0014-mcp-oauth-ui-state', '0017-dollar-text', '0018-reply-lane', '0019-question-notice', '0021-send-files-only')) {
+foreach ($p in @('0003-local-account', '0006-butler-to-antigravity', '0009-identity', '0012-no-builtin-browser', '0013-chat-anchors', '0014-mcp-oauth-ui-state', '0017-dollar-text', '0018-reply-lane', '0019-question-notice', '0021-send-files-only', '0027-fast-streams')) {
   Run $node @("$root\patches\$p\apply.js", $ext) "patch $p"
   Say "patch $p applied"
 }
@@ -209,6 +209,8 @@ if (-not $coreRec) { Say 'AionCore: the stock binary' }
 # The app and the AionCore it ships with must agree on the session and CSRF cookie names, or no session is ever made and
 # every write is refused with no error at start-up (0.26.0's rename pass shipped exactly that).
 Run $node @("$root\tools\check-core-contract.js", $ext, (Join-Path $stageCoreDir 'aioncore.exe')) 'core contract'
+# AionCore must not carry what AionDX has no right to distribute (the stock binary does: build with -AionDxCore).
+Run $node @("$root\tools\core-strip-unlicensed.js", '--check', (Join-Path $stageCoreDir 'aioncore.exe')) 'core licences'
 # Node.js for a PC without it (2026-09-26, a tester's install: AionUi's browser tool runs npx by name, and that PC had
 # no Node on PATH). AionUi 2.2.2's own installer already puts Node's Windows build where AionCore's managed runtime
 # takes it (managed-resources\node\<dir>, MANAGED_NODE_VERSION in aionui-runtime managed.rs), but not on PATH. Here the
@@ -299,16 +301,30 @@ Files AionDX changed or added:
        reply (text to speech), and a Settings > Appearance section to pick the provider, API key and
        voice, backed by ElevenLabs (out/renderer/aiondx-voice.js, out/renderer/aiondx-voice-ui.js and
        two script tags in out/renderer/index.html)
+  0012 AionUi's built-in browser removed; web links open in the system browser (renderer and main bundle)
+  0013 a long chat no longer slows down the longer it stays open (renderer chunks)
+  0014 an MCP server that needs a sign-in is not also shown as signed in (renderer chunks)
+  0015 AionDX's own data folder, including on a portable drive (out/main/index.js)
+  0017 a dollar sign in a message stays a dollar sign (renderer chunks)
+  0018 Reply quotes into one message box (renderer chunks)
+  0019 every question an agent asks raises a notice (renderer chunks)
+  0021 Send works with files attached and no words (renderer chunks)
+  0027 many agents replying at once no longer freeze the window (renderer chunks)
   0020 mobile settings: Settings > Mobile, the PC side of the AionDX phone app - turning phone access on,
        pairing a phone (a QR code, then a code to compare), paired phones, the bridge's options
        (out/renderer/aiondx-qrcodegen.js, out/renderer/aiondx-mobile-settings.js and two script tags)
+  0024 Codex plan usage and context fill (main process, preload)
+  0025 ChatGPT accounts and the Add an agent window (parts of 0001, 0007 and AionCore)
+  0026 agents can use the user's own browser, where allowed (main process, preload, resources\aiondx\browser-extension)
 - resources\aiondx\: AionDX's own programs, skills and icon.
 - resources\bundled-aioncore\win32-x64\managed-resources\node\node-v$NODE_VER-win-x64\: Node.js $NODE_VER from
   nodejs.org, unchanged (MIT; its LICENSE is in that folder), for a PC without Node.
 - resources\app-update.yml and AionUi's uninstaller are not included.
 - resources\app.png, resources\pwa and resources\manifest.webmanifest: AionUi's logo files replaced by AionDX's.
-- resources\bundled-aioncore\win32-x64\aioncore.exe (with -AionDxCore): AionCore built from source with AionDX's patches
-  (the built-in assistants say AionDX where they said AionUi; the message queue and per-chat MCP changes).
+- resources\bundled-aioncore\win32-x64\aioncore.exe (with -AionDxCore): AionCore built from source with AionDX's patches,
+  published in the source repository under patches\core-* (teams, chats, message delivery, sign-ins, the phone bridge and
+  more; the built-in assistants say AionDX where they said AionUi). Anthropic's "pdf" skill, which AionUi builds in, is left
+  out: its terms do not allow it to be redistributed.
 "@
 [IO.File]::WriteAllText("$stage\NOTICE.AionDX.txt", $notice.Replace("`n", "`r`n"), $utf8)
 
@@ -328,7 +344,7 @@ $release = [ordered]@{
   files = [ordered]@{ 'AionDX.exe' = $exeSha; 'resources/app.asar' = $asarSha; 'resources/bundled-aioncore/win32-x64/aioncore.exe' = $coreSha }
   appBytes = $stageBytes
   patches = @('0001-renderer-dx', '0002-claude-model-currency', '0003-local-account', '0004-setup-butler', '0005-claude-exe-shim',
-    '0006-butler-to-antigravity', '0007-loop-tool', '0008-agy-signin', '0009-identity', '0010-official-identity', '0011-voice', '0020-mobile-settings', '0024-codex-usage', '0025-chatgpt') + @($(if ($coreRec) { @($coreRec.patches) } else { @() }))
+    '0006-butler-to-antigravity', '0007-loop-tool', '0008-agy-signin', '0009-identity', '0010-official-identity', '0011-voice', '0020-mobile-settings', '0024-codex-usage', '0025-chatgpt', '0026-browser-connector', '0027-fast-streams') + @($(if ($coreRec) { @($coreRec.patches) } else { @() }))
   userFiles = @($userFiles)
 }
 [IO.File]::WriteAllText("$payload\release.json", ($release | ConvertTo-Json -Depth 6), $utf8)

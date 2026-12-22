@@ -318,7 +318,9 @@
   function schedule() {
     if (scheduled) return;
     scheduled = true;
-    var wait = lastRenderMs > 8 && bigPage() ? Math.min(750, lastRenderMs * 8) - (Date.now() - lastRenderAt) : 0;
+    // at most ten repaints a second, fewer on a big page where one is slow
+    var gap = lastRenderMs > 8 && bigPage() ? Math.min(750, Math.max(100, lastRenderMs * 8)) : 100;
+    var wait = gap - (Date.now() - lastRenderAt);
     if (wait > 0) setTimeout(function () { scheduled = false; timedRender(); }, wait);
     else requestAnimationFrame(function () { scheduled = false; timedRender(); });
   }
@@ -445,12 +447,15 @@
     var boxes = document.querySelectorAll('[data-testid="sendbox-input"]');
     for (var i = 0; i < boxes.length; i++) {
       var ta = boxes[i].tagName === 'TEXTAREA' ? boxes[i] : boxes[i].querySelector('textarea');
-      if (!ta || !ta.getClientRects().length) continue;
+      if (!ta) continue;
       var panel = ta.closest('.sendbox-panel') || ta.parentElement;
       var actions = panel && panel.querySelector('.sendbox-actions');
       if (!actions) continue;
       var wrap = actions.querySelector('.aiondx-voice-mic');
       if (!wrap) {
+        // measured only when a button is missing: asking a box for its rectangles lays the whole page out, and with many agents
+        // replying that was done for every box on every repaint.
+        if (!ta.getClientRects().length) continue;
         wrap = buildMicButton(ta);
         var anchor = actionsInsertAnchor(actions);
         actions.insertBefore(wrap, anchor);
@@ -766,10 +771,10 @@
     var boxes = document.querySelectorAll('[data-testid="sendbox-input"]');
     for (var i = 0; i < boxes.length; i++) {
       var ta = boxes[i].tagName === 'TEXTAREA' ? boxes[i] : boxes[i].querySelector('textarea');
-      if (!ta || !ta.getClientRects().length) continue;
+      if (!ta) continue;
       var panel = ta.closest('.sendbox-panel') || ta.parentElement;
       var actions = panel && panel.querySelector('.sendbox-actions');
-      if (!actions || actions.querySelector('.aiondx-voice-stopall')) continue;
+      if (!actions || actions.querySelector('.aiondx-voice-stopall') || !ta.getClientRects().length) continue;
       var mic = actions.querySelector('.aiondx-voice-mic');
       actions.insertBefore(buildStopAllButton(), mic ? mic.nextSibling : actionsInsertAnchor(actions));
     }
@@ -1314,10 +1319,10 @@
     var boxes = document.querySelectorAll('[data-testid="sendbox-input"]');
     for (var i = 0; i < boxes.length; i++) {
       var ta = boxes[i].tagName === 'TEXTAREA' ? boxes[i] : boxes[i].querySelector('textarea');
-      if (!ta || !ta.getClientRects().length) continue;
+      if (!ta) continue;
       var panel = ta.closest('.sendbox-panel') || ta.parentElement;
       var actions = panel && panel.querySelector('.sendbox-actions');
-      if (!actions || actions.querySelector('.aiondx-voice-hf')) continue;
+      if (!actions || actions.querySelector('.aiondx-voice-hf') || !ta.getClientRects().length) continue;
       var stopall = actions.querySelector('.aiondx-voice-stopall');
       actions.insertBefore(buildHandsFreeBadge(), stopall ? stopall.nextSibling : actionsInsertAnchor(actions));
     }

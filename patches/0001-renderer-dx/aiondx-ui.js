@@ -6278,6 +6278,20 @@
     }
     return el;
   }
+  /** Marks AionUi's elements that AionDX's style rules look for. The rules used :has(), which made every change anywhere on the page
+   *  recheck styles: with a big team replying, that was most of the wait for a click. */
+  function markForStyles() {
+    var icons = document.querySelectorAll('.sendbox-actions .i-icon-lightning');
+    for (var i = 0; i < icons.length; i++) {
+      var btn = icons[i].closest('.arco-btn');
+      if (btn && !btn.hasAttribute('data-aiondx-bolt') && !/aiondx/.test(btn.getAttribute('class') || '')) btn.setAttribute('data-aiondx-bolt', '');
+    }
+    var pl = document.querySelectorAll('.sendbox-actions .agent-mode-compact-pill');
+    for (var k = 0; k < pl.length; k++) {
+      var loading = !!pl[k].querySelector('[data-testid="runtime-selector-loading-indicator"]');
+      if (loading !== pl[k].hasAttribute('data-aiondx-loading')) { if (loading) pl[k].setAttribute('data-aiondx-loading', ''); else pl[k].removeAttribute('data-aiondx-loading'); }
+    }
+  }
   /** Each AionUi model picker on the page, with the chat it belongs to. */
   function acctTargets() {
     var r = route();
@@ -6954,8 +6968,8 @@
   var LANE_PILL_SEL = '[data-testid="acp-model-selector-warmup"], [data-testid="acp-model-selector-loading"]';
   var laneWakeOk = null;     // the pill whose press is passed on to AionUi (Start it now)
   /** The team lane a model pill belongs to, when that lane runs on Claude (the model list is Claude's). */
-  function lanePillTarget(pill) {
-    var list = acctTargets();
+  function lanePillTarget(pill, known) {
+    var list = known || acctTargets();
     for (var i = 0; i < list.length; i++) {
       var t = list[i];
       if (t.kind !== 'team' || !t.anchor || !t.anchor.contains(pill)) continue;
@@ -7094,9 +7108,10 @@
    *  text nodes (React keeps writing to them when its label changes). */
   function paintLanePills() {
     var pills = document.querySelectorAll('[data-testid="acp-model-selector-warmup"]');
+    var found = pills.length ? acctTargets() : [];   // once for all the pills: once for each was the square of the lane count
     for (var i = 0; i < pills.length; i++) {
       var pill = pills[i];
-      var t = lanePillTarget(pill);
+      var t = lanePillTarget(pill, found);
       var id = t ? laneModelOf(t) : '';
       var x = null;
       for (var k = 0; k < NEXT_MODELS.length; k++) if (NEXT_MODELS[k][0] === id) x = NEXT_MODELS[k];
@@ -7207,8 +7222,9 @@
     }
     return false;
   }
-  /** Each pulse: a move waiting for its agent to finish is retried, quietly, once it is idle (for up to an hour). */
-  function applyPendingMoves() {
+  /** Each pulse: a move waiting for its agent to finish is retried, quietly, once it is idle (for up to an hour). A lane on screen waits
+   *  for its live state to read idle; one that is not on screen has none, and restartForMove asks AionCore and queues it again if busy. */
+  function applyPendingMoves(onScreen) {
     Object.keys(pendingMoves).forEach(function (k) {
       var m = pendingMoves[k];
       if (Date.now() - m.at > 3600000) {
@@ -7217,7 +7233,8 @@
         return;
       }
       var live = agentLive[k];
-      if (!live || live.state !== 'idle' || m.running || Date.now() - (m.tried || 0) < 9000) return;
+      if (onScreen && onScreen[k] && (!live || live.state !== 'idle')) return;
+      if (m.running || Date.now() - (m.tried || 0) < 9000) return;
       m.running = true;
       m.tried = Date.now();
       restartForMove(m.t, m.convId, m.name, true, m.prep).catch(function () {}).then(function () { if (pendingMoves[k]) pendingMoves[k].running = false; });
@@ -9433,6 +9450,7 @@
           lab.innerHTML = '<input type="checkbox"><span>Respond now</span>';
           panel.appendChild(lab);
         }
+        if (!panel.hasAttribute('data-aiondx-rn')) panel.setAttribute('data-aiondx-rn', '');
         liveBoxes.push(lab);
       });
       var r = route();
@@ -9446,7 +9464,7 @@
         });
       }
     }
-    rnBoxes.forEach(function (el) { if (liveBoxes.indexOf(el) < 0 && el.parentNode) el.parentNode.removeChild(el); });
+    rnBoxes.forEach(function (el) { if (liveBoxes.indexOf(el) < 0 && el.parentNode) { el.parentNode.removeAttribute('data-aiondx-rn'); el.parentNode.removeChild(el); } });
     rnBolts.forEach(function (el) { if (liveBolts.indexOf(el) < 0 && el.parentNode) el.parentNode.removeChild(el); });
     rnBoxes = liveBoxes;
     rnBolts = liveBolts;
@@ -9523,9 +9541,7 @@
   function normText(x) { return String(x || '').replace(/\s+/g, ' ').trim(); }
   /** Where a member's messages are on screen: its column, or the whole page when it is the member in front in the single view. */
   function rnContainer(t) {
-    var col = null;
-    var cols = document.querySelectorAll('[data-slot-id]');
-    for (var i = 0; i < cols.length; i++) if (cols[i].getAttribute('data-slot-id') === t.slotId) { col = cols[i]; break; }
+    var col = document.querySelector('[data-slot-id="' + String(t.slotId).replace(/["\\]/g, '\\$&') + '"]');
     if (col) return col;
     var sv = singleViewTarget(t.teamId);
     return sv && sv.slotId === t.slotId ? document : null;
@@ -9972,6 +9988,7 @@
   function viewerClose() {
     if (!viewer) return;
     if (viewer.el.parentNode) viewer.el.parentNode.removeChild(viewer.el);
+    document.body.removeAttribute('data-aiondx-viewing');
     viewer = null;
   }
   function viewerOpen(img) {
@@ -10034,6 +10051,7 @@
       if (drag) setTimeout(function () { drag = null; }, 0);
     });
     document.body.appendChild(el);
+    document.body.setAttribute('data-aiondx-viewing', '');
     viewerPaint();
   }
   function watchPictures() {
@@ -10506,7 +10524,7 @@
     '.aiondx-viewer-next{right:14px}',
     '.aiondx-viewer-stage{position:absolute;inset:48px 76px 24px;display:flex;align-items:center;justify-content:center;overflow:hidden}',
     '.aiondx-viewer-stage img{max-width:100%;max-height:100%;object-fit:contain;user-select:none;transition:transform .08s ease-out}',
-    'body:has(.aiondx-viewer) .aiondx-toasts{z-index:10090}',
+    'body[data-aiondx-viewing] .aiondx-toasts{z-index:10090}',
     '.aiondx-usage--compact .aiondx-usage-text{display:none}',
     '.aiondx-acct[data-meter="1"] .aiondx-acct-icon{display:none}',
     '.aiondx-usage.aiondx-usage--inpill{margin-inline-end:6px;padding:4px 0}',
@@ -10518,11 +10536,11 @@
     '.aiondx-usage--compact .aiondx-usage-bars{width:36px}',
     // Respond now: a small tick box in each message box's top-right corner (inside the box's top padding),
     // and a bolt to the left of a message still waiting in the queue.
-    '.sendbox-panel:has(> .aiondx-rn){padding-top:24px !important}',
+    '.sendbox-panel[data-aiondx-rn]{padding-top:24px !important}',
     // AionUi's own "Interrupt & send" (team members, while one works and you have typed): the same interrupt as Respond
     // now, as a wide button between the permission shield and the context meter (a request of 2026-09-26). Found by its
     // lightning icon, so any language; AionDX's own controls are left alone.
-    '.sendbox-actions .arco-btn:has(.i-icon-lightning):not([class*="aiondx"]){display:none !important}',
+    '.sendbox-actions [data-aiondx-bolt]{display:none !important}',
     '.aiondx-rn{position:absolute;top:5px;right:14px;z-index:2;display:inline-flex;align-items:center;gap:4px;',
     '  font-size:11px;line-height:14px;color:var(--color-text-3);cursor:pointer;user-select:none}',
     '.aiondx-rn input{width:11px;height:11px;margin:0;cursor:pointer}',
@@ -10970,7 +10988,7 @@
     '.sendbox-actions [data-testid="mode-selector"] .agent-mode-compact-pill span.overflow-hidden.relative,',
     '.sendbox-actions [data-testid="mode-selector"] .agent-mode-compact-pill .i-icon-down,',
     '.sendbox-actions [data-testid="mode-selector"] .agent-mode-compact-pill span.gap-6px > :last-child:not(:first-child):not([data-testid="runtime-selector-loading-indicator"]){display:none !important}',
-    '.sendbox-actions [data-testid="mode-selector"] .agent-mode-compact-pill:has([data-testid="runtime-selector-loading-indicator"]) span.gap-6px > :first-child{display:none !important}',
+    '.sendbox-actions [data-testid="mode-selector"] .agent-mode-compact-pill[data-aiondx-loading] span.gap-6px > :first-child{display:none !important}',
     // A chat whose agent has not started (see holdStart): no endless spinner, and the pill says it can be pressed.
     'html[data-aiondx-held] [data-testid="acp-model-selector-loading"]{opacity:.35;cursor:pointer}',
     'html[data-aiondx-held] [data-testid="acp-model-selector-loading"] *{animation:none !important}',
@@ -11394,6 +11412,7 @@
       }
     }
     try { renderSkillBtns(list); } catch (e) {}
+    try { markForStyles(); } catch (e) {}
     try { diagnoseMissing(); } catch (e) {}
     var big = bigPage();
     Object.keys(pills).forEach(function (k) {
@@ -11902,7 +11921,8 @@
       // Every 3 s, on any page, so an agent's change to a Loop shows within seconds.
       await pullShared();
       var list = targets();
-      if (!list.length) return;
+      // a queued move waits for its agent, also when that lane is not on screen
+      if (!list.length) { applyPendingMoves({}); return; }
       var runs = {};
       for (var i = 0; i < list.length; i++) {
         var t = list[i];
@@ -11934,7 +11954,7 @@
       }
       for (var k in pills) if (Object.prototype.hasOwnProperty.call(pills, k)) paintPill(pills[k]);
       try { renderLaneBolts(); } catch (e) { console.log('[dx] lane bolts', e); }
-      applyPendingMoves();
+      applyPendingMoves(list.reduce(function (m, x) { m[x.key] = true; return m; }, {}));
       renderSched();   // also places the fallback Stop (paintStop), which waits on this state
     } finally {
       pulsing = false;
@@ -20675,11 +20695,11 @@
     document.addEventListener('contextmenu', onContextMenu);
     render();
     pulse().catch(function () {});
-    setInterval(function () { pulse().catch(function (e) { console.log('[dx] pulse error', e); }); }, PULSE_MS);
+    every(PULSE_MS, pulse);
     setInterval(function () { try { decorateLocalLinks(); } catch (e) {} }, PULSE_MS);
-    setInterval(function () { scanTeamQueues().catch(function () {}); }, 4000);
-    setInterval(function () { try { fireScheduled(); } catch (e) { console.log('[dx] schedule error', e); } }, 5000);
-    setInterval(function () { questionSweep().catch(function () {}); }, 4000);
+    every(4000, scanTeamQueues);
+    every(5000, fireScheduled);
+    every(4000, questionSweep);
     // Re-insert pills whenever React rebuilds a composer. Throttled to one check
     // per frame, and changes inside our own nodes are ignored.
     new MutationObserver(function (records) {
@@ -20690,11 +20710,34 @@
     window.addEventListener('hashchange', function () { closeMenu(); closeAcctMenu(); hideTip(); schedule(); });
     window.addEventListener('scroll', hideTip, true);
     window.addEventListener('blur', hideTip);
-    setInterval(function () {
+    every(POLL_MS, function () {
       render();
-      tick().catch(function (e) { console.log('[dx] tick error', e); });
-    }, POLL_MS);
+      return tick();
+    });
   }
+
+  // Chromium runs a hidden window's timers about once a minute. The main process (patch 0009, aiondx-wake.js) calls __aiondxWake every
+  // few seconds, and what is overdue runs then; a window on screen runs on its own timers and ignores the call.
+  var wakeJobs = [];
+  function every(ms, fn) {
+    var job = { ms: ms, at: Date.now() };
+    job.run = function () {
+      job.at = Date.now();
+      try {
+        var r = fn();
+        if (r && r.catch) r.catch(function (e) { console.log('[dx] timer error', e); });
+      } catch (e) { console.log('[dx] timer error', e); }
+    };
+    wakeJobs.push(job);
+    return setInterval(job.run, ms);
+  }
+  window.__aiondxWake = function (evenIfSeen) {
+    if (!document.hidden && !evenIfSeen) return 0;
+    var now = Date.now(), ran = 0;
+    for (var i = 0; i < wakeJobs.length; i++) if (now - wakeJobs[i].at >= wakeJobs[i].ms) { wakeJobs[i].run(); ran++; }
+    if (teamOps.length) teamOpsTick();
+    return ran;
+  };
 
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start);
   else start();

@@ -182,6 +182,12 @@ function __aiondxIconFile(name) {
     require(path__namespace.join(__dirname, "..", "aiondx", "aiondx-accounts.js")).install(require$$0$2);
   } catch {}
 })();
+/** Timers on time while the window is minimized: aiondx-wake.js (patches/0009-identity) calls into the page, which runs what is due. */
+(function __aiondxWake() {
+  try {
+    require(path__namespace.join(__dirname, "..", "aiondx", "aiondx-wake.js")).install(require$$0$2);
+  } catch {}
+})();
 /** The browser connector (patches/0026-browser-connector): a browser extension pairs with AionDX, agents use it through aiondx browser. */
 (function __aiondxBrowser() {
   try {
@@ -1035,7 +1041,7 @@ fs.copyFileSync(path.join(__dirname, 'aiondx-accounts.js'), path.join(ext, 'out'
 notes.push('out/aiondx/aiondx-accounts.js');
 fs.copyFileSync(path.join(__dirname, 'aiondx-codex-accounts.js'), path.join(ext, 'out', 'aiondx', 'aiondx-codex-accounts.js'));   // ChatGPT accounts (0.28.10)
 notes.push('out/aiondx/aiondx-codex-accounts.js');
-for (const f of ['dxdocs.js', 'dxcharts.js', 'dxdocs-md.js', 'dxdocs-word.js', 'aiondx-dxdocs-main.js', 'aiondx-places-main.js', 'aiondx-skills-main.js', 'aiondx-skillhub.js']) { fs.copyFileSync(path.join(__dirname, f), path.join(ext, 'out', 'aiondx', f)); notes.push('out/aiondx/' + f); }
+for (const f of ['dxdocs.js', 'dxcharts.js', 'dxdocs-md.js', 'dxdocs-word.js', 'aiondx-dxdocs-main.js', 'aiondx-places-main.js', 'aiondx-skills-main.js', 'aiondx-skillhub.js', 'aiondx-wake.js']) { fs.copyFileSync(path.join(__dirname, f), path.join(ext, 'out', 'aiondx', f)); notes.push('out/aiondx/' + f); }
 fs.copyFileSync(path.join(__dirname, '..', '0026-browser-connector', 'aiondx-browser-main.js'), path.join(ext, 'out', 'aiondx', 'aiondx-browser-main.js'));
 notes.push('out/aiondx/aiondx-browser-main.js');
 // DX Docs' Markdown renderer, loaded in the page before aiondx-ui.js

@@ -10,6 +10,8 @@ set AIONDX_PORTABLE_ROOTS=%TEMP%\dx-test-roots\
 set OUT=%TEMP%\dx-release-tests.out
 echo ==== renderer-names > "%OUT%"
 node tools\check-renderer-names.js >> "%OUT%" 2>&1
+node patches\0027-fast-streams\test.js >> "%OUT%" 2>&1
+node patches\0009-identity\test-wake.js >> "%OUT%" 2>&1
 echo ==== anchors >> "%OUT%"
 node tools\test-live-anchors.js >> "%OUT%" 2>&1
 echo ==== nobrowser >> "%OUT%"

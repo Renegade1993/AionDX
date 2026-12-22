@@ -1,0 +1,110 @@
+#!/usr/bin/env node
+/**
+ * Patch 0027: the handover keeps every live update, in order, and nothing overtakes what is waiting.
+ *   node patches\0027-fast-streams\test.js
+ * The dispatcher is the very text the patch writes into the bundle, run here with its own clock and timers.
+ */
+'use strict';
+const { patchAssets, STREAM_HELPER, VARS_HELPER } = require('./apply');
+
+let ran = 0, failed = 0;
+const ok = (name, cond, extra) => { ran++; if (!cond) { failed++; console.log('FAIL ' + name + (extra === undefined ? '' : ' ' + JSON.stringify(extra))); } };
+
+/** The helper with a hand-turned clock: run(ms) moves time on, firing timers, then idle callbacks, in time order. */
+function world() {
+  let now = 1000, seq = 0;
+  let timers = [], idle = [];
+  const transitions = [];
+  const env = {
+    performance: { now: () => now },
+    setTimeout: (f, ms) => { const id = ++seq; timers.push({ id, at: now + Math.max(0, ms || 0), f }); return id; },
+    clearTimeout: (id) => { timers = timers.filter((t) => t.id !== id); },
+    requestIdleCallback: (f) => { idle.push(f); },
+    console: { warn: () => {} },
+    __aiondxReact: { startTransition: (f) => { transitions.push(1); f(); } },
+  };
+  const names = Object.keys(env);
+  const dispatch = new Function(...names, STREAM_HELPER + 'return __aiondxDispatch;')(...names.map((n) => env[n]));
+  const got = [];
+  const deliver = (a, s) => { got.push([a, s, now]); if (s && s.boom) throw new Error('boom'); };
+  return {
+    got, transitions,
+    send: (a, s) => dispatch(deliver, a, s),
+    spend: (ms) => { now += ms; },
+    run: (ms) => {
+      const end = now + ms;
+      for (;;) {
+        if (idle.length) { const f = idle.shift(); f(); continue; }
+        const next = timers.filter((t) => t.at <= end).sort((a, b) => a.at - b.at || a.id - b.id)[0];
+        if (!next) break;
+        timers = timers.filter((t) => t !== next);
+        now = Math.max(now, next.at);
+        next.f();
+      }
+      now = end;
+    },
+  };
+}
+
+const stream = (i) => ['message.stream', { i }];
+const order = (w) => w.got.map((g) => (g[0] === 'message.stream' ? g[1].i : g[0]));
+
+{ // a quiet chat: the first update is handed over at once
+  const w = world(); w.send(...stream(1));
+  ok('not handed over inside the socket event', w.got.length === 0);
+  w.run(1);
+  ok('handed over on the next turn', order(w).join() === '1', order(w));
+  ok('as a transition', w.transitions.length === 1);
+}
+{ // many updates: kept, in order, handed over together
+  const w = world(); w.send(...stream(1)); w.run(1);
+  for (let i = 2; i <= 40; i++) w.send(...stream(i));
+  ok('waiting until the interval is over', w.got.length === 1);
+  w.run(500);
+  ok('all kept, in order', order(w).join() === Array.from({ length: 40 }, (_, i) => i + 1).join(), order(w).length);
+  ok('in one handover', new Set(w.got.slice(1).map((g) => g[2])).size === 1);
+}
+{ // another event never overtakes what is waiting
+  const w = world(); w.send(...stream(1)); w.run(1); w.send(...stream(2)); w.send(...stream(3));
+  w.send('turn.completed', {});
+  ok('waiting updates first, then the other event, at once', order(w).join() === '1,2,3,turn.completed', order(w));
+  w.run(2000);
+  ok('nothing delivered twice', w.got.length === 4);
+}
+{ // one handler failing does not lose the rest
+  const w = world(); w.send('message.stream', { i: 1, boom: true }); w.send(...stream(2)); w.send(...stream(3)); w.run(500);
+  ok('the others still arrive', order(w).join() === '1,2,3', order(w));
+}
+{ // a flood is handed over without waiting
+  const w = world(); for (let i = 1; i <= 600; i++) w.send(...stream(i));
+  ok('six hundred waiting: handed over at once', w.got.length === 600);
+}
+{ // a slow batch makes the next one wait, but not for long
+  const w = world(); w.send(...stream(1));
+  w.run(0);
+  const first = w.got[0][2];
+  w.send(...stream(2)); w.run(1000);
+  ok('the next one comes within half a second', w.got.length === 2 && w.got[1][2] - first <= 500, w.got.map((g) => g[2]));
+}
+
+// the edits, against text shaped like the bundle's
+const index = 'import{c as x}from"./vendor-A.js";s.addEventListener("message",n=>{try{const o=JSON.parse(n.data),a=o.name,s=o.data;if(console.debug("[WS:msg]",a,JSON.stringify(s).slice(0,200)),Vr()&&gF(a,s)){fF();return}a&&Pv(a,s)}catch{}});';
+const list = 'const r=cb(()=>{o.current=null;s.length&&(t.current=[],e(i=>i),o.current=setTimeout(r))},[]);return useEffect(()=>{}),cb((s,i=!1)=>{s&&(t.current.push(s),o.current===null&&(o.current=setTimeout(r)))},[r])};';
+const vendor = 'const Ze=1;useLayout$1(function(){Ze()},[Ye,W,w.autoSize]),reactExports.useImperativeHandle(O,function(){return{dom:Pe.current}});export{reactExports as c};';
+const md = 'const i=cb(t=>{const r=getComputedStyle(document.documentElement),w=document.documentElement.getAttribute("data-theme")||"light",f={"--bg-1":r.getPropertyValue("--bg-1"),"--bg-2":r.getPropertyValue("--bg-2")};G(w,f)},[]);';
+const files = { 'index-A.js': index, 'MessageList-A.js': list, 'vendor-A.js': vendor, 'index-B.js': md };
+const once = patchAssets(files);
+ok('every edit applied', once.notes.length === 5 && !once.notes.some((n) => /already/.test(n)), once.notes);
+ok('React imported once where it is used', (once.files['index-A.js'].match(/__aiondxReact\}from"\.\/vendor-A\.js"/g) || []).length === 1
+  && (once.files['MessageList-A.js'].match(/__aiondxReact\}from"\.\/vendor-A\.js"/g) || []).length === 1);
+ok('the debug copy of every payload is gone', !/WS:msg/.test(once.files['index-A.js']));
+ok('the sign-in check still runs first', /if\(Vr\(\)&&gF\(a,s\)\)\{fF\(\);return\}a&&__aiondxDispatch\(Pv,a,s\)/.test(once.files['index-A.js']));
+const twice = patchAssets(once.files);
+ok('a second run changes nothing', Object.keys(files).every((n) => twice.files[n] === once.files[n]) && twice.notes.every((n) => /already/.test(n)), twice.notes);
+let threw = '';
+try { patchAssets({ 'index-A.js': 'nothing here', 'vendor-A.js': vendor }); } catch (e) { threw = e.message; }
+ok('a changed bundle stops the build', /anchor not found/.test(threw), threw);
+ok('the helpers are whole statements', (() => { try { new Function(STREAM_HELPER + VARS_HELPER); return true; } catch (e) { return false; } })());
+
+console.log(ran - failed + ' passed, ' + failed + ' failed');
+process.exit(failed ? 1 : 0);

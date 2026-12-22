@@ -54,7 +54,7 @@ $vend     = Join-Path $root 'vendor'
 $patched  = Join-Path $vend 'app.asar.patched'
 $patchJs  = Join-Path $root 'patches\0001-renderer-dx\aiondx-ui.js'
 # Every patch source the build reads. A change to any of them means a rebuild.
-$patchSources = @($patchJs, (Join-Path $root 'patches\0003-local-account\apply.js'), (Join-Path $root 'patches\0006-butler-to-antigravity\apply.js'), (Join-Path $root 'patches\0009-identity\apply.js'), (Join-Path $root 'patches\0009-identity\icon\png\aiondx-1024.png'), (Join-Path $tools 'do_patch.ps1'))
+$patchSources = @($patchJs, (Join-Path $root 'patches\0003-local-account\apply.js'), (Join-Path $root 'patches\0006-butler-to-antigravity\apply.js'), (Join-Path $root 'patches\0009-identity\apply.js'), (Join-Path $root 'patches\0027-fast-streams\apply.js'), (Join-Path $root 'patches\0009-identity\icon\png\aiondx-1024.png'), (Join-Path $tools 'do_patch.ps1'))
 $res      = 'C:\Program Files\AionUi\resources'
 $live     = Join-Path $res 'app.asar'
 $stock    = Join-Path $res 'app.asar.stock'
