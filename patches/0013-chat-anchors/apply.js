@@ -106,7 +106,9 @@ const plan = [];
 // message, the shape AionCore's own cursors have), so scrolling up loads the older messages again through AionUi's own paging. While the
 // user has scrolled away, or an anchor window or an earlier page is loading, nothing is dropped. (The page's hasMoreAfter flag cannot
 // gate this: it turns true when any older page loads, because the loader ORs it in, and never turns false again.)
-const KEEP_AT = 200, KEEP_TO = 100;
+// A team lane scrolled out of sight (patch 0001 marks its column _dxOff) keeps less: with 14 lanes the hidden ones held most of the
+// page, and every layout walks all of it (December 22nd, 2026). It pages older messages back when scrolled up, as any trimmed chat does.
+const KEEP_AT = 200, KEEP_TO = 100, FAR_AT = 100, FAR_TO = 60;
 {
   const id = 'W1 a bounded message list';
   const COMP = new RegExp('=\\(\\{emptySlot:(' + W + ')\\}\\)=>\\{const (' + W + ')=(' + W + ')\\(\\),(' + W + ')=(' + W + ')\\(\\),(' + W + ')=(' + W + ')\\(\\),', 'g');
@@ -138,11 +140,12 @@ const KEEP_AT = 200, KEEP_TO = 100;
         // At the bottom means the scroller itself is within 80 px of its end. The scroll button alone is not enough: it is false while a
         // user scrolls up with the wheel until the hook catches up, and the list was trimmed under a reader once on a seeded chat.
         const code = '{const __dxL=' + setList + '(),__dxP=' + setPag + '();' + R + '.useEffect(()=>{' +
-          'if(' + showBtn + '||' + listVar + '.length<' + KEEP_AT + '||' + pagVar + '.isLoadingBefore||' + pagVar + '.isLoadingAnchor)return;' +
-          'const __s=' + scroller + '.current;if(!__s||__s.scrollHeight-__s.clientHeight-__s.scrollTop>80)return;' +
-          'const __f=' + listVar + '[' + listVar + '.length-' + KEEP_TO + '];if(!__f||__f.created_at==null||!__f.id)return;' +
+          'const __s=' + scroller + '.current;if(!__s)return;const __o=!!(__s.closest&&(__s.closest("[data-slot-id]")||{})._dxOff),__at=__o?' + FAR_AT + ':' + KEEP_AT + ',__to=__o?' + FAR_TO + ':' + KEEP_TO + ';' +
+          'if(' + showBtn + '||' + listVar + '.length<__at||' + pagVar + '.isLoadingBefore||' + pagVar + '.isLoadingAnchor)return;' +
+          'if(__s.scrollHeight-__s.clientHeight-__s.scrollTop>80)return;' +
+          'const __f=' + listVar + '[' + listVar + '.length-__to];if(!__f||__f.created_at==null||!__f.id)return;' +
           'const __c="v1."+btoa(JSON.stringify({created_at:__f.created_at,id:__f.id})).replace(/\\+/g,"-").replace(/\\//g,"_").replace(/=+$/,"");' +
-          '__dxL(__l=>__l.length>=' + KEEP_AT + '?__l.slice(-' + KEEP_TO + '):__l);__dxP(__p=>({...__p,oldestCursor:__c,hasMoreBefore:!0}))},' +
+          '__dxL(__l=>__l.length>=__at?__l.slice(-__to):__l);__dxP(__p=>({...__p,oldestCursor:__c,hasMoreBefore:!0}))},' +
           '[' + listVar + '.length,' + showBtn + ',' + pagVar + '.isLoadingBefore,' + pagVar + '.isLoadingAnchor])}' + mark('W1');
         plan.push({ f, re: RET, repl: (all) => code + all });
         }

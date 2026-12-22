@@ -4,7 +4,7 @@
  * AionCore dropping live updates because the window could not take them). In the built app on a hidden desktop and a throwaway profile: a
  * team of N lanes, every lane sent reply text and tool calls through AionUi's own live-update socket (no agent runs, nothing is spent). Over
  * the window measured: how late a 100 ms timer fires (what a click or a key waits), long tasks, frames drawn and main-thread busy time.
- *   node tools\perf-team.js [--stage DIR] [--lanes 14] [--secs 15] [--rate 15] [--ui FILE] [--chunk NAME=FILE ...] [--label TEXT] [--cpu OUT.json]
+ *   node tools\perf-team.js [--stage DIR] [--lanes 14] [--secs 15] [--rate 15] [--ui FILE] [--chunk NAME=FILE ...] [--history ROWS-PER-LANE] [--css RULES] [--probe JS] [--label TEXT] [--cpu OUT.json]
  */
 'use strict';
 const fs = require('fs');
@@ -77,7 +77,19 @@ const DRIVE = `window.__drive = (convs, secs, rate) => new Promise((done) => {
     for (let i = 0; i < 40 && cols < LANES; i++) { await sleep(1000); cols = await app.js(`document.querySelectorAll('[data-slot-id] .sendbox-actions').length`); }
     await sleep(6000);
     const convs = members.map((m) => m.conversation_id);
+    if (arg('--probe')) { console.log(await app.js(arg('--probe'))); return; }
     await app.js(DRIVE);
+    if (arg('--css')) await app.js(`(() => { const st = document.createElement('style'); st.textContent = ${JSON.stringify(arg('--css'))}; document.head.appendChild(st); return 0; })()`);
+    const history = Number(arg('--history', 0));
+    if (history) {   // lanes that already hold a long chat: replies and tool cards, handed over in bursts
+      await app.js(`(async () => { const convs = ${JSON.stringify(members.map((m) => m.conversation_id))}; const socks = window.__sockets.filter((s) => s.readyState === 1 && /\\/ws(\\?|$)/.test(s.url));
+        const send = (data) => { const ev = JSON.stringify({ name: 'message.stream', data }); for (const s of socks) s.dispatchEvent(new MessageEvent('message', { data: ev })); };
+        for (let i = 0; i < ${history}; i++) { for (let k = 0; k < convs.length; k++) { const c = convs[k];
+          if (i % 3 === 2) { const call = 'h-' + k + '-' + i; send({ type: 'tool_call', conversation_id: c, msg_id: call, data: { call_id: call, name: 'Run dir', args: { command: 'dir' }, status: 'completed', output: 'done' } }); }
+          else send({ type: 'content', conversation_id: c, msg_id: 'hr-' + k + '-' + i, data: 'An earlier reply, **number ' + i + '**, with a list:\\n\\n- one\\n- two\\n\\nand \`code\`.' }); }
+          if (i % 10 === 9) await new Promise((r) => setTimeout(r, 400)); }
+        await new Promise((r) => setTimeout(r, 4000)); return 0; })()`);
+    }
     await app.js(`window.__drive(${JSON.stringify(convs)}, 4, ${RATE})`);   // warm up: lists fill
     await sleep(2000);
     await app.send('Performance.enable');

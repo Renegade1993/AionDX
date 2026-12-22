@@ -15,7 +15,9 @@ function world() {
   let now = 1000, seq = 0;
   let timers = [], idle = [];
   const transitions = [];
+  const window = { __aiondxOffscreen: new Set() };
   const env = {
+    window,
     performance: { now: () => now },
     setTimeout: (f, ms) => { const id = ++seq; timers.push({ id, at: now + Math.max(0, ms || 0), f }); return id; },
     clearTimeout: (id) => { timers = timers.filter((t) => t.id !== id); },
@@ -28,7 +30,7 @@ function world() {
   const got = [];
   const deliver = (a, s) => { got.push([a, s, now]); if (s && s.boom) throw new Error('boom'); };
   return {
-    got, transitions,
+    got, transitions, window,
     send: (a, s) => dispatch(deliver, a, s),
     spend: (ms) => { now += ms; },
     run: (ms) => {
@@ -46,7 +48,7 @@ function world() {
   };
 }
 
-const stream = (i) => ['message.stream', { i }];
+const stream = (i, conv) => ['message.stream', { i, conversation_id: conv || 'seen' }];
 const order = (w) => w.got.map((g) => (g[0] === 'message.stream' ? g[1].i : g[0]));
 
 { // a quiet chat: the first update is handed over at once
@@ -85,6 +87,39 @@ const order = (w) => w.got.map((g) => (g[0] === 'message.stream' ? g[1].i : g[0]
   const first = w.got[0][2];
   w.send(...stream(2)); w.run(1000);
   ok('the next one comes within half a second', w.got.length === 2 && w.got[1][2] - first <= 500, w.got.map((g) => g[2]));
+}
+
+{ // a lane out of sight is handed its updates once a second, in order; one on screen is not held back
+  const w = world(); w.window.__aiondxOffscreen.add('far');
+  w.send(...stream(1, 'far')); w.run(100);   // a lane never drawn is drawn at the next handover
+  const first = w.got.length;
+  w.send(...stream(2, 'far')); w.send(...stream(3, 'seen')); w.run(200);
+  ok('the lane on screen is handed over at its own pace', order(w).includes(3), order(w));
+  ok('the one out of sight is still waiting', !order(w).includes(2), order(w));
+  w.send(...stream(4, 'far')); w.run(1200);
+  ok('and gets what waited within a second, in order', order(w).filter((x) => x !== 3).join() === '1,2,4', order(w));
+  ok('the first of a lane was not held a second', first === 1, first);
+  for (let i = 0; i < 6; i++) w.window.__aiondxOffscreen.add('far' + i);
+  for (let i = 0; i < 6; i++) w.send(...stream(10 + i, 'far' + i));
+  w.run(90);
+  ok('lanes out of sight take turns, two at a time', order(w).filter((x) => x >= 10).length === 2, order(w));
+  w.run(600);
+  ok('and all get theirs', order(w).filter((x) => x >= 10).length === 6, order(w));
+}
+{ // another event for a lane out of sight hands its waiting updates over first
+  const w = world(); w.window.__aiondxOffscreen.add('far'); w.send(...stream(1, 'seen')); w.run(1);
+  w.send(...stream(2, 'far')); w.run(2);
+  w.send(...stream(3, 'far'));
+  w.send('turn.completed', { conversation_id: 'far' });
+  ok('its updates come before its event', order(w).join() === '1,2,3,turn.completed', order(w));
+}
+{ // scrolled into view: everything at once
+  const w = world(); w.window.__aiondxOffscreen.add('far'); w.send(...stream(1, 'seen')); w.run(1);
+  w.run(100); w.send(...stream(2, 'far')); w.send(...stream(3, 'far'));
+  w.window.__aiondxFlushStream();
+  ok('flushed on demand', order(w).join() === '1,2,3', order(w));
+  w.run(3000);
+  ok('nothing delivered twice after a flush', w.got.length === 3, order(w));
 }
 
 // the edits, against text shaped like the bundle's

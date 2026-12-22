@@ -19,8 +19,10 @@ const files = process.argv.slice(2);
 if (!files.length) files.push(path.join(__dirname, '..', 'patches', '0001-renderer-dx', 'aiondx-ui.js'));
 let bad = 0;
 
-// ---- 1. a function name declared twice in one scope (by indentation and the nearest opening line above)
-for (const f of files) {
+// ---- 1. a function name declared twice in one scope. The syntax tree decides what one scope is (below); this reading by indentation is
+// only for a machine without acorn: it missed a second panelOf() on December 22nd, 2026.
+const hasAcorn = fs.existsSync(path.join(__dirname, '..', 'vendor', 'node_modules', 'acorn'));
+for (const f of hasAcorn ? [] : files) {
   const lines = fs.readFileSync(f, 'utf8').split(/\r?\n/);
   const seen = new Map();
   lines.forEach((l, i) => {
@@ -73,7 +75,11 @@ function scan(f) {
     const isFn = /Function/.test(node.type);
     if (node.type === 'Program' || isFn) {
       inner = new Scope(scope, true); all.push(inner); opens.set(node, inner);
-      if (node.type === 'FunctionDeclaration' && node.id) scope.fnScope().declare(node.id.name, node.id, 'function');
+      if (node.type === 'FunctionDeclaration' && node.id) {
+        const had = scope.fnScope().names.get(node.id.name);
+        if (had && had.kind === 'function') { console.log(path.basename(f) + ': function ' + node.id.name + ' is declared twice in one scope, at lines ' + had.node.loc.start.line + ' and ' + node.id.loc.start.line); bad++; }
+        scope.fnScope().declare(node.id.name, node.id, 'function');
+      }
       if (node.type === 'FunctionExpression' && node.id) inner.declare(node.id.name, node.id, 'own');
       if (isFn) node.params.forEach(p => ids(p, []).forEach(id => inner.declare(id.name, id, 'param')));
     } else if (/^(BlockStatement|ForStatement|ForInStatement|ForOfStatement|SwitchStatement|CatchClause)$/.test(node.type)) {

@@ -337,6 +337,65 @@
 
   /** Every loop target on the current page, each with the .sendbox-actions row its
    *  pill belongs in. One on a solo chat; one per member column on a team page. */
+  // The team's columns, from the container that holds them: asking the whole page scans every message of every lane (30,000 elements
+  // with 14 lanes of history, on every repaint and timer).
+  var colsParent = null;
+  function laneColumns() {
+    if (colsParent && colsParent.isConnected) {
+      var out = [];
+      for (var ch = colsParent.firstElementChild; ch; ch = ch.nextElementSibling) if (ch.hasAttribute('data-slot-id')) out.push(ch);
+      if (out.length) return out;
+    }
+    var all = document.querySelectorAll('[data-slot-id]');
+    colsParent = all.length > 1 && all[0].parentElement === all[all.length - 1].parentElement ? all[0].parentElement : null;
+    return all;
+  }
+  // Lanes scrolled out of sight get their streamed text once a second (patch 0027 reads window.__aiondxOffscreen): most of a big
+  // team is off screen, and drawing it at the pace of the lanes in view was most of the work. One scrolled into view catches up at once.
+  var laneIO = null;
+  function offscreenLanes() {
+    var r = route(), c = r && r.kind === 'team' ? teamCache[r.id] : null, now = new Set();
+    if (c && c.map && typeof IntersectionObserver === 'function') {
+      if (!laneIO) laneIO = new IntersectionObserver(function (entries) {
+        entries.forEach(function (e) { e.target._dxOff = !e.isIntersecting; });
+        offscreenLanes();
+      }, { rootMargin: '0px 200px' });
+      var cols = laneColumns();
+      for (var i = 0; cols.length > 1 && i < cols.length; i++) {
+        var col = cols[i];
+        if (!col._dxWatched) { col._dxWatched = true; laneIO.observe(col); }
+        var conv = col._dxOff ? c.map[col.getAttribute('data-slot-id')] : null;
+        if (conv) now.add(conv);
+      }
+    }
+    var had = window.__aiondxOffscreen, shown = false;
+    if (had) had.forEach(function (conv) { if (!now.has(conv)) shown = true; });
+    window.__aiondxOffscreen = now;
+    if (shown && window.__aiondxFlushStream) window.__aiondxFlushStream();
+  }
+  // A column's message box, found once per column: asking the column for something in its box searches every message first. In a team,
+  // what lives in the message boxes is looked for in them; anywhere else in the whole page.
+  function composerOfColumn(col) {
+    var p = col._dxPanel;
+    if (p && p.isConnected && p.closest('[data-slot-id]') === col) return p;
+    return (col._dxPanel = col.querySelector('.sendbox-panel'));
+  }
+  function composerRoots() {
+    var r = route();
+    var cols = r && r.kind === 'team' ? laneColumns() : [];
+    var out = [];
+    for (var i = 0; i < cols.length; i++) { var p = composerOfColumn(cols[i]); if (!p) return [document]; out.push(p); }
+    return out.length ? out : [document];
+  }
+  function inComposers(selector) {
+    var roots = composerRoots(), out = [];
+    for (var i = 0; i < roots.length; i++) { var found = roots[i].querySelectorAll(selector); for (var k = 0; k < found.length; k++) out.push(found[k]); }
+    return out;
+  }
+  window.__aiondxComposers = composerRoots;
+  /** On a very large page, a sweep that looks for something rarely there runs at most once a second. Never skipped outright: AionUi can draw
+   *  settings while the address still names a chat. */
+  function rarely(name) { return !bigPage() || every(name, 1000); }
   function targets() {
     var r = route();
     if (!r || disabled()) return [];
@@ -345,11 +404,12 @@
       return a ? [{ kind: 'conv', key: 'conv:' + r.id, convId: r.id, actions: a }] : [];
     }
     var out = [];
-    var cols = document.querySelectorAll('[data-slot-id]');
+    var cols = laneColumns();
     for (var i = 0; i < cols.length; i++) {
       var col = cols[i];
       var slot = col.getAttribute('data-slot-id');
-      var acts = col.querySelector('.sendbox-actions');
+      var panel = composerOfColumn(col);
+      var acts = (panel || col).querySelector('.sendbox-actions');
       if (!slot || !acts || acts.closest('[data-slot-id]') !== col) continue;
       out.push({ kind: 'team', key: 'team:' + r.id + ':' + slot, teamId: r.id, slotId: slot,
         role: col.getAttribute('data-role') || '', actions: acts });
@@ -912,6 +972,7 @@
   /** Each tick on a Settings page: the page's colour and key on its content (the style does the rest), a header on AionUi's pages that
    *  have no title, the group names, the Changelog entry under About. */
   function renderSettingsLook() {
+    if (!rarely('dxlook')) return;
     var sider = document.querySelector('.settings-sider');
     if (sider) {
       Array.prototype.forEach.call(sider.querySelectorAll('.settings-sider__item[data-settings-id]'), function (it) {
@@ -955,6 +1016,7 @@
 
   /** The AionDX block in AionUi's Settings list; AionUi's own Agents entry hidden (ours takes its place). */
   function renderDxSettingsNav() {
+    if (!rarely('dxnav')) return;
     var sider = document.querySelector('.settings-sider');
     if (!sider) return;
     var theirs = sider.querySelector('[data-settings-id="agent"]');
@@ -2456,6 +2518,7 @@
 
   /** Under the theme gallery on Settings > Appearance, whose cards are data-testid="theme-card-<id>". */
   function ensureAccentPicker() {
+    if (!(pickerEl && pickerEl.isConnected) && !rarely('accent')) return;
     var card = document.querySelector('[data-testid^="theme-card-"]');
     if (!card || !card.parentElement || !card.parentElement.parentNode) {
       if (pickerEl && pickerEl.parentNode) pickerEl.parentNode.removeChild(pickerEl);
@@ -6283,12 +6346,12 @@
   /** Marks AionUi's elements that AionDX's style rules look for. The rules used :has(), which made every change anywhere on the page
    *  recheck styles: with a big team replying, that was most of the wait for a click. */
   function markForStyles() {
-    var icons = document.querySelectorAll('.sendbox-actions .i-icon-lightning');
+    var icons = inComposers('.sendbox-actions .i-icon-lightning');
     for (var i = 0; i < icons.length; i++) {
       var btn = icons[i].closest('.arco-btn');
       if (btn && !btn.hasAttribute('data-aiondx-bolt') && !/aiondx/.test(btn.getAttribute('class') || '')) btn.setAttribute('data-aiondx-bolt', '');
     }
-    var pl = document.querySelectorAll('.sendbox-actions .agent-mode-compact-pill');
+    var pl = inComposers('.sendbox-actions .agent-mode-compact-pill');
     for (var k = 0; k < pl.length; k++) {
       var loading = !!pl[k].querySelector('[data-testid="runtime-selector-loading-indicator"]');
       if (loading !== pl[k].hasAttribute('data-aiondx-loading')) { if (loading) pl[k].setAttribute('data-aiondx-loading', ''); else pl[k].removeAttribute('data-aiondx-loading'); }
@@ -9576,8 +9639,8 @@
   function normText(x) { return String(x || '').replace(/\s+/g, ' ').trim(); }
   /** Where a member's messages are on screen: its column, or the whole page when it is the member in front in the single view. */
   function rnContainer(t) {
-    var col = document.querySelector('[data-slot-id="' + String(t.slotId).replace(/["\\]/g, '\\$&') + '"]');
-    if (col) return col;
+    var cols = laneColumns();
+    for (var i = 0; i < cols.length; i++) if (cols[i].getAttribute('data-slot-id') === t.slotId) return cols[i];
     var sv = singleViewTarget(t.teamId);
     return sv && sv.slotId === t.slotId ? document : null;
   }
@@ -11448,6 +11511,7 @@
     }
     try { renderSkillBtns(list); } catch (e) {}
     try { markForStyles(); } catch (e) {}
+    try { offscreenLanes(); } catch (e) {}
     try { diagnoseMissing(); } catch (e) {}
     var big = bigPage();
     Object.keys(pills).forEach(function (k) {
@@ -20742,7 +20806,7 @@
     }).observe(document.body, { childList: true, subtree: true });
     new MutationObserver(function () { try { paintContextRings(); } catch (e) {} })
       .observe(document.body, { attributes: true, attributeFilter: ['stroke-dashoffset'], subtree: true });
-    window.addEventListener('hashchange', function () { closeMenu(); closeAcctMenu(); hideTip(); schedule(); });
+    window.addEventListener('hashchange', function () { closeMenu(); closeAcctMenu(); hideTip(); try { offscreenLanes(); } catch (e) {} schedule(); });
     window.addEventListener('scroll', hideTip, true);
     window.addEventListener('blur', hideTip);
     wakeEvery(POLL_MS, function () {

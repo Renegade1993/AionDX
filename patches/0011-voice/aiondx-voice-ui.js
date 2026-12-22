@@ -443,8 +443,16 @@
     return wrap;
   }
 
+  /** The message boxes: in a team, searched inside each column's composer (patch 0001 finds those once), since a search of the whole
+   *  page walks every message of every lane. */
+  function sendBoxes() {
+    var roots = window.__aiondxComposers ? window.__aiondxComposers() : [document], out = [];
+    for (var i = 0; i < roots.length; i++) { var found = roots[i].querySelectorAll('[data-testid="sendbox-input"]'); for (var k = 0; k < found.length; k++) out.push(found[k]); }
+    return out;
+  }
+
   function ensureMicButtons() {
-    var boxes = document.querySelectorAll('[data-testid="sendbox-input"]');
+    var boxes = sendBoxes();
     for (var i = 0; i < boxes.length; i++) {
       var ta = boxes[i].tagName === 'TEXTAREA' ? boxes[i] : boxes[i].querySelector('textarea');
       if (!ta) continue;
@@ -768,7 +776,7 @@
   }
 
   function ensureStopAllButtons() {
-    var boxes = document.querySelectorAll('[data-testid="sendbox-input"]');
+    var boxes = sendBoxes();
     for (var i = 0; i < boxes.length; i++) {
       var ta = boxes[i].tagName === 'TEXTAREA' ? boxes[i] : boxes[i].querySelector('textarea');
       if (!ta) continue;
@@ -1316,7 +1324,7 @@
     if (hfNote.getAttribute('data-ok') !== hfOk) hfNote.setAttribute('data-ok', hfOk);
   }
   function ensureHandsFreeBadges() {
-    var boxes = document.querySelectorAll('[data-testid="sendbox-input"]');
+    var boxes = sendBoxes();
     for (var i = 0; i < boxes.length; i++) {
       var ta = boxes[i].tagName === 'TEXTAREA' ? boxes[i] : boxes[i].querySelector('textarea');
       if (!ta) continue;

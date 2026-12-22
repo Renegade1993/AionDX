@@ -23,22 +23,41 @@
 const fs = require('fs');
 const path = require('path');
 
-const GAP_MS = 80, MAX_REST_MS = 120, MAX_WAITING = 600;
+const GAP_MS = 80, MAX_REST_MS = 120, MAX_WAITING = 600, OFFSCREEN_MS = 1000, FAR_PER_TURN = 2;
 
 // The handover interval follows how long the last batch kept the window busy (until it next went idle, follow-up renders included): after a
 // slow one the next batch waits about as long again, so the window is free to take a click a good part of the time however many agents are
 // replying. A quiet chat is handed over at once. A batch still being drawn is waited for, but never for more than a second.
-const STREAM_HELPER = 'var __aiondxQ=[],__aiondxT=null,__aiondxNext=0,__aiondxPaint=0;'
-  + 'function __aiondxDrain(d){if(__aiondxT!==null){clearTimeout(__aiondxT);__aiondxT=null}if(!__aiondxQ.length)return;var q=__aiondxQ;__aiondxQ=[];'
-  + 'var t0=performance.now();__aiondxNext=t0+' + GAP_MS + ';'
-  + '__aiondxReact.startTransition(function(){for(var i=0;i<q.length;i++)try{d(q[i][0],q[i][1])}catch(e){console.warn("[ws] a live update was not taken",e)}});'
+//
+// Lanes scrolled out of sight (the page script keeps their conversation ids in window.__aiondxOffscreen) get theirs once a second: most of a
+// big team is off screen, and drawing it at the same pace was most of the work. Another event for one of them hands its waiting updates
+// over first; scrolling one into view hands everything over (window.__aiondxFlushStream).
+//
+// Lanes scrolled out of sight (the page script keeps their conversation ids in window.__aiondxOffscreen) get theirs once a second: most of
+// a big team is off screen, and drawing it at the same pace was most of the work. Another event for one of them hands its waiting updates
+// over first; scrolling one into view hands everything over (window.__aiondxFlushStream).
+const STREAM_HELPER = 'var __aiondxQ=[],__aiondxT=null,__aiondxTAt=0,__aiondxNext=0,__aiondxPaint=0,__aiondxSeen=new Map(),__aiondxD=null;'
+  + 'function __aiondxFar(s){var h=window.__aiondxOffscreen;return !!(h&&s&&h.has(s.conversation_id))}'
+  // one timer, brought forward when something due sooner arrives, never pushed back
+  + 'function __aiondxArm(ms){var at=performance.now()+ms;if(__aiondxT!==null){if(__aiondxTAt<=at)return;clearTimeout(__aiondxT)}__aiondxTAt=at;__aiondxT=setTimeout(__aiondxFire,ms)}'
+  + 'function __aiondxWaitFor(c){return (__aiondxSeen.get(c)||0)+' + OFFSCREEN_MS + '-performance.now()}'
+  // off-screen lanes take turns, a couple at a time: all of them at once made one long repaint a second
+  + 'function __aiondxDrain(all,conv){if(__aiondxT!==null){clearTimeout(__aiondxT);__aiondxT=null}if(!__aiondxQ.length)return;'
+  + 'var t0=performance.now(),picked=new Set(),q=[],keep=[],wait=1e9;'
+  + 'for(var k=0;k<__aiondxQ.length;k++){var item=__aiondxQ[k],s=item[1],c=s&&s.conversation_id,take=all||!__aiondxFar(s)||conv!==void 0&&c===conv||picked.has(c);'
+  + 'if(!take&&__aiondxWaitFor(c)<=0&&picked.size<' + FAR_PER_TURN + '){picked.add(c);take=!0}(take?q:keep).push(item)}'
+  + 'picked.forEach(function(c){__aiondxSeen.set(c,t0)});__aiondxQ=keep;'
+  + 'if(keep.length){for(var j=0;j<keep.length;j++){var w=__aiondxWaitFor(keep[j][1]&&keep[j][1].conversation_id);if(w<wait)wait=w}__aiondxArm(Math.max(' + GAP_MS + ',wait))}'
+  + 'if(!q.length)return;__aiondxNext=t0+' + GAP_MS + ';'
+  + 'var d=__aiondxD;__aiondxReact.startTransition(function(){for(var i=0;i<q.length;i++)try{d(q[i][0],q[i][1])}catch(e){console.warn("[ws] a live update was not taken",e)}});'
   + 'if(typeof requestIdleCallback==="function"){__aiondxPaint=t0;requestIdleCallback(function(){var end=performance.now();__aiondxPaint=0;'
   + '__aiondxNext=Math.max(t0+' + GAP_MS + ',end+Math.min(' + MAX_REST_MS + ',end-t0))},{timeout:1000})}}'
-  + 'function __aiondxFire(d){__aiondxT=null;var now=performance.now(),left=__aiondxPaint&&now-__aiondxPaint<1000?16:__aiondxNext-now;'
-  + 'if(left>1){__aiondxT=setTimeout(function(){__aiondxFire(d)},left);return}__aiondxDrain(d)}'
-  + 'function __aiondxDispatch(d,a,s){if(a!=="message.stream"){__aiondxDrain(d);d(a,s);return}__aiondxQ.push([a,s]);'
-  + 'if(__aiondxQ.length>=' + MAX_WAITING + '){__aiondxDrain(d);return}'
-  + 'if(__aiondxT===null)__aiondxT=setTimeout(function(){__aiondxFire(d)},Math.max(0,__aiondxNext-performance.now()))}\n';
+  + 'function __aiondxFire(){__aiondxT=null;var now=performance.now(),left=__aiondxPaint&&now-__aiondxPaint<1000?16:__aiondxNext-now;'
+  + 'if(left>1){__aiondxArm(left);return}__aiondxDrain(!1)}'
+  + 'window.__aiondxFlushStream=function(){if(__aiondxD)__aiondxDrain(!0)};'
+  + 'function __aiondxDispatch(d,a,s){__aiondxD=d;if(a!=="message.stream"){__aiondxDrain(!1,s&&s.conversation_id);d(a,s);return}__aiondxQ.push([a,s]);'
+  + 'if(__aiondxQ.length>=' + MAX_WAITING + '){__aiondxDrain(!0);return}'
+  + '__aiondxArm(__aiondxFar(s)?Math.max(' + GAP_MS + ',__aiondxWaitFor(s.conversation_id)):Math.max(0,__aiondxNext-performance.now()))}\n';
 
 const VARS_HELPER = 'var __aiondxV=null;'
   + 'function __aiondxVars(read){var h=document.documentElement,k=h.getAttribute("data-theme")+"|"+h.getAttribute("style")+"|"+h.className,n=performance.now();'

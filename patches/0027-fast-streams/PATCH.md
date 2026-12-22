@@ -24,7 +24,9 @@ Three of the causes are in AionUi's bundle:
 1. `message.stream` events are collected and handed to the app together, in order, as a React transition, so one render covers every lane and a
    click can cut into it. The interval is 80 ms when batches are quick and longer after a slow one (it waits until the window is idle, at
    most 120 ms more). Any other event first hands over what is waiting, so nothing is reordered. More than 600 waiting are handed over at
-   once. The message list's own flush is a transition too.
+   once. The message list's own flush is a transition too. Lanes scrolled out of sight (the page script keeps their conversation ids in
+   `window.__aiondxOffscreen`) get theirs about once a second, at most two such lanes per handover; scrolling one into view hands
+   everything over at once (`window.__aiondxFlushStream`).
 2. The message box measures when its text, state or width changes (a `ResizeObserver` for the width).
 3. The theme colours for reply blocks are read at most once a second, and again when `data-theme`, `class` or `style` on the page changes.
 

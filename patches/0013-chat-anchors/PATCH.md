@@ -42,3 +42,9 @@ A throwaway profile holding one conversation: a copy of that lead's messages (35
 - Messages that arrive while the list is at its bottom are what the bound covers. A tool call that was started more than 100 messages before its result arrives would show its result as a new row (the list no longer has the call to update).
 - The rail uses the history it fetched when the chat opened for a long chat, as before; new turns appear in it after the next open.
 - The message list still mounts every loaded page while the user reads older messages; a chat scrolled far up is as slow as before.
+
+## December 22nd, 2026
+
+A team lane scrolled out of sight (patch 0001 marks its column) is cut at 100 rows down to 60, where a lane on screen is cut at 200 down
+to 100. With 14 lanes of long chats the hidden lanes held most of the page, and every layout walks all of it. Measured with
+`tools\perf-team.js --history 150`.

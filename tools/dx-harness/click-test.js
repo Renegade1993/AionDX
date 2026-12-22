@@ -107,19 +107,26 @@ const NUDGE = LOOP_TAG + DEFAULT_MSG + SKILLS_LINE;   // what a Loop nudge sends
 // A test browser left open by an earlier run (its profile still in use) takes the new launch over: Edge keeps one browser per profile, so
 // the suite drove the old one and its stale harness tabs, ran slowly and hit its 1500 s deadline (December 14th, 2026, four runs). Close
 // any browser on this suite's own profile first; nothing else uses that folder.
-try {
-  require('child_process').execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
-    "Get-CimInstance Win32_Process -Filter \"Name='msedge.exe'\" | Where-Object { $_.CommandLine -like '*aiondx-edge-profile-cdp*' } | ForEach-Object { try { Stop-Process -Id $_.ProcessId -Force -ErrorAction Stop } catch {} }"],
-    { windowsHide: true, timeout: 30000, stdio: 'ignore' });
-} catch { /* nothing to close, or PowerShell missing: the launch below still works */ }
-const edge = spawn(EDGE, [
+// Edge's first process hands over to another and exits at once, so killing the process started here closes nothing: a run that stopped
+// left its browser holding the profile (December 22nd, 2026). Everything on the suite's own profile is closed, before and after.
+function closeSuiteBrowsers() {
+  try {
+    require('child_process').execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
+      "Get-CimInstance Win32_Process -Filter \"Name='msedge.exe'\" | Where-Object { $_.CommandLine -like '*aiondx-edge-profile-cdp*' } | ForEach-Object { try { Stop-Process -Id $_.ProcessId -Force -ErrorAction Stop } catch {} }"],
+      { windowsHide: true, timeout: 90000, stdio: 'ignore' });
+  } catch { /* nothing to close, or PowerShell missing: the launch still works */ }
+}
+const launch = () => spawn(EDGE, [
   '--headless=new', '--disable-gpu', '--no-first-run', '--hide-scrollbars',
   `--user-data-dir=${PROFILE}`, `--remote-debugging-port=${PORT}`, '--window-size=1100,640', `${BASE}?theme=light`,
 ], { windowsHide: true, stdio: 'ignore' });
+closeSuiteBrowsers();
+let edge = launch();
 
 function finish(code, msg) {
   if (msg) console.log(msg);
   try { edge.kill(); } catch { /* already gone */ }
+  closeSuiteBrowsers();
   process.exit(code);
 }
 // 1500 s: the suite passed 730 checks in its own runs but outgrew 900 s inside the release tests (November 14th, 2026). 2400 s: inside
@@ -136,14 +143,19 @@ const deadline = setTimeout(() => {
 }, DEADLINE_S * 1000);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+// Up to 60 s a try, and one more try with the profile cleared: agents' jobs can hold every core, and Edge then starts slowly or not at all
 async function pageTarget() {
-  for (let i = 0; i < 60; i++) {
-    try {
-      const list = await (await fetch(`http://127.0.0.1:${PORT}/json`)).json();
-      const t = list.find((x) => x.type === 'page' && x.url.includes('harness.html'));
-      if (t) return t;
-    } catch { /* not up yet */ }
-    await sleep(250);
+  for (let go = 0; go < 2; go++) {
+    if (go) { console.log('no page from the test browser; starting it once more'); closeSuiteBrowsers(); edge = launch(); }
+    const until = Date.now() + 60000;
+    while (Date.now() < until) {
+      try {
+        const list = await (await fetch(`http://127.0.0.1:${PORT}/json`, { signal: AbortSignal.timeout(5000) })).json();
+        const t = list.find((x) => x.type === 'page' && x.url.includes('harness.html'));
+        if (t) return t;
+      } catch { /* not up yet */ }
+      await sleep(250);
+    }
   }
   throw new Error('DevTools target never appeared');
 }
@@ -7143,7 +7155,7 @@ async function pageTarget() {
       const onPage = async (pg) => { await js(`(() => { let w = document.getElementById('dxset-host'); if (!w) { w = document.createElement('div'); w.id = 'dxset-host'; w.className = 'settings-page-wrapper'; const c = document.createElement('div'); c.className = 'settings-page-content'; const own = document.createElement('div'); own.id = 'aionui-agents'; own.textContent = 'AionUi agent list'; c.appendChild(own); w.appendChild(c); document.body.appendChild(w); const sd = document.createElement('div'); sd.className = 'settings-sider'; sd.id = 'dxset-sider'; const hd = document.createElement('div'); hd.className = 'settings-sider__group-header'; hd.textContent = 'AI Core'; sd.appendChild(hd); const ag = document.createElement('div'); ag.setAttribute('data-settings-id', 'agent'); ag.className = 'settings-sider__item'; ag.textContent = 'Agents'; sd.appendChild(ag); document.body.appendChild(sd); } location.hash = '#/settings/agent?aiondx=PG'; return 0; })()`.replace('PG', pg)); await sleep(800); return js(`[...document.querySelectorAll('[data-testid="aiondx-dxset-' + ${JSON.stringify(pg)} + '"] .aiondx-opt-row')].map(r => r.getAttribute('data-opt'))`); };
       const pgAgents = await onPage('agents'), pgChats = await onPage('chats'), pgTyping = await onPage('typing');
       check(sc, 'each AionDX Settings page has its own options: Agents the Stop and Loop ones, Chats and drives the long-chat ones, Typing the rest',
-        JSON.stringify(pgAgents) === JSON.stringify(['meters.place', 'stop.show', 'stop.force', 'loop.skillsLine', 'loop.resumeAfterLimit']) && JSON.stringify(pgChats) === JSON.stringify(['compact.auto', 'lag.bigPage', 'lag.chainPages', 'lanes.handover']) &&
+        JSON.stringify(pgAgents) === JSON.stringify(['meters.place', 'stop.show', 'stop.force', 'loop.idleTeammates', 'loop.skillsLine', 'loop.resumeAfterLimit']) && JSON.stringify(pgChats) === JSON.stringify(['compact.auto', 'lag.bigPage', 'lag.chainPages', 'lanes.handover']) &&
         JSON.stringify(pgTyping) === JSON.stringify(['spellcheck', 'draft.quote', 'links.files', 'links.docs', 'voice.system', 'help.tips']), JSON.stringify([pgAgents, pgChats, pgTyping]));
       const optionIds = ['links.files', 'links.docs', 'help.tips', 'compact.auto', 'skills.atCompact', 'loop.skillsLine', 'loop.resumeAfterLimit', 'spellcheck', 'draft.quote', 'voice.system', 'stop.show', 'stop.force', 'lag.bigPage', 'lag.chainPages', 'lanes.handover'];
       check(sc, 'every option of the one list is on one of them (Skills on DX Skills)', JSON.stringify(optionIds) === JSON.stringify(['links.files', 'links.docs', 'help.tips', 'compact.auto', 'skills.atCompact', 'loop.skillsLine', 'loop.resumeAfterLimit', 'spellcheck', 'draft.quote', 'voice.system', 'stop.show', 'stop.force', 'lag.bigPage', 'lag.chainPages', 'lanes.handover']), JSON.stringify(optionIds));
