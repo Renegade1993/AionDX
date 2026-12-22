@@ -182,7 +182,7 @@ function __aiondxIconFile(name) {
     require(path__namespace.join(__dirname, "..", "aiondx", "aiondx-accounts.js")).install(require$$0$2);
   } catch {}
 })();
-/** The browser connector (patches/0026-browser-connector): a browser extension pairs with AionDX, agents use it through `aiondx browser`. */
+/** The browser connector (patches/0026-browser-connector): a browser extension pairs with AionDX, agents use it through aiondx browser. */
 (function __aiondxBrowser() {
   try {
     require(path__namespace.join(__dirname, "..", "aiondx", "aiondx-browser-main.js")).install(require$$0$2);
