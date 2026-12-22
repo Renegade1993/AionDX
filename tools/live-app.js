@@ -111,7 +111,7 @@ async function launch(opts) {
     return r.result && r.result.result ? r.result.result.value : undefined;
   };
   const MODS = { alt: 1, ctrl: 2, meta: 4, shift: 8 };
-  const KEYS = { Enter: 13, Backspace: 8, Tab: 9, Escape: 27, ArrowLeft: 37, ArrowUp: 38, ArrowRight: 39, ArrowDown: 40, Delete: 46 };
+  const KEYS = { Enter: 13, Backspace: 8, Tab: 9, Escape: 27, ArrowLeft: 37, ArrowUp: 38, ArrowRight: 39, ArrowDown: 40, Delete: 46, PageUp: 33, Home: 36 };
   const key = async (k, o) => {
     o = o || {};
     const modifiers = (o.ctrl ? MODS.ctrl : 0) | (o.shift ? MODS.shift : 0) | (o.alt ? MODS.alt : 0) | (o.meta ? MODS.meta : 0);

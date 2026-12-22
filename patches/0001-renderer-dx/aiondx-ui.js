@@ -256,7 +256,7 @@
     '"Delivery retry limit reached" notice; those can be stale.';
 
   // Shared with agents; see the header.
-  var BUILD = '2026-12-17.6';
+  var BUILD = '2026-12-21.1';
   var PAGE_LOADED_AT = /[?&]dxopen=0(&|$)/.test(String(location.search || '')) ? 0 : Date.now();   // (the test harness passes dxopen=0) 2026-10-31: nothing the Loop does starts within a minute of the page opening, and a resume time that passed before it opened is dropped
   var SHARED_PREFIX = 'aiondx.loop.';
   var STATUS_PREFIX = 'aiondx.loopstatus.';
@@ -1023,7 +1023,7 @@
       el.appendChild(list);
       dxAgentsList(box);
       el.appendChild(buildDxCards(['signin', 'setup', 'caches']));
-      addOpts(['Stop', 'The Loop']);
+      addOpts(['Usage meters', 'Stop', 'The Loop']);
       var adv = dxlCard('gear', 'Advanced', 'Environment variables (API keys), custom agents and repairs are in AionUi\u2019s own agent list.', 'aiondx-dxset-advcard');
       var ab = gEl('button', 'aiondx-dxl-btn aiondx-dxset-adv', 'Show the advanced agent list');
       ab.type = 'button';
@@ -1739,6 +1739,8 @@
   var OPTIONS_KEY = 'aiondx.options', OPTIONS_SCHEMA_KEY = 'aiondx.options.schema';
   var OPTIONS_LS = KEY_PREFIX + 'options';
   var OPTIONS = [
+    { id: 'meters.place', group: 'Usage meters', type: 'choice', default: 'bar', choices: [['bar', 'In the top bar, one for each plan the chat or team uses'], ['agent', 'On each agent\u2019s button and lane tab']],
+      label: 'Show usage meters', desc: 'The 5-hour and weekly use of your Claude and ChatGPT plans. Point at a meter for the reset times; click a Claude one for usage alerts.' },
     { id: 'links.files', group: 'Links', type: 'choice', default: 'outside', choices: [['outside', 'Outside AionDX (its own program, or Explorer for a folder)'], ['preview', 'A preview tab inside AionDX']],
       label: 'Open file and folder links in', desc: 'Where a link to a file or folder on this PC opens. A folder always opens in Explorer. Alt+click uses the other one; Shift+click shows it in its folder.' },
     { id: 'links.docs', group: 'Links', type: 'choice', default: 'browser', choices: [['pane', 'A pane beside the chat, inside AionDX'], ['browser', 'Your web browser']],
@@ -1857,6 +1859,7 @@
   }
   function applyOptions() {
     try { applySpellcheck(true); } catch (e) {}
+    try { schedule(); } catch (e) {}   // where the meters show can change
   }
   function stopShowMs() { return STOP_OVERRIDE ? STOP_OVERRIDE.show : opt('stop.show') * 1000; }
   function stopForceMs() { return STOP_OVERRIDE ? STOP_OVERRIDE.force : opt('stop.force') * 1000; }
@@ -1886,7 +1889,8 @@
     'Skills': ['layers', 'Skills and compaction', 'What a compaction keeps for your skills.'],
     'Stop': ['stop', 'Stop', 'When AionDX offers its own Stop, and when it ends an agent that has not stopped.'],
     'The Loop': ['loop', 'The Loop', 'What each Loop nudge says to an agent.'],
-    'Teams': ['robot', 'Team lanes', 'What an agent gets when it takes over a lane from another agent.']
+    'Teams': ['robot', 'Team lanes', 'What an agent gets when it takes over a lane from another agent.'],
+    'Usage meters': ['chip', 'Usage meters', 'Where the usage of your plans is shown.']
   };
   /** The options of these groups (all when none named), for the Settings page that holds them. */
   function buildOptionsUi(groups) {
@@ -3412,22 +3416,64 @@
     }
     return items;
   }
+  // Right-click a control to reach its setting (December 21st, 2026: "right clicking the agent pills or the usage meters should lead to this
+  // option in settings ... I would like for more of the ui options to be linked to right-clicking their elements in this way as well").
+  // [elements, Settings page, option, menu item]
+  var SETTING_LINKS = [
+    ['.aiondx-plan, .aiondx-usage, .aiondx-acct, [data-team-tab-role]', 'agents', 'meters.place', 'Usage meter settings'],
+    ['[data-team-tab-role]', 'chats', 'lanes.handover', 'Lane history settings'],
+    ['.context-usage-indicator', 'chats', 'compact.auto', 'Compaction setting'],
+    ['.aiondx-loop', 'agents', 'loop.resumeAfterLimit', 'Loop settings'],
+    ['[data-testid="aiondx-stop-btn"]', 'agents', 'stop.show', 'Stop button settings'],
+    ['.aiondx-voice-mic, .aiondx-voice-play', 'typing', 'voice.system', 'Voice settings'],
+    ['.aiondx-coach', 'typing', 'help.tips', 'Tip settings']
+  ];
+  function settingItemsFor(path) {
+    var out = [];
+    SETTING_LINKS.forEach(function (l) {
+      for (var i = 0; i < path.length; i++) {
+        var n = path[i];
+        if (n && n.nodeType === 1 && n.matches && n.matches(l[0])) { out.push({ label: l[3], setting: { page: l[1], opt: l[2] } }); return; }
+      }
+    });
+    return out;
+  }
+  var settingFocus = null;
+  /** The Settings page that has the option, scrolled to it and marked for a moment. */
+  function openSettingAt(page, optId) {
+    settingFocus = { page: page, opt: optId, at: Date.now() };
+    dxset.advanced = false;
+    location.hash = '#/settings/agent?aiondx=' + page;
+    schedule();
+    setTimeout(focusSetting, 250);
+  }
+  function focusSetting() {
+    if (!settingFocus) return;
+    if (Date.now() - settingFocus.at > 8000) { settingFocus = null; return; }
+    var row = document.querySelector('[data-testid="aiondx-dxset-' + settingFocus.page + '"] .aiondx-opt-row[data-opt="' + settingFocus.opt + '"]');
+    if (!row || !row.getClientRects().length) { setTimeout(focusSetting, 250); return; }
+    settingFocus = null;
+    row.scrollIntoView({ block: 'center' });
+    row.classList.add('aiondx-flash');
+    setTimeout(function () { row.classList.remove('aiondx-flash'); }, 2600);
+  }
   function onContextMenu(ev) {
     if (ev.defaultPrevented || disabled()) return;
     var path = ev.composedPath ? ev.composedPath() : [ev.target];
+    var settings = settingItemsFor(path), mine = false;
     for (var i = 0; i < path.length; i++) {
       var n = path[i];
       if (!n || n.nodeType !== 1) continue;
       if (/^(INPUT|TEXTAREA|SELECT)$/.test(n.tagName) || n.isContentEditable) return;
       if (n.classList && (n.classList.contains('arco-dropdown') || n.classList.contains('arco-trigger-popup') ||
           n.classList.contains('arco-menu') || n.classList.contains('arco-modal'))) return;
-      if (ours(n)) return;
+      if (ours(n)) { if (!settings.length) return; mine = true; }
       // A link or a picture gets the main process's menu (Open link in browser, Copy link, Copy image). The colour menu used to take every
       // right-click inside a reply and stop it there, so a link in a reply showed only the colours (2026-10-22).
       if (n.tagName === 'A' && /^(?:https?|mailto):/i.test(n.href || '')) return;
       if (n.tagName === 'IMG') return;
     }
-    var items = colourItemsFor(path);
+    var items = (mine ? [] : colourItemsFor(path)).concat(settings);
     if (!items.length) return;
     ev.preventDefault();
     var sel = selectedText(path);
@@ -3455,11 +3501,13 @@
       el.className = 'arco-dropdown-menu-item';
       el.setAttribute('role', 'menuitem');
       if (it.key) el.setAttribute('data-colour-key', it.key);
+      if (it.setting) el.setAttribute('data-setting', it.setting.opt);
       el.textContent = it.label;
       el.addEventListener('click', function (ev) {
         ev.preventDefault();
         ev.stopPropagation();
         closeColourMenu();
+        if (it.setting) { openSettingAt(it.setting.page, it.setting.opt); return; }
         if (it.copy) {
           var done = function () {};
           if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(it.copy).then(done, function () { try { document.execCommand('copy'); } catch (e) {} });
@@ -6266,7 +6314,7 @@
   function tabFor(slot) { return slot ? document.querySelector('[data-team-tab-role][data-testid="team-tab-' + slot + '"]') : null; }
   function renderTabUsage(liveUsage) {
     var r = route(), team = r && r.kind === 'team' && teamCache[r.id];
-    if (!team || disabled()) return;
+    if (!team || disabled() || metersInBar()) return;
     document.querySelectorAll('[data-team-tab-role]').forEach(function (tab) {
       var slot = (tab.getAttribute('data-testid') || '').slice('team-tab-'.length);
       var cid = team.map[slot], info = cid && convInfo[cid];
@@ -6295,7 +6343,7 @@
       // offered no switch (one Claude agent only, or the lists not read yet) still gets its usage bar, before the model picker.
       var onTab = t.kind === 'team' && !!tabFor(t.slotId);
       if (!info.agentId || !agentList.at) {
-        if ((info.backend === 'claude' || info.backend === 'codex') && !onTab) {
+        if ((info.backend === 'claude' || info.backend === 'codex') && !onTab && !metersInBar()) {
           liveUsage[t.key] = true; placeUsage(t, t.anchor, convId, info.backend === 'codex', null);
         }
         return;
@@ -6308,10 +6356,11 @@
       el.classList.toggle('aiondx-acct--compact', t.kind === 'team' && !t.single);
       if (el.parentNode !== t.anchor.parentNode || el.nextSibling !== t.anchor) t.anchor.parentNode.insertBefore(el, t.anchor);
       paintAcct(el, t, convId, info);
-      if (onTab || (info.backend !== 'claude' && info.backend !== 'codex')) { dropUsage(t.key); el.removeAttribute('data-meter'); }
+      if (onTab || metersInBar() || (info.backend !== 'claude' && info.backend !== 'codex')) { dropUsage(t.key); el.removeAttribute('data-meter'); }
       else placeUsage(t, null, convId, info.backend === 'codex', el);
     });
     renderTabUsage(liveUsage);
+    try { renderPlanBar(); } catch (e) { console.log('[dx] plan meters', e); }
     Object.keys(acctEls).forEach(function (k) {
       if (live[k]) return;
       var el = acctEls[k];
@@ -6321,6 +6370,117 @@
       if (acctMenu && acctMenu._key === k) closeAcctMenu();
     });
     Object.keys(usageEls).forEach(function (k) { if (!liveUsage[k]) dropUsage(k); });
+  }
+
+  // Usage meters in the top bar, one for each plan the chat or team uses (December 21st, 2026: "one usage meter per plan being used in the
+  // conversation", in the empty stretch of the bar beside the chat's name). This is the default; the per-agent meters of 0.28.12 are the
+  // other choice (Settings > Agents > Usage meters, or right-click a meter).
+  function metersInBar() { return opt('meters.place') !== 'agent'; }
+  var planBar = null;
+  /** The chats on screen: the solo chat, or every member's chat of the team. */
+  function planChats() {
+    var r = route();
+    if (!r) return [];
+    if (r.kind === 'conv') return [{ convId: r.id, t: { kind: 'conv', key: 'plan:' + r.id, convId: r.id } }];
+    var team = r.kind === 'team' && teamCache[r.id];
+    if (!team) return [];
+    return Object.keys(team.map).filter(function (slot) { return team.map[slot]; }).map(function (slot) {
+      return { convId: team.map[slot], t: { kind: 'team', key: 'plan:' + r.id + ':' + slot, teamId: r.id, slotId: slot } };
+    });
+  }
+  /** One entry per plan: { key, name, five, week, at, chats, target (for the usage panel), codex, tip }. */
+  function planList() {
+    var by = {}, order = [];
+    planChats().forEach(function (c) {
+      var info = convInfo[c.convId];
+      if (!info || Date.now() - info.at > CONV_INFO_MS) loadConvInfo(c.convId);
+      if (!info || (info.backend !== 'claude' && info.backend !== 'codex')) return;
+      var codex = info.backend === 'codex', key, name, a = null, five = null, week = null;
+      if (codex) {
+        loadCodexPlan(c.convId);
+        var ca = codexAccountOf(c.convId);
+        key = 'chatgpt:' + ca.id;
+        name = ca.id === 'default' ? 'ChatGPT' : ca.label;
+        a = codexPlanOf(c.convId);
+        if (a) {
+          five = a.five_hour && a.five_hour.reset * 1000 > Date.now() ? a.five_hour : null;
+          week = a.seven_day && a.seven_day.reset * 1000 > Date.now() ? a.seven_day : null;
+          if (!five && !week) a = null;
+        }
+      } else {
+        var rec = usageConv[c.convId] || usageGuess(c.convId);
+        a = usageOf(c.convId);
+        var cur = chatAgent(c.convId, info);
+        name = agentList.at && cur && cur.id ? shortAgentName(agentName(cur.id)) : '';
+        key = 'claude:' + ((rec && rec.acct) || (cur && cur.id) || 'default');
+        if (!name || name === '?') name = a && a.label ? String(a.label) : 'Claude';
+        if (a) { five = a.five_hour; week = a.seven_day; }
+      }
+      var e = by[key];
+      if (!e) { e = by[key] = { key: key, name: name, codex: codex, chats: 0, target: c.t, a: null, five: null, week: null }; order.push(e); }
+      e.chats++;
+      if (a && (!e.a || (Number(a.at) || 0) > (Number(e.a.at) || 0))) { e.a = a; e.five = five; e.week = week; e.target = c.t; }
+    });
+    return order;
+  }
+  function planTip(e) {
+    var head = (e.codex ? 'ChatGPT' : 'Claude') + ' plan \u201c' + e.name + '\u201d' + (e.a && !e.codex ? acctName(e.a) : '') + ', used by ' + e.chats + (e.chats === 1 ? ' agent here' : ' agents here');
+    if (!e.a) return head + '. No usage reading yet: it appears after one of them makes its next request.';
+    var age = Date.now() - (Number(e.a.at) || 0);
+    return head + ': ' + [windowText('5-hour window', e.five), windowText('week', e.week)].filter(Boolean).join('; ') +
+      '. Read ' + ageText(age) + (age > USAGE_STALE_MS ? ', it may be higher now' : '') + '.' + (e.codex ? '' : ' Click for usage alerts.') + ' Right-click for where meters show.';
+  }
+  function planWindowHtml(label, w) {
+    var now = windowNow(w);
+    if (!now) return '';
+    var u = Math.min(1, Math.max(0, now.u));
+    return '<span class="aiondx-plan-w" data-w="' + label + '"><span class="aiondx-plan-k">' + label + '</span><span class="aiondx-plan-bar"><i style="width:' + (u * 100).toFixed(1) +
+      '%;background:' + usageColour(now.u) + '"></i></span><span class="aiondx-plan-pct">' + pct(now.u) + '</span></span>';
+  }
+  function renderPlanBar() {
+    var header = !disabled() && metersInBar() ? document.querySelector('.chat-layout-header') : null;
+    var right = header ? header.querySelector(':scope > .shrink-0') : null;
+    var list = right ? planList() : [];
+    if (!list.length) { if (planBar && planBar.parentNode) planBar.parentNode.removeChild(planBar); return; }
+    if (!planBar) {
+      planBar = document.createElement('div');
+      planBar.className = 'aiondx-planbar';
+      planBar.setAttribute('data-testid', 'aiondx-planbar');
+      planBar.addEventListener('click', function (ev) {
+        var item = ev.target && ev.target.closest ? ev.target.closest('.aiondx-plan') : null;
+        if (!item || !item._e || item._e.codex) return;
+        ev.preventDefault(); ev.stopPropagation(); openUsagePanel(item._e.target);
+      });
+    }
+    if (planBar.parentNode !== header || planBar.nextElementSibling !== right) header.insertBefore(planBar, right);
+    // narrower header: first the words go, then the figures
+    var width = header.clientWidth;
+    var size = width && width < 700 ? 'small' : width && width < 1100 ? 'mid' : 'full';
+    if (planBar.getAttribute('data-size') !== size) planBar.setAttribute('data-size', size);
+    var keys = list.map(function (e) { return e.key; }).join('|');
+    if (planBar._keys !== keys) {
+      planBar.textContent = '';
+      list.forEach(function (e) {
+        var item = document.createElement('button');
+        item.type = 'button';
+        item.className = 'aiondx-plan';
+        item.setAttribute('data-testid', 'aiondx-plan');
+        item.setAttribute('data-plan', e.key);
+        planBar.appendChild(item);
+      });
+      planBar._keys = keys;
+    }
+    list.forEach(function (e, i) {
+      var item = planBar.children[i];
+      item._e = e;
+      var stale = !!(e.a && Date.now() - (Number(e.a.at) || 0) > USAGE_STALE_MS);
+      var html = '<span class="aiondx-plan-name"></span>' + (e.a ? planWindowHtml('5h', e.five) + planWindowHtml('wk', e.week) : '<span class="aiondx-plan-none">no reading yet</span>');
+      var sig = e.name + html;
+      if (item._html !== sig) { item.innerHTML = html; item.firstChild.textContent = e.name; item._html = sig; }
+      if ((item.getAttribute('data-stale') === '1') !== stale) { if (stale) item.setAttribute('data-stale', '1'); else item.removeAttribute('data-stale'); }
+      var tip = planTip(e);
+      if (item.title !== tip) { item.title = tip; item.setAttribute('aria-label', tip); }
+    });
   }
 
   var ICON_USER = '<svg viewBox="0 0 48 48" fill="none" aria-hidden="true"><circle cx="24" cy="15" r="8" stroke="currentColor" stroke-width="4"/>' +
@@ -10105,6 +10265,21 @@
     '.aiondx-usage[data-stale="1"]{opacity:.55}',
     '.aiondx-usage--compact{margin-inline-end:4px}',
     '.aiondx-usage{cursor:pointer}',
+    '.aiondx-planbar{display:flex;align-items:center;gap:6px;flex:0 1 auto;min-width:0;overflow:hidden;-webkit-app-region:no-drag}',
+    '.aiondx-plan{display:inline-flex;align-items:center;gap:10px;flex:0 1 auto;min-width:0;height:28px;padding:0 10px;border:1px solid var(--color-border-2,rgba(127,127,127,.25));border-radius:14px;background:transparent;color:var(--color-text-2);font:inherit;font-size:12px;white-space:nowrap;cursor:pointer;-webkit-app-region:no-drag}',
+    '.aiondx-plan:hover{background:var(--color-fill-2,rgba(127,127,127,.12))}',
+    '.aiondx-plan-name{font-weight:600;color:var(--color-text-1);overflow:hidden;text-overflow:ellipsis;max-width:140px}',
+    '.aiondx-plan-w{display:inline-flex;align-items:center;gap:4px}',
+    '.aiondx-plan-k,.aiondx-plan-none{color:var(--color-text-3);font-size:11px}',
+    '.aiondx-plan-bar{display:block;width:48px;height:4px;border-radius:2px;background:var(--color-fill-3,rgba(127,127,127,.25));overflow:hidden}',
+    '.aiondx-plan-bar i{display:block;height:100%}',
+    '.aiondx-plan-pct{min-width:3ch;font-variant-numeric:tabular-nums}',
+    '.aiondx-plan[data-stale="1"] .aiondx-plan-w{opacity:.55}',
+    '.aiondx-planbar[data-size="mid"] .aiondx-plan-k{display:none}',
+    '.aiondx-planbar[data-size="small"] .aiondx-plan-k,.aiondx-planbar[data-size="small"] .aiondx-plan-pct,.aiondx-planbar[data-size="small"] .aiondx-plan-name{display:none}',
+    '.aiondx-planbar[data-size="small"] .aiondx-plan-bar{width:28px}',
+    '.aiondx-flash{animation:aiondx-flash 1.2s ease-in-out 2;border-radius:8px}',
+    '@keyframes aiondx-flash{0%,100%{background:transparent}50%{background:rgba(var(--primary-6),.22)}}',
     '.aiondx-usage[data-provider="codex"]{cursor:default}',
     '.aiondx-usage-bar[hidden]{display:none}',
     '.aiondx-uspanel{position:fixed;inset:0;z-index:10070;display:flex;align-items:center;justify-content:center;background:rgba(0,0,0,.4)}',
@@ -14524,6 +14699,183 @@
         resolve(nativeFetch.apply(window, args));
       }, 400);
     });
+  }
+
+  // A chat stays on its newest message until you scroll up (December 21st, 2026: "if the user is on the bottom, or clicks the zoom to bottom arrow,
+  // then they should always stay on the bottom until they scroll up"). AionUi's own follow (useAutoScroll.ts) gives up on three things that are
+  // not you scrolling: a scroll event that arrives after more text was added (a busy window), the arrow's own smooth scroll (the same thing),
+  // and a click anywhere in the list, which arms that check. So AionDX keeps its own flag per message list. Only an upward move of yours
+  // turns it off (wheel, touch, scrollbar or selection drag, Page Up / Home / Up), or a jump to an older message (scrollIntoView moving
+  // up). Coming back to the bottom, the arrow and opening another chat turn it on. While it is on, anything that grows the list moves it
+  // to the bottom again. AionUi's own follow still runs; this only ever moves the list down.
+  var FOLLOW_LIST = '[data-testid="message-list-scroller"]';
+  var follows = typeof WeakMap === 'function' ? new WeakMap() : null;
+  var followSizes = null;          // ResizeObserver over each list and its content
+  var followLastList = null;       // the list last pressed in: where the keyboard scrolls
+  var followRoute = '';
+  function followState(s) {
+    var f = follows.get(s);
+    if (!f) {
+      f = { on: true, top: s.scrollTop, held: false, heldUntil: 0, jumpUntil: 0, content: null, watched: false };
+      follows.set(s, f);
+    }
+    if (followSizes) {
+      if (!f.watched) { f.watched = true; followSizes.observe(s); }
+      if (s.firstElementChild && f.content !== s.firstElementChild) { f.content = s.firstElementChild; followSizes.observe(f.content); }
+    }
+    return f;
+  }
+  function followGap(s) { return s.scrollHeight - s.clientHeight - s.scrollTop; }
+  function followPin(s) {
+    if (!follows || disabled() || !s.isConnected) return;
+    var f = followState(s);
+    var now = Date.now();
+    if (!f.on || f.held || now < f.heldUntil || now < f.jumpUntil || followGap(s) <= 2) return;
+    s.scrollTop = s.scrollHeight;
+    f.top = s.scrollTop;
+  }
+  function followScrolled(s) {
+    var f = followState(s);
+    var st = s.scrollTop;
+    var up = st < f.top - 1;
+    var gap = followGap(s);
+    var now = Date.now();
+    f.top = st;
+    if (up) { if (gap > 4 && (f.held || now < f.heldUntil || now < f.jumpUntil)) f.on = false; }
+    else if (gap <= 40 && now >= f.jumpUntil) f.on = true;
+    if (!up) followPin(s);
+  }
+  function followRelease(s) {
+    if (s.scrollHeight > s.clientHeight + 4 && s.scrollTop > 0) followState(s).on = false;
+  }
+  function followListOf(node) { return node && node.closest ? node.closest(FOLLOW_LIST) : null; }
+  // a scrollable box inside a message (a code block, a terminal's output) takes the wheel first
+  function followInnerTakes(node, list) {
+    for (var el = node; el && el !== list; el = el.parentElement) {
+      if (el.scrollTop > 0 && el.scrollHeight > el.clientHeight + 1 && /auto|scroll/.test(getComputedStyle(el).overflowY)) return true;
+    }
+    return false;
+  }
+  function followLetGo() {
+    var ls = document.querySelectorAll(FOLLOW_LIST);
+    for (var i = 0; i < ls.length; i++) {
+      var f = follows.get(ls[i]);
+      if (f && f.held) f.held = false;
+    }
+  }
+  function followSweep() {
+    if (!follows || disabled()) return;
+    var route = String(location.hash || '').split('?')[0];
+    var moved = route !== followRoute;
+    followRoute = route;
+    var ls = document.querySelectorAll(FOLLOW_LIST);
+    for (var i = 0; i < ls.length; i++) {
+      if (moved) followState(ls[i]).on = true;
+      followPin(ls[i]);
+    }
+  }
+  function watchFollow() {
+    if (!follows) return;
+    if (window.ResizeObserver) {
+      followSizes = new window.ResizeObserver(function (entries) {
+        for (var i = 0; i < entries.length; i++) {
+          var s = followListOf(entries[i].target);
+          if (s) followPin(s);
+        }
+      });
+    }
+    followRoute = String(location.hash || '').split('?')[0];
+    document.addEventListener('scroll', function (ev) {
+      var t = ev.target;
+      if (t && t.matches && t.matches(FOLLOW_LIST) && !disabled()) followScrolled(t);
+    }, { capture: true, passive: true });
+    document.addEventListener('wheel', function (ev) {
+      if (!(ev.deltaY < 0) || ev.ctrlKey) return;
+      var s = followListOf(ev.target);
+      if (s && !followInnerTakes(ev.target, s)) followRelease(s);
+    }, { capture: true, passive: true });
+    var touchY = 0;
+    document.addEventListener('touchstart', function (ev) { touchY = ev.touches && ev.touches[0] ? ev.touches[0].clientY : 0; }, { capture: true, passive: true });
+    document.addEventListener('touchmove', function (ev) {
+      var s = followListOf(ev.target);
+      if (s && ev.touches && ev.touches[0] && ev.touches[0].clientY > touchY + 4) followRelease(s);
+    }, { capture: true, passive: true });
+    document.addEventListener('pointerdown', function (ev) {
+      var s = followListOf(ev.target);
+      followLastList = s;
+      if (!s) return;
+      // middle-click autoscroll moves with no button held: it releases at once, and reaching the bottom turns following on again
+      if (ev.button === 1) { followRelease(s); return; }
+      var f = followState(s);
+      f.held = true;
+      f.onBar = ev.target === s && typeof ev.offsetX === 'number' && ev.offsetX >= s.clientWidth;
+    }, true);
+    var up = function () {
+      var s = followLastList;
+      var f = s && follows.get(s);
+      // a click on the scrollbar's track can scroll after the button is already up
+      if (f && f.held && f.onBar) f.heldUntil = Date.now() + 600;
+      followLetGo();
+    };
+    document.addEventListener('pointerup', up, true);
+    document.addEventListener('mouseup', up, true);
+    document.addEventListener('pointercancel', up, true);
+    window.addEventListener('blur', followLetGo);
+    document.addEventListener('pointermove', function (ev) { if (!ev.buttons) followLetGo(); }, { capture: true, passive: true });
+    document.addEventListener('keydown', function (ev) {
+      var k = ev.key || '';
+      if (!(k === 'PageUp' || k === 'Home' || k === 'ArrowUp' || (k === ' ' && ev.shiftKey))) return;
+      var t = ev.target;
+      if (t && (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName || ''))) return;
+      var s = followListOf(t) || followLastList;
+      if (s && s.isConnected) followRelease(s);
+    }, true);
+    // the arrow that jumps to the bottom (MessageList.tsx: the round button beside the list)
+    document.addEventListener('click', function (ev) {
+      var b = ev.target && ev.target.closest ? ev.target.closest('.w-40px.h-40px.rd-full') : null;
+      if (!b) return;
+      for (var el = b.parentElement; el && el !== document.body; el = el.parentElement) {
+        var s = el.querySelector(FOLLOW_LIST);
+        if (!s) continue;
+        var f = followState(s);
+        f.on = true;
+        f.jumpUntil = 0;
+        setTimeout(function () { followPin(s); }, 0);
+        return;
+      }
+    }, true);
+    // a jump to a message: let the scroll run, and if it moved up, stop following
+    var into = Element.prototype.scrollIntoView;
+    Element.prototype.scrollIntoView = function () {
+      var s = null;
+      try { s = !disabled() && this.parentElement ? followListOf(this.parentElement) : null; } catch (e) { s = null; }
+      if (!s) return into.apply(this, arguments);
+      var f = followState(s);
+      f.top = s.scrollTop;
+      f.jumpUntil = Date.now() + 1200;
+      var out = into.apply(this, arguments);
+      if (s.scrollTop < f.top - 1 && followGap(s) > 4) f.on = false;
+      return out;
+    };
+  }
+
+  // Every start gets each agent's current models and modes (December 21st, 2026: "MAKE SURE THAT AIONDX ALWAYS ACQUIRES AND AUTOMATICALLY
+  // UPDATES THE AGENT MODELS AND TYPES FOR EACH PLAN THAT IS BEING USED ON EVERY START"). Claude and Codex are asked by patch 0002's refresh,
+  // which the app runs at start. Every other installed agent gets AionCore's own health check, which opens a session with it and saves the
+  // models, modes and options it lists; no message is sent to a model. One agent at a time, once per start of the app.
+  async function probeAgentsOnce() {
+    if (disabled()) return [];
+    var k = KEY_PREFIX + 'agents.probed';
+    try { if (sessionStorage.getItem(k)) return []; sessionStorage.setItem(k, '1'); } catch (e) { /* no session store: ask again after a reload */ }
+    var j = await getJson('/api/agents/management');
+    var list = (Array.isArray(j && j.data) ? j.data : []).filter(function (a) {
+      return a && a.id && a.agent_type === 'acp' && a.enabled !== false && a.installed === true && !/^(claude|codex|antigravity)$/.test(a.backend || '');
+    });
+    for (var i = 0; i < list.length; i++) {
+      try { await sendJson('POST', '/api/agents/' + encodeURIComponent(list[i].id) + '/health-check', {}); }
+      catch (e) { console.log('[dx] models of ' + list[i].name + ' not read', e); }
+    }
+    return list.map(function (a) { return a.id; });
   }
 
   // A chat on screen too short to scroll fills itself (December 17th, 2026, the user, of a team lead's lane that showed four replies and nothing
@@ -20102,6 +20454,9 @@
     setInterval(function () { try { teamLeadRedirect(); } catch (e) { /* next time */ } }, 1500);
     setInterval(function () { try { fillShortLists(); } catch (e) { /* next second */ } }, 1000);   // a short chat on screen loads its older messages
     watchFilesPanel();   // the Files panel opens only when the user opens it
+    watchFollow();       // a chat stays on its newest message until you scroll up
+    setTimeout(function () { probeAgentsOnce().catch(function (e) { console.log('[dx] agent models not read', e); }); }, 45000);
+    setInterval(function () { try { followSweep(); } catch (e) { /* next time */ } }, 500);
     // Bubble phase: AionUi's own right-click menus run first and mark the event handled.
     document.addEventListener('contextmenu', onContextMenu);
     render();
@@ -20221,6 +20576,7 @@
     options: function () { return { values: optionValues, defs: OPTIONS.length }; },
     option: function (id) { return opt(id); },
     setOption: function (id, v) { return setOption(id, v); },
+    probeAgents: function () { try { sessionStorage.removeItem(KEY_PREFIX + 'agents.probed'); } catch (e) {} return probeAgentsOnce(); },
     imagePathAt: function (x, y) { return imagePathAt(x, y); },
     rememberImage: function (u, p) { return rememberImage(u, p); },
     olderLoads: function () { return JSON.parse(JSON.stringify(olderLoads)); },

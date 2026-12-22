@@ -1132,3 +1132,20 @@ choices removed. 8/8.
 `earlier`. 0.28.13 was built but never published, so it has no entry of its own: the lane fill, the Files panel rule and the launcher fallback
 are in 0.28.14's Fixes. The click suite's lists (`NEW2814`, `PRE2812`) and its Changelog check follow the new first item, and `clogShot` calls
 make the three pictures (the swap one on the lane's agent button, the other two on the What's new card). No new control, so no new tip.
+
+## December 21st, 2026 (BUILD `2026-12-21.1`, AionDX 0.28.15)
+
+A chat stays on its newest message until you scroll up. AionUi's `useAutoScroll.ts` stops following when a scroll event arrives after more
+text was added (a busy window), during the arrow's own smooth scroll, or after a click in the list. AionDX keeps its own flag per message
+list: only an upward move by the user (wheel, touch, scrollbar or selection drag, middle click, Page Up, Home, Up) or a jump to an older
+message releases it. `tools\test-live-follow.js` reproduces the fault in the built app and checks the fix (11 checks).
+
+Usage meters in the top bar, one for each plan the chat or team uses (option `meters.place`, default `bar`); the 0.28.12 per-agent bars are
+the other choice (Settings > Agents > Usage meters).
+
+Right-click a control to reach its setting: meters, agent buttons and lane tabs (meter place; lane tabs also the lane history length), the
+context ring (compaction), the Loop button, AionDX's Stop, the voice buttons and tip bubbles. Settings opens scrolled to the option, which
+flashes.
+
+Once per start, every installed agent other than Claude, Codex and Antigravity gets AionCore's health check, which saves the models and modes
+it lists (Claude and Codex are refreshed by patch 0002).

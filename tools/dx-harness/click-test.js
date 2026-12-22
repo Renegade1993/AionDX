@@ -6890,7 +6890,7 @@ async function pageTarget() {
     // ---- the Claude usage meter (2026-09-26) ----
     {
       const sc = 'usage';
-      await load('theme=light');
+      await load('meters=agent&theme=light');
       const nowS = Math.floor(Date.now() / 1000);
       await putStore('aiondx.usage.acct.k1', { label: 'Main', at: Date.now() - 60000, status: 'allowed_warning',
         five_hour: { u: 0.92, reset: nowS + 1800, status: 'allowed_warning' }, seven_day: { u: 0.87, reset: nowS + 4 * 86400, status: 'allowed_warning' } });
@@ -6944,7 +6944,7 @@ async function pageTarget() {
       let ti = await tipInfo();
       check(sc, "hovering the agent button shows the agent, the figures and when each window resets", ti && /^Agent: /.test(ti.title) && ti.points.length === 2 && /^5-hour window 92% \(resets /.test(ti.points[0]) && /^Week 87%/.test(ti.points[1]) && /^Claude usage, Main, read just now\.$/.test(ti.body), JSON.stringify(ti));
       await unhover();
-      await load('team=1&theme=light');
+      await load('meters=agent&team=1&theme=light');
       await putStore('aiondx.usage.acct.k2', { label: 'Second', at: Date.now(), status: 'rejected',
         five_hour: { u: 1, reset: nowS + 7200, status: 'rejected' }, seven_day: { u: 0.8, reset: nowS + 3 * 86400, status: 'allowed_warning' } });
       await putStore('aiondx.usage.conv.convB', { acct: 'k2', at: Date.now() });
@@ -6957,7 +6957,7 @@ async function pageTarget() {
       check(sc, 'a member with no reading shows none', !(await meter('[data-slot-id="slotA"]')));
       await shot('click-test-usage-team');
       // The single view of a team: no column around the member in front (a request of 2026-10-02).
-      await load('team=1&single=1&front=slotB&theme=light');
+      await load('meters=agent&team=1&single=1&front=slotB&theme=light');
       await putStore('aiondx.usage.acct.k2', { label: 'Second', at: Date.now(), status: 'allowed_warning',
         five_hour: { u: 0.6, reset: nowS + 7200, status: 'allowed' }, seven_day: { u: 0.8, reset: nowS + 3 * 86400, status: 'allowed_warning' } });
       await putStore('aiondx.usage.conv.convB', { acct: 'k2', at: Date.now() });
@@ -7474,6 +7474,57 @@ async function pageTarget() {
       await send('Emulation.clearDeviceMetricsOverride', {});
       check(sc, 'with the team idle, the swap is posted to that slot with the chosen assistant', posted.length === 1 && posted[0][0] === 'POST' && posted[0][1] === '/api/teams/team1/agents/slotB/replace' && posted[0][2].assistant_id === swaps[0].assistant, JSON.stringify(posted));
     }
+    // ---- the meters in the top bar (December 21st, 2026): one per plan by default, per-agent as a choice, right-click to the setting ----
+    {
+      const sc = 'planbar';
+      const header = () => js(`(() => { if (document.querySelector('.chat-layout-header')) return 0; const h = document.createElement('header'); h.className = 'chat-layout-header';
+        h.style.cssText = 'display:flex;align-items:center;gap:16px;height:44px;width:1200px';
+        h.innerHTML = '<div style="flex:1;min-width:0">A team</div><div class="shrink-0" style="display:flex">Docs</div>';
+        document.body.insertBefore(h, document.body.firstChild); return 1; })()`);
+      const plans = () => js(`[...document.querySelectorAll('[data-testid="aiondx-plan"]')].map((e) => ({ plan: e.getAttribute('data-plan'), text: e.textContent, title: e.title,
+        w: Math.round(e.getBoundingClientRect().width), bars: [...e.querySelectorAll('.aiondx-plan-bar i')].map((i) => i.style.width) }))`);
+      const paint = async () => { await js('window.__aionDx.pullNow()'); await sleep(900); await js('window.__aionDx.repaint()'); await sleep(500); };
+      await load('team=1&codexb=1&theme=light');
+      await js(`localStorage.removeItem('aionui.dx.options'); window.__aionDx.setOption('meters.place', undefined); 0`);
+      const nowS = Math.floor(Date.now() / 1000);
+      await putStore('aiondx.usage.acct.k1', { label: 'Main', at: Date.now() - 60000, status: 'allowed', five_hour: { u: 0.42, reset: nowS + 3600, status: 'allowed' }, seven_day: { u: 0.31, reset: nowS + 3 * 86400, status: 'allowed' } });
+      await putStore('aiondx.usage.conv.convA', { acct: 'k1', at: Date.now() });
+      await header();
+      await paint(); await paint();
+      let p = await plans();
+      check(sc, 'a team with a Claude and a ChatGPT member shows one meter per plan in the top bar, each with its 5-hour and weekly bars and figures',
+        p.length === 2 && p[0].plan === 'claude:k1' && /5h42%wk31%$/.test(p[0].text) && p[0].bars.join() === '42%,31%' && p[1].plan === 'chatgpt:default' && /^ChatGPT5h42%wk17%$/.test(p[1].text), JSON.stringify(p));
+      check(sc, 'and no bars on any agent button or lane tab', (await js(`document.querySelectorAll('[data-testid="aiondx-usage"]').length`)) === 0);
+      check(sc, 'its hover names the plan, how many agents use it and when each window resets', p[0] && /^Claude plan .+used by 1 agent here: 5-hour window 42% \(resets .+\); week 31% \(resets .+\)\./.test(p[0].title), p[0] && p[0].title);
+      await shot('click-test-planbar');
+      await clogShot('0.28.15', 'Usage meters in the top bar', '[data-testid="aiondx-planbar"]');
+      await humanClick('[data-testid="aiondx-plan"][data-plan="claude:k1"]');
+      await sleep(400);
+      check(sc, 'a click on a Claude meter opens the usage settings and alerts', await js(`!!document.querySelector('[data-testid="aiondx-usage-panel"]')`));
+      await js(`(() => { const b = document.querySelector('[data-testid="aiondx-usage-panel"] [data-act="close"]'); if (b) b.click(); return 0; })()`);
+      const menuAt = (sel) => js(`(() => { const el = document.querySelector(${JSON.stringify(sel)}); if (!el) return null; const r = el.getBoundingClientRect();
+        el.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, composed: true, clientX: Math.round(r.left + 4), clientY: Math.round(r.top + 4), button: 2 }));
+        return [...document.querySelectorAll('[data-testid="aiondx-colour-menu"] [data-setting]')].map((i) => i.getAttribute('data-setting') + ':' + i.textContent); })()`);
+      let items = await menuAt('[data-testid="aiondx-plan"]');
+      check(sc, 'right-click on a meter offers its setting', JSON.stringify(items) === JSON.stringify(['meters.place:Usage meter settings']), JSON.stringify(items));
+      await humanClick('[data-testid="aiondx-colour-menu"] [data-setting="meters.place"]');
+      await sleep(300);
+      check(sc, 'choosing it opens Settings > Agents', await js(`location.hash === '#/settings/agent?aiondx=agents'`), await js('location.hash'));
+      items = await (async () => { await load('team=1&theme=light'); await header(); await paint(); return menuAt('[data-testid="aiondx-account"]'); })();
+      check(sc, 'right-click on an agent button offers the meter setting too', Array.isArray(items) && items.indexOf('meters.place:Usage meter settings') >= 0, JSON.stringify(items));
+      await load('team=1&single=1&front=slotB&theme=light'); await header(); await paint();
+      items = await menuAt('[data-testid="team-tab-name-slotB"]');
+      check(sc, 'a lane tab\u2019s menu keeps its colours and adds the meter and lane history settings',
+        Array.isArray(items) && items.length === 2 && /^meters\.place/.test(items[0]) && /^lanes\.handover/.test(items[1]) && (await js(`document.querySelectorAll('[data-testid="aiondx-colour-menu"] [data-colour-key]').length`)) > 0, JSON.stringify(items));
+      items = await menuAt('.aiondx-loop button');
+      check(sc, 'right-click on the Loop button offers its settings', Array.isArray(items) && items.indexOf('loop.resumeAfterLimit:Loop settings') >= 0, JSON.stringify(items));
+      await js(`document.dispatchEvent(new MouseEvent('mousedown', { bubbles: true })); 0`);
+      await load('meters=agent&team=1&codexb=1&theme=light');
+      await putStore('aiondx.usage.conv.convA', { acct: 'k1', at: Date.now() });
+      await header();
+      await paint(); await paint();
+      check(sc, 'set to per agent, the top bar is gone and the bars are on the agent buttons again', (await plans()).length === 0 && (await js(`document.querySelectorAll('[data-testid="aiondx-usage"]').length`)) >= 1);
+    }
     {
       const sc = 'codexusage';
       // Patch 0024 (PR 5): a Codex (ChatGPT) teammate shows its plan's 5-hour and weekly use, as a Claude member does. The numbers come
@@ -7483,7 +7534,7 @@ async function pageTarget() {
         inPill: !!e.closest('[data-testid="aiondx-account"]'), compact: e.classList.contains('aiondx-usage--compact'),
         where: (() => { const c = e.closest('[data-slot-id]'); if (c) return c.getAttribute('data-slot-id'); const t = e.closest('[data-team-tab-role]'); return t ? t.getAttribute('data-testid') : ''; })() }))`);
       const settle = async () => { await sleep(1200); for (let i = 0; i < 3; i++) { await js('window.__aionDx.repaint(); 0'); await sleep(700); } };
-      await load('team=1&codexb=1&theme=light');
+      await load('meters=agent&team=1&codexb=1&theme=light');
       await settle();
       let m = await meters();
       const cx = m.filter((x) => x.codex);
@@ -7507,13 +7558,14 @@ async function pageTarget() {
       await js(`(() => { document.documentElement.setAttribute('data-theme', 'dark'); document.body.setAttribute('arco-theme', 'dark'); return 0; })()`);
       await sleep(300);
       await shot('codex-usage-dark');
-      await load('team=1&codexb=old&theme=light');
+      await load('meters=agent&team=1&codexb=old&theme=light');
       await settle();
       m = (await meters()).filter((x) => x.codex);
       check(sc, 'a 5-hour window that has already reset is left out: the week alone, never a made-up 0%', m.length >= 1 && m.every((x) => x.text === 'wk 17%' && x.wk), JSON.stringify(m));
-      await load('team=1&theme=light');
+      await load('meters=agent&team=1&theme=light');
       await settle();
       check(sc, 'with no Codex member, no meter says Codex', !(await meters()).some((x) => x.codex));
+      await js(`window.__aionDx.setOption('meters.place', undefined); 0`);
     }
     {
       const sc = 'guiddraft';

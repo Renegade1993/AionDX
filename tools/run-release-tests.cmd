@@ -40,6 +40,8 @@ echo ==== the Files panel opens only when the user opens it >> "%OUT%"
 node tools\test-live-files-panel.js >> "%OUT%" 2>&1
 echo ==== a lane too short to scroll loads its history >> "%OUT%"
 node tools\test-live-shortlist.js >> "%OUT%" 2>&1
+echo ==== a chat stays on its newest message until you scroll up >> "%OUT%"
+node tools\test-live-follow.js >> "%OUT%" 2>&1
 echo ==== look >> "%OUT%"
 node tools\test-live-look.js >> "%OUT%" 2>&1
 echo ==== theme and accent >> "%OUT%"
