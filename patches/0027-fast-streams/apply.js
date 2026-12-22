@@ -59,6 +59,9 @@ const STREAM_HELPER = 'var __aiondxQ=[],__aiondxT=null,__aiondxTAt=0,__aiondxNex
   + 'if(__aiondxQ.length>=' + MAX_WAITING + '){__aiondxDrain(!0);return}'
   + '__aiondxArm(__aiondxFar(s)?Math.max(' + GAP_MS + ',__aiondxWaitFor(s.conversation_id)):Math.max(0,__aiondxNext-performance.now()))}\n';
 
+// true the first time for a chat, then again only after 30 s, so a list that failed to load is still asked for again
+const ASKED_HELPER = 'var __aiondxAskedAt=new Map();function __aiondxAsked(c){var t=Date.now();if(t-(__aiondxAskedAt.get(c)||0)<30000)return!1;__aiondxAskedAt.set(c,t);return!0}\n';
+
 const VARS_HELPER = 'var __aiondxV=null;'
   + 'function __aiondxVars(read){var h=document.documentElement,k=h.getAttribute("data-theme")+"|"+h.getAttribute("style")+"|"+h.className,n=performance.now();'
   + 'if(!__aiondxV||__aiondxV.k!==k||n-__aiondxV.at>1000)__aiondxV={k:k,at:n,v:read()};return Object.assign({},__aiondxV.v)}\n';
@@ -102,6 +105,16 @@ const EDITS = [
     replace: (m, style, theme, vars, object) => 'const ' + theme + '=document.documentElement.getAttribute("data-theme")||"light",' + vars + '=__aiondxVars(function(){const ' + style
       + '=getComputedStyle(document.documentElement);return ' + object + '});',
     prepend: VARS_HELPER,
+  },
+  {
+    // AionUi's sidebar list leaves archived chats out, and a live piece from a chat the page does not know reloads the whole list, with
+    // no memory of having just done it: an archived chat that was working reloaded every chat once per streamed piece.
+    name: 'a chat the list leaves out reloads it at most every 30 seconds',
+    done: /__aiondxAsked/,
+    anchor: /responseStream\.on\(([\w$]+)=>\{const ([\w$]+)=\1\.conversation_id;if\(!\2\)return;if\(([\w$]+)\.has\(\2\)\|\|([\w$]+)\(\),/g,
+    replace: (m, msg, id, known, refresh) => 'responseStream.on(' + msg + '=>{const ' + id + '=' + msg + '.conversation_id;if(!' + id + ')return;if('
+      + known + '.has(' + id + ')||__aiondxAsked(' + id + ')&&' + refresh + '(),',
+    prepend: ASKED_HELPER,
   },
 ];
 
@@ -158,4 +171,4 @@ function main(argv) {
 }
 
 if (require.main === module) process.exit(main(process.argv.slice(2)));
-module.exports = { patchAssets, EDITS, STREAM_HELPER, VARS_HELPER };
+module.exports = { patchAssets, EDITS, STREAM_HELPER, VARS_HELPER, ASKED_HELPER };

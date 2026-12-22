@@ -45,3 +45,10 @@ stock app each time.
 Each edit is a regex that must match exactly once, or nothing is written. Which chunk holds what (December 22nd): the socket handler in
 `index-*.js`, the message list's flush in `MessageList-*.js`, the message box and React in `vendor-*.js`, the reply block view in another
 `index-*.js`.
+
+## A chat the sidebar list leaves out
+
+AionUi reloads the whole chat list (every chat, `limit=10000`) when a live piece arrives from a chat it does not know, and keeps no note that
+it just did. The list leaves archived chats out, so an archived chat that was working reloaded it once per streamed piece: one day's log had
+about 40,000 list requests, in bursts of over 200 a minute, each about 200 ms of database work and a sidebar redraw. Now such a chat reloads
+the list once, and again after 30 seconds at the earliest.

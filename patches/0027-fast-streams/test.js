@@ -5,7 +5,7 @@
  * The dispatcher is the very text the patch writes into the bundle, run here with its own clock and timers.
  */
 'use strict';
-const { patchAssets, STREAM_HELPER, VARS_HELPER } = require('./apply');
+const { patchAssets, STREAM_HELPER, VARS_HELPER, ASKED_HELPER } = require('./apply');
 
 let ran = 0, failed = 0;
 const ok = (name, cond, extra) => { ran++; if (!cond) { failed++; console.log('FAIL ' + name + (extra === undefined ? '' : ' ' + JSON.stringify(extra))); } };
@@ -123,13 +123,13 @@ const order = (w) => w.got.map((g) => (g[0] === 'message.stream' ? g[1].i : g[0]
 }
 
 // the edits, against text shaped like the bundle's
-const index = 'import{c as x}from"./vendor-A.js";s.addEventListener("message",n=>{try{const o=JSON.parse(n.data),a=o.name,s=o.data;if(console.debug("[WS:msg]",a,JSON.stringify(s).slice(0,200)),Vr()&&gF(a,s)){fF();return}a&&Pv(a,s)}catch{}});';
+const index = 'import{c as x}from"./vendor-A.js";s.addEventListener("message",n=>{try{const o=JSON.parse(n.data),a=o.name,s=o.data;if(console.debug("[WS:msg]",a,JSON.stringify(s).slice(0,200)),Vr()&&gF(a,s)){fF();return}a&&Pv(a,s)}catch{}});Kt.responseStream.on(e=>{const t=e.conversation_id;if(!t)return;if(ud.has(t)||or(),_Aa(e)){return}});';
 const list = 'const r=cb(()=>{o.current=null;s.length&&(t.current=[],e(i=>i),o.current=setTimeout(r))},[]);return useEffect(()=>{}),cb((s,i=!1)=>{s&&(t.current.push(s),o.current===null&&(o.current=setTimeout(r)))},[r])};';
 const vendor = 'const Ze=1;useLayout$1(function(){Ze()},[Ye,W,w.autoSize]),reactExports.useImperativeHandle(O,function(){return{dom:Pe.current}});export{reactExports as c};';
 const md = 'const i=cb(t=>{const r=getComputedStyle(document.documentElement),w=document.documentElement.getAttribute("data-theme")||"light",f={"--bg-1":r.getPropertyValue("--bg-1"),"--bg-2":r.getPropertyValue("--bg-2")};G(w,f)},[]);';
 const files = { 'index-A.js': index, 'MessageList-A.js': list, 'vendor-A.js': vendor, 'index-B.js': md };
 const once = patchAssets(files);
-ok('every edit applied', once.notes.length === 5 && !once.notes.some((n) => /already/.test(n)), once.notes);
+ok('every edit applied', once.notes.length === 6 && !once.notes.some((n) => /already/.test(n)), once.notes);
 ok('React imported once where it is used', (once.files['index-A.js'].match(/__aiondxReact\}from"\.\/vendor-A\.js"/g) || []).length === 1
   && (once.files['MessageList-A.js'].match(/__aiondxReact\}from"\.\/vendor-A\.js"/g) || []).length === 1);
 ok('the debug copy of every payload is gone', !/WS:msg/.test(once.files['index-A.js']));
@@ -140,6 +140,17 @@ let threw = '';
 try { patchAssets({ 'index-A.js': 'nothing here', 'vendor-A.js': vendor }); } catch (e) { threw = e.message; }
 ok('a changed bundle stops the build', /anchor not found/.test(threw), threw);
 ok('the helpers are whole statements', (() => { try { new Function(STREAM_HELPER + VARS_HELPER); return true; } catch (e) { return false; } })());
+
+{ // a chat the sidebar list leaves out
+  let t = 1000000; let asked = 0;
+  const f = new Function('Date', ASKED_HELPER + 'return __aiondxAsked;')({ now: () => t });
+  for (let i = 0; i < 500; i++) { if (f('archived')) asked++; t += 20; }
+  ok('500 pieces in 10 s reload the list once', asked === 1, asked);
+  ok('another chat is asked for on its own', f('new one') === true);
+  t += 30000;
+  ok('and again after 30 s, so a failed load is retried', f('archived') === true);
+  ok('the list reload is behind it', /if\(ud\.has\(t\)\|\|__aiondxAsked\(t\)&&or\(\),_Aa\(e\)\)/.test(once.files['index-A.js']));
+}
 
 console.log(ran - failed + ' passed, ' + failed + ' failed');
 process.exit(failed ? 1 : 0);
