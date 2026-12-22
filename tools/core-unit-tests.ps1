@@ -28,7 +28,8 @@ $env:CARGO_TARGET_DIR = Join-Path $wt 'target'
 $tmp = Join-Path $root '.tmp'
 New-Item -ItemType Directory -Force $tmp | Out-Null
 $log = Join-Path $tmp 'core-unit-tests.log'
-$argList = @('test', '--release', '--target', 'x86_64-pc-windows-msvc')
+# --no-fail-fast: one crate's failure used to stop cargo before the next crate's tests ran at all
+$argList = @('test', '--release', '--no-fail-fast', '--target', 'x86_64-pc-windows-msvc')
 # -Crates a,b through cmd /c arrives as one string
 $Crates = @($Crates | ForEach-Object { $_ -split ',' } | Where-Object { $_ })
 foreach ($c in $Crates) { $argList += @('-p', $c) }

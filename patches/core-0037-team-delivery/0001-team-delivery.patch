@@ -37,6 +37,59 @@ index 1c68c873..e19f8c25 100644
          }
      }
  
+diff --git a/crates/aionui-conversation/src/stream_relay.rs b/crates/aionui-conversation/src/stream_relay.rs
+index 31fd7595..e5188bf2 100644
+--- a/crates/aionui-conversation/src/stream_relay.rs
++++ b/crates/aionui-conversation/src/stream_relay.rs
+@@ -3039,6 +3039,34 @@ mod tests {
+         );
+     }
+ 
++    #[tokio::test]
++    async fn a_thinking_segment_whose_id_is_taken_is_saved_under_a_new_one() {
++        let repo = Arc::new(RecordingRepo::new());
++        let bus = Arc::new(aionui_realtime::BroadcastEventBus::new(64));
++        let relay = StreamRelay::new(
++            "conv-1".into(),
++            "assistant-msg".into(),
++            "turn-1".into(),
++            "user-1".into(),
++            repo.clone(),
++            bus,
++        );
++        for thought in ["first run", "run again"] {
++            let mut active_thinking = Some(ThinkingSegmentState {
++                id: "assistant-msg".into(),
++                buffer: thought.into(),
++                started_at: now_ms(),
++            });
++            relay.complete_active_thinking(&mut active_thinking).await;
++        }
++        let rows = repo.take_inserts();
++        assert_eq!(rows.len(), 2, "both kept: {rows:?}");
++        assert_eq!(rows[0].id, "assistant-msg");
++        assert_ne!(rows[1].id, "assistant-msg");
++        assert_eq!(rows[1].msg_id.as_deref(), Some(rows[1].id.as_str()));
++        assert!(rows[1].content.contains("run again"), "{}", rows[1].content);
++    }
++
+     // ── Helpers ──────────────────────────────────────────────────
+ 
+     /// Recording repo that captures insert/update calls for assertions.
+@@ -3234,7 +3262,12 @@ mod tests {
+             if self.foreign_key_failure.load(Ordering::Acquire) {
+                 return Err(DbError::Init("FOREIGN KEY constraint failed".into()));
+             }
+-            self.inserts.lock().unwrap().push(row.clone());
++            let mut inserts = self.inserts.lock().unwrap();
++            // as SQLite answers a second insert under one id
++            if inserts.iter().any(|message| message.id == row.id) {
++                return Err(DbError::Init("UNIQUE constraint failed: messages.id".into()));
++            }
++            inserts.push(row.clone());
+             Ok(())
+         }
+         async fn upsert_message(&self, _user_id: &str, row: &MessageRow) -> Result<(), DbError> {
 diff --git a/crates/aionui-team/src/event_loop.rs b/crates/aionui-team/src/event_loop.rs
 index e7126af3..2043122a 100644
 --- a/crates/aionui-team/src/event_loop.rs
@@ -224,10 +277,10 @@ index e7f6a39c..9b41592c 100644
          }
          if let Some(message_id) = mailbox_message_id {
 diff --git a/crates/aionui-team/src/work_coordinator/tests.rs b/crates/aionui-team/src/work_coordinator/tests.rs
-index 2803c4a4..a513bae6 100644
+index 2803c4a4..fc890a07 100644
 --- a/crates/aionui-team/src/work_coordinator/tests.rs
 +++ b/crates/aionui-team/src/work_coordinator/tests.rs
-@@ -589,6 +589,30 @@ fn delivery_failures_pause_after_three_attempts() {
+@@ -589,6 +589,37 @@ fn delivery_failures_pause_after_three_attempts() {
      assert_eq!(coordinator.next("lead-1"), ReconcileDecision::Quiescent);
  }
  
@@ -246,20 +299,27 @@ index 2803c4a4..a513bae6 100644
 +    // the message stays unread; while paused nothing retries it
 +    assert_eq!(coordinator.slot_snapshot("lead-1").unwrap().state, SlotPhase::Paused);
 +    assert_eq!(coordinator.next("lead-1"), ReconcileDecision::Quiescent);
-+    // resumed: it is read with the new message, and one failure does not pause the slot again at once
++    // resumed: the new message goes first, the kept one with the next batch, and one failure does not pause the slot again
 +    enqueue(&coordinator, WorkSource::UserMessage, "m2");
++    // the claim path reconciles every unread message before it claims, which is how the kept one is picked up again
++    coordinator.reconcile_mailbox("lead-1", &["m1".into(), "m2".into()], TeamRunTargetRole::Lead);
 +    let ReconcileDecision::Claim(resumed) = coordinator.next("lead-1") else {
 +        panic!("a resumed slot claims work");
 +    };
-+    assert!(resumed.mailbox_message_ids.contains(&"m1".to_owned()), "{:?}", resumed.mailbox_message_ids);
-+    assert!(coordinator.fail_batch(&resumed, "turn_failed").exhausted_message_ids.is_empty());
++    assert_eq!(coordinator.complete_batch(&resumed), CommitResult::Committed);
++    coordinator.reconcile_mailbox("lead-1", &["m1".into()], TeamRunTargetRole::Lead);
++    let ReconcileDecision::Claim(kept) = coordinator.next("lead-1") else {
++        panic!("the kept message is claimed");
++    };
++    assert_eq!(kept.mailbox_message_ids, vec!["m1".to_owned()]);
++    assert!(coordinator.fail_batch(&kept, "turn_failed").exhausted_message_ids.is_empty());
 +}
 +
  #[test]
  fn successful_retry_clears_the_consecutive_failure_count() {
      let coordinator = coordinator();
 diff --git a/crates/aionui-team/tests/e2e_team_flow.rs b/crates/aionui-team/tests/e2e_team_flow.rs
-index be23ebd4..e6f44011 100644
+index be23ebd4..1a602b59 100644
 --- a/crates/aionui-team/tests/e2e_team_flow.rs
 +++ b/crates/aionui-team/tests/e2e_team_flow.rs
 @@ -92,6 +92,7 @@ impl AgentTurnExecutionPort for RecordingTurnPort {
@@ -302,6 +362,18 @@ index be23ebd4..e6f44011 100644
              runtime: None,
          })
      }
+@@ -1807,9 +1812,10 @@ async fn repeated_start_failure_stops_after_three_attempts_and_marks_slot_error(
+         .expect("send_message must succeed");
+ 
+     wait_for_turn_request_count(&requests, 3).await;
+-    wait_for_unread_count(&session, "lead-1", 0).await;
+     tokio::time::sleep(Duration::from_millis(250)).await;
+     assert_eq!(requests.lock().unwrap().len(), 3, "delivery must not retry forever");
++    // core-0037: the message is kept for the resume, not marked read
++    wait_for_unread_count(&session, "lead-1", 1).await;
+     assert_eq!(
+         session.scheduler().get_status("lead-1").await.unwrap(),
+         aionui_team::TeammateStatus::Error
 diff --git a/crates/aionui-team/tests/session_service_integration.rs b/crates/aionui-team/tests/session_service_integration.rs
 index b833a9aa..48baa39d 100644
 --- a/crates/aionui-team/tests/session_service_integration.rs
