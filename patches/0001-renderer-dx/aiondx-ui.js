@@ -256,7 +256,7 @@
     '"Delivery retry limit reached" notice; those can be stale.';
 
   // Shared with agents; see the header.
-  var BUILD = '2026-12-22.1';
+  var BUILD = '2026-12-22.2';
   var PAGE_LOADED_AT = /[?&]dxopen=0(&|$)/.test(String(location.search || '')) ? 0 : Date.now();   // (the test harness passes dxopen=0) 2026-10-31: nothing the Loop does starts within a minute of the page opening, and a resume time that passed before it opened is dropped
   var SHARED_PREFIX = 'aiondx.loop.';
   var STATUS_PREFIX = 'aiondx.loopstatus.';
@@ -4438,20 +4438,39 @@
     render();
   }
 
-  var ticking = false;
+  // The Loops of one team (or chat) are checked one after another, so its nudges keep their spacing; teams run side by side, and one
+  // still being checked is left to finish. Until December 22nd, 2026 a single round went through every Loop in turn and reported in at
+  // its end: with the window busy, the engine's "last seen" passed 16 minutes and a timed resume went out minutes late.
+  var tickListing = false;
+  var tickRuns = {};   // team id or chat id -> its check in flight
   async function tick() {
-    if (disabled() || ticking) return;
-    ticking = true;
-    try { await tickAll(); } finally { ticking = false; }
+    if (disabled() || tickListing) return;
+    tickListing = true;
+    var groups = {};
+    try {
+      await pullShared();
+      // On-screen targets first (they carry a pill), then every saved one not already listed.
+      var list = targets();
+      var seen = {};
+      for (var j = 0; j < list.length; j++) seen[list[j].key] = true;
+      var stored = storedTargets();
+      for (var k = 0; k < stored.length; k++) if (!seen[stored[k].key]) { seen[stored[k].key] = true; list.push(stored[k]); }
+      list.forEach(function (t) {
+        var g = t.kind === 'team' ? t.teamId : t.convId;
+        (groups[g] = groups[g] || []).push(t);
+      });
+    } finally {
+      tickListing = false;
+    }
+    Object.keys(groups).forEach(function (g) {
+      if (tickRuns[g]) return;
+      var done = function () { delete tickRuns[g]; beat(); };
+      tickRuns[g] = tickGroup(groups[g]).then(done, done);
+    });
+    if (!Object.keys(groups).length) beat();
+    return Promise.all(Object.keys(tickRuns).map(function (g) { return tickRuns[g]; }));
   }
-  async function tickAll() {
-    await pullShared();
-    // On-screen targets first (they carry a pill), then every saved one not already listed.
-    var list = targets();
-    var seen = {};
-    for (var j = 0; j < list.length; j++) seen[list[j].key] = true;
-    var stored = storedTargets();
-    for (var k = 0; k < stored.length; k++) if (!seen[stored[k].key]) { seen[stored[k].key] = true; list.push(stored[k]); }
+  async function tickGroup(list) {
     for (var i = 0; i < list.length; i++) {
       var t = list[i];
       var s = state(t);
@@ -4461,8 +4480,8 @@
       } catch (e) {
         console.log('[dx] tick error ' + t.key, e);
       }
+      beat();   // after each Loop, not only at the end of a long list
     }
-    beat();
   }
 
   async function tickOne(t, s) {
@@ -14955,18 +14974,35 @@
   // 177 requests and 48 MB for a chat of 35,000 messages, on every open. AionCore patch core-0009 answers the same question in one request
   // (GET /api/conversations/{id}/anchors: each turn's id and two 120-character previews). The rail's loader calls this with its own loader as the
   // fall-back, which runs when AionCore is an older build or the request fails. The answer is shaped as the messages the rail's builder reads.
+  // At most two outlines at a time. A browser opens six connections to AionCore, and a team page asking for every lane's outline at
+  // once left all its other requests waiting behind them, for minutes with long chats (December 22nd, 2026).
+  var ANCHORS_AT_ONCE = 2;
+  var anchorWaiting = [], anchorRunning = 0;
+  function nextOutline() {
+    while (anchorRunning < ANCHORS_AT_ONCE && anchorWaiting.length) {
+      anchorRunning++;
+      anchorWaiting.shift()();
+    }
+  }
   window.__aionDxAnchors = function (id, fallback) {
-    return getJson('/api/conversations/' + encodeURIComponent(id) + '/anchors').then(function (r) {
-      var items = r && r.data && Array.isArray(r.data.items) ? r.data.items : null;
-      if (!items) throw new Error('no anchors');
-      var out = [];
-      for (var i = 0; i < items.length; i++) {
-        var a = items[i];
-        out.push({ id: a.message_id, msg_id: a.msg_id, type: 'text', position: 'right', hidden: false, content: { content: a.question } });
-        if (a.answer) out.push({ id: a.message_id + ':reply', type: 'text', position: 'left', hidden: false, content: { content: a.answer } });
-      }
-      return out;
-    }).catch(function () { return fallback(id, { contentMode: 'compact' }); });
+    return new Promise(function (resolve, reject) {
+      var done = function (give, value) { anchorRunning--; nextOutline(); give(value); };
+      anchorWaiting.push(function () {
+        getJson('/api/conversations/' + encodeURIComponent(id) + '/anchors').then(function (r) {
+          var items = r && r.data && Array.isArray(r.data.items) ? r.data.items : null;
+          if (!items) throw new Error('no anchors');
+          var out = [];
+          for (var i = 0; i < items.length; i++) {
+            var a = items[i];
+            out.push({ id: a.message_id, msg_id: a.msg_id, type: 'text', position: 'right', hidden: false, content: { content: a.question } });
+            if (a.answer) out.push({ id: a.message_id + ':reply', type: 'text', position: 'left', hidden: false, content: { content: a.answer } });
+          }
+          return out;
+        }).catch(function () { return fallback(id, { contentMode: 'compact' }); })
+          .then(function (v) { done(resolve, v); }, function (e) { done(reject, e); });
+      });
+      nextOutline();
+    });
   };
   /** The link a click was on, also inside a shadow root (AionUi draws replies in one): the first <a href> on the event's composed path. */
   function linkOf(ev) {
@@ -16223,7 +16259,7 @@
     // the release being built: its date is set the day it is released (the Changelog shows it)
     release: '0.28.16', date: '2026-12-22',
     items: [
-      ['Big teams stay responsive', 'Many agents replying at once no longer freeze the window. Lanes scrolled out of view update about once a second and catch up the moment you scroll to them. A long chat out of view keeps its newest messages; scroll up to load the older ones.'],
+      ['Big teams stay responsive', 'Many agents replying at once no longer freeze the window. Lanes scrolled out of view update about once a second and catch up the moment you scroll to them. A long chat out of view keeps its newest messages; scroll up to load the older ones, which now come quickly in chats of any length.'],
       ['On time while minimized', 'The Loop, scheduled sends and account requests run on time when AionDX is minimized or covered. They could run a minute or more late.'],
       ['A lead sees who is idle', 'A team lead\u2019s Loop nudge names the teammates that are idle or paused, with their open tasks and usage. To switch it off: Settings, The Loop, Tell a team lead who is idle.'],
       ['A teammate that fails keeps its messages', 'When a teammate cannot take its messages (a usage limit, for one), they are kept until you or the lead resume it, and the lead is told why it failed.'],

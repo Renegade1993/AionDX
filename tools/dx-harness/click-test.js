@@ -487,6 +487,24 @@ async function pageTarget() {
       check(sc, 'loop stays on through the pause', (await label('[data-slot-id="slotB"]')) === 'Loop · On');
     }
 
+    // Teams and chats are checked side by side: one that never gets its answer holds up only itself (December 22nd, 2026: one round
+    // through every Loop in turn left a timed resume waiting behind slow ones).
+    {
+      const sc = 'loop-side-by-side';
+      await load('team=1&theme=light');
+      await armVia('[data-slot-id="slotB"]');
+      await js(`(() => {
+        window.__stub.routes['GET /api/conversations/stuckcheck01'] = { success: true, data: { status: 'finished', runtime: { state: 'idle', is_processing: false } } };
+        localStorage.setItem('aionui.dx.stuckcheck01', JSON.stringify({ on: true, msg: 'continue' }));
+        const f = window.fetch; window.__hung = 0;
+        window.fetch = function (u, o) { if (/teams\\/team1\\/run-state/.test(String(u))) { window.__hung++; return new Promise(function () {}); } return f.apply(this, arguments); };
+        window.__calls.length = 0; window.__aionDx.tickNow(); return 0; })()`);
+      await sleep(1500);
+      const got = await js(`({ hung: window.__hung, chat: window.__calls.some(c => c.path === '/api/conversations/stuckcheck01') })`);
+      check(sc, "a chat's Loop is checked while a team's answer never comes", got && got.hung > 0 && got.chat === true, JSON.stringify(got));
+      await js(`localStorage.removeItem('aionui.dx.stuckcheck01'); 0`);
+    }
+
     // 0.28.12: a paused lane whose last turn failed on its account's usage limit, in the agent's own words with a time
     // (December 16th, 2026: a ChatGPT lead was resumed 9 times into "You've hit your usage limit ... try again at 6:40 PM").
     {
