@@ -30,6 +30,11 @@ try {
     check('a placed team in a project keeps its docs in its own folder, inside its package', w.docsDir === path.join(tws, 'DX Docs') && w.project === 'atlas' && w.placed === pkg, JSON.stringify(w));
     const deep = path.join(tws, 'sub', 'deeper');
     fs.mkdirSync(deep, { recursive: true });
+    // December 19th, 2026: a moved chat whose docs are already in its project keeps them on its list
+    { const pd = path.join(proj, 'DX Docs'); fs.mkdirSync(pd, { recursive: true }); fs.writeFileSync(path.join(pd, 'open-plan.md'), '# Open plan\n');
+      const w2 = D.resolveRoot({ dataDir: data, convId: 'm1', teamId: 't1abcdef-0000', workspace: tws });
+      check('a placed chat with no docs of its own and docs in its project keeps the project\'s', w2.docsDir === pd && w2.project === 'atlas', JSON.stringify(w2));
+      fs.rmSync(pd, { recursive: true, force: true }); }
     check('a working folder further inside the package counts too', D.resolveRoot({ dataDir: data, teamId: 't1abcdef-0000', workspace: deep }).docsDir === path.join(deep, 'DX Docs'));
     // a folder several chats share moves beside their packages under its own name
     const shared = path.join(place, 'shared-project'), cpkg = path.join(place, 'Notes (c5c5c5c5)');

@@ -2140,16 +2140,36 @@ namespace AionDx
         {
             var eng = DxEngine();
             var id = Id(false);
-            string team = null;
-            try { var ctx = LoadContext(); if (ctx.Self.Kind == "team") team = ctx.Self.TeamId; } catch (ToolError) { }
+            // The panel asks with the chat's own folder (the lead's, in a team), so this does too. Sending the folder the agent's shell is in
+            // made the two read different folders once the agent had moved (December 19th, 2026).
+            string team = null, conv = id.ConvId, ws = null;
+            try
+            {
+                var ctx = LoadContext();
+                if (ctx.Self.Kind == "team")
+                {
+                    team = ctx.Self.TeamId;
+                    var lead = ctx.Members.FirstOrDefault(m => string.Equals(m.Role, "lead", StringComparison.OrdinalIgnoreCase));
+                    if (lead != null && !string.IsNullOrEmpty(lead.ConvId)) conv = lead.ConvId;
+                }
+            }
+            catch (ToolError) { }
+            try
+            {
+                var c = Api("GET", "/api/conversations/" + Uri.EscapeDataString(conv), null) as Dictionary<string, object>;
+                var extra = c != null && c.ContainsKey("extra") ? c["extra"] as Dictionary<string, object> : null;
+                if (extra != null) ws = Str(extra, "workspace");
+            }
+            catch (Exception) { }
+            if (string.IsNullOrEmpty(ws) || !Directory.Exists(ws)) ws = Environment.CurrentDirectory;
             var tmp = Path.Combine(Path.GetTempPath(), "aiondx-dxdoc-" + Guid.NewGuid().ToString("N") + ".json");
             File.WriteAllText(tmp, Json.Serialize(args ?? new Dictionary<string, object>()), new UTF8Encoding(false));
             try
             {
                 var psi = new System.Diagnostics.ProcessStartInfo(eng.Item2) { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true,
                     StandardOutputEncoding = Encoding.UTF8, WorkingDirectory = Environment.CurrentDirectory };
-                psi.Arguments = Q(eng.Item1) + " " + cmd + " --data-dir " + Q(DxDataDir()) + " --conv " + Q(id.ConvId) + (team != null ? " --team " + Q(team) : "") +
-                    " --workspace " + Q(Environment.CurrentDirectory) + " --json-file " + Q(tmp);
+                psi.Arguments = Q(eng.Item1) + " " + cmd + " --data-dir " + Q(DxDataDir()) + " --conv " + Q(conv) + (team != null ? " --team " + Q(team) : "") +
+                    " --workspace " + Q(ws) + " --json-file " + Q(tmp);
                 psi.EnvironmentVariables["ELECTRON_RUN_AS_NODE"] = "1";
                 using (var p = System.Diagnostics.Process.Start(psi))
                 {

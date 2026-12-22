@@ -66,5 +66,10 @@ check('an unknown colour is ignored; a cell pipe stays in its cell', H('| a {.bg
 check('a quote', H('> said\n> twice'), '<blockquote><p>said<br>twice</p></blockquote>');
 check('a rule', H('a\n\n---\n\nb'), '<p>a</p>\n<hr>\n<p>b</p>');
 check('a paragraph ends where a list starts', H('Intro\n- one'), '<p>Intro</p>\n<ul><li>one</li></ul>');
+// December 19th, 2026: a click was said to record another option; quotes and brackets in an option come through whole, in order
+const opts = ['GitHub\'s private no-reply address (recommended: keeps "mine" out)', 'Your Gmail address'];
+const cq = H('```choice\n' + JSON.stringify({ question: 'Which email?', options: opts }) + '\n```');
+const back = (cq.match(/data-opt="[^"]*"/g) || []).map((x) => x.slice(10, -1).replace(/&#39;/g, "'").replace(/&quot;/g, '"').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&'));
+check('each option keeps its own words through the question block', JSON.stringify(back), JSON.stringify(opts));
 console.log(`\n${pass}/${pass + fail} passed`);
 process.exit(fail ? 1 : 0);

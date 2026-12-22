@@ -112,21 +112,22 @@ function placedIn(ws, ids) {
 }
 const hasDocs = (dir) => { try { return fs.readdirSync(dir).some((f) => f.endsWith('.md') && ID_RE.test(f.slice(0, -3))); } catch { return false; } };
 
-/** Where a chat's docs live. Its own working folder when docs are already there, or when the chat was moved to a place of the user's
- *  choosing (the docs go wherever the chat goes, and travel with it); otherwise its bound project's root; otherwise its working folder.
- *  The project's docs still show under All docs. */
+/** Where a chat's docs live. Its own working folder when docs are already there; when the chat was moved to a place of the user's choosing
+ *  and its project holds no docs yet (the docs go wherever the chat goes, and travel with it); otherwise its bound project's root; otherwise
+ *  its working folder. The project's docs still show under All docs. A moved chat whose docs are already in its project keeps them on its
+ *  own list (December 19th, 2026: the panel said "no docs in this chat" while the agent wrote one there). */
 function resolveRoot(o) {
   const opts = o || {};
   let project = null, root = null;
   const ws = opts.workspace && fs.existsSync(opts.workspace) ? path.resolve(opts.workspace) : null;
   const placed = ws ? placedIn(ws, [opts.teamId, opts.convId]) : null;
-  if (ws && (placed || hasDocs(path.join(ws, DOCS_FOLDER)))) root = ws;
+  if (ws && hasDocs(path.join(ws, DOCS_FOLDER))) root = ws;
   const reg = opts.dataDir ? readJson(path.join(opts.dataDir, 'aiondx-projects.json')) : null;
   if (reg) {
     const b = reg.bindings || {};
     const key = (opts.convId && b['conv:' + opts.convId]) || (opts.teamId && b['team:' + opts.teamId]) || null;
     const p = key && reg.projects && reg.projects[key];
-    if (p && p.root && fs.existsSync(p.root)) { project = key; if (!root) root = p.root; }
+    if (p && p.root && fs.existsSync(p.root)) { project = key; if (!root) root = placed && !hasDocs(path.join(p.root, DOCS_FOLDER)) ? ws : p.root; }
   }
   if (!root && ws) root = ws;
   if (!root) return null;

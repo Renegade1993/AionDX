@@ -1175,6 +1175,16 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     check('doc update fills a section and names what is left to write', dr.status === 0 && /Still to write: "Risks"\./.test(dr.stdout), dr.stdout);
     dr = await dxRun(['doc', 'list']);
     check('doc list shows it with one section to write', dr.status === 0 && /^plan {2}Plan {2}\(1 to write\)/.test(dr.stdout), dr.stdout);
+    // December 19th, 2026: the chat's own folder, as the panel asks, wherever the agent's shell has moved to
+    showWorkspace = path.join(dxRoot, 'chatfolder'); fs.mkdirSync(showWorkspace, { recursive: true });
+    const other = await new Promise((resolve) => {
+      const ch = spawn(CLI, ['doc', 'where'], { env: Object.assign({}, dxEnv, cliEnv('convShow'), { AIONDX_DXDOCS: dxEnv.AIONDX_DXDOCS, AIONDX_DATA_DIR: dxData, PATH: process.env.PATH }), cwd: dxRoot, windowsHide: true });
+      children.push(ch); let out = '';
+      ch.stdout.on('data', (d) => { out += d; }); ch.stderr.on('data', (d) => { out += d; });
+      ch.on('close', (code) => resolve({ status: code, stdout: out }));
+    });
+    check('doc where asks with the chat\'s own folder, not the shell\'s', other.status === 0 && other.stdout.indexOf(path.join(showWorkspace, 'DX Docs')) >= 0, other.stdout);
+    showWorkspace = null;
     fs.writeFileSync(path.join(dxRoot, 'b.json'), JSON.stringify({ doc: 'plan', ops: [{ op: 'replace_section', heading: 'Nope', body: 'x' }] }));
     dr = await dxRun(['doc', 'update', '--json-file', path.join(dxRoot, 'b.json')]);
     check('a bad update says which sections there are, and exits 1', dr.status === 1 && /No section "Nope"\. Sections: "Goals", "Risks"\./.test(dr.stdout), dr.stdout);
