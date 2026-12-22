@@ -1,0 +1,324 @@
+diff --git a/crates/aionui-app/src/router/team_conversation_adapters.rs b/crates/aionui-app/src/router/team_conversation_adapters.rs
+index 8e9ae322..1184c570 100644
+--- a/crates/aionui-app/src/router/team_conversation_adapters.rs
++++ b/crates/aionui-app/src/router/team_conversation_adapters.rs
+@@ -180,6 +180,7 @@ impl AgentTurnExecutionPort for TeamConversationAdapters {
+                 ConversationAgentTurnStatus::Completed => AgentTurnStatus::Completed,
+                 ConversationAgentTurnStatus::Failed => AgentTurnStatus::Failed,
+             },
++            error_message: outcome.error_message,
+             runtime: Some(outcome.runtime),
+         })
+     }
+diff --git a/crates/aionui-conversation/src/stream_persistence.rs b/crates/aionui-conversation/src/stream_persistence.rs
+index 1c68c873..e19f8c25 100644
+--- a/crates/aionui-conversation/src/stream_persistence.rs
++++ b/crates/aionui-conversation/src/stream_persistence.rs
+@@ -439,7 +439,21 @@ impl StreamPersistenceAdapter {
+             backend_turn_id: self.current_backend_turn_id(),
+         };
+         if let Err(e) = self.repo.insert_message(&self.user_id, &row).await {
+-            log_persist_error(&e, "Failed to persist thinking message");
++            // A turn run again under the same message id mints its first segment under it too, and the row from the first
++            // run is there: keep both, this one under a new id (December 21st, 2026: the thinking was lost on reload).
++            if e.to_string().contains("UNIQUE constraint failed: messages.id") {
++                let id = ConversationService::mint_msg_id();
++                let again = MessageRow {
++                    id: id.clone(),
++                    msg_id: Some(id),
++                    ..row
++                };
++                if let Err(e) = self.repo.insert_message(&self.user_id, &again).await {
++                    log_persist_error(&e, "Failed to persist thinking message");
++                }
++            } else {
++                log_persist_error(&e, "Failed to persist thinking message");
++            }
+         }
+     }
+ 
+diff --git a/crates/aionui-team/src/event_loop.rs b/crates/aionui-team/src/event_loop.rs
+index e7126af3..2043122a 100644
+--- a/crates/aionui-team/src/event_loop.rs
++++ b/crates/aionui-team/src/event_loop.rs
+@@ -331,7 +331,7 @@ async fn execute_and_finalize(ctx: &AgentLoopContext, batch: WorkBatch, input: W
+                 "agent turn start failed"
+             );
+             let failure = ctx.session.work_coordinator().fail_batch(&batch, "turn_start_failed");
+-            finalize_failed_delivery(ctx, &batch, &failure).await;
++            finalize_failed_delivery(ctx, &batch, &failure, Some(&error.to_string())).await;
+             let _ = ctx.scheduler.set_status(&ctx.slot_id, TeammateStatus::Error).await;
+             return ExecuteResult::ContinueDraining;
+         }
+@@ -351,7 +351,7 @@ async fn execute_and_finalize(ctx: &AgentLoopContext, batch: WorkBatch, input: W
+         )
+     } else {
+         let failure = ctx.session.work_coordinator().fail_batch(&batch, "turn_failed");
+-        finalize_failed_delivery(ctx, &batch, &failure).await;
++        finalize_failed_delivery(ctx, &batch, &failure, outcome.error_message.as_deref()).await;
+         let _ = ctx.scheduler.set_status(&ctx.slot_id, TeammateStatus::Error).await;
+         (
+             (failure.commit_result == CommitResult::Committed).then_some(TeamRunStatus::Failed),
+@@ -409,7 +409,12 @@ async fn finalize_scheduler_turn(ctx: &AgentLoopContext) {
+     }
+ }
+ 
+-async fn finalize_failed_delivery(ctx: &AgentLoopContext, batch: &WorkBatch, failure: &BatchFailureResult) {
++async fn finalize_failed_delivery(
++    ctx: &AgentLoopContext,
++    batch: &WorkBatch,
++    failure: &BatchFailureResult,
++    reason: Option<&str>,
++) {
+     if failure.exhausted_message_ids.is_empty() {
+         return;
+     }
+@@ -418,14 +423,16 @@ async fn finalize_failed_delivery(ctx: &AgentLoopContext, batch: &WorkBatch, fai
+         slot_id = %ctx.slot_id,
+         batch_id = %batch.batch_id,
+         exhausted_message_count = failure.exhausted_message_ids.len(),
+-        "team batch delivery retry limit reached; messages abandoned and slot paused"
++        reason,
++        "team batch delivery retry limit reached; slot paused, messages kept unread"
+     );
+-    mark_message_ids_read(ctx, batch, &failure.exhausted_message_ids).await;
++    // The messages stay unread: the slot is paused, so nothing retries them until a user or lead resumes it, and then it reads
++    // them. Marking them read lost them, and a provider's usage limit dropped a lead's orders within seconds (December 20th, 2026).
+     // The slot is now paused and only a user or lead intervention can resume it,
+     // so the lead has to hear about it or it will wait on a teammate forever.
+     if let Err(error) = ctx
+         .session
+-        .notify_leader_delivery_exhausted(&ctx.slot_id, failure.exhausted_message_ids.len())
++        .notify_leader_delivery_exhausted(&ctx.slot_id, failure.exhausted_message_ids.len(), reason)
+         .await
+     {
+         warn!(
+diff --git a/crates/aionui-team/src/ports.rs b/crates/aionui-team/src/ports.rs
+index 58fe7b8e..0e5098af 100644
+--- a/crates/aionui-team/src/ports.rs
++++ b/crates/aionui-team/src/ports.rs
+@@ -229,6 +229,8 @@ pub struct AgentTurnOutcome {
+     pub conversation_id: String,
+     pub turn_id: String,
+     pub status: AgentTurnStatus,
++    /// Why a failed turn failed, in the words the chat shows (a provider's usage limit, a sign-in).
++    pub error_message: Option<String>,
+     pub runtime: Option<ConversationRuntimeSummary>,
+ }
+ 
+diff --git a/crates/aionui-team/src/session.rs b/crates/aionui-team/src/session.rs
+index 7b3823cb..dfa4b0db 100644
+--- a/crates/aionui-team/src/session.rs
++++ b/crates/aionui-team/src/session.rs
+@@ -2496,7 +2496,8 @@ impl TeamSession {
+     pub(crate) async fn notify_leader_delivery_exhausted(
+         &self,
+         slot_id: &str,
+-        abandoned_count: usize,
++        undelivered: usize,
++        reason: Option<&str>,
+     ) -> Result<(), TeamError> {
+         let Some(lead_slot_id) = self.scheduler.find_lead_slot_id().await else {
+             return Ok(());
+@@ -2505,12 +2506,7 @@ impl TeamSession {
+             // The lead itself stalled; there is no higher authority to notify.
+             return Ok(());
+         }
+-        let content = format!(
+-            "Teammate {slot_id} could not process {abandoned_count} queued message(s) after \
+-             {MAX_MESSAGE_DELIVERY_FAILURES} delivery attempts. Those messages were dropped and the \
+-             teammate is now paused: it will not pick up new work until you interrupt it with \
+-             team_interrupt_agent or the user intervenes. Check on it before assigning more work."
+-        );
++        let content = delivery_exhausted_notice(slot_id, undelivered, reason);
+         self.mailbox
+             .write(
+                 &self.team.id,
+@@ -2583,6 +2579,26 @@ pub(crate) fn spawn_attach_agent_process_bg(
+     });
+ }
+ 
++/// What a lead reads when a teammate's deliveries kept failing: why, that the messages are kept, and how to go on.
++pub(crate) fn delivery_exhausted_notice(slot_id: &str, undelivered: usize, reason: Option<&str>) -> String {
++    let why = reason
++        .map(str::trim)
++        .filter(|r| !r.is_empty())
++        .map(|r| {
++            let line: String = r.split_whitespace().collect::<Vec<_>>().join(" ");
++            let cut: String = line.chars().take(300).collect();
++            let more = if line.chars().count() > 300 { "..." } else { "" };
++            format!(" The last attempt failed with: {cut}{more}")
++        })
++        .unwrap_or_default();
++    format!(
++        "Teammate {slot_id} could not process {undelivered} queued message(s) after \
++         {MAX_MESSAGE_DELIVERY_FAILURES} delivery attempts.{why} The messages are kept and the teammate is paused: \
++         interrupt it with team_interrupt_agent, or have the user send to it, and it reads them. If the reason is a \
++         usage limit, wait for the limit to reset first."
++    )
++}
++
+ /// AionDX core-0018: how a teammate's message reads when it arrives inside a running turn. It names the sender as the wake
+ /// payload does (`From \`slot\` [message]`) and says it came mid-turn, so the agent folds it into what it is doing.
+ pub(crate) fn midturn_teammate_text(from_name: &str, from_slot_id: &str, content: &str) -> String {
+@@ -2929,6 +2945,18 @@ async fn cleanup_stale_attach(
+ 
+ #[cfg(test)]
+ mod tests {
++    #[test]
++    fn the_lead_is_told_why_and_that_the_messages_are_kept() {
++        let told = super::delivery_exhausted_notice("slot-w", 2, Some("You've hit your usage limit.\n  Try again at 3 PM."));
++        assert!(told.contains("could not process 2 queued message(s)"), "{told}");
++        assert!(told.contains("failed with: You've hit your usage limit. Try again at 3 PM."), "{told}");
++        assert!(told.contains("The messages are kept"), "{told}");
++        let long = "x".repeat(900);
++        let cut = super::delivery_exhausted_notice("slot-w", 1, Some(&long));
++        assert!(cut.contains(&format!("{}...", "x".repeat(300))) && !cut.contains(&"x".repeat(301)), "{cut}");
++        assert!(!super::delivery_exhausted_notice("slot-w", 1, None).contains("failed with"));
++    }
++
+     use super::*;
+     use crate::event_loop::AgentLoopContext;
+     use crate::test_utils::MockTeamRepo;
+@@ -2989,6 +3017,7 @@ mod tests {
+                 conversation_id: request.conversation_id,
+                 turn_id: "turn-background".into(),
+                 status: crate::ports::AgentTurnStatus::Completed,
++                error_message: None,
+                 runtime: None,
+             })
+         }
+@@ -3041,6 +3070,7 @@ mod tests {
+                 conversation_id: request.conversation_id,
+                 turn_id: "turn-test".into(),
+                 status: crate::ports::AgentTurnStatus::Completed,
++                error_message: None,
+                 runtime: None,
+             })
+         }
+diff --git a/crates/aionui-team/src/test_utils.rs b/crates/aionui-team/src/test_utils.rs
+index 6adbd027..72210813 100644
+--- a/crates/aionui-team/src/test_utils.rs
++++ b/crates/aionui-team/src/test_utils.rs
+@@ -1707,6 +1707,7 @@ pub(crate) mod workspace_harness {
+                 conversation_id: request.conversation_id,
+                 turn_id: "turn-test".into(),
+                 status: AgentTurnStatus::Completed,
++                error_message: None,
+                 runtime: None,
+             })
+         }
+diff --git a/crates/aionui-team/src/work_coordinator/coordinator.rs b/crates/aionui-team/src/work_coordinator/coordinator.rs
+index e7f6a39c..9b41592c 100644
+--- a/crates/aionui-team/src/work_coordinator/coordinator.rs
++++ b/crates/aionui-team/src/work_coordinator/coordinator.rs
+@@ -266,6 +266,10 @@ impl SlotWorkCoordinator {
+         state.intents.insert(intent_id.clone(), intent.clone());
+         let slot = state.slots.get_mut(&lease.slot_id).expect("validated slot exists");
+         if lease.source.resumes_paused_slot() {
++            if slot.paused {
++                // resumed after failed deliveries: the kept messages get their full number of attempts again
++                slot.delivery_failure_counts.clear();
++            }
+             slot.paused = false;
+         }
+         if let Some(message_id) = mailbox_message_id {
+diff --git a/crates/aionui-team/src/work_coordinator/tests.rs b/crates/aionui-team/src/work_coordinator/tests.rs
+index 2803c4a4..a513bae6 100644
+--- a/crates/aionui-team/src/work_coordinator/tests.rs
++++ b/crates/aionui-team/src/work_coordinator/tests.rs
+@@ -589,6 +589,30 @@ fn delivery_failures_pause_after_three_attempts() {
+     assert_eq!(coordinator.next("lead-1"), ReconcileDecision::Quiescent);
+ }
+ 
++#[test]
++fn kept_messages_wait_while_paused_and_are_read_on_resume_with_fresh_attempts() {
++    let coordinator = coordinator();
++    coordinator.set_runtime_constraint("lead-1", RuntimeConstraint::Ready);
++    enqueue(&coordinator, WorkSource::UserMessage, "m1");
++    for _ in 1..=MAX_MESSAGE_DELIVERY_FAILURES {
++        let ReconcileDecision::Claim(batch) = coordinator.next("lead-1") else {
++            panic!("claimable until the limit");
++        };
++        coordinator.fail_batch(&batch, "turn_failed");
++        coordinator.reconcile_mailbox("lead-1", &["m1".into()], TeamRunTargetRole::Lead);
++    }
++    // the message stays unread; while paused nothing retries it
++    assert_eq!(coordinator.slot_snapshot("lead-1").unwrap().state, SlotPhase::Paused);
++    assert_eq!(coordinator.next("lead-1"), ReconcileDecision::Quiescent);
++    // resumed: it is read with the new message, and one failure does not pause the slot again at once
++    enqueue(&coordinator, WorkSource::UserMessage, "m2");
++    let ReconcileDecision::Claim(resumed) = coordinator.next("lead-1") else {
++        panic!("a resumed slot claims work");
++    };
++    assert!(resumed.mailbox_message_ids.contains(&"m1".to_owned()), "{:?}", resumed.mailbox_message_ids);
++    assert!(coordinator.fail_batch(&resumed, "turn_failed").exhausted_message_ids.is_empty());
++}
++
+ #[test]
+ fn successful_retry_clears_the_consecutive_failure_count() {
+     let coordinator = coordinator();
+diff --git a/crates/aionui-team/tests/e2e_team_flow.rs b/crates/aionui-team/tests/e2e_team_flow.rs
+index be23ebd4..e6f44011 100644
+--- a/crates/aionui-team/tests/e2e_team_flow.rs
++++ b/crates/aionui-team/tests/e2e_team_flow.rs
+@@ -92,6 +92,7 @@ impl AgentTurnExecutionPort for RecordingTurnPort {
+             conversation_id: request.conversation_id,
+             turn_id,
+             status: AgentTurnStatus::Completed,
++            error_message: None,
+             runtime: None,
+         })
+     }
+@@ -157,6 +158,7 @@ impl AgentTurnExecutionPort for ErrorBeforeStartTurnPort {
+             conversation_id: request.conversation_id,
+             turn_id,
+             status: AgentTurnStatus::Completed,
++            error_message: None,
+             runtime: None,
+         })
+     }
+@@ -221,6 +223,7 @@ impl AgentTurnExecutionPort for StartedThenFailedTurnPort {
+             } else {
+                 AgentTurnStatus::Completed
+             },
++            error_message: None,
+             runtime: None,
+         })
+     }
+@@ -283,6 +286,7 @@ impl AgentTurnExecutionPort for HoldFirstRunningTurnPort {
+             conversation_id: request.conversation_id,
+             turn_id,
+             status: AgentTurnStatus::Completed,
++            error_message: None,
+             runtime: None,
+         })
+     }
+@@ -321,6 +325,7 @@ impl AgentTurnExecutionPort for BlockingStartTurnPort {
+             conversation_id: request.conversation_id,
+             turn_id: "turn-late-start".into(),
+             status: AgentTurnStatus::Completed,
++            error_message: None,
+             runtime: None,
+         })
+     }
+diff --git a/crates/aionui-team/tests/session_service_integration.rs b/crates/aionui-team/tests/session_service_integration.rs
+index b833a9aa..48baa39d 100644
+--- a/crates/aionui-team/tests/session_service_integration.rs
++++ b/crates/aionui-team/tests/session_service_integration.rs
+@@ -289,6 +289,7 @@ impl AgentTurnExecutionPort for NoopTurnPort {
+             conversation_id: request.conversation_id,
+             turn_id: "turn-test".into(),
+             status: AgentTurnStatus::Completed,
++            error_message: None,
+             runtime: None,
+         })
+     }
+@@ -317,6 +318,7 @@ impl AgentTurnExecutionPort for RecordingTurnPort {
+             conversation_id: request.conversation_id,
+             turn_id: "turn-recorded".into(),
+             status: AgentTurnStatus::Completed,
++            error_message: None,
+             runtime: None,
+         })
+     }
