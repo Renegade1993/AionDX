@@ -525,6 +525,26 @@ async function pageTarget() {
       check(sc, 'then resumes the lead, telling it to trust run-state', toA.length === 1 && toA[0].body.content.indexOf(RESUME_LEAD) === 0 && /run-state/.test(toA[0].body.content), JSON.stringify(toA));
     }
 
+    // A lead's plain nudge names the teammates doing nothing, with their open tasks (December 22nd, 2026); a teammate's does not.
+    {
+      const sc = 'lead-idle';
+      await load('team=1&theme=light');
+      await armVia('[data-slot-id="slotA"]');
+      await setSlot('slotA', 'idle');
+      await js(`(() => { window.__stub.routes['GET /api/teams/team1/tasks'] = { success: true, data: [
+        { id: 't1', owner: 'slotB', status: 'pending', subject: 'a' }, { id: 't2', owner: 'slotB', status: 'completed', subject: 'b' } ] }; return 0; })()`);
+      await js('window.__calls.length = 0; 0');
+      await js('window.__aionDx.tickNow()');
+      const toA = await posts('/api/teams/team1/agents/slotA/messages');
+      check(sc, 'the lead is told which teammate is idle, with its open tasks', toA.length === 1 && /\[Idle teammates: Worker \(1 open task[,)]/.test(toA[0].body.content) && /say why not/.test(toA[0].body.content), JSON.stringify(toA));
+      await load('team=1&theme=light');
+      await armVia('[data-slot-id="slotB"]');
+      await js('window.__calls.length = 0; 0');
+      await js('window.__aionDx.tickNow()');
+      const toB = await posts('/api/teams/team1/agents/slotB/messages');
+      check(sc, 'a teammate\'s nudge carries no such line', toB.length === 1 && !/Idle teammates/.test(toB[0].body.content), JSON.stringify(toB));
+    }
+
     // The button: round, icon only, 28 x 28 like the composer's other circle buttons, in every
     // chat; grey off, primary colour on, amber while holding back. (It was a labelled pill until
     // 2026-09-23; a request: too wide for team columns.)
