@@ -133,6 +133,10 @@ try {
   $c = Run $rustup $args3 $wt $null
   if ($c -ne 0) { throw "rustup toolchain install exit $c" }
 
+  # 3b. What AionDX may not hand on is left out of the program (Anthropic's pdf skill; tools\core-strip-unlicensed.js).
+  $c = Run (Get-Command node -ErrorAction Stop).Source @("`"$root\tools\core-strip-unlicensed.js`"", "`"$wt`"") $root $null
+  if ($c -ne 0) { throw "core-strip-unlicensed exit $c" }
+
   # 4. AionDX's AionCore patches.
   if ($Patched) {
     $list = Get-ChildItem -Path (Join-Path $root 'patches') -Directory -Filter 'core-*' | Sort-Object Name | ForEach-Object { Get-ChildItem -LiteralPath $_.FullName -Filter '*.patch' | Sort-Object Name }
