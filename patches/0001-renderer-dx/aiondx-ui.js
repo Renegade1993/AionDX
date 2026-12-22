@@ -256,7 +256,7 @@
     '"Delivery retry limit reached" notice; those can be stale.';
 
   // Shared with agents; see the header.
-  var BUILD = '2026-12-21.3';
+  var BUILD = '2026-12-22.1';
   var PAGE_LOADED_AT = /[?&]dxopen=0(&|$)/.test(String(location.search || '')) ? 0 : Date.now();   // (the test harness passes dxopen=0) 2026-10-31: nothing the Loop does starts within a minute of the page opening, and a resume time that passed before it opened is dropped
   var SHARED_PREFIX = 'aiondx.loop.';
   var STATUS_PREFIX = 'aiondx.loopstatus.';
@@ -16221,8 +16221,16 @@
   // opens on the Welcome screen, marks it seen without showing it.
   var WHATS_NEW = {
     // the release being built: its date is set the day it is released (the Changelog shows it)
-    release: '0.28.15', date: '2026-12-21',
+    release: '0.28.16', date: '2026-12-22',
     items: [
+      ['Big teams stay responsive', 'Many agents replying at once no longer freeze the window. Lanes scrolled out of view update about once a second and catch up the moment you scroll to them. A long chat out of view keeps its newest messages; scroll up to load the older ones.'],
+      ['On time while minimized', 'The Loop, scheduled sends and account requests run on time when AionDX is minimized or covered. They could run a minute or more late.'],
+      ['A lead sees who is idle', 'A team lead\u2019s Loop nudge names the teammates that are idle or paused, with their open tasks and usage. To switch it off: Settings, The Loop, Tell a team lead who is idle.'],
+      ['A teammate that fails keeps its messages', 'When a teammate cannot take its messages (a usage limit, for one), they are kept until you or the lead resume it, and the lead is told why it failed.'],
+      ['Fixes', 'Enter that confirms an input-method choice no longer sends the message, and on a touch screen Enter adds a line. Copying works when the clipboard refuses. A lane moved while off screen now moves, and aiondx member list shows the account it was moved to. DX Docs a team wrote in its working folder are found again.'],
+    ],
+    // 0.28.15 came before; its items follow for anyone updating from earlier
+    earlier: [{ release: '0.28.15', date: '2026-12-21', items: [
       ['Usage meters in the top bar', 'The bar beside a chat\u2019s or team\u2019s name shows one meter for each Claude and ChatGPT plan in use there, with the 5-hour and weekly figures. Point at one for the reset times; click a Claude one for usage alerts. To have the bars on each agent\u2019s button and lane tab as before, right-click a meter and choose Usage meter settings.'],
       ['Right-click to reach a setting', 'Right-click a usage meter, an agent button, a team lane\u2019s tab, the Loop button, the context ring, the Stop button or a voice button and choose its setting: Settings opens at that option, which flashes.'],
       ['You choose what wakes a team lead', 'Idle notices no longer wake a team\u2019s lead. Press Lead wakes in a team\u2019s top bar to keep the lead quiet while you work with a teammate, or right-click a teammate\u2019s tab to choose what it may wake the lead for. What did not wake the lead goes along with its next turn, and a message sent twice arrives once.'],
@@ -16230,9 +16238,7 @@
       ['Chats stay at the bottom', 'A chat you leave at the newest message stays there while the reply streams in, until you scroll up. The arrow takes you back and keeps you there.'],
       ['Current models at every start', 'Each start asks every plan in use for its models: Claude, ChatGPT and your other agents. Claude\u2019s are shown with their version numbers.'],
       ['Fixes', 'DX Docs > This chat shows the doc your agent writes, also after the agent\u2019s shell has moved to another folder. A menu taller than the window scrolls.'],
-    ],
-    // 0.28.14 came before; its items follow for anyone updating from earlier
-    earlier: [{ release: '0.28.14', date: '2026-12-17', items: [
+    ] }, { release: '0.28.14', date: '2026-12-17', items: [
       ['Swapping one agent leaves the team running', 'Swap the agent in one team lane (the agent button beside the model picker, Swap this member for) and only that lane restarts. The other members keep working and keep saving, and the new agent starts in the background with the lane\u2019s history handed to it with its first message; aiondx member list shows when it is ready. Swapping the lead still restarts the team.'],
       ['Chats keep saving', 'A save cut off halfway no longer leaves AionDX\u2019s chat database locked. Before, every chat on the PC could stop saving new messages, thinking and tool calls until AionDX was restarted. A message a teammate sends to an agent in the middle of its turn now arrives once, not twice.'],
       ['Fixes', 'A team lane too short to scroll loads its earlier messages by itself instead of stopping at the newest few. A chat missing from the database starts on the default account instead of failing to start. The Files panel on the right opens only in chats where you opened it, and no longer opens in every chat after an update. The package that moves AionDX to another PC reads AionDX\u2019s own data folder. aiondx member replace tells the lead which members kept running.'],
