@@ -256,7 +256,7 @@
     '"Delivery retry limit reached" notice; those can be stale.';
 
   // Shared with agents; see the header.
-  var BUILD = '2026-12-21.1';
+  var BUILD = '2026-12-21.2';
   var PAGE_LOADED_AT = /[?&]dxopen=0(&|$)/.test(String(location.search || '')) ? 0 : Date.now();   // (the test harness passes dxopen=0) 2026-10-31: nothing the Loop does starts within a minute of the page opening, and a resume time that passed before it opened is dropped
   var SHARED_PREFIX = 'aiondx.loop.';
   var STATUS_PREFIX = 'aiondx.loopstatus.';
@@ -6419,7 +6419,7 @@
       ];
     }
     var mine = n.members[slot] || 'messages';
-    return [['messages', 'Wakes the lead: its messages and failures'], ['requests', 'Wakes the lead: only failures, and messages it marks for the lead'], ['off', 'Never wakes the lead']].map(function (c) {
+    return [['messages', 'Wakes the lead: its messages and failures'], ['requests', 'Wakes the lead: only failures and requests'], ['off', 'Never wakes the lead']].map(function (c) {
       return { label: tick(mine === c[0]) + c[1], wake: c[0], run: function () { set(function (r) { if (c[0] === 'messages') delete r.members[slot]; else r.members[slot] = c[0]; }); } };
     });
   }
@@ -16077,14 +16077,22 @@
   // opens on the Welcome screen, marks it seen without showing it.
   var WHATS_NEW = {
     // the release being built: its date is set the day it is released (the Changelog shows it)
-    release: '0.28.14', date: '2026-12-17',
+    release: '0.28.15', date: '2026-12-21',
     items: [
+      ['Usage meters in the top bar', 'The bar beside a chat\u2019s or team\u2019s name shows one meter for each Claude and ChatGPT plan in use there, with the 5-hour and weekly figures. Point at one for the reset times; click a Claude one for usage alerts. To have the bars on each agent\u2019s button and lane tab as before, right-click a meter and choose Usage meter settings.'],
+      ['Right-click to reach a setting', 'Right-click a usage meter, an agent button, a team lane\u2019s tab, the Loop button, the context ring, the Stop button or a voice button and choose its setting: Settings opens at that option, which flashes.'],
+      ['You choose what wakes a team lead', 'Idle notices no longer wake a team\u2019s lead. Press Lead wakes in a team\u2019s top bar to keep the lead quiet while you work with a teammate, or right-click a teammate\u2019s tab to choose what it may wake the lead for. What did not wake the lead goes along with its next turn, and a message sent twice arrives once.'],
+      ['Agents can use your browser', 'Opera GX, Chrome or Edge. In Settings > Agents > Browser connector press Pair a browser and follow the three steps. Then allow a chat or team lane from its agent button, under Browser: each account is allowed on its own. Agents read and fill in pages with aiondx browser; they never type into password fields.'],
+      ['Chats stay at the bottom', 'A chat you leave at the newest message stays there while the reply streams in, until you scroll up. The arrow takes you back and keeps you there.'],
+      ['Current models at every start', 'Each start asks every plan in use for its models: Claude, ChatGPT and your other agents. Claude\u2019s are shown with their version numbers.'],
+      ['Fixes', 'DX Docs > This chat shows the doc your agent writes, also after the agent\u2019s shell has moved to another folder. A menu taller than the window scrolls.'],
+    ],
+    // 0.28.14 came before; its items follow for anyone updating from earlier
+    earlier: [{ release: '0.28.14', date: '2026-12-17', items: [
       ['Swapping one agent leaves the team running', 'Swap the agent in one team lane (the agent button beside the model picker, Swap this member for) and only that lane restarts. The other members keep working and keep saving, and the new agent starts in the background with the lane\u2019s history handed to it with its first message; aiondx member list shows when it is ready. Swapping the lead still restarts the team.'],
       ['Chats keep saving', 'A save cut off halfway no longer leaves AionDX\u2019s chat database locked. Before, every chat on the PC could stop saving new messages, thinking and tool calls until AionDX was restarted. A message a teammate sends to an agent in the middle of its turn now arrives once, not twice.'],
       ['Fixes', 'A team lane too short to scroll loads its earlier messages by itself instead of stopping at the newest few. A chat missing from the database starts on the default account instead of failing to start. The Files panel on the right opens only in chats where you opened it, and no longer opens in every chat after an update. The package that moves AionDX to another PC reads AionDX\u2019s own data folder. aiondx member replace tells the lead which members kept running.'],
-    ],
-    // 0.28.12 was the last release before this one (0.28.13 was built but never published; its changes are in 0.28.14)
-    earlier: [{ release: '0.28.12', date: '2026-12-17', items: [
+    ] }, { release: '0.28.12', date: '2026-12-17', items: [
       ['Run now runs', 'Run now in Scheduled Tasks, and Run the task now on a missed task\u2019s notice in its chat, run the task, also when its chat has moved to another folder since the task was made. On a chat in the middle of a turn the button says Runs after this turn, and the task runs as soon as the turn ends. When a task cannot run, the notice gives the reason, such as a drive that is not connected or a folder that is gone.'],
       ['Send later takes files', 'Send later sends the files and pictures in the message box with your words, at the time you choose, and a file with no words can be scheduled too. AionDX keeps its own copy of each file until the message goes, so a pasted picture still goes after its temporary file is cleaned away, and the list of waiting messages names the files.'],
       ['ChatGPT picks up where it left off', 'A ChatGPT (Codex) chat no longer reloads its whole history each time it wakes, and the \u201cFull-history hydration is deprecated\u201d notice is gone. When ChatGPT\u2019s plan hits its usage limit, the chat shows ChatGPT\u2019s own message (with the time it resets, when ChatGPT gives one), AionDX stops retrying, and the Loop waits for that time.'],
