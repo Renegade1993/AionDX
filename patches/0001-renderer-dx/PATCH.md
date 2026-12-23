@@ -1149,3 +1149,15 @@ flashes.
 
 Once per start, every installed agent other than Claude, Codex and Antigravity gets AionCore's health check, which saves the models and modes
 it lists (Claude and Codex are refreshed by patch 0002).
+
+## December 23rd, 2026 (BUILD `2026-12-23.1`, AionDX 0.28.16)
+
+The colour panel (Settings > Appearance > Chat colours, and More colours on a lane) saves a colour as it is picked, like the accent and
+background colours on the same page. Done, Enter and a click outside keep it; Cancel and Esc put back what was there. Before, only Apply kept
+it, and Apply moved 27 pixels as the "Hard to read" line came and went, so a press could land outside and lose the pick.
+
+While a right-click menu is open nothing else floats: the hover card closes, AionUi's tooltips are hidden and no one-time tip is shown.
+`coachRun` checked for every AionDX menu but that one, so the next tip opened under it. Tips also wait while one of AionUi's menus is open.
+Using the lane colour menu puts its tip away.
+
+Click checks: `bubbles` (each row with a real pointer), `tips` (the menu stays alone). Both fail on the code before.

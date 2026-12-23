@@ -256,7 +256,7 @@
     '"Delivery retry limit reached" notice; those can be stale.';
 
   // Shared with agents; see the header.
-  var BUILD = '2026-12-22.2';
+  var BUILD = '2026-12-23.1';
   var PAGE_LOADED_AT = /[?&]dxopen=0(&|$)/.test(String(location.search || '')) ? 0 : Date.now();   // (the test harness passes dxopen=0) 2026-10-31: nothing the Loop does starts within a minute of the page opening, and a resume time that passed before it opened is dropped
   var SHARED_PREFIX = 'aiondx.loop.';
   var STATUS_PREFIX = 'aiondx.loopstatus.';
@@ -2780,6 +2780,14 @@
     if (!e.dark && !e.light) delete box[k]; else box[k] = e;
     changeThemePrefs({ bubbles: b });
   }
+  /** A control's entry as it was (Cancel in the colour panel); null takes it away. */
+  function setBubbleEntry(key, entry) {
+    var b = JSON.parse(JSON.stringify(bubblePrefs()));
+    var part = key.indexOf('agent:') === 0 ? 'agents' : key.indexOf('member:') === 0 ? 'members' : '';
+    var box = part ? (b[part] = b[part] || {}) : b, k = part ? key.slice(key.indexOf(':') + 1) : key;
+    if (entry) box[k] = entry; else delete box[k];
+    changeThemePrefs({ bubbles: b });
+  }
   function cssId(s) { return String(s).replace(/["\\\n]/g, ''); }
   // ---- lane colours (the user, November 17th, 2026: "want the ability that the agent has ... to manually color code the agent colors that
   // represent their lane. Right now it seems pseudo randon", and "colors per agent should be something you can get by right-clicking their
@@ -2920,7 +2928,7 @@
       var e = bubbleEntry(key) || {};
       var cur = (hexRgb(e.dark) && e.dark) || (hexRgb(e.light) && e.light) || laneDefault(parts[0], parts[1] || '') || LANE_PALETTE[0].hex;
       if (after) after();
-      openColourPanel({ title: 'Colour of ' + memberName(parts[0], parts[1] || ''), sample: memberName(parts[0], parts[1] || ''), start: cur,
+      openColourPanel({ key: key, title: 'Colour of ' + memberName(parts[0], parts[1] || ''), sample: memberName(parts[0], parts[1] || ''), start: cur,
         x: r.left, y: r.bottom + 4, apply: function (hex) { setLane(key, hex); } });
     });
     acts.appendChild(more);
@@ -2943,10 +2951,12 @@
   }
   // ---- the colour panel (the user, November 19th, 2026: "the color picker for this is insufficient. plan a full RGB menu in addition to the
   // quick color selection menu"): a colour field and a hue bar, red, green and blue (slider and number), hex, the colour as text on the light
-  // and the dark page with its contrast, a colour from the screen (Chromium's EyeDropper), and the last 8 colours made here. Nothing is saved
-  // until Apply (or Enter); Cancel, Esc or a click outside leave everything as it was.
+  // and the dark page with its contrast, a colour from the screen (Chromium's EyeDropper), and the last 8 colours made here. December 23rd,
+  // 2026: a colour is saved as it is picked, like the accent and background colours on the same page; Done, Enter or a click outside keep
+  // it, Cancel or Esc put back what was there. It used to be thrown away by any click outside, and Apply moved as the warning line came and
+  // went, so a press meant for it could land outside.
   var COLOUR_RECENT_KEY = KEY_PREFIX + 'colours.recent';
-  var colourPanelEl = null, colourPanelDone = null, colourPanelPicking = false;
+  var colourPanelEl = null, colourPanelDone = null, colourPanelKeep = null, colourPanelRevert = null, colourPanelPicking = false;
   function rgbHex(c) { return '#' + c.map(function (v) { var s = Math.max(0, Math.min(255, Math.round(v))).toString(16); return s.length < 2 ? '0' + s : s; }).join(''); }
   function rgbHsv(c) {
     var r = c[0] / 255, g = c[1] / 255, b = c[2] / 255, mx = Math.max(r, g, b), mn = Math.min(r, g, b), d = mx - mn, h = 0;
@@ -2975,8 +2985,11 @@
     a.unshift(hex.toLowerCase());
     try { localStorage.setItem(COLOUR_RECENT_KEY, JSON.stringify(a.slice(0, 8))); } catch (e) { /* full */ }
   }
-  function closeColourPanel() {
+  function closeColourPanel(revert) {
     if (!colourPanelEl) return;
+    var last = revert ? colourPanelRevert : colourPanelKeep;
+    colourPanelKeep = colourPanelRevert = null;
+    try { if (last) last(); } catch (e) { console.warn('[dx] colour panel', e); }
     if (colourPanelEl.parentNode) colourPanelEl.parentNode.removeChild(colourPanelEl);
     colourPanelEl = null;
     colourPanelDone = null;
@@ -2986,14 +2999,21 @@
   function colourPanelOutside(ev) { if (colourPanelEl && !colourPanelPicking && !colourPanelEl.contains(ev.target)) closeColourPanel(); }
   function colourPanelKey(ev) {
     if (!colourPanelEl || colourPanelPicking) return;
-    if (ev.key === 'Escape') { ev.preventDefault(); ev.stopPropagation(); closeColourPanel(); }
+    if (ev.key === 'Escape') { ev.preventDefault(); ev.stopPropagation(); closeColourPanel(true); }
     else if (ev.key === 'Enter' && colourPanelDone) { ev.preventDefault(); ev.stopPropagation(); colourPanelDone(); }
   }
-  /** opts: title, sample (the text the preview shows), start (#rrggbb), x and y (where it opens), apply(hex). */
+  /** opts: title, sample (the text the preview shows), start (#rrggbb), x and y (where it opens), key (whose colour it is), apply(hex). */
   function openColourPanel(opts) {
     closeColourPanel();
     var c = hexRgb(opts.start) || hexRgb(LANE_PALETTE[0].hex);
     var hsv = rgbHsv(c);
+    var was = opts.key ? JSON.parse(JSON.stringify(bubbleEntry(opts.key))) : null;
+    var touched = false, applyTimer = null;
+    var applyNow = function () {
+      if (applyTimer) { clearTimeout(applyTimer); applyTimer = null; }
+      try { if (opts.apply) opts.apply(rgbHex(c)); } catch (e) { console.warn('[dx] colour panel', e); }
+    };
+    var picked = function () { touched = true; if (applyTimer) clearTimeout(applyTimer); applyTimer = setTimeout(applyNow, 150); };
     var p = document.createElement('div');
     p.className = 'aiondx-cpanel';
     p.setAttribute('role', 'dialog');
@@ -3013,8 +3033,8 @@
       '<div class="aiondx-cpanel-preview"><div class="aiondx-cpanel-pv" data-pv="light"><b></b><small></small></div><div class="aiondx-cpanel-pv" data-pv="dark"><b></b><small></small></div></div>' +
       '<div class="aiondx-cpanel-warn" data-testid="aiondx-cpanel-warn"></div>' +
       '<div class="aiondx-cpanel-recent" data-testid="aiondx-cpanel-recent"></div>' +
-      '<div class="aiondx-cpanel-btns"><button type="button" class="aiondx-cpanel-cancel" data-testid="aiondx-cpanel-cancel">Cancel</button>' +
-      '<button type="button" class="aiondx-cpanel-apply" data-testid="aiondx-cpanel-apply">Apply</button></div>';
+      '<div class="aiondx-cpanel-btns"><span class="aiondx-cpanel-note">Saved as you pick</span><button type="button" class="aiondx-cpanel-cancel" data-testid="aiondx-cpanel-cancel">Cancel</button>' +
+      '<button type="button" class="aiondx-cpanel-apply" data-testid="aiondx-cpanel-apply">Done</button></div>';
     p.querySelector('.aiondx-cpanel-title').textContent = opts.title || 'Colour';
     var field = p.querySelector('.aiondx-cpanel-field'), dot = p.querySelector('.aiondx-cpanel-dot');
     var hue = p.querySelector('.aiondx-cpanel-hue'), knob = p.querySelector('.aiondx-cpanel-knob');
@@ -3049,18 +3069,19 @@
       });
       var low = [cl < 3 ? 'light' : '', cd < 3 ? 'dark' : ''].filter(Boolean);
       warn.textContent = low.length ? 'Hard to read in ' + low.join(' and ') + ' mode (under 3:1).' : '';
-      warn.hidden = !low.length;
     }
     function setRgb(nc, from) {
       c = nc.map(function (v) { return Math.max(0, Math.min(255, Math.round(Number(v) || 0))); });
       var h = rgbHsv(c);
       hsv = h[1] && h[2] ? h : [hsv[0], h[1], h[2]];   // a grey keeps the hue it had
       paint(from);
+      picked();
     }
     function setHsv(h, s, v, from) {
       hsv = [h, Math.max(0, Math.min(1, s)), Math.max(0, Math.min(1, v))];
       c = hsvRgb(hsv[0], hsv[1], hsv[2]);
       paint(from);
+      picked();
     }
     function drag(el, onPos) {
       el.addEventListener('pointerdown', function (ev) {
@@ -3132,14 +3153,16 @@
     } else rec.hidden = true;
     colourPanelDone = function () {
       if (document.activeElement === hexIn) { var n = anyColourRgb(hexIn.value); if (n) c = n; }
-      var hex = rgbHex(c);
-      var apply = opts.apply;
-      rememberColour(hex);
+      touched = true;
       closeColourPanel();
-      try { if (apply) apply(hex); } catch (e) { console.warn('[dx] colour panel', e); }
+    };
+    colourPanelKeep = function () { if (touched) { applyNow(); rememberColour(rgbHex(c)); } };
+    colourPanelRevert = function () {
+      if (applyTimer) { clearTimeout(applyTimer); applyTimer = null; }
+      if (touched && opts.key) setBubbleEntry(opts.key, was);
     };
     p.querySelector('.aiondx-cpanel-apply').addEventListener('click', function (ev) { ev.preventDefault(); if (colourPanelDone) colourPanelDone(); });
-    p.querySelector('.aiondx-cpanel-cancel').addEventListener('click', function (ev) { ev.preventDefault(); closeColourPanel(); });
+    p.querySelector('.aiondx-cpanel-cancel').addEventListener('click', function (ev) { ev.preventDefault(); closeColourPanel(true); });
     paint('');
     document.body.appendChild(p);
     colourPanelEl = p;
@@ -3333,7 +3356,7 @@
         ev.stopPropagation();
         var e = bubbleEntry(key) || {};
         var r = lab.getBoundingClientRect();
-        openColourPanel({ title: label + ', ' + mode + ' mode', sample: label, start: hexRgb(e[mode]) ? e[mode] : input.value,
+        openColourPanel({ key: key, title: label + ', ' + mode + ' mode', sample: label, start: hexRgb(e[mode]) ? e[mode] : input.value,
           x: r.left, y: r.bottom + 4, apply: function (hex) { setBubble(key, mode, hex); } });
       });
     });
@@ -3556,6 +3579,7 @@
     if (!colourMenu) return;
     if (colourMenu.parentNode) colourMenu.parentNode.removeChild(colourMenu);
     colourMenu = null;
+    document.documentElement.removeAttribute('data-aiondx-rc');
     document.removeEventListener('mousedown', colourMenuOutside, true);
     document.removeEventListener('keydown', colourMenuKey, true);
     window.removeEventListener('blur', closeColourMenu);
@@ -3568,6 +3592,12 @@
     colourMenu.className = 'aiondx-colour-menu arco-dropdown-menu';
     colourMenu.setAttribute('role', 'menu');
     colourMenu.setAttribute('data-testid', 'aiondx-colour-menu');
+    // Nothing else floats while it is open (December 23rd, 2026: the next one-time tip appeared under the menu, where it could be neither
+    // read nor put away). The hover card goes, AionUi's own tooltips are hidden by the mark on the page, and no tip is shown (menuIsOpen).
+    hideTip();
+    coachHide();
+    document.documentElement.setAttribute('data-aiondx-rc', '1');
+    if (items.some(function (it) { return it.key && it.key.indexOf('member:') === 0; })) coachDone('lanecolour');   // its tip says to do just this
     items.forEach(function (it) {
       var el = document.createElement('div');
       el.className = 'arco-dropdown-menu-item';
@@ -5071,7 +5101,7 @@
           '<button type="button" class="aiondx-plugins-close" aria-label="Close">×</button>' +
           '<h2 id="aiondx-places-title" class="aiondx-welcome-title">Where your chats live</h2>' +
           '<p class="aiondx-welcome-text">Each chat and team stays in AionDX\'s own folder until you choose a place for it: any folder, on this PC or on a drive ' +
-            'that goes with you. Its files, its agent\'s history and a copy of its messages go together, in one folder named after it. On a drive, AionDX on another PC opens them too.</p>' +
+            'that goes with you. Its files and a copy of its messages go together, in one folder named after it. On a drive its agent\'s history goes with them, and AionDX on another PC opens them too.</p>' +
           '<div class="aiondx-places-bar">' +
             '<label class="aiondx-places-allbox"><input type="checkbox" class="aiondx-places-all" data-testid="aiondx-places-all"> Select all</label>' +
             '<input type="search" class="aiondx-places-find" placeholder="Find a chat, team or group" aria-label="Find a chat, team or group" data-testid="aiondx-places-find">' +
@@ -11003,7 +11033,9 @@
     '.aiondx-cpanel-pv[data-pv=light] small{color:#555}',
     '.aiondx-cpanel-pv[data-pv=dark] small{color:#aaa}',
     '.aiondx-cpanel-pv.aiondx-cpanel-pv--low small{color:#e5484d;font-weight:600}',
-    '.aiondx-cpanel-warn{color:rgb(var(--danger-6))}',
+    // its line is always there, so the buttons under it stay where they are as the colour changes
+    '.aiondx-cpanel-warn{color:rgb(var(--danger-6));min-height:17px;line-height:17px;white-space:nowrap}',
+    '.aiondx-cpanel-note{margin-right:auto;align-self:center;color:var(--color-text-3)}',
     '.aiondx-cpanel-recent{display:flex;align-items:center;gap:6px;flex-wrap:wrap}',
     '.aiondx-cpanel-btns{display:flex;justify-content:flex-end;gap:8px}',
     '.aiondx-cpanel-apply{background:rgb(var(--primary-6));border-color:rgb(var(--primary-6));color:#fff}',
@@ -11024,6 +11056,7 @@
     '  font-size:12px;line-height:18px;text-align:center;color:var(--color-text-2)}',
     '.aiondx-bubble-pick--set span{border-style:solid;border-color:transparent}',
     '.aiondx-colour-focus{box-shadow:0 0 0 2px var(--aiondx-accent,#2dd4bf),0 0 0 6px rgba(45,212,191,.18)}',
+    'html[data-aiondx-rc] .arco-tooltip,html[data-aiondx-rc] .aiondx-tip,html[data-aiondx-rc] .aiondx-coach{display:none !important}',
     '.aiondx-colour-menu{position:fixed;z-index:10070;min-width:200px;max-width:360px;padding:4px 0;border-radius:8px;',
     '  border:1px solid var(--color-border-2);background:var(--color-bg-popup);box-shadow:0 8px 24px rgba(0,0,0,.28)}',
     '.aiondx-colour-menu .arco-dropdown-menu-item{padding:0 12px;line-height:32px;font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;cursor:pointer}',
@@ -11413,7 +11446,7 @@
   /** One hover card at a time, pointing at `anchor`; `fill` writes its content. */
   function openTip(key, anchor, fill) {
     hideTip();
-    if (menu || !anchor || !document.contains(anchor)) return;
+    if (menu || colourMenu || colourPanelEl || !anchor || !document.contains(anchor)) return;
     tipKey = key;
     tipAnchor = anchor;
     tip = document.createElement('div');
@@ -16257,13 +16290,13 @@
   // opens on the Welcome screen, marks it seen without showing it.
   var WHATS_NEW = {
     // the release being built: its date is set the day it is released (the Changelog shows it)
-    release: '0.28.16', date: '2026-12-22',
+    release: '0.28.16', date: '2026-12-23',
     items: [
       ['Big teams stay responsive', 'Many agents replying at once no longer freeze the window. Lanes scrolled out of view update about once a second and catch up the moment you scroll to them. A long chat out of view keeps its newest messages; scroll up to load the older ones, which now come quickly in chats of any length.'],
       ['On time while minimized', 'The Loop, scheduled sends and account requests run on time when AionDX is minimized or covered. They could run a minute or more late.'],
       ['A lead sees who is idle', 'A team lead\u2019s Loop nudge names the teammates that are idle or paused, with their open tasks and usage. To switch it off: Settings, The Loop, Tell a team lead who is idle.'],
       ['A teammate that fails keeps its messages', 'When a teammate cannot take its messages (a usage limit, for one), they are kept until you or the lead resume it, and the lead is told why it failed.'],
-      ['Fixes', 'Enter that confirms an input-method choice no longer sends the message, and on a touch screen Enter adds a line. Copying works when the clipboard refuses. A lane moved while off screen now moves, and aiondx member list shows the account it was moved to. DX Docs a team wrote in its working folder are found again.'],
+      ['Fixes', 'An agent you stopped takes a new model or effort from its picker straight away, in a chat or a team lane; it starts with the new one when you send it a message. The colour picker in Settings saves as you pick, and Cancel puts the old colour back. Tips no longer open under a right-click menu. Enter that confirms an input-method choice no longer sends the message, and on a touch screen Enter adds a line. Copying works when the clipboard refuses. A lane moved while off screen now moves, and aiondx member list shows the account it was moved to. DX Docs a team wrote in its working folder are found again. A chat or team kept in a folder on this PC\u2019s own drive no longer stores a second copy of Claude\u2019s history there; moving it to a drive still takes the history along.'],
     ],
     // 0.28.15 came before; its items follow for anyone updating from earlier
     earlier: [{ release: '0.28.15', date: '2026-12-21', items: [
@@ -16785,8 +16818,16 @@
     var tab = document.querySelector('.arco-tabs-header-title-active, [role="tab"][aria-selected="true"]');
     return s + (tab ? '|' + (tab.textContent || '').trim().slice(0, 40) : '');
   }
+  /** A menu, a picker or the colour panel is open: AionDX's own, or one of AionUi's (it leaves closed ones in the page, not drawn). */
+  function menuIsOpen() {
+    if (colourMenu || colourPanelEl) return true;
+    var ms = document.querySelectorAll('.aiondx-menu, .aiondx-acct-menu, .aiondx-gmenu, .dx-menu, .arco-dropdown, .arco-select-popup, .arco-trigger-popup .arco-menu');
+    for (var i = 0; i < ms.length; i++) if (ms[i].getClientRects().length) return true;
+    return false;
+  }
   function coachRun() {
     if (!coachOn()) { coachHide(); return; }
+    if (menuIsOpen()) { coachHide(); return; }   // it comes back when the menu has closed
     var key = coachScreenKey();
     if (key !== coachScreen) { coachScreen = key; coachHidden = {}; coachScreenAt = Date.now(); coachHide(); }
     if (coachShown) {

@@ -50,7 +50,7 @@ const picked = blocks.filter((b) => want.includes(b.name)).map((b) => b.lines.jo
 let out = lines.slice(0, first).join('\n') + '\n' + glue.map((g) => g.join('\n')).join('\n') + '\n' + picked + '\n' + lines.slice(tail).join('\n');
 // the runner lives in %TEMP%: point its own folder references back at the harness
 out = out.split('__dirname').join(JSON.stringify(__dirname));
-const runner = path.join(os.tmpdir(), 'aiondx-click-sections.js');
+const runner = path.join(os.tmpdir(), 'aiondx-click-sections' + (process.env.AIONDX_CLICK_PORT ? '-' + process.env.AIONDX_CLICK_PORT : '') + '.js');   // AIONDX_CLICK_PORT: run beside another copy
 fs.writeFileSync(runner, out);
 const r = spawnSync(process.execPath, [runner], { stdio: 'inherit', windowsHide: true, cwd: __dirname, timeout: 960000 });
 process.exit(r.status === null ? 2 : r.status);

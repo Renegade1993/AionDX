@@ -94,9 +94,9 @@ require('child_process').execFileSync(process.execPath, [path.join(__dirname, '.
   { windowsHide: true, stdio: 'inherit' });
 
 const EDGE = 'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe';
-const PORT = 9333;
+const PORT = Number(process.env.AIONDX_CLICK_PORT) || 9333;   // another port runs a second copy beside this one, in a profile of its own
 const BASE = 'file:///C:/AI%20Projects/AionDX/tools/dx-harness/harness.html';
-const PROFILE = path.join(process.env.TEMP || 'C:\\Windows\\Temp', 'aiondx-edge-profile-cdp');
+const PROFILE = path.join(process.env.TEMP || 'C:\\Windows\\Temp', 'aiondx-edge-profile-cdp' + (PORT === 9333 ? '' : '-' + PORT));
 const SHOTS = path.join(__dirname, 'shots');
 const DEFAULT_MSG = 'CONTINUE WORKING. Re-check the project plan and queue files, take the next unfinished item, and keep going until the user interrupts.';
 const LOOP_TAG = '[AionDX Loop: sent automatically, not typed by the user] ';
@@ -112,7 +112,7 @@ const NUDGE = LOOP_TAG + DEFAULT_MSG + SKILLS_LINE;   // what a Loop nudge sends
 function closeSuiteBrowsers() {
   try {
     require('child_process').execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
-      "Get-CimInstance Win32_Process -Filter \"Name='msedge.exe'\" | Where-Object { $_.CommandLine -like '*aiondx-edge-profile-cdp*' } | ForEach-Object { try { Stop-Process -Id $_.ProcessId -Force -ErrorAction Stop } catch {} }"],
+      "Get-CimInstance Win32_Process -Filter \"Name='msedge.exe'\" | Where-Object { $_.CommandLine -match '" + path.basename(PROFILE) + "(?![-\\w])' } | ForEach-Object { try { Stop-Process -Id $_.ProcessId -Force -ErrorAction Stop } catch {} }"],
       { windowsHide: true, timeout: 90000, stdio: 'ignore' });
   } catch { /* nothing to close, or PowerShell missing: the launch still works */ }
 }
@@ -3536,6 +3536,33 @@ async function pageTarget() {
       await humanClick('.aiondx-bubble-row[data-bubble="loop"] .aiondx-bubble-reset');
       theme = (await store())['aiondx.theme'] || {};
       check(sc, 'and Reset clears both of its colours', theme.bubbles && !theme.bubbles.loop, JSON.stringify(theme.bubbles));
+      // December 23rd, 2026: these rows' colours could not be changed (a click outside the panel dropped the pick). Every row, with a real
+      // pointer: the panel opens, a colour is kept as it is picked, a click outside keeps it, Cancel puts back what was there, and Done does not move as the warning comes and goes.
+      const cpick = (k, m) => `.aiondx-bubble-row[data-bubble="${k}"] .aiondx-bubble-pick[data-mode="${m}"]`;
+      const kept = async (k) => { const b = ((await store())['aiondx.theme'] || {}).bubbles || {}; return k.startsWith('agent:') ? (b.agents || {})[k.slice(6)] : b[k]; };
+      const typeHex = async (v) => { await js(`(() => { const h = document.querySelector('[data-testid="aiondx-cpanel-hex"]'); h.focus(); h.select(); return 0; })()`); await send('Input.insertText', { text: v }); await sleep(350); };
+      const doneAt = () => js(`document.querySelector('[data-testid="aiondx-cpanel-apply"]').getBoundingClientRect().top`);
+      const cpOpen = () => js(`!!document.querySelector('[data-testid="aiondx-colour-panel"]')`);
+      const rowsBad = [];
+      for (const k of ['mine', 'loop', 'a2a', 'agent:cc33dd44']) for (const m of ['dark', 'light']) {
+        await js(`document.querySelector(${JSON.stringify(cpick(k, m))}).scrollIntoView({ block: 'center' }); 0`); await sleep(100);
+        await humanClick(cpick(k, m));
+        const opened = await cpOpen();
+        if (opened) { await typeHex('#3366cc'); }
+        const live = ((await kept(k)) || {})[m];
+        await send('Input.dispatchMouseEvent', { type: 'mousePressed', x: 6, y: 6, button: 'left', clickCount: 1 });
+        await send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: 6, y: 6, button: 'left', clickCount: 1 });
+        await sleep(200);
+        if (!opened || live !== '#3366cc' || (await cpOpen()) || ((await kept(k)) || {})[m] !== '#3366cc') rowsBad.push([k, m, opened, live, await kept(k)]);
+      }
+      check(sc, 'every row, dark and light: a colour is kept as it is picked, and a click outside keeps it', rowsBad.length === 0, JSON.stringify(rowsBad));
+      await humanClick(cpick('mine', 'dark'));
+      await typeHex('#101010'); const at1 = await doneAt();
+      await typeHex('#8a8a8a'); const at2 = await doneAt();
+      check(sc, 'Done stays where it is as the "Hard to read" line comes and goes', at1 === at2, at1 + ' ' + at2);
+      await humanClick('[data-testid="aiondx-cpanel-cancel"]');
+      await sleep(250);
+      check(sc, 'Cancel puts back the colour that was there', !(await cpOpen()) && ((await kept('mine')) || {}).dark === '#3366cc', JSON.stringify(await kept('mine')));
       await js(`(() => { const s = document.getElementById('fake-appearance'); if (s) s.remove(); return 0; })()`);
 
       // A team: a member's own colour goes on its replies, its messages to teammates, its column and its name.
@@ -4900,8 +4927,10 @@ async function pageTarget() {
       const tip = () => js(`(() => { const t = document.querySelector('.aiondx-coach'); if (!t) return null; const r = t.getBoundingClientRect();
         return { id: t.getAttribute('data-testid'), title: t.querySelector('.aiondx-coach-title').textContent, text: t.querySelector('.aiondx-coach-text').textContent,
           top: Math.round(r.top), left: Math.round(r.left), w: Math.round(r.width), target: (document.querySelector('.aiondx-coach-target') || {}).getAttribute ? document.querySelector('.aiondx-coach-target').getAttribute('data-testid') : null }; })()`);
+      // 2.6 s, and up to 5 s more on a busy PC while no tip has come (December 23rd, 2026: the section stopped while a compiler ran)
+      const tipWait = async () => { await sleep(2600); for (let i = 0; i < 20 && !(await tip()); i++) await sleep(250); };
       await load('theme=light&tips=1');
-      await sleep(2600);
+      await tipWait();
       let t = await tip();
       check(sc, 'on a chat, the first tip points at the Loop button: what it is and how to use it', t && t.id === 'aiondx-coach-loop' && t.title === 'The Loop' && t.target === 'aiondx-loop' &&
         /^While it is on, it tells the agent to keep going/.test(t.text), JSON.stringify(t));
@@ -4914,7 +4943,7 @@ async function pageTarget() {
       t = await tip();
       check(sc, 'a click elsewhere hides it on this screen; the next tip may show, the Loop tip does not come back here', !t || t.id !== 'aiondx-coach-loop', JSON.stringify(t));
       await load('theme=light&tips=1&keepls=1');
-      await sleep(2600);
+      await tipWait();
       t = await tip();
       check(sc, 'on the next screen it comes back, since it was never put away', t && t.id === 'aiondx-coach-loop', JSON.stringify(t));
       await humanClick('.aiondx-coach-ok');
@@ -4922,13 +4951,13 @@ async function pageTarget() {
       t = await tip();
       check(sc, 'Got it puts it away for good, and the next tip shows', (!t || t.id !== 'aiondx-coach-loop') && JSON.parse(await js(`localStorage.getItem('aionui.dx.tips.done')`)).loop > 0, JSON.stringify(t));
       await load('theme=light&tips=1&keepls=1');
-      await sleep(2600);
+      await tipWait();
       t = await tip();
       check(sc, 'and after a reload the Loop tip stays away', !t || t.id !== 'aiondx-coach-loop', JSON.stringify(t));
       // the Docs link tip, on a page with a doc link, once the others are done
       await js(`(() => { const d = {}; ['bell','loop','ctx3','account','account2','account3','answernow','sched','sched2','bolt','menu','dxdocs','dxcharts','dxedit','dxsuggest','dxexport','add-account','groups','dxskills','skills','places','drive','signin'].forEach((k) => { d[k] = 1; }); localStorage.setItem('aionui.dx.tips.done', JSON.stringify(d)); return 0; })()`);
       await load('theme=light&tips=1&keepls=1');
-      await sleep(2600);
+      await tipWait();
       t = await tip();
       check(sc, 'on a chat, the DX Doc tip points at the send button and says what to type', t && t.id === 'aiondx-coach-dxdocs-ask' && t.title === 'Ask for a DX Doc' &&
         /^Type \u201cmake a DX Doc about \u2026\u201d in any chat/.test(t.text), JSON.stringify(t));
@@ -4937,7 +4966,7 @@ async function pageTarget() {
       check(sc, 'Got it puts the DX Doc tip away for good', JSON.parse(await js(`localStorage.getItem('aionui.dx.tips.done')`))['dxdocs-ask'] > 0);
       await load('theme=light&tips=1&keepls=1');
       await js(`(() => { const a = document.createElement('a'); a.href = 'https://claude.ai/artifact/abc'; a.textContent = 'Launch plan'; a.style.cssText = 'position:absolute;left:300px;top:200px;z-index:5;background:#fff;color:#000;padding:4px'; document.body.appendChild(a); return 0; })()`);
-      await sleep(2600);
+      await tipWait();
       t = await tip();
       check(sc, 'a Claude Doc link in a reply gets its tip: it opens here, and how', t && t.id === 'aiondx-coach-docs-link' && /^Click a Claude Doc link to read it in a pane beside the chat\./.test(t.text), JSON.stringify(t));
       await humanClick('.aiondx-coach-x');
@@ -4947,10 +4976,27 @@ async function pageTarget() {
       await js(`(() => { localStorage.removeItem('aionui.dx.tips.done'); return 0; })()`);
       await load('theme=light&tips=1&keepls=1');
       await js(`(() => { window.__aionDx.setOption ? window.__aionDx.setOption('help.tips', false) : 0; return 0; })()`);
-      await sleep(2600);
+      await tipWait();
       const hasSet = await js(`typeof (window.__aionDx || {}).setOption === 'function'`);
       if (hasSet) check(sc, 'with the option off, no tip shows', !(await tip()));
       await js("localStorage.removeItem('aionui.dx.options'); localStorage.removeItem('aionui.dx.tips.done'); 0");
+      // December 23rd, 2026: right-clicking an agent's button opened the menu and, a moment later, the next one-time tip came up under it,
+      // where its buttons could not be reached; the hover card could do the same.
+      await load('team=1&single=1&theme=dark&tips=1');
+      await tipWait();
+      const hadTip = await tip();
+      const agentBtn = '[data-testid="team-tab-slotB"]';
+      await hover(agentBtn, 700);
+      await rightClick(agentBtn);
+      const under = [];
+      for (let i = 0; i < 12; i++) { await js('window.__aionDx.repaint(); 0'); await sleep(250); under.push(await js(`[!!document.querySelector('[data-testid="aiondx-colour-menu"]'), [...document.querySelectorAll('.aiondx-coach, .aiondx-tip')].filter((e) => e.getClientRects().length).length]`)); }
+      check(sc, 'a right-click menu on an agent button stays alone: no tip and no hover card comes up under it', !!hadTip && under.every((u) => u[0] && u[1] === 0), JSON.stringify([hadTip && hadTip.id, under]));
+      await shot('rightclick-alone');
+      for (const type of ['rawKeyDown', 'keyUp']) await send('Input.dispatchKeyEvent', { type, key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
+      let back = null;
+      for (let i = 0; i < 12 && !back; i++) { await js('window.__aionDx.repaint(); 0'); await sleep(250); back = await tip(); }
+      check(sc, 'the menu closed, tips go on', !!back && !(await js(`!!document.querySelector('[data-testid="aiondx-colour-menu"]')`)), JSON.stringify(back));
+      await js("localStorage.removeItem('aionui.dx.tips.done'); 0");
     }
 
     // ---- "+ Add agent": the Add an agent window (R-119, 2026-11-13; R-173, December 14th, 2026) ----
@@ -8058,7 +8104,7 @@ async function pageTarget() {
       await key('ArrowDown', 'ArrowDown', 40);
       check(sc, 'arrow keys move in the colour field (down: darker)', (await panel()).hex !== before, before + ' ' + (await panel()).hex);
       await key('Escape', 'Escape', 27);
-      check(sc, 'Esc closes the panel and saves nothing', !(await panel()) && (await lane()) === null, JSON.stringify(await lane()));
+      check(sc, 'Esc closes the panel and puts the lane back as it was', !(await panel()) && (await lane()) === null, JSON.stringify(await lane()));
       // again, and Apply
       await rightClick('[data-testid="team-tab-slotB"]');
       await sleep(200);
