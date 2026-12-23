@@ -123,13 +123,14 @@ const order = (w) => w.got.map((g) => (g[0] === 'message.stream' ? g[1].i : g[0]
 }
 
 // the edits, against text shaped like the bundle's
-const index = 'import{c as x}from"./vendor-A.js";s.addEventListener("message",n=>{try{const o=JSON.parse(n.data),a=o.name,s=o.data;if(console.debug("[WS:msg]",a,JSON.stringify(s).slice(0,200)),Vr()&&gF(a,s)){fF();return}a&&Pv(a,s)}catch{}});Kt.responseStream.on(e=>{const t=e.conversation_id;if(!t)return;if(ud.has(t)||or(),_Aa(e)){return}});';
+const index = 'import{c as x}from"./vendor-A.js";s.addEventListener("message",n=>{try{const o=JSON.parse(n.data),a=o.name,s=o.data;if(console.debug("[WS:msg]",a,JSON.stringify(s).slice(0,200)),Vr()&&gF(a,s)){fF();return}a&&Pv(a,s)}catch{}});Kt.responseStream.on(e=>{const t=e.conversation_id;if(!t)return;if(ud.has(t)||or(),_Aa(e)){return}});t.addEventListener("open",()=>{const n=Dv;Dv=!0,ei=0,n&&Pv(mF,{timestamp:Date.now()})}),t.addEventListener("close",x);';
 const list = 'const r=cb(()=>{o.current=null;s.length&&(t.current=[],e(i=>i),o.current=setTimeout(r))},[]);return useEffect(()=>{}),cb((s,i=!1)=>{s&&(t.current.push(s),o.current===null&&(o.current=setTimeout(r)))},[r])};';
+const cache = 'const a=u.useCallback(async()=>[],[e,t]);u.useEffect(()=>{if(e)return X.statusChanged.on(l=>{l.conversation_id===e&&t(c=>c.map(d=>d.msg_id===l.msg_id?{...d,status:l.status}:d))})},[e,t]),u.useEffect(()=>{if(e)return X.turnCompleted.on(l=>{if(l.session_id!==e)return;i.current.some(d=>d.status==="pending")&&a().catch(d=>{console.error("[useMessageLstCache] Failed to reconcile pending messages after turn completion:",d)})})},[e,a])};';
 const vendor = 'const Ze=1;useLayout$1(function(){Ze()},[Ye,W,w.autoSize]),reactExports.useImperativeHandle(O,function(){return{dom:Pe.current}});export{reactExports as c};';
 const md = 'const i=cb(t=>{const r=getComputedStyle(document.documentElement),w=document.documentElement.getAttribute("data-theme")||"light",f={"--bg-1":r.getPropertyValue("--bg-1"),"--bg-2":r.getPropertyValue("--bg-2")};G(w,f)},[]);';
-const files = { 'index-A.js': index, 'MessageList-A.js': list, 'vendor-A.js': vendor, 'index-B.js': md };
+const files = { 'index-A.js': index, 'MessageList-A.js': list, 'MessageList-B.js': cache, 'vendor-A.js': vendor, 'index-B.js': md };
 const once = patchAssets(files);
-ok('every edit applied', once.notes.length === 6 && !once.notes.some((n) => /already/.test(n)), once.notes);
+ok('every edit applied', once.notes.length === 8 && !once.notes.some((n) => /already/.test(n)), once.notes);
 ok('React imported once where it is used', (once.files['index-A.js'].match(/__aiondxReact\}from"\.\/vendor-A\.js"/g) || []).length === 1
   && (once.files['MessageList-A.js'].match(/__aiondxReact\}from"\.\/vendor-A\.js"/g) || []).length === 1);
 ok('the debug copy of every payload is gone', !/WS:msg/.test(once.files['index-A.js']));
@@ -150,6 +151,19 @@ ok('the helpers are whole statements', (() => { try { new Function(STREAM_HELPER
   t += 30000;
   ok('and again after 30 s, so a failed load is retried', f('archived') === true);
   ok('the list reload is behind it', /if\(ud\.has\(t\)\|\|__aiondxAsked\(t\)&&or\(\),_Aa\(e\)\)/.test(once.files['index-A.js']));
+}
+
+{ // after a reconnect, an open chat empties its list and reads it again
+  const heard = {}, log = [];
+  const window = { addEventListener: (n, f) => { heard[n] = f; }, removeEventListener: (n) => { delete heard[n]; }, dispatchEvent: (e) => { if (heard[e.type]) heard[e.type](); } };
+  const effect = once.files['MessageList-B.js'].slice(once.files['MessageList-B.js'].indexOf('[e,a]),u.useEffect(()=>{if(!e)') + '[e,a]),'.length, once.files['MessageList-B.js'].lastIndexOf('};'));
+  let undo;
+  new Function('u', 'e', 't', 'a', 'window', effect)({ useEffect: (f) => { undo = f(); } }, 'chat1', (fn) => log.push('set:' + fn(['old']).length), () => { log.push('load'); return Promise.resolve([]); }, window);
+  window.dispatchEvent({ type: 'aiondx-reconnected' });
+  ok('the list is emptied, then loaded', log.join() === 'set:0,load', log);
+  undo(); window.dispatchEvent({ type: 'aiondx-reconnected' });
+  ok('a closed chat no longer listens', log.length === 2, log);
+  ok('the reconnect is announced', /n&&\(Pv\(mF,\{timestamp:Date\.now\(\)\}\),window\.dispatchEvent\(new Event\("aiondx-reconnected"\)\)\)/.test(once.files['index-A.js']));
 }
 
 console.log(ran - failed + ' passed, ' + failed + ' failed');

@@ -1,0 +1,96 @@
+diff --git a/crates/aionui-realtime/src/handler.rs b/crates/aionui-realtime/src/handler.rs
+index 2c0485c3..5d3fcff5 100644
+--- a/crates/aionui-realtime/src/handler.rs
++++ b/crates/aionui-realtime/src/handler.rs
+@@ -92,17 +92,22 @@ async fn handle_socket(socket: WebSocket, token: Option<String>, state: WsHandle
+ 
+     let (ws_sender, ws_receiver) = socket.split();
+ 
+-    let send_handle = tokio::spawn(send_loop(conn_id, rx, ws_sender));
+-    recv_loop(conn_id, &user_id, ws_receiver, &state).await;
+-
+-    // Recv loop exited — client disconnected or errored.
+-    send_handle.abort();
++    let mut send_handle = tokio::spawn(send_loop(conn_id, rx, ws_sender));
++    // The connection ends when either side does. The manager drops a client whose queue is full, which ends the send loop; waiting
++    // only for the client here left such a window on an open, silent socket that it never knew to replace.
++    tokio::select! {
++        _ = recv_loop(conn_id, &user_id, ws_receiver, &state) => send_handle.abort(),
++        _ = &mut send_handle => {}
++    }
+     state.manager.remove_client(conn_id);
+     // Let stateful routers release per-connection state (e.g. fs subscriptions).
+     state.router.on_disconnect(conn_id);
+     info!(%conn_id, user_id = %user_id, "websocket connection closed");
+ }
+ 
++/// 1013, "try again later".
++const CLOSE_TRY_AGAIN_LATER: u16 = 1013;
++
+ /// Send a realtime boundary error event, then close with 1008.
+ async fn send_realtime_error_and_close(mut socket: WebSocket, error: RealtimeError, reason: &str) {
+     if let Ok(text) = serde_json::to_string(&error.into_event()) {
+@@ -126,6 +131,7 @@ async fn send_loop(
+     mut rx: mpsc::Receiver<WsOutbound>,
+     mut sender: futures_util::stream::SplitSink<WebSocket, Message>,
+ ) {
++    let mut said_goodbye = false;
+     while let Some(outbound) = rx.recv().await {
+         let msg = match outbound {
+             WsOutbound::Text(text) => Message::Text(text.into()),
+@@ -136,7 +142,7 @@ async fn send_loop(
+             WsOutbound::TextThenClose(text, code, reason) => {
+                 if sender.send(Message::Text(text.into())).await.is_err() {
+                     debug!(%conn_id, "send loop: socket write failed, exiting");
+-                    break;
++                    return;
+                 }
+                 Message::Close(Some(CloseFrame {
+                     code: code.as_u16(),
+@@ -144,11 +150,21 @@ async fn send_loop(
+                 }))
+             }
+         };
++        said_goodbye |= matches!(msg, Message::Close(_));
+         if sender.send(msg).await.is_err() {
+             debug!(%conn_id, "send loop: socket write failed, exiting");
+-            break;
++            return;
+         }
+     }
++    // The manager let this client go with nothing queued to say so (it fell behind). Close with a code other than 1008, which
++    // the page reads as "connect again", and it then reads what it missed. Bounded: a client that reads nothing cannot hold this.
++    if !said_goodbye {
++        let close = Message::Close(Some(CloseFrame {
++            code: CLOSE_TRY_AGAIN_LATER,
++            reason: "fell behind; reconnect".into(),
++        }));
++        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), sender.send(close)).await;
++    }
+ }
+ 
+ // -------------------------------------------------------------------
+diff --git a/crates/aionui-realtime/tests/handler_integration.rs b/crates/aionui-realtime/tests/handler_integration.rs
+index 95f05604..5dffdfc3 100644
+--- a/crates/aionui-realtime/tests/handler_integration.rs
++++ b/crates/aionui-realtime/tests/handler_integration.rs
+@@ -442,3 +442,19 @@ async fn multiple_concurrent_connections() {
+     tokio::time::sleep(Duration::from_millis(100)).await;
+     assert_eq!(manager.client_count(), 10);
+ }
++
++/// The manager drops a client that fell behind. Its socket has to close, with a code other than 1008, so the client connects
++/// again; left open, it carried nothing more.
++#[tokio::test]
++async fn a_dropped_client_is_told_and_its_socket_closes() {
++    let (state, manager) = default_state();
++    let addr = start_server(state).await;
++    let (_sink, mut stream) = connect_with_token(addr, "valid-token").await;
++    while manager.client_count() == 0 {
++        tokio::time::sleep(Duration::from_millis(10)).await;
++    }
++
++    manager.remove_client(ConnectionId(1));
++
++    assert_eq!(read_close(&mut stream).await, Some(1013));
++}

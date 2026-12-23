@@ -52,3 +52,9 @@ AionUi reloads the whole chat list (every chat, `limit=10000`) when a live piece
 it just did. The list leaves archived chats out, so an archived chat that was working reloaded it once per streamed piece: one day's log had
 about 40,000 list requests, in bursts of over 200 a minute, each about 200 ms of database work and a sidebar redraw. Now such a chat reloads
 the list once, and again after 30 seconds at the earliest.
+
+## After a reconnect
+
+AionCore (core-0039) closes a connection that fell behind, and the page connects again. What was said in between was never sent to it, and
+AionUi's message lists do not ask again. Now the page announces the reconnect, and each open chat empties its list and reads its newest
+messages, the same as opening it.

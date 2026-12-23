@@ -116,6 +116,24 @@ const EDITS = [
       + known + '.has(' + id + ')||__aiondxAsked(' + id + ')&&' + refresh + '(),',
     prepend: ASKED_HELPER,
   },
+  {
+    // AionCore closes a connection that fell behind (core-0039), and the page connects again. What was said in between was never
+    // sent to it, and AionUi's message lists do not ask again on a reconnect.
+    name: 'a reconnect is told to the page',
+    done: /new Event\("aiondx-reconnected"\)/,
+    anchor: /([\w$]+)&&([\w$]+)\(([\w$]+),\{timestamp:Date\.now\(\)\}\)\}\),([\w$]+)\.addEventListener\("close"/g,
+    replace: (m, was, send, event, socket) => was + '&&(' + send + '(' + event + ',{timestamp:Date.now()}),window.dispatchEvent(new Event("aiondx-reconnected")))}),'
+      + socket + '.addEventListener("close"',
+  },
+  {
+    // The list is emptied first: merging the newest page into what is on screen would leave a silent hole between them.
+    name: 'an open chat reloads after a reconnect',
+    done: /addEventListener\("aiondx-reconnected"/,
+    anchor: /([\w$]+)\.useEffect\(\(\)=>\{if\(([\w$]+)\)return ([\w$]+)\.statusChanged\.on\(([\w$]+)=>\{\4\.conversation_id===\2&&([\w$]+)\([\s\S]{0,700}?Failed to reconcile pending messages after turn completion:",([\w$]+)\)\}\)\}\)\},\[\2,([\w$]+)\]\)(?!,[\w$]+\.useEffect\(\(\)=>\{if\(![\w$]+\)return;const again=)/g,
+    replace: (m, react, key, bridge, ev, update, err, load) => m + ',' + react + '.useEffect(()=>{if(!' + key + ')return;const again=()=>{' + update
+      + '(()=>[]);' + load + '().catch(x=>{console.error("[useMessageLstCache] Failed to reload after a reconnect:",x)})};'
+      + 'window.addEventListener("aiondx-reconnected",again);return()=>window.removeEventListener("aiondx-reconnected",again)},[' + key + ',' + load + ',' + update + '])',
+  },
 ];
 
 /** The line that imports React from the vendor chunk, under this patch's own name. */
