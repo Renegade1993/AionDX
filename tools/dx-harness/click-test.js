@@ -620,8 +620,14 @@ async function pageTarget() {
       const ring = await js(`(() => { const w = document.querySelector('[data-slot-id="slotB"] .aiondx-loop'); const b = getComputedStyle(w, '::before');
         return { warm: w.classList.contains('aiondx-loop--warm'), frac: Number(w.style.getPropertyValue('--aiondx-warm')), content: b.content, width: b.width }; })()`);
       check(sc, 'a warm agent: a ring showing the cache time left', ring.warm && Math.abs(ring.frac - 0.8) < 0.02 && ring.content !== 'none' && ring.width === '34px', JSON.stringify(ring));
-      await hover('[data-slot-id="slotB"] .aiondx-loop button');
-      const tipWarm = await js(`(document.querySelector('.aiondx-tip .aiondx-tip-cache') || {}).textContent`);
+      // The Loop's own tick can write this time again between setting it and reading the card (December 22nd and 23rd, 2026, on a busy PC):
+      // set again and read again, twice at most.
+      let tipWarm = '';
+      for (let i = 0; i < 3 && !/^Cache: warm/.test(tipWarm || ''); i++) {
+        if (i) { await unhover(); await js(`(() => { const k = 'aionui.dx.team.team1.slotB'; const s = JSON.parse(localStorage.getItem(k)); s.nextRetryAt = 0; s.lastAt = Date.now() - 60000; localStorage.setItem(k, JSON.stringify(s)); window.__aionDx.repaint(); return 0; })()`); }
+        await hover('[data-slot-id="slotB"] .aiondx-loop button');
+        tipWarm = await js(`(document.querySelector('.aiondx-tip .aiondx-tip-cache') || {}).textContent`);
+      }
       check(sc, 'the hover card says until when its cache is warm', /^Cache: warm until \d\d:\d\d \(4\smin, not measured, counted at 5\smin\)\.$/.test(tipWarm || ''), tipWarm);
       await unhover();
       // Resting: on, not nudging, a dashed ring.

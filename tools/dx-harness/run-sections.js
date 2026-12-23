@@ -28,7 +28,8 @@ let cur = null;
 const glue = [];
 let stmt = null;
 for (let i = 0; i < body.length; i++) {
-  const m = body[i] === '    {' && /^ {6}const sc = '([^']+)';/.exec(body[i + 1] || '');
+  // the look checks run once per theme (toggle, look), and are named without it here
+  const m = (body[i] === '    {' && /^ {6}const sc = '([^']+)';/.exec(body[i + 1] || '')) || (/^ {4}for \(.*\{$/.test(body[i]) && /^ {6}const sc = `(\w+)-\$\{theme\}`;/.exec(body[i + 1] || ''));
   if (m) { cur = { name: m[1], lines: [] }; blocks.push(cur); stmt = null; }
   if (cur) { cur.lines.push(body[i]); if (body[i] === '    }') cur = null; continue; }
   const l = body[i];
