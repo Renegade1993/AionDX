@@ -544,7 +544,9 @@ function importHistory(userHome, pkg, m, pairs) {
   }
   return { files: n, folded };
 }
-/** Files under one folder copied to another when missing there or newer (paths in text files rewritten when pairs are given). */
+/** Files under one folder copied to another when missing there, or different and not newer there (paths in text files rewritten when
+ *  pairs are given). A newer file is never replaced: a history that has grown here, or in the newer of two config folders that end up in
+ *  one, was overwritten by an older, smaller copy (December 22nd, 2026). */
 function syncTree(from, to, pairs) {
   let n = 0;
   for (const e of fs.readdirSync(from, { withFileTypes: true })) {
@@ -552,7 +554,7 @@ function syncTree(from, to, pairs) {
     if (e.isDirectory()) { n += syncTree(a, b, pairs); continue; }
     const sa = fs.statSync(a);
     let sb = null; try { sb = fs.statSync(b); } catch { /* not there */ }
-    if (sb && sb.mtimeMs >= sa.mtimeMs - 1000 && sb.size === sa.size) continue;
+    if (sb && (sb.mtimeMs > sa.mtimeMs + 1000 || (sb.mtimeMs >= sa.mtimeMs - 1000 && sb.size === sa.size))) continue;
     fs.mkdirSync(to, { recursive: true });
     if (pairs && pairs.length && /\.(jsonl?|md|txt)$/i.test(e.name) && sa.size < 50 * 1048576) fs.writeFileSync(b + '.aiondx-tmp', rewrite(fs.readFileSync(a, 'utf8'), pairs));
     else fs.copyFileSync(a, b + '.aiondx-tmp');
@@ -1367,7 +1369,7 @@ function cmdStatus(db) {
   return { items };
 }
 
-module.exports = { cmdStatus, rewrite, spellings, mangle, localVersion, localVersionOld, sameVersion, ownerFor, agentRowsFor, addAgents, homeHere, packageLayout, cmdMove, cmdBack, cmdRelink, cmdExport, cmdImport, cmdRename, clearGoneTeams, rebindProjects, packageNews, undoJournal, openDb, safeName, MANIFEST, ROWS, DRIVE_INDEX };
+module.exports = { cmdStatus, rewrite, spellings, mangle, localVersion, localVersionOld, sameVersion, ownerFor, agentRowsFor, addAgents, homeHere, packageLayout, cmdMove, cmdBack, cmdRelink, cmdExport, cmdImport, cmdRename, clearGoneTeams, rebindProjects, packageNews, undoJournal, openDb, syncTree, safeName, MANIFEST, ROWS, DRIVE_INDEX };
 
 if (require.main === module) {
   const cmd = argv[0];

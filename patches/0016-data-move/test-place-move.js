@@ -432,6 +432,22 @@ else {
   check('team: the drive no longer lists it', !idx2.packages.some((p) => p.id === 't1'));
 }
 
+{ // an older history never replaces a newer one, whatever their sizes
+  const { syncTree } = require(TOOL);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aiondx-synctree-'));
+  const put = (side, name, text, when) => { const f = path.join(dir, side, name); fs.mkdirSync(path.dirname(f), { recursive: true }); fs.writeFileSync(f, text); fs.utimesSync(f, when, when); };
+  const read = (side, name) => fs.readFileSync(path.join(dir, side, name), 'utf8');
+  const old = new Date(Date.now() - 6 * 86400000), now = new Date();
+  put('from', 'grown.jsonl', 'short', old); put('to', 'grown.jsonl', 'the longer, newer history', now);
+  put('from', 'ahead.jsonl', 'the longer, newer history', now); put('to', 'ahead.jsonl', 'short', old);
+  put('from', 'new.jsonl', 'only there', old);
+  syncTree(path.join(dir, 'from'), path.join(dir, 'to'));
+  check('history: a newer file here is kept when an older, smaller one comes in', read('to', 'grown.jsonl') === 'the longer, newer history', read('to', 'grown.jsonl'));
+  check('history: a newer one coming in still replaces an older one', read('to', 'ahead.jsonl') === 'the longer, newer history');
+  check('history: a missing one is copied', read('to', 'new.jsonl') === 'only there');
+  fs.rmSync(dir, { recursive: true, force: true });
+}
+
 clearTimeout(deadline);
 console.log('\n' + pass + ' passed, ' + fail + ' failed');
 process.exit(fail ? 1 : 0);
