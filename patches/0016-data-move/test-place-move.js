@@ -138,7 +138,17 @@ check('move: manifest says what it is and where it came from', man1 && man1.kind
   pdb.close();
   check('move: the package database holds this chat only (1 chat, 2 messages)', nC === 1 && nM === 2, nC + ' ' + nM);
 }
-check('move: its history copied into the package', fs.existsSync(path.join(pkg1, 'agents', '.claude', 'chat-temp-c1', 's-c1.jsonl')) || fs.existsSync(path.join(pkg1, 'agents', '.claude', mangle('chat-temp-c1'), 's-c1.jsonl')));
+check('move: on this PC\'s own drive no second copy of its history, and the manifest says so', !fs.existsSync(path.join(pkg1, 'agents')) && man1.agentHistory === 'pc', JSON.stringify(man1));
+{
+  const { sharedPlace } = require(TOOL);
+  const here = path.join(path.parse(os.homedir()).root, 'Projects', 'Chats', 'One (1)');
+  const me = os.hostname();
+  const other = path.parse(os.homedir()).root.toLowerCase() === 'w:\\' ? 'V:\\' : 'W:\\';
+  check('history: kept out of a package on this PC\'s own drive', !sharedPlace(here, {}) && !sharedPlace(here, { exportedBy: me, history: [{ by: me }] }));
+  check('history: copied on another drive', sharedPlace(path.join(other, 'Chats', 'One (1)'), {}));
+  check('history: copied when another PC wrote the package, also long ago', sharedPlace(here, { exportedBy: 'OTHER' }) && sharedPlace(here, { exportedBy: me, history: [{ by: 'OTHER' }, { by: me }] }) && sharedPlace(here, { exportedBy: me, otherPc: true }));
+  check('history: copied in a cloud folder', ['OneDrive', 'OneDrive - Contoso', 'Dropbox', 'Google Drive', 'My Drive'].every((d) => sharedPlace(path.join(path.parse(os.homedir()).root, 'Data', d, 'One (1)'), {})));
+}
 check('move: no drive index on the PC\'s own drive', !fs.existsSync(path.join(path.parse(pkg1).root, 'AionDX-chats.json')) || true);
 
 {
@@ -355,6 +365,8 @@ else {
   check('team: to a second drive: ok', r.code === 0 && r.out.ok, r.raw);
   const pkgT = r.out && r.out.moved && r.out.moved[0].package;
   check('team: package on the drive', pkgT === path.join(DRIVE_DIR, 'Team One (t1)'), pkgT);
+  check('team: on the drive its history is in the package, every member\'s', JSON.parse(fs.readFileSync(path.join(pkgT, 'aiondx-chat.json'), 'utf8')).agentHistory === 'package' &&
+    fs.readdirSync(path.join(pkgT, 'agents', '.claude')).flatMap((d) => fs.readdirSync(path.join(pkgT, 'agents', '.claude', d))).filter((f) => /^s-(t1|m2)\.jsonl$/.test(f)).length === 2, fs.existsSync(path.join(pkgT, 'agents')));
   const twsT = path.join(pkgT, 'workspace');
   const m2Now = extraWs('m2');
   check('team: the team folder copied, old removed', fs.existsSync(path.join(twsT, 'a.txt')) && !fs.existsSync(ws.t1));
@@ -413,6 +425,27 @@ else {
   r = run('import', { package: seen, lastSync: ls3 }, null, db3, home2);
   { const d = new DatabaseSync(db3, { readOnly: true }); r.n = d.prepare('SELECT COUNT(*) AS n FROM teams').get().n; d.close(); }
   check('only the drive changed: brought forward in place, one team', r.code === 0 && r.out.imported.mode === 'forward' && r.n === 1, r.raw);
+
+  // kept in a folder on this PC first, with an old copy of the history there and one deleted by the user, then moved to the drive: packed whole
+  {
+    const here = run('move', { items: [{ kind: 'c', id: 'c4' }], to: path.join(BASE, 'First here') });
+    const p1 = here.out.moved[0].package;
+    const d = new DatabaseSync(dbFile); d.prepare("UPDATE messages SET content = content || ' ' WHERE conversation_id = 'c4'").run(); d.close();
+    run('export', { items: [{ kind: 'c', id: 'c4' }], force: true });
+    check('history: an export on this PC\'s own drive writes no copy', !fs.existsSync(path.join(p1, 'agents')) && JSON.parse(fs.readFileSync(path.join(p1, 'aiondx-chat.json'), 'utf8')).agentHistory === 'pc');
+    const there = run('move', { items: [{ kind: 'c', id: 'c4' }], to: DRIVE_DIR });
+    const p2 = there.out && there.out.moved && there.out.moved[0].package;
+    const packed = p2 && fs.existsSync(path.join(p2, 'agents', '.claude')) ? fs.readdirSync(path.join(p2, 'agents', '.claude')).flatMap((x) => fs.readdirSync(path.join(p2, 'agents', '.claude', x))) : [];
+    check('history: moved on to a drive, it is packed with the chat', there.code === 0 && packed.includes('s-c4.jsonl'), there.raw + ' ' + packed);
+    const pc = path.join(BASE, 'pc-history'); fs.mkdirSync(path.join(pc, '.claude', 'projects'), { recursive: true });
+    const dbH = path.join(BASE, 'pc-history.db'); fs.copyFileSync(dbFile, dbH);
+    { const x = new DatabaseSync(dbH); x.exec('PRAGMA foreign_keys = OFF'); for (const t of ['messages', 'acp_session']) x.prepare('DELETE FROM ' + t + " WHERE conversation_id = 'c4'").run(); x.prepare("DELETE FROM conversations WHERE id = 'c4'").run(); x.close(); }
+    const imp = run('import', { package: p2 }, null, dbH, pc);
+    check('history: another PC brings the chat in with it', imp.code === 0 && imp.out.imported.history >= 1 && fs.readdirSync(path.join(pc, '.claude', 'projects')).length === 1, imp.raw);
+    const b = run('back', { items: [{ kind: 'c', id: 'c4' }] });
+    const e = new DatabaseSync(dbFile); e.prepare("UPDATE messages SET content = substr(content, 1, length(content) - 1) WHERE conversation_id = 'c4'").run(); e.close();
+    check('history: and back home after', b.code === 0 && extraWs('c4') === ws.c4 && fs.existsSync(path.join(hist(ws.c4), 's-c4.jsonl')), b.raw);
+  }
 
   // a move to the other drive undone: the original folder was removed once the copy was checked; undo copies it back
   r = run('move', { items: [{ kind: 'c', id: 'c4' }], to: DRIVE_DIR });

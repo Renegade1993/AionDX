@@ -11,6 +11,7 @@ const { DatabaseSync } = require('node:sqlite');
 const TOOL = path.join(__dirname, 'aiondx-place-move.js');
 const T = require(TOOL);
 const BASE = fs.mkdtempSync(path.join(os.tmpdir(), 'aiondx-2ndpc-'));
+process.env.AIONDX_PORTABLE_ROOTS = BASE;   // its folders stand for drives that go between PCs, so the agents' history is packed
 let pass = 0, fail = 0;
 const check = (name, ok, detail) => { if (ok) pass++; else fail++; console.log((ok ? 'PASS  ' : 'FAIL  ') + name + (ok || detail === undefined ? '' : '   [' + String(detail).slice(0, 700) + ']')); };
 const deadline = setTimeout(() => { console.log('FAIL  deadline'); process.exit(2); }, 240000);

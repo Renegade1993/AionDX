@@ -11,6 +11,7 @@
  *   <place>\<name> (<id8>)\aiondx-chat.json   what it is: kind, ids, names, where each working folder sits in the package, when written
  *                          \aiondx-chat.db     its rows (the chat's, or the team's and every member's), for another PC to bring in
  *                          \workspace\         the working folder (a team: workspace\ for the team, members\<n>\ for a member's own)
+ *                          \agents\            Claude Code's history, only where another PC can bring the package in (sharedPlace)
  * and the drive's root gets AionDX-chats.json listing the packages on it, so AionDX on another PC finds them.
  *
  * Run by AionDX's main process with its bundled Node (it has node:sqlite), hidden, while AionDX stays open; the chat's agent must not be
@@ -359,7 +360,9 @@ function packageLayout(db, info, pkg, homeMap) {
 /** The rows of an item into its package's database (a fresh file swapped in), and its manifest. */
 /** group: the name of the item's sidebar group on this PC (null: none); undefined keeps what the manifest had. */
 function exportRows(db, info, pkg, layout, homeOf, userHome, group, op) {
-  if (userHome) exportHistory(db, userHome, pkg, layout);
+  const prev = readJson(path.join(pkg, MANIFEST)) || {};
+  const shared = sharedPlace(pkg, prev);
+  if (userHome && shared) exportHistory(db, userHome, pkg, layout);
   const rows = itemRows(db, info);
   // a chat's assistant snapshot points at an assistant record this PC made (November 16th, 2026: another PC has none, so every chat
   // was refused there with "FOREIGN KEY constraint failed"): those records go with it, for the other PC to add when it lacks them
@@ -390,7 +393,6 @@ function exportRows(db, info, pkg, layout, homeOf, userHome, group, op) {
   } finally { out.close(); }
   fs.renameSync(tmp, path.join(pkg, ROWS));
   const version = localVersion(db, info);
-  const prev = readJson(path.join(pkg, MANIFEST)) || {};
   const at = Date.now();
   const archived = (rows.conversations || []).length > 0 && (info.kind === 't' ? !!((rows.teams || [])[0] || {}).archived_at : (rows.conversations || []).every((c) => !!c.archived_at));
   // who wrote the package when: the newest 20 writes (exportedBy alone lost the first PC's name the first time another PC wrote it)
@@ -400,6 +402,8 @@ function exportRows(db, info, pkg, layout, homeOf, userHome, group, op) {
     workspaces: layout.map((l) => ({ convId: l.convId, rel: l.rel, path: path.join(pkg, l.rel) })),
     home: homeOf || prev.home || {},
     group: group !== undefined ? (group || null) : (prev.group || null),
+    // where Claude's history is: in this package's agents folder, or only in this PC's Claude folders
+    agentHistory: shared ? 'package' : 'pc', otherPc: writtenElsewhere(prev) || undefined,
     archived, version, exportedAt: at, exportedBy: os.hostname(), history };
   fs.writeFileSync(path.join(pkg, MANIFEST), JSON.stringify(manifest, null, 1));
   return manifest;
@@ -503,6 +507,27 @@ function indexOnDrive(pkg, info, remove) {
 }
 
 // ---------------------------------------------------------------- agents' history in a package (for another PC)
+/** Another PC has written this package (kept as a mark: the list of writers holds only the newest 20). */
+function writtenElsewhere(m) {
+  const me = os.hostname();
+  return !!m && (!!m.otherPc || (!!m.exportedBy && m.exportedBy !== me) || (Array.isArray(m.history) && m.history.some((h) => h && h.by && h.by !== me)));
+}
+const CLOUD_DIR = /^(onedrive( ?- ?.*)?|dropbox( \(.*\))?|google ?drive.*|my drive|shared drives|icloud ?drive|box( sync)?|nextcloud|syncthing|sync)$/i;
+/** Whether another PC can bring a package in from where it is: any drive but this PC's own (the one the drive index leaves out), a cloud
+ *  folder, or a package another PC has written. Only there is the agents' history copied into it. On this PC's own drive the copy served
+ *  nobody and was a second set of every Claude record (December 23rd, 2026: 9 GB for one team, 15 GB in all, written again on every change);
+ *  moving the chat to a drive copies the history then. A copy already there is left for the user to delete. */
+function sharedPlace(pkg, m) {
+  let real = path.resolve(pkg);
+  try { real = fs.realpathSync.native(pkg); } catch { /* as given */ }
+  const rootOf = (p) => path.parse(path.resolve(p)).root.toLowerCase();
+  if (rootOf(real) !== rootOf(os.homedir()) || rootOf(pkg) !== rootOf(os.homedir())) return true;
+  if (writtenElsewhere(m)) return true;
+  // the test roots that stand for drives, as in aiondx-places-main.js
+  if ((process.env.AIONDX_PORTABLE_ROOTS || '').split(';').filter(Boolean).some((r) => inside(pkg, r))) return true;
+  if (['OneDrive', 'OneDriveConsumer', 'OneDriveCommercial'].some((k) => process.env[k] && inside(real, process.env[k]))) return true;
+  return real.split(/[\\/]/).some((s) => CLOUD_DIR.test(s));
+}
 /** Claude Code's history of each working folder, copied into the package as agents\<config folder>\<working folder in the package>; only
  *  files that are new or changed since the last copy are written. */
 function exportHistory(db, userHome, pkg, layout) {
@@ -1369,7 +1394,7 @@ function cmdStatus(db) {
   return { items };
 }
 
-module.exports = { cmdStatus, rewrite, spellings, mangle, localVersion, localVersionOld, sameVersion, ownerFor, agentRowsFor, addAgents, homeHere, packageLayout, cmdMove, cmdBack, cmdRelink, cmdExport, cmdImport, cmdRename, clearGoneTeams, rebindProjects, packageNews, undoJournal, openDb, syncTree, safeName, MANIFEST, ROWS, DRIVE_INDEX };
+module.exports = { cmdStatus, rewrite, spellings, mangle, localVersion, localVersionOld, sameVersion, ownerFor, agentRowsFor, addAgents, homeHere, packageLayout, cmdMove, cmdBack, cmdRelink, cmdExport, cmdImport, cmdRename, clearGoneTeams, rebindProjects, packageNews, undoJournal, openDb, syncTree, sharedPlace, safeName, MANIFEST, ROWS, DRIVE_INDEX };
 
 if (require.main === module) {
   const cmd = argv[0];

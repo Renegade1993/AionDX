@@ -92,3 +92,14 @@ here) and raised "No team <id>"; the drive sync retried it every minute and logg
   price check" named a folder its chat had left). Rewritten only, never written into the package: a task is this PC's.
 - Tests: `test-place-projects.js` (20, new), `patches\0009-identity\test-places-merge.js` (44, new), `test-place-move.js` (109),
   `test-place-move-second-pc.js` (35), `patches\0009-identity\test-places-main.js` (40), the click section `placesmerge` (13).
+
+## December 23rd, 2026 (0.28.16): no second copy of the history on this PC's own drive
+
+Every write of a package copied Claude Code's history into its `agents` folder, for another PC to bring in. A package on the PC's own drive
+is never brought in by another PC (the drive list and the scan leave that drive out), so there the copy was a second set of every record,
+written again at each change: 9 GB for one team. `sharedPlace` now decides: the history is copied on any other drive, in a cloud folder
+(OneDrive, Dropbox, Google Drive and the like), and in a package another PC has written (`otherPc` keeps that mark). Elsewhere it stays in
+Claude's own folders, and the manifest says so (`agentHistory: "pc"`, otherwise `"package"`). Moving a chat or team to a drive copies the
+history then. An `agents` folder already there is left alone; deleting it is safe once the manifest says `"pc"`.
+
+Tests: `test-place-move.js` (121).
