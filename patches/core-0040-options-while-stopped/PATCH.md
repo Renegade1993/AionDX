@@ -16,6 +16,8 @@ an agent stopped to change its effort could not have it changed until it was sen
   has reported none still answers 409.
 - A choice made then is checked against the options and saved where the next start reads it: the model and mode as before, the effort under
   the key the start re-applies, an ACP agent's option under its own id. The answer is `observed`. No process is started.
+- A chat or lane that has had no turn has no session, and its first start reads what it was made with (`extra`), so its effort and mode are
+  saved there as well. The live test found this: the pick was accepted and did not show.
 - `runtime/ensure` on a held chat gives those options and starts nothing.
 - A dormant team member's options can be read and set, and a dormant member with nothing queued is no longer reported as
   `runtime_starting`, which greyed its picker. A member whose start is under way still answers 409, and so does a chat whose turn is
@@ -29,7 +31,8 @@ an agent stopped to change its effort could not have it changed until it was sen
 ## Verify
 
 `tools\core-unit-tests.ps1 -Crates aiondx-ai-agent,aiondx-conversation,aiondx-team`: `stored_options_show_what_the_next_start_will_use`,
-`a_stopped_agents_options_can_be_read_and_changed_without_starting_it`, `options_of_an_agent_a_turn_is_starting_are_not_served_from_memory`,
+`a_stopped_agents_options_can_be_read_and_changed_without_starting_it`, `a_stopped_claude_chat_keeps_each_choice_for_its_next_start`,
+ `options_of_an_agent_a_turn_is_starting_are_not_served_from_memory`,
 `a_dormant_members_options_can_be_read_and_changed`. In the built app: `node tools\test-live-stopped-effort.js`.
 
 ## Revert

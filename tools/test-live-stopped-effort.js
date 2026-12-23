@@ -21,12 +21,15 @@ const WANT = (fs.readFileSync(UI, 'utf8').match(/var BUILD = '([^']+)'/) || [])[
 (async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'aiondx-stopeffort-'));
   const app = await launch({ port: ONLY === 'team' ? 9632 : 9631, profile: path.join(root, 'profile'), deadlineMs: 200000 });
-  const call = (method, url, body) => app.js(`(async () => {
+  // XMLHttpRequest, not the page's fetch: AionDX holds a start call made through fetch until a picker is pressed or a message is sent
+  const call = (method, url, body) => app.js(`new Promise((done) => {
       const csrf = window.__coreCsrfToken || ((document.cookie.match(/(?:^|;\\s*)aiondx-csrf-token=([^;]+)/) || document.cookie.match(/(?:^|;\\s*)aionui-csrf-token=([^;]+)/) || [])[1] || '');
-      const r = await fetch('http://127.0.0.1:' + window.__backendPort + ${JSON.stringify(url)}, { method: ${JSON.stringify(method)}, credentials: 'include',
-        headers: { 'Content-Type': 'application/json', 'x-csrf-token': decodeURIComponent(csrf) }, body: ${body === undefined ? 'undefined' : JSON.stringify(JSON.stringify(body))} });
-      let j = null; try { j = await r.json(); } catch (e) { /* none */ }
-      return [r.status, j && j.data !== undefined ? j.data : j]; })()`);
+      const x = new XMLHttpRequest();
+      x.open(${JSON.stringify(method)}, 'http://127.0.0.1:' + window.__backendPort + ${JSON.stringify(url)});
+      x.withCredentials = true; x.timeout = 30000;
+      x.setRequestHeader('Content-Type', 'application/json'); x.setRequestHeader('x-csrf-token', decodeURIComponent(csrf));
+      x.onloadend = () => { let j = null; try { j = JSON.parse(x.responseText); } catch (e) { /* none */ } done([x.status, j && j.data !== undefined ? j.data : j]); };
+      x.send(${body === undefined ? 'null' : JSON.stringify(JSON.stringify(body))}); })`);
   const at = (expr) => app.js(`(() => { const e = ${expr}; if (!e) return null; e.scrollIntoView({ block: 'nearest' }); const r = e.getBoundingClientRect(); return r.width ? { x: r.left + r.width / 2, y: r.top + r.height / 2 } : null; })()`);
   const move = (p) => app.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: p.x, y: p.y });
   const press = async (p) => { await move(p); for (const type of ['mousePressed', 'mouseReleased']) { await app.send('Input.dispatchMouseEvent', { type, x: p.x, y: p.y, button: 'left', clickCount: 1 }); await sleep(60); } };
@@ -37,17 +40,20 @@ const WANT = (fs.readFileSync(UI, 'utf8').match(/var BUILD = '([^']+)'/) || [])[
     const pill = `document.querySelector(${JSON.stringify(scope)} + ' [data-testid^="acp-model-selector"]')`;
     let p = null;
     for (let i = 0; i < 40 && !(p = await at(pill)); i++) await sleep(250);
-    if (!p) return 'no pill';
+    if (!p) return { ok: false, text: 'no pill' };
     let r = null;
     for (let round = 0; round < 3 && !r; round++) {
       await press(p);
       for (let i = 0; i < 12 && !(r = await at(row(choice))); i++) { const s = await at(row('thinking level')); if (s) await move(s); await sleep(250); }
     }
-    if (!r) return 'no row "' + choice + '"; pill: ' + await app.js(`((${pill}) || {}).outerHTML || ''`).then((h) => String(h).replace(/<svg.*?<\/svg>/g, '').slice(0, 400));
+    if (!r) return { ok: false, text: 'not in the menu; pill: ' + String(await app.js(`((${pill}) || {}).outerHTML || ''`)).replace(/<svg.*?<\/svg>/g, '').slice(0, 400) };
+    const hit = await app.js(`(() => { window.__toasts = []; if (!window.__tw) { window.__tw = new MutationObserver(() => document.querySelectorAll('.arco-message').forEach((m) => { const t = m.innerText.trim(); if (t && window.__toasts.indexOf(t) < 0) window.__toasts.push(t); })); window.__tw.observe(document.body, { childList: true, subtree: true }); } performance.clearResourceTimings(); const e = document.elementFromPoint(${r.x}, ${r.y}); return e ? e.className + ' | ' + (e.innerText || '').slice(0, 40) : ''; })()`);
     await move(r); await sleep(120); await press(r);
     let t = '';
     for (let i = 0; i < 40; i++) { await sleep(250); t = await app.js(`((${pill}) || {}).innerText || ''`); if (new RegExp(choice, 'i').test(t)) break; }
-    return t.trim();
+    const ok = new RegExp('\\b' + choice + '\\b', 'i').test(t);
+    const why = ok ? '' : ' | pressed: ' + hit + ' | notices: ' + await app.js(`JSON.stringify(window.__toasts)`) + ' | calls: ' + await app.js(`performance.getEntriesByType('resource').map((e) => e.name.replace(/^.*?\\/api/, '/api') + ' ' + (e.responseStatus || '')).filter((n) => /config-options|ensure|session|hold/.test(n)).slice(0, 12).join(', ')`);
+    return { ok, text: t.trim() + why };
   };
   const effortOf = (o) => { const e = ((o && o.config_options) || []).find((x) => x.category === 'thought_level'); return e ? e.current_value : null; };
   const hold = async (id) => {   // what AionDX's Stop leaves behind: the mark, and AionCore's hold
@@ -65,6 +71,14 @@ const WANT = (fs.readFileSync(UI, 'utf8').match(/var BUILD = '([^']+)'/) || [])[
     const as = await call('GET', '/api/assistants');
     const claude = (as[1] || []).filter((a) => a && a.enabled !== false && /claude/i.test(String((a.agent && (a.agent.acp_backend || a.agent.backend)) || a.name || '')));
     if (!claude.length) throw new Error('no Claude assistant in this profile');
+    log('app up, build ' + WANT);
+    // An agent a user stops has run, so AionCore has its catalog. A new profile has none until one has started: start one and wait for it.
+    const c0 = await call('POST', '/api/conversations', { name: 'Catalog', assistant: { id: claude[0].id, locale: 'en-US', conversation_overrides: { model: 'sonnet' } }, extra: { workspace: root, custom_workspace: true } });
+    let ready = null;
+    for (let i = 0; i < 40 && !ready; i++) { const e = await call('POST', '/api/conversations/' + c0[1].id + '/runtime/ensure', {}); ready = ((e[1] && e[1].config_options) || []).find((o) => o.category === 'thought_level'); if (!ready) await sleep(1000); }
+    if (!ready) throw new Error('the agent reported no effort choices in 40 s');
+    log('effort choices: ' + ready.options.map((o) => o.value).join(' '));
+    await sleep(2500);   // the catalog is written back in the background
     if (ONLY !== 'team') {
       const c = await call('POST', '/api/conversations', { name: 'Stopped effort probe', assistant: { id: claude[0].id, locale: 'en-US', conversation_overrides: { model: 'sonnet' } }, extra: { workspace: root, custom_workspace: true } });
       const id = c[1] && c[1].id;
@@ -76,7 +90,7 @@ const WANT = (fs.readFileSync(UI, 'utf8').match(/var BUILD = '([^']+)'/) || [])[
       await sleep(3000);
       const want = effortOf(e0[1]) === 'low' ? 'medium' : 'low';
       const shown = await pickEffort('body', want);
-      check('solo: an effort picked in the stopped chat shows on its pill', new RegExp(want, 'i').test(shown), shown);
+      check('solo: an effort picked in the stopped chat shows on its pill', shown.ok, shown.text);
       const e1 = await call('POST', '/api/conversations/' + id + '/runtime/ensure', {});
       check('solo: AionCore has it, and still no agent was started', effortOf(e1[1]) === want && !(await running(id)), JSON.stringify([effortOf(e1[1]), await running(id)]));
       await call('PUT', '/api/settings/client', { ['aiondx.dead.' + id]: null });
@@ -103,7 +117,7 @@ const WANT = (fs.readFileSync(UI, 'utf8').match(/var BUILD = '([^']+)'/) || [])[
         const want = effortOf(g[1]) === 'low' ? 'medium' : 'low';
         check('team, ' + who + ' stopped: its options can be read', g[0] === 200 && !!(g[1] && g[1].config_options && g[1].config_options.length), JSON.stringify(g).slice(0, 300));
         const shown = await pickEffort('[data-slot-id="' + m.slot_id + '"]', want);
-        check('team, ' + who + ' stopped: an effort picked in its lane shows on its pill', new RegExp(want, 'i').test(shown), shown);
+        check('team, ' + who + ' stopped: an effort picked in its lane shows on its pill', shown.ok, shown.text);
         const g1 = await call('GET', url);
         check('team, ' + who + ': AionCore has it, and no agent was started', effortOf(g1[1]) === want && !(await running(m.conversation_id)), JSON.stringify([effortOf(g1[1]), await running(m.conversation_id)]));
       }

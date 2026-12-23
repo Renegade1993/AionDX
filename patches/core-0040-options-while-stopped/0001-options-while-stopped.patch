@@ -367,10 +367,10 @@ index 55bbe9a7..642ce5d6 100644
          Ok(EnsureConversationRuntimeResponse {
              recovered,
 diff --git a/crates/aionui-conversation/src/service_ops.rs b/crates/aionui-conversation/src/service_ops.rs
-index ddf0e650..ed9e3b52 100644
+index ddf0e650..7372b934 100644
 --- a/crates/aionui-conversation/src/service_ops.rs
 +++ b/crates/aionui-conversation/src/service_ops.rs
-@@ -10,17 +10,19 @@
+@@ -10,20 +10,31 @@
  use std::collections::HashMap;
  use std::path::Component;
  
@@ -393,7 +393,19 @@ index ddf0e650..ed9e3b52 100644
  
  const MAX_DIR_DEPTH: usize = 10;
  
-@@ -38,10 +40,174 @@ impl ConversationService {
++/// AionDX core-0040: where a stopped conversation's options were read from.
++#[derive(Clone, Copy)]
++enum StoppedOptionsFrom {
++    /// The agent's stored catalog; whether the conversation has had a session decides where its next start reads a choice.
++    Catalog { has_session: bool },
++    /// What the agent last reported since AionCore started.
++    Reported,
++}
++
+ impl ConversationService {
+     // ── Config Options ──────────────────────────────────────────────
+ 
+@@ -38,10 +49,186 @@ impl ConversationService {
                  conversation_id: conversation_id.to_owned(),
              });
          }
@@ -428,32 +440,32 @@ index ddf0e650..ed9e3b52 100644
 +        Ok(self.stopped_options_and_source(user_id, conversation_id).await?.0)
 +    }
 +
-+    /// The options, and whether they come from the stored catalog (a direct-CLI agent) or from what the agent last reported.
++    /// The options, and where they come from: the stored catalog of a direct-CLI agent, or what the agent last reported.
 +    async fn stopped_options_and_source(
 +        &self,
 +        user_id: &str,
 +        conversation_id: &str,
-+    ) -> Result<(Vec<AcpConfigOptionDto>, bool), ConversationError> {
++    ) -> Result<(Vec<AcpConfigOptionDto>, StoppedOptionsFrom), ConversationError> {
 +        if self.runtime_state().is_claimed(conversation_id) {
-+            return Ok((Vec::new(), false));
++            return Ok((Vec::new(), StoppedOptionsFrom::Reported));
 +        }
 +        let remembered = self.runtime_state().remembered_options(conversation_id);
 +        let Some(row) = self.conversation_repo().get(user_id, conversation_id).await? else {
-+            return Ok((remembered, false));
++            return Ok((remembered, StoppedOptionsFrom::Reported));
 +        };
 +        let context = SessionContextBuilder::new(self.workspace_root(), self.agent_metadata_repo(), self.acp_session_repo())
 +            .build_options(&row, None)
 +            .await?
 +            .context;
-+        let (config, snapshot) = match context.kind {
++        let (config, snapshot, has_session) = match context.kind {
 +            AgentSessionKind::Acp(acp) if matches!(acp.config.backend.as_deref(), Some("claude" | "codex")) => {
-+                (acp.config, acp.session_snapshot)
++                (acp.config, acp.session_snapshot, acp.session_id.is_some())
 +            }
-+            AgentSessionKind::Antigravity(agy) => (agy.config, agy.session_snapshot),
-+            _ => return Ok((remembered, false)),
++            AgentSessionKind::Antigravity(agy) => (agy.config, agy.session_snapshot, agy.session_id.is_some()),
++            _ => return Ok((remembered, StoppedOptionsFrom::Reported)),
 +        };
 +        let Some(agent_id) = config.agent_id.as_deref().filter(|id| !id.is_empty()) else {
-+            return Ok((remembered, false));
++            return Ok((remembered, StoppedOptionsFrom::Reported));
 +        };
 +        let Some(agent) = self
 +            .agent_metadata_repo()
@@ -462,7 +474,7 @@ index ddf0e650..ed9e3b52 100644
 -            .map_err(ConversationError::from)
 +            .map_err(|e| ConversationError::internal(format!("agent_metadata lookup: {e}")))?
 +        else {
-+            return Ok((remembered, false));
++            return Ok((remembered, StoppedOptionsFrom::Reported));
 +        };
 +        let json = |raw: Option<&str>| raw.and_then(|text| serde_json::from_str(text).ok());
 +        let handshake = AgentHandshake {
@@ -471,7 +483,7 @@ index ddf0e650..ed9e3b52 100644
 +            ..Default::default()
 +        };
 +        let stored = stored_config_options(&handshake, agent.yolo_id.as_deref(), &config, snapshot.as_ref());
-+        Ok(if stored.is_empty() { (remembered, false) } else { (stored, true) })
++        Ok(if stored.is_empty() { (remembered, StoppedOptionsFrom::Reported) } else { (stored, StoppedOptionsFrom::Catalog { has_session }) })
 +    }
 +
 +    /// AionDX core-0040: a choice made while the agent is not running is saved where its next start reads it. Nothing is started.
@@ -487,7 +499,7 @@ index ddf0e650..ed9e3b52 100644
 +            option.id == option_id
 +                || (is_effort(option_id) && option.category.as_deref() == Some("thought_level"))
 +        };
-+        let (before, direct) = self.stopped_options_and_source(user_id, conversation_id).await?;
++        let (before, from) = self.stopped_options_and_source(user_id, conversation_id).await?;
 +        if before.is_empty() {
 +            return Ok(None);
 +        }
@@ -505,13 +517,25 @@ index ddf0e650..ed9e3b52 100644
 +            "model" => self.persist_confirmed_model(user_id, conversation_id, value).await?,
 +            "mode" => self.save_acp_runtime_mode(user_id, conversation_id, value).await?,
 +            // the direct-CLI agents read their effort from one key; an ACP agent's option is keyed by its own id
-+            "thought_level" if direct => {
++            "thought_level" if matches!(from, StoppedOptionsFrom::Catalog { .. }) => {
 +                self.save_config_selection(user_id, conversation_id, EFFORT_CONFIG_KEY, value)
 +                    .await?;
 +            }
 +            _ => {
 +                self.save_config_selection(user_id, conversation_id, &option.id, value)
 +                    .await?;
++            }
++        }
++        // A conversation that has had no turn has no session, and its first start reads what it was made with, not the saved choices (the
++        // model is already kept in both).
++        if let StoppedOptionsFrom::Catalog { has_session: false } = from {
++            let seed = match option.category.as_deref() {
++                Some("mode") => Some("session_mode"),
++                Some("thought_level") => Some("thought_level"),
++                _ => None,
++            };
++            if let Some(seed) = seed {
++                self.update_extra(user_id, conversation_id, serde_json::json!({ seed: value })).await?;
 +            }
 +        }
 +        // what was remembered follows the choice, for the agents whose options come from there
@@ -571,7 +595,7 @@ index ddf0e650..ed9e3b52 100644
      }
  
      /// Return the last model selection that was confirmed by the runtime.
-@@ -170,8 +336,14 @@ impl ConversationService {
+@@ -170,8 +357,14 @@ impl ConversationService {
                  conversation_id: conversation_id.to_owned(),
              });
          }
@@ -589,10 +613,105 @@ index ddf0e650..ed9e3b52 100644
              Err(err @ AgentError::Acp(AcpError::NotConnected)) => {
                  warn!(
 diff --git a/crates/aionui-conversation/src/service_test.rs b/crates/aionui-conversation/src/service_test.rs
-index 882c6b72..9f3af719 100644
+index 882c6b72..92652d9e 100644
 --- a/crates/aionui-conversation/src/service_test.rs
 +++ b/crates/aionui-conversation/src/service_test.rs
-@@ -4677,6 +4677,94 @@ async fn get_config_options_returns_active_agent_snapshot() {
+@@ -735,6 +735,7 @@ fn stub_agent_metadata_rows() -> Vec<AgentMetadataRow> {
+     [
+         ("2d23ff1c", Some("claude"), "acp", "Claude Code", 100),
+         ("8e1acf31", Some("codex"), "acp", "Codex CLI", 110),
++        ("cat-claude", Some("claude"), "acp", "Claude with a catalog", 115),
+         ("cc126dd5", Some("gemini"), "acp", "Gemini CLI", 120),
+         ("632f31d2", None, "aionrs", "Aion CLI", 200),
+         ("b7e8a9c4", Some("openclaw"), "acp", "OpenClaw", 3140),
+@@ -765,8 +766,19 @@ fn stub_agent_metadata_rows() -> Vec<AgentMetadataRow> {
+         agent_capabilities: None,
+         auth_methods: None,
+         config_options: None,
+-        available_modes: None,
+-        available_models: None,
++        available_modes: (id == "cat-claude").then(|| {
++            json!({ "current_mode_id": "default", "available_modes": [
++                { "id": "default", "name": "Default" }, { "id": "plan", "name": "Plan" },
++            ] })
++            .to_string()
++        }),
++        available_models: (id == "cat-claude").then(|| {
++            json!({ "current_model_id": "opus", "available_models": [
++                { "id": "opus", "label": "Opus", "reasoning_efforts": ["low", "high", "xhigh"] },
++                { "id": "sonnet", "label": "Sonnet", "reasoning_efforts": ["low", "high"] },
++            ] })
++            .to_string()
++        }),
+         available_commands: None,
+         sort_order,
+         last_check_status: None,
+@@ -1070,9 +1082,20 @@ struct StubAcpSessionRepo {
+     runtime_state_saves: Mutex<Vec<RuntimeStateSaveCall>>,
+     session_id: Mutex<Option<String>>,
+     runtime_state: Mutex<Option<PersistedSessionState>>,
++    /// Saved runtime state is read back (the other tests only look at the calls).
++    keep_saves: bool,
+ }
+ 
+ impl StubAcpSessionRepo {
++    fn keeping(session_id: Option<&str>) -> Self {
++        Self {
++            session_id: Mutex::new(session_id.map(ToOwned::to_owned)),
++            runtime_state: Mutex::new(Some(PersistedSessionState::default())),
++            keep_saves: true,
++            ..Default::default()
++        }
++    }
++
+     fn create_calls(&self) -> Vec<CreateAcpSessionCall> {
+         self.create_calls.lock().unwrap().clone()
+     }
+@@ -1083,6 +1106,7 @@ impl StubAcpSessionRepo {
+             runtime_state_saves: Mutex::new(Vec::new()),
+             session_id: Mutex::new(Some(session_id.into())),
+             runtime_state: Mutex::new(None),
++            keep_saves: false,
+         }
+     }
+ 
+@@ -1092,6 +1116,7 @@ impl StubAcpSessionRepo {
+             runtime_state_saves: Mutex::new(Vec::new()),
+             session_id: Mutex::new(None),
+             runtime_state: Mutex::new(Some(state)),
++            keep_saves: false,
+         }
+     }
+ 
+@@ -1186,6 +1211,19 @@ impl IAcpSessionRepository for StubAcpSessionRepo {
+             current_model_id: params.current_model_id.map(|outer| outer.map(ToOwned::to_owned)),
+             config_selections_json: params.config_selections_json.map(|outer| outer.map(ToOwned::to_owned)),
+         });
++        if self.keep_saves {
++            let mut state = self.runtime_state.lock().unwrap();
++            let state = state.get_or_insert_with(PersistedSessionState::default);
++            if let Some(mode) = params.current_mode_id {
++                state.current_mode_id = mode.map(ToOwned::to_owned);
++            }
++            if let Some(model) = params.current_model_id {
++                state.current_model_id = model.map(ToOwned::to_owned);
++            }
++            if let Some(selections) = params.config_selections_json {
++                state.config_selections_json = selections.map(ToOwned::to_owned);
++            }
++        }
+         Ok(true)
+     }
+ }
+@@ -1202,6 +1240,7 @@ async fn clear_acp_context_anchor_drops_only_the_resume_anchor() {
+         runtime_state_saves: Mutex::new(Vec::new()),
+         session_id: Mutex::new(Some("session-to-clear".to_owned())),
+         runtime_state: Mutex::new(Some(runtime_state.clone())),
++        keep_saves: false,
+     });
+     let (service, _broadcaster, _repo, _task_manager) = make_service_with_resolver_and_acp_session_repo(
+         Arc::new(FixedSkillResolver { names: vec![] }),
+@@ -4677,6 +4716,132 @@ async fn get_config_options_returns_active_agent_snapshot() {
      assert_eq!(result.config_options[0].current_value.as_deref(), Some("gpt-5.5"));
  }
  
@@ -664,6 +783,44 @@ index 882c6b72..9f3af719 100644
 +        .unwrap_err();
 +    assert!(matches!(refused, ConversationError::BadRequest { .. }));
 +    assert!(task_mgr.get_task(&conv.id).is_none(), "nothing starts the stopped agent");
++}
++
++/// AionDX core-0040: a Claude or Codex chat's options come from the stored catalog, after an AionCore restart too, and each choice is
++/// kept where the next start reads it: the saved session state, or, before the first turn, what the chat was made with.
++#[tokio::test]
++async fn a_stopped_claude_chat_keeps_each_choice_for_its_next_start() {
++    for session_id in [Some("session-1"), None] {
++        let task_mgr = Arc::new(MockTaskManager::new());
++        let repo = Arc::new(MockRepo::new());
++        let sessions = Arc::new(StubAcpSessionRepo::keeping(session_id));
++        let svc = ConversationService::new(
++            std::env::temp_dir(),
++            Arc::new(MockBroadcaster::new()),
++            Arc::new(FixedSkillResolver { names: vec![] }),
++            task_mgr.clone(),
++            repo.clone(),
++            Arc::new(StubAgentMetadataRepo),
++            sessions.clone(),
++        );
++        let mut req = make_create_req();
++        req.extra["agent_id"] = json!("cat-claude");
++        req.extra["backend"] = json!("claude");
++        let conv = svc.create("user_1", req).await.unwrap();
++
++        for (option, value) in [("reasoning_effort", "xhigh"), ("mode", "plan"), ("model", "opus")] {
++            let set = svc
++                .set_config_option("user_1", &conv.id, option, SetConfigOptionRequest { value: value.into() })
++                .await
++                .unwrap();
++            assert_eq!(set.confirmation, ConfigOptionConfirmation::Observed, "{option}, session {session_id:?}");
++        }
++        let options = svc.get_config_options("user_1", &conv.id).await.unwrap().config_options;
++        let current = |id: &str| options.iter().find(|o| o.id == id).and_then(|o| o.current_value.clone());
++        assert_eq!(current("reasoning_effort").as_deref(), Some("xhigh"), "session {session_id:?}");
++        assert_eq!(current("mode").as_deref(), Some("plan"), "session {session_id:?}");
++        assert_eq!(current("model").as_deref(), Some("opus"), "session {session_id:?}");
++        assert!(task_mgr.get_task(&conv.id).is_none(), "no agent is started");
++    }
 +}
 +
 +/// AionDX core-0040: while a turn is starting its agent, a pick is refused as before (it could miss that start).
