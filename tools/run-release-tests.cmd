@@ -54,6 +54,14 @@ node tools\test-live-undo.js >> "%OUT%" 2>&1
 echo ==== lane model button >> "%OUT%"
 node tools\test-live-lane-model.js >> "%OUT%" 2>&1
 type .tmp\test-live-lane-model.out >> "%OUT%"
+echo ==== the effort of a stopped agent >> "%OUT%"
+node tools\test-live-stopped-effort.js >> "%OUT%" 2>&1
+echo ==== chats moved and kept on a drive >> "%OUT%"
+node patches\0016-data-move\test-place-move.js >> "%OUT%" 2>&1
+node patches\0016-data-move\test-place-move-second-pc.js >> "%OUT%" 2>&1
+node patches\0016-data-move\test-place-projects.js >> "%OUT%" 2>&1
+node patches\0009-identity\test-places-main.js >> "%OUT%" 2>&1
+node patches\0009-identity\test-places-merge.js >> "%OUT%" 2>&1
 echo ==== a chat made into a team, from its menu >> "%OUT%"
 node tools\test-live-maketeam.js >> "%OUT%" 2>&1
 type .tmp\test-live-maketeam.out >> "%OUT%"

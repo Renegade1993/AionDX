@@ -1,0 +1,793 @@
+diff --git a/crates/aionui-ai-agent/src/session_agent.rs b/crates/aionui-ai-agent/src/session_agent.rs
+index 83a09460..5728fc32 100644
+--- a/crates/aionui-ai-agent/src/session_agent.rs
++++ b/crates/aionui-ai-agent/src/session_agent.rs
+@@ -53,7 +53,7 @@ const PERM_REJECT: &str = "reject";
+ /// it after open (there is no spawn-time effort flag; it rides a post-open
+ /// control_request). The three accepted incoming option ids (`effort`/`reasoning_effort`/
+ /// `thought_level`) all normalize to this one storage key.
+-const EFFORT_CONFIG_KEY: &str = "effort";
++pub const EFFORT_CONFIG_KEY: &str = "effort";
+ 
+ /// Resolve the reasoning-effort catalog to surface for the effort picker, mirroring the
+ /// backend's `effort_is_supported` current-model precedence: the efforts of the resolved
+@@ -75,6 +75,113 @@ fn resolve_current_model_efforts(models: &[aionui_session::ModelInfo], current_m
+     union
+ }
+ 
++/// The mode, model and reasoning-effort selects of a direct-CLI session, from its catalog and the values in force. The effort axis is
++/// there only when the current model offers efforts (or, with the model unknown, when any does).
++fn project_config_options(
++    modes: &[aionui_session::ModeInfo],
++    current_mode: Option<String>,
++    models: &[aionui_session::ModelInfo],
++    current_model: Option<String>,
++    current_effort: Option<String>,
++) -> Vec<aionui_api_types::AcpConfigOptionDto> {
++    use aionui_api_types::{AcpConfigOptionDto, AcpConfigSelectOptionDto};
++    let mut config_options = Vec::new();
++    if !modes.is_empty() {
++        config_options.push(AcpConfigOptionDto {
++            id: "mode".into(),
++            name: Some("Mode".into()),
++            label: None,
++            description: None,
++            category: Some("mode".into()),
++            option_type: "select".into(),
++            current_value: current_mode,
++            options: modes
++                .iter()
++                .map(|m| AcpConfigSelectOptionDto {
++                    value: m.id.clone(),
++                    name: Some(m.name.clone()),
++                    label: None,
++                    description: m.description.clone(),
++                })
++                .collect(),
++        });
++    }
++    // claude and codex advertise reasoning efforts per model; the effort picker is keyed by category (thought_level)
++    let efforts = resolve_current_model_efforts(models, current_model.as_deref());
++    if !models.is_empty() {
++        config_options.push(AcpConfigOptionDto {
++            id: "model".into(),
++            name: Some("Model".into()),
++            label: None,
++            description: None,
++            category: Some("model".into()),
++            option_type: "select".into(),
++            current_value: current_model,
++            options: models
++                .iter()
++                .map(|m| AcpConfigSelectOptionDto {
++                    value: m.id.clone(),
++                    name: Some(m.name.clone()),
++                    label: None,
++                    description: m.description.clone(),
++                })
++                .collect(),
++        });
++    }
++    if !efforts.is_empty() {
++        config_options.push(AcpConfigOptionDto {
++            id: "reasoning_effort".into(),
++            name: Some("Thinking".into()),
++            label: None,
++            description: None,
++            category: Some("thought_level".into()),
++            option_type: "select".into(),
++            current_value: current_effort,
++            options: efforts
++                .iter()
++                .map(|e| AcpConfigSelectOptionDto {
++                    value: e.clone(),
++                    name: Some(e.clone()),
++                    label: None,
++                    description: None,
++                })
++                .collect(),
++        });
++    }
++    config_options
++}
++
++/// AionDX core-0040: the same selects for a claude or codex conversation whose agent is not running, from the agent's stored catalog and
++/// what the conversation has saved. It is what the session would open with, so a stopped chat can show and change its model, effort and
++/// mode without a process. Empty when the agent has no stored catalog yet.
++pub fn stored_config_options(
++    handshake: &aionui_api_types::AgentHandshake,
++    yolo_id: Option<&str>,
++    config: &AcpBuildExtra,
++    session_snapshot: Option<&PersistedSessionState>,
++) -> Vec<aionui_api_types::AcpConfigOptionDto> {
++    let catalog = CatalogPreload::from_handshake(handshake);
++    let known_model = |id: &String| catalog.available_models.iter().any(|m| &m.id == id);
++    let known_mode = |id: &String| catalog.available_modes.iter().any(|m| &m.id == id);
++    let model = session_snapshot
++        .and_then(|s| s.current_model_id.as_ref().map(|m| m.as_str().to_owned()))
++        .or_else(|| config.current_model_id.clone())
++        .filter(known_model)
++        .or_else(|| catalog.current_model.clone());
++    let mode = session_snapshot
++        .and_then(|s| s.current_mode_id.as_ref().map(|m| m.as_str().to_owned()))
++        .or_else(|| config.session_mode.clone())
++        .map(|m| match (m.as_str(), yolo_id) {
++            ("yolo" | "yoloNoSandbox", Some(native)) => native.to_owned(),
++            _ => m,
++        })
++        .filter(known_mode)
++        .or_else(|| catalog.current_mode.clone());
++    let efforts = resolve_current_model_efforts(&catalog.available_models, model.as_deref());
++    let effort = resolved_effort(config, session_snapshot).filter(|e| efforts.contains(e));
++    project_config_options(&catalog.available_modes, mode, &catalog.available_models, model, effort)
++}
++
+ /// Shared, cheaply-cloneable runtime state for a session task: the broadcast sender
+ /// the translator writes and `subscribe()` reads, plus liveness bookkeeping.
+ struct SessionRuntime {
+@@ -1030,77 +1137,16 @@ impl SessionAgentTask {
+         if !modes.is_empty() || !models.is_empty() {
+             self.runtime.set_last_catalog(modes.clone(), models.clone());
+         }
+-        let mut config_options = Vec::new();
+-        if !modes.is_empty() {
+-            config_options.push(aionui_api_types::AcpConfigOptionDto {
+-                id: "mode".into(),
+-                name: Some("Mode".into()),
+-                label: None,
+-                description: None,
+-                category: Some("mode".into()),
+-                option_type: "select".into(),
+-                current_value: self.runtime.mode_override().or(current_mode),
+-                options: modes
+-                    .iter()
+-                    .map(|m| aionui_api_types::AcpConfigSelectOptionDto {
+-                        value: m.id.clone(),
+-                        name: Some(m.name.clone()),
+-                        label: None,
+-                        description: m.description.clone(),
+-                    })
+-                    .collect(),
+-            });
+-        }
+-        if !models.is_empty() {
+-            config_options.push(aionui_api_types::AcpConfigOptionDto {
+-                id: "model".into(),
+-                name: Some("Model".into()),
+-                label: None,
+-                description: None,
+-                category: Some("model".into()),
+-                option_type: "select".into(),
+-                current_value: self.runtime.model_override().or(current_model),
+-                options: models
+-                    .iter()
+-                    .map(|m| aionui_api_types::AcpConfigSelectOptionDto {
+-                        value: m.id.clone(),
+-                        name: Some(m.name.clone()),
+-                        label: None,
+-                        description: m.description.clone(),
+-                    })
+-                    .collect(),
+-            });
+-        }
+-        // Reasoning-effort ("thought level") axis — the direct-CLI analogue of the ACP
+-        // path's `thought_level` config option (category-keyed so AionUi's
+-        // `deriveSelectOption(..., 'thought_level', ['reasoning_effort'])` lights the
+-        // picker's effort group). Only claude advertises per-model `supportedEffortLevels`;
+-        // the option is emitted only when the resolved current model actually offers
+-        // efforts. `current_value` prefers the optimistic override (claude emits no echo
+-        // for effort) then the backend's synchronously-seeded `current_effort`.
+-        let caps = self.backend.capabilities();
+-        let efforts = resolve_current_model_efforts(&models, effective_model.as_deref());
+-        if !efforts.is_empty() {
+-            config_options.push(aionui_api_types::AcpConfigOptionDto {
+-                id: "reasoning_effort".into(),
+-                name: Some("Thinking".into()),
+-                label: None,
+-                description: None,
+-                category: Some("thought_level".into()),
+-                option_type: "select".into(),
+-                current_value: self.runtime.effort_override().or(caps.current_effort),
+-                options: efforts
+-                    .iter()
+-                    .map(|e| aionui_api_types::AcpConfigSelectOptionDto {
+-                        value: e.clone(),
+-                        name: Some(e.clone()),
+-                        label: None,
+-                        description: None,
+-                    })
+-                    .collect(),
+-            });
+-        }
+-        Ok(aionui_api_types::GetConfigOptionsResponse { config_options })
++        let caps_effort = self.backend.capabilities().current_effort;
++        Ok(aionui_api_types::GetConfigOptionsResponse {
++            config_options: project_config_options(
++                &modes,
++                self.runtime.mode_override().or(current_mode),
++                &models,
++                effective_model,
++                self.runtime.effort_override().or(caps_effort),
++            ),
++        })
+     }
+ 
+     /// Apply a config option (mode/model/other) via dispatch.
+@@ -4755,6 +4801,49 @@ mod build_mapping_tests {
+         }
+     }
+ 
++    /// AionDX core-0040: a stopped conversation's options, from the stored catalog and its saved choices.
++    #[test]
++    fn stored_options_show_what_the_next_start_will_use() {
++        let handshake = aionui_api_types::AgentHandshake {
++            available_models: Some(serde_json::json!({ "current_model_id": "opus", "available_models": [
++                { "id": "opus", "label": "Opus", "reasoning_efforts": ["low", "high", "xhigh"] },
++                { "id": "small", "label": "Small" },
++            ] })),
++            available_modes: Some(serde_json::json!({ "current_mode_id": "default", "available_modes": [
++                { "id": "default", "name": "Default" }, { "id": "bypassPermissions", "name": "Full auto" },
++            ] })),
++            ..Default::default()
++        };
++        let current = |options: &[aionui_api_types::AcpConfigOptionDto], id: &str| {
++            options.iter().find(|o| o.id == id).and_then(|o| o.current_value.clone())
++        };
++        let mut config = extra_with_thought_level(None);
++        config.session_mode = Some("yolo".into());
++
++        let options = stored_config_options(
++            &handshake,
++            Some("bypassPermissions"),
++            &config,
++            Some(&snapshot_with_effort("xhigh")),
++        );
++        assert_eq!(current(&options, "model").as_deref(), Some("opus"));
++        assert_eq!(current(&options, "mode").as_deref(), Some("bypassPermissions"));
++        assert_eq!(current(&options, "reasoning_effort").as_deref(), Some("xhigh"));
++
++        // a model with no efforts has no effort choice, and one that is gone falls back to the agent's own
++        let mut small = snapshot_with_effort("xhigh");
++        small.current_model_id = Some(ModelId::new("small"));
++        let options = stored_config_options(&handshake, None, &config, Some(&small));
++        assert_eq!(current(&options, "model").as_deref(), Some("small"));
++        assert!(options.iter().all(|o| o.id != "reasoning_effort"));
++        small.current_model_id = Some(ModelId::new("retired"));
++        let options = stored_config_options(&handshake, None, &config, Some(&small));
++        assert_eq!(current(&options, "model").as_deref(), Some("opus"));
++
++        // no catalog yet: nothing to offer
++        assert!(stored_config_options(&Default::default(), None, &config, None).is_empty());
++    }
++
+     /// The claude cost ledger's app-restart seed: the persisted cumulative cost
+     /// must map into `SessionConfig.initial_cost_usd` — but ONLY a USD figure
+     /// (claude's own counter is USD; a foreign-currency figure persisted by some
+diff --git a/crates/aionui-conversation/src/runtime_state.rs b/crates/aionui-conversation/src/runtime_state.rs
+index 0460d7df..b7a19331 100644
+--- a/crates/aionui-conversation/src/runtime_state.rs
++++ b/crates/aionui-conversation/src/runtime_state.rs
+@@ -3,7 +3,7 @@ use std::{
+     sync::{Arc, Mutex, Weak},
+ };
+ 
+-use aionui_api_types::{ConversationRuntimeStateKind, ConversationRuntimeSummary};
++use aionui_api_types::{AcpConfigOptionDto, ConversationRuntimeStateKind, ConversationRuntimeSummary};
+ use aionui_common::ConversationStatus;
+ use tokio::sync::Notify;
+ use tracing::{info, warn};
+@@ -36,6 +36,8 @@ struct ConversationRuntimeState {
+     /// the runtime restarts once the agent is idle. At most one waiter per
+     /// conversation: its restart reads the newest selection anyway.
+     pending_mcp_restarts: HashSet<String>,
++    /// AionDX core-0040: the options each conversation's agent last reported, for a conversation whose agent has been stopped.
++    reported_options: HashMap<String, Vec<AcpConfigOptionDto>>,
+     shutting_down: bool,
+ }
+ 
+@@ -172,6 +174,25 @@ impl ConversationRuntimeStateService {
+         self.try_claim_turn(conversation_id, turn_id).ok()
+     }
+ 
++    /// AionDX core-0040: what the agent reports its options are, kept for when it is not running.
++    pub fn remember_options(&self, conversation_id: &str, options: &[AcpConfigOptionDto]) {
++        if options.is_empty() {
++            return;
++        }
++        if let Ok(mut state) = self.state.lock() {
++            state.reported_options.insert(conversation_id.to_owned(), options.to_vec());
++        }
++    }
++
++    /// AionDX core-0040: the options the conversation's agent last reported, empty when it never has since AionCore started.
++    pub fn remembered_options(&self, conversation_id: &str) -> Vec<AcpConfigOptionDto> {
++        self.state
++            .lock()
++            .ok()
++            .and_then(|state| state.reported_options.get(conversation_id).cloned())
++            .unwrap_or_default()
++    }
++
+     pub fn is_claimed(&self, conversation_id: &str) -> bool {
+         self.state
+             .lock()
+@@ -544,6 +565,7 @@ impl ConversationRuntimeStateService {
+                 state.user_stopped_conversations.remove(conversation_id);
+                 state.deferred_cancels.remove(conversation_id);
+                 state.pending_mcp_restarts.remove(conversation_id);
++                state.reported_options.remove(conversation_id);
+                 state
+                     .logged_once_per_turn
+                     .retain(|(_, conversation), _| conversation != conversation_id);
+diff --git a/crates/aionui-conversation/src/service.rs b/crates/aionui-conversation/src/service.rs
+index 55bbe9a7..642ce5d6 100644
+--- a/crates/aionui-conversation/src/service.rs
++++ b/crates/aionui-conversation/src/service.rs
+@@ -755,6 +755,14 @@ impl ConversationService {
+         &self.broadcaster
+     }
+ 
++    pub(crate) fn agent_metadata_repo(&self) -> &Arc<dyn IAgentMetadataRepository> {
++        &self.agent_metadata_repo
++    }
++
++    pub(crate) fn workspace_root(&self) -> &std::path::Path {
++        &self.workspace_root
++    }
++
+     pub(crate) fn acp_session_repo(&self) -> &Arc<dyn IAcpSessionRepository> {
+         &self.acp_session_repo
+     }
+@@ -5055,6 +5063,19 @@ impl ConversationService {
+             });
+         }
+ 
++        // AionDX core-0040: a conversation the user stopped is held and gets no agent. Its picker asks here first, so it is given the
++        // options its next start will use; nothing is started.
++        if task_manager.is_held(conversation_id) {
++            let config_options = self.stopped_config_options(user_id, conversation_id).await?;
++            if !config_options.is_empty() {
++                return Ok(EnsureConversationRuntimeResponse {
++                    recovered: false,
++                    config_options,
++                    runtime: self.runtime_summary_for(conversation_id).await,
++                });
++            }
++        }
++
+         let (agent, recovered) = self
+             .ensure_runtime_agent(user_id, conversation_id, task_manager, "runtime_ensure")
+             .await?;
+@@ -5063,6 +5084,7 @@ impl ConversationService {
+             .await
+             .map_err(ConversationError::from)?
+             .config_options;
++        self.runtime_state.remember_options(conversation_id, &config_options);
+ 
+         Ok(EnsureConversationRuntimeResponse {
+             recovered,
+diff --git a/crates/aionui-conversation/src/service_ops.rs b/crates/aionui-conversation/src/service_ops.rs
+index ddf0e650..ed9e3b52 100644
+--- a/crates/aionui-conversation/src/service_ops.rs
++++ b/crates/aionui-conversation/src/service_ops.rs
+@@ -10,17 +10,19 @@
+ use std::collections::HashMap;
+ use std::path::Component;
+ 
+-use aionui_ai_agent::{AcpError, AgentError};
++use aionui_ai_agent::session_agent::{EFFORT_CONFIG_KEY, stored_config_options};
++use aionui_ai_agent::{AcpError, AgentError, AgentSessionKind};
+ use aionui_api_types::{
+-    ConfigOptionConfirmation, GetConfigOptionsResponse, SetConfigOptionRequest, SetConfigOptionResponse,
++    AcpConfigOptionDto, AgentHandshake, ConfigOptionConfirmation, GetConfigOptionsResponse, SetConfigOptionRequest, SetConfigOptionResponse,
+     SideQuestionRequest, SideQuestionResponse, SlashCommandItem, WorkspaceBrowseQuery, WorkspaceEntry,
+ };
+ use aionui_common::{AgentKillReason, ErrorChain};
+ use aionui_db::SaveRuntimeStateParams;
+-use tracing::warn;
++use tracing::{info, warn};
+ 
+ use crate::ConversationError;
+ use crate::service::{AssistantRuntimePreferenceUpdate, ConversationService};
++use crate::session_context::SessionContextBuilder;
+ 
+ const MAX_DIR_DEPTH: usize = 10;
+ 
+@@ -38,10 +40,174 @@ impl ConversationService {
+                 conversation_id: conversation_id.to_owned(),
+             });
+         }
+-        self.task(conversation_id)?
+-            .get_config_options()
++        match self.task(conversation_id) {
++            Ok(agent) => {
++                let response = agent.get_config_options().await.map_err(ConversationError::from)?;
++                self.runtime_state()
++                    .remember_options(conversation_id, &response.config_options);
++                Ok(response)
++            }
++            Err(not_running) => {
++                let config_options = self.stopped_config_options(user_id, conversation_id).await?;
++                if config_options.is_empty() {
++                    return Err(not_running);
++                }
++                Ok(GetConfigOptionsResponse { config_options })
++            }
++        }
++    }
++
++    /// AionDX core-0040: the options of a conversation whose agent is not running. After a Stop the conversation is held (core-0020), so
++    /// the picker's read was refused and a pick was lost: the user stopped an agent to change its effort and could not. A claude, codex or
++    /// Antigravity conversation gets them from the agent's stored catalog and its own saved choices; any other agent's are the ones it last
++    /// reported. Empty when neither is there, or while a turn is starting its agent.
++    pub(crate) async fn stopped_config_options(
++        &self,
++        user_id: &str,
++        conversation_id: &str,
++    ) -> Result<Vec<AcpConfigOptionDto>, ConversationError> {
++        Ok(self.stopped_options_and_source(user_id, conversation_id).await?.0)
++    }
++
++    /// The options, and whether they come from the stored catalog (a direct-CLI agent) or from what the agent last reported.
++    async fn stopped_options_and_source(
++        &self,
++        user_id: &str,
++        conversation_id: &str,
++    ) -> Result<(Vec<AcpConfigOptionDto>, bool), ConversationError> {
++        if self.runtime_state().is_claimed(conversation_id) {
++            return Ok((Vec::new(), false));
++        }
++        let remembered = self.runtime_state().remembered_options(conversation_id);
++        let Some(row) = self.conversation_repo().get(user_id, conversation_id).await? else {
++            return Ok((remembered, false));
++        };
++        let context = SessionContextBuilder::new(self.workspace_root(), self.agent_metadata_repo(), self.acp_session_repo())
++            .build_options(&row, None)
++            .await?
++            .context;
++        let (config, snapshot) = match context.kind {
++            AgentSessionKind::Acp(acp) if matches!(acp.config.backend.as_deref(), Some("claude" | "codex")) => {
++                (acp.config, acp.session_snapshot)
++            }
++            AgentSessionKind::Antigravity(agy) => (agy.config, agy.session_snapshot),
++            _ => return Ok((remembered, false)),
++        };
++        let Some(agent_id) = config.agent_id.as_deref().filter(|id| !id.is_empty()) else {
++            return Ok((remembered, false));
++        };
++        let Some(agent) = self
++            .agent_metadata_repo()
++            .get_for_user(user_id, agent_id)
+             .await
+-            .map_err(ConversationError::from)
++            .map_err(|e| ConversationError::internal(format!("agent_metadata lookup: {e}")))?
++        else {
++            return Ok((remembered, false));
++        };
++        let json = |raw: Option<&str>| raw.and_then(|text| serde_json::from_str(text).ok());
++        let handshake = AgentHandshake {
++            available_models: json(agent.available_models.as_deref()),
++            available_modes: json(agent.available_modes.as_deref()),
++            ..Default::default()
++        };
++        let stored = stored_config_options(&handshake, agent.yolo_id.as_deref(), &config, snapshot.as_ref());
++        Ok(if stored.is_empty() { (remembered, false) } else { (stored, true) })
++    }
++
++    /// AionDX core-0040: a choice made while the agent is not running is saved where its next start reads it. Nothing is started.
++    async fn set_stopped_config_option(
++        &self,
++        user_id: &str,
++        conversation_id: &str,
++        option_id: &str,
++        value: &str,
++    ) -> Result<Option<SetConfigOptionResponse>, ConversationError> {
++        let is_effort = |id: &str| matches!(id, "effort" | "reasoning_effort" | "thought_level");
++        let matches_option = |option: &AcpConfigOptionDto| {
++            option.id == option_id
++                || (is_effort(option_id) && option.category.as_deref() == Some("thought_level"))
++        };
++        let (before, direct) = self.stopped_options_and_source(user_id, conversation_id).await?;
++        if before.is_empty() {
++            return Ok(None);
++        }
++        let Some(option) = before.iter().find(|option| matches_option(option)) else {
++            return Err(ConversationError::BadRequest {
++                reason: format!("'{option_id}' is not an option of this agent"),
++            });
++        };
++        if !option.options.is_empty() && !option.options.iter().any(|choice| choice.value == value) {
++            return Err(ConversationError::BadRequest {
++                reason: format!("{option_id} '{value}' is not one of the available values"),
++            });
++        }
++        match option.category.as_deref().unwrap_or(option.id.as_str()) {
++            "model" => self.persist_confirmed_model(user_id, conversation_id, value).await?,
++            "mode" => self.save_acp_runtime_mode(user_id, conversation_id, value).await?,
++            // the direct-CLI agents read their effort from one key; an ACP agent's option is keyed by its own id
++            "thought_level" if direct => {
++                self.save_config_selection(user_id, conversation_id, EFFORT_CONFIG_KEY, value)
++                    .await?;
++            }
++            _ => {
++                self.save_config_selection(user_id, conversation_id, &option.id, value)
++                    .await?;
++            }
++        }
++        // what was remembered follows the choice, for the agents whose options come from there
++        let mut remembered = self.runtime_state().remembered_options(conversation_id);
++        for option in remembered.iter_mut().filter(|option| matches_option(option)) {
++            option.current_value = Some(value.to_owned());
++        }
++        self.runtime_state().remember_options(conversation_id, &remembered);
++
++        let config_options = self.stopped_config_options(user_id, conversation_id).await?;
++        let observed = config_options
++            .iter()
++            .find(|option| matches_option(option))
++            .and_then(|option| option.current_value.as_deref())
++            == Some(value);
++        info!(conversation_id, option_id, value, observed, "option saved for a stopped agent: it applies at its next start");
++        Ok(Some(SetConfigOptionResponse {
++            confirmation: if observed {
++                ConfigOptionConfirmation::Observed
++            } else {
++                ConfigOptionConfirmation::CommandAck
++            },
++            config_options: Some(config_options),
++        }))
++    }
++
++    async fn save_config_selection(
++        &self,
++        user_id: &str,
++        conversation_id: &str,
++        key: &str,
++        value: &str,
++    ) -> Result<(), ConversationError> {
++        let mut selections = self
++            .acp_session_repo()
++            .load_runtime_state_for_user(user_id, conversation_id)
++            .await
++            .map_err(|e| ConversationError::internal(format!("Failed to load saved options: {e}")))?
++            .and_then(|state| state.config_selections_json)
++            .and_then(|raw| serde_json::from_str::<HashMap<String, String>>(&raw).ok())
++            .unwrap_or_default();
++        selections.insert(key.to_owned(), value.to_owned());
++        let json = serde_json::to_string(&selections)
++            .map_err(|e| ConversationError::internal(format!("Failed to serialize saved options: {e}")))?;
++        self.acp_session_repo()
++            .save_runtime_state_for_user(
++                user_id,
++                conversation_id,
++                &SaveRuntimeStateParams {
++                    config_selections_json: Some(Some(&json)),
++                    ..Default::default()
++                },
++            )
++            .await
++            .map_err(|e| ConversationError::internal(format!("Failed to save options: {e}")))?;
++        Ok(())
+     }
+ 
+     /// Return the last model selection that was confirmed by the runtime.
+@@ -170,8 +336,14 @@ impl ConversationService {
+                 conversation_id: conversation_id.to_owned(),
+             });
+         }
+-        let agent = self.task(conversation_id)?;
+-        let response = match agent.set_config_option(option_id, &req.value).await {
++        let set = match self.task(conversation_id) {
++            Ok(agent) => agent.set_config_option(option_id, &req.value).await,
++            Err(not_running) => Ok(self
++                .set_stopped_config_option(user_id, conversation_id, option_id, req.value.trim())
++                .await?
++                .ok_or(not_running)?),
++        };
++        let response = match set {
+             Ok(response) => response,
+             Err(err @ AgentError::Acp(AcpError::NotConnected)) => {
+                 warn!(
+diff --git a/crates/aionui-conversation/src/service_test.rs b/crates/aionui-conversation/src/service_test.rs
+index 882c6b72..9f3af719 100644
+--- a/crates/aionui-conversation/src/service_test.rs
++++ b/crates/aionui-conversation/src/service_test.rs
+@@ -4677,6 +4677,94 @@ async fn get_config_options_returns_active_agent_snapshot() {
+     assert_eq!(result.config_options[0].current_value.as_deref(), Some("gpt-5.5"));
+ }
+ 
++fn select_option(id: &str, category: &str, current: &str, values: &[&str]) -> AcpConfigOptionDto {
++    AcpConfigOptionDto {
++        id: id.to_owned(),
++        name: None,
++        label: None,
++        description: None,
++        category: Some(category.to_owned()),
++        option_type: "select".to_owned(),
++        current_value: Some(current.to_owned()),
++        options: values
++            .iter()
++            .map(|value| aionui_api_types::AcpConfigSelectOptionDto {
++                value: (*value).to_owned(),
++                name: None,
++                label: None,
++                description: None,
++            })
++            .collect(),
++    }
++}
++
++/// AionDX core-0040: an agent is stopped to change its effort. The options stay readable, the pick is saved, no agent is started, and a
++/// value the agent does not have is refused.
++#[tokio::test]
++async fn a_stopped_agents_options_can_be_read_and_changed_without_starting_it() {
++    let task_mgr = Arc::new(MockTaskManager::new());
++    let (svc, _broadcaster, _repo) = make_service_with_mock_task_manager(task_mgr.clone());
++    let conv = svc.create("user_1", make_create_req()).await.unwrap();
++    let agent = MockAgent::new(&conv.id).with_config_options(vec![select_option(
++        "reasoning_effort",
++        "thought_level",
++        "high",
++        &["low", "high", "xhigh"],
++    )]);
++    task_mgr.insert_agent(&conv.id, AgentInstance::Mock(Arc::new(agent)));
++    svc.get_config_options("user_1", &conv.id).await.unwrap();
++    task_mgr.kill_and_wait(&conv.id, None).await;
++    assert!(task_mgr.get_task(&conv.id).is_none());
++
++    let options = svc.get_config_options("user_1", &conv.id).await.unwrap().config_options;
++    let effort = options.iter().find(|o| o.id == "reasoning_effort").expect("effort option");
++    assert_eq!(effort.current_value.as_deref(), Some("high"));
++
++    let set = svc
++        .set_config_option(
++            "user_1",
++            &conv.id,
++            "reasoning_effort",
++            SetConfigOptionRequest { value: "xhigh".into() },
++        )
++        .await
++        .unwrap();
++    assert_eq!(set.confirmation, ConfigOptionConfirmation::Observed);
++    let after = svc.get_config_options("user_1", &conv.id).await.unwrap().config_options;
++    let effort = after.iter().find(|o| o.id == "reasoning_effort").expect("effort option");
++    assert_eq!(effort.current_value.as_deref(), Some("xhigh"));
++
++    let refused = svc
++        .set_config_option(
++            "user_1",
++            &conv.id,
++            "reasoning_effort",
++            SetConfigOptionRequest { value: "nonsense".into() },
++        )
++        .await
++        .unwrap_err();
++    assert!(matches!(refused, ConversationError::BadRequest { .. }));
++    assert!(task_mgr.get_task(&conv.id).is_none(), "nothing starts the stopped agent");
++}
++
++/// AionDX core-0040: while a turn is starting its agent, a pick is refused as before (it could miss that start).
++#[tokio::test]
++async fn options_of_an_agent_a_turn_is_starting_are_not_served_from_memory() {
++    let task_mgr = Arc::new(MockTaskManager::new());
++    let (svc, _broadcaster, _repo) = make_service_with_mock_task_manager(task_mgr.clone());
++    let conv = svc.create("user_1", make_create_req()).await.unwrap();
++    svc.runtime_state().remember_options(
++        &conv.id,
++        &[select_option("reasoning_effort", "thought_level", "high", &["low", "high"])],
++    );
++    let runtime_state = svc.runtime_state();
++    let _claim = runtime_state.try_claim_turn(&conv.id, "turn-1").expect("claim");
++
++    let err = svc.get_config_options("user_1", &conv.id).await.unwrap_err();
++
++    assert!(matches!(err, ConversationError::ActiveAgentNotFound { .. }));
++}
++
+ #[tokio::test]
+ async fn get_config_options_rejects_cross_user_active_task() {
+     let task_mgr = Arc::new(MockTaskManager::new());
+diff --git a/crates/aionui-team/src/service.rs b/crates/aionui-team/src/service.rs
+index 4de9b27c..a4328b63 100644
+--- a/crates/aionui-team/src/service.rs
++++ b/crates/aionui-team/src/service.rs
+@@ -2182,7 +2182,7 @@ impl TeamSessionService {
+             .iter()
+             .find(|agent| agent.conversation_id == conversation_id)
+             .ok_or_else(|| TeamError::AgentNotFound(conversation_id.to_owned()))?;
+-        if self.member_runtime_is_starting(team_id, &member.slot_id) {
++        if self.member_runtime_is_attaching(team_id, &member.slot_id) {
+             return Err(Self::member_runtime_starting_error(team_id, member));
+         }
+ 
+@@ -2204,7 +2204,7 @@ impl TeamSessionService {
+             .iter()
+             .find(|agent| agent.conversation_id == conversation_id)
+             .ok_or_else(|| TeamError::AgentNotFound(conversation_id.to_owned()))?;
+-        if self.member_runtime_is_starting(team_id, &member.slot_id) {
++        if self.member_runtime_is_attaching(team_id, &member.slot_id) {
+             return Err(Self::member_runtime_starting_error(team_id, member));
+         }
+ 
+@@ -2275,6 +2275,17 @@ impl TeamSessionService {
+             .is_some_and(|snapshot| matches!(snapshot.runtime_constraint, RuntimeConstraint::Starting { .. }))
+     }
+ 
++    /// AionDX core-0040: an attach is under way. A dormant member (stopped, or not started yet: operation 0) is not starting anything, so
++    /// its options can be read and changed; the choice is saved for its next start.
++    fn member_runtime_is_attaching(&self, team_id: &str, slot_id: &str) -> bool {
++        self.sessions
++            .get(team_id)
++            .and_then(|entry| entry.session.work_coordinator().slot_snapshot(slot_id))
++            .is_some_and(|snapshot| {
++                matches!(snapshot.runtime_constraint, RuntimeConstraint::Starting { operation_id } if operation_id != 0)
++            })
++    }
++
+     fn member_runtime_starting_error(team_id: &str, member: &TeamAgent) -> TeamError {
+         TeamError::MemberRuntimeStarting {
+             team_id: team_id.to_owned(),
+@@ -4431,6 +4442,45 @@ mod tests {
+         ));
+     }
+ 
++    /// AionDX core-0040: a member stopped to change its effort is dormant (operation 0), not starting: its options can be read and set,
++    /// and the page is not told it is starting.
++    #[tokio::test]
++    async fn a_dormant_members_options_can_be_read_and_changed() {
++        let (svc, _repo, _task_manager, _conv_repo) = setup_with_factory_metadata_team_repo_and_conversation_repo();
++        let created = svc
++            .create_team("user-test", two_agent_team_request("Dormant Config"))
++            .await
++            .unwrap();
++        svc.ensure_session("user-test", &created.id).await.unwrap();
++        let worker = created
++            .assistants
++            .iter()
++            .find(|agent| agent.role == "teammate")
++            .unwrap();
++        let session = Arc::clone(&svc.sessions.get(&created.id).unwrap().session);
++        session
++            .work_coordinator()
++            .set_runtime_constraint(&worker.slot_id, RuntimeConstraint::Starting { operation_id: 0 });
++
++        svc.get_conversation_config_options("user-test", &created.id, &worker.conversation_id)
++            .await
++            .expect("a dormant member's options are readable");
++        svc.set_conversation_config_option(
++            "user-test",
++            &created.id,
++            &worker.conversation_id,
++            "model",
++            SetConfigOptionRequest {
++                value: "picked-while-stopped".to_owned(),
++            },
++        )
++        .await
++        .expect("a dormant member's options can be changed");
++
++        let slot = session.work_coordinator().slot_snapshot(&worker.slot_id).unwrap();
++        assert_eq!(crate::TeamRunManager::slot_payload(&slot).blocked_reason, None);
++    }
++
+     #[tokio::test]
+     async fn session_mode_update_is_rejected_before_persistence_when_any_member_is_starting() {
+         let (svc, repo, _task_manager, _conv_repo) = setup_with_factory_metadata_team_repo_and_conversation_repo();
+diff --git a/crates/aionui-team/src/team_run/manager.rs b/crates/aionui-team/src/team_run/manager.rs
+index d3f93afe..8086f65f 100644
+--- a/crates/aionui-team/src/team_run/manager.rs
++++ b/crates/aionui-team/src/team_run/manager.rs
+@@ -296,6 +296,13 @@ impl TeamRunManager {
+             active_turn_slow_threshold_ms: slot.active_turn_id.as_ref().map(|_| ACTIVE_TURN_SLOW_THRESHOLD_MS),
+             blocked_reason: match slot.runtime_constraint {
+                 RuntimeConstraint::Ready => None,
++                // AionDX core-0040: a dormant member with nothing queued is not starting; said to be, the page greyed out its model and
++                // effort picker after a Stop
++                RuntimeConstraint::Starting { operation_id: 0 }
++                    if slot.queued_foreground_count == 0 && slot.queued_background_count == 0 =>
++                {
++                    None
++                }
+                 RuntimeConstraint::Starting { .. } => Some(TeamSlotBlockedReason::RuntimeStarting),
+                 RuntimeConstraint::Failed { .. } => Some(TeamSlotBlockedReason::RuntimeFailed),
+                 RuntimeConstraint::Removing { .. } => Some(TeamSlotBlockedReason::Removing),
