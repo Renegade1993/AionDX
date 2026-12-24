@@ -256,7 +256,7 @@
     '"Delivery retry limit reached" notice; those can be stale.';
 
   // Shared with agents; see the header.
-  var BUILD = '2026-12-24.1';
+  var BUILD = '2026-12-24.2';
   var PAGE_LOADED_AT = /[?&]dxopen=0(&|$)/.test(String(location.search || '')) ? 0 : Date.now();   // (the test harness passes dxopen=0) 2026-10-31: nothing the Loop does starts within a minute of the page opening, and a resume time that passed before it opened is dropped
   var SHARED_PREFIX = 'aiondx.loop.';
   var STATUS_PREFIX = 'aiondx.loopstatus.';
@@ -16437,8 +16437,12 @@
   var WHATS_NEW = {
     // the release being built: its date is set the day it is released (the Changelog shows it). NEXT stands for a number not decided yet;
     // github-release.js refuses to publish it. The number goes here, in click-test.js, click-fed.js and the names of its pictures.
-    release: '0.28.17', date: '2026-12-24',
+    release: '0.28.18', date: '2026-12-24',
     items: [
+      ['The Remote label on a team page', 'On a team page, the steps, changed files and scheduled tasks of your own agents no longer get the label for messages from another PC.'],
+    ],
+    // the releases before; their items follow for anyone updating from earlier
+    earlier: [{ release: '0.28.17', date: '2026-12-24', items: [
       ['Pair PCs on your home network', 'On both PCs, open Settings > Federation, turn on Work with other PCs and select the address on your home network. Choose Pair with a PC on one and Enter a code on the other. Paste the whole code. Confirm on both PCs only if all six words match in order. A new PC is not announced to your other PCs. Pair it with each of them.'],
       ['Messages and task handoffs', 'Under Permissions, pick which teams can exchange messages or hand off tasks. Choose Service teams to receive tasks. Review requests under Waiting for you. Quiet mode holds messages and handoffs from other people until you turn it off.'],
       ['See teams on your other PCs', 'Settings > People shows the PCs and teams shared with you.'],
@@ -16452,9 +16456,7 @@
       ['Codex approval settings', 'After you switch a running Codex chat from full access to a more restricted mode, it asks again from its next turn on. When Codex requests permission, you decide.'],
       ['Your place in a chat stays after a lost connection', 'When AionDX loses the connection to its engine and gets it back, open chats stay where you were reading. If an agent was writing at that moment, its answer is complete once it has finished.'],
       ['Fixes', 'On a busy PC, AionDX no longer stays on its loading circle after a start. The window for Claude\u2019s plugins shows its list again. MiMo Code can be installed again.'],
-    ],
-    // the releases before; their items follow for anyone updating from earlier
-    earlier: [{ release: '0.28.16', date: '2026-12-23', items: [
+    ] }, { release: '0.28.16', date: '2026-12-23', items: [
       ['Big teams stay responsive', 'Many agents replying at once no longer freeze the window. Lanes scrolled out of view update about once a second and catch up the moment you scroll to them. A long chat out of view keeps its newest messages; scroll up to load the older ones, which now come quickly in chats of any length.'],
       ['On time while minimized', 'The Loop, scheduled sends and account requests run on time when AionDX is minimized or covered. They could run a minute or more late.'],
       ['A lead sees who is idle', 'A team lead\u2019s Loop nudge names the teammates that are idle or paused, with their open tasks and usage. To switch it off: Settings, The Loop, Tell a team lead who is idle.'],

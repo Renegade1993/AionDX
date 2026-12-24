@@ -18,7 +18,7 @@
   if (window.__aionDxFedTeam) return;
 
   var BASE = '/api/federation/admin';
-  var TICK_MS = 1000, POLL_MS = 5000, STATUS_MS = 15000, STATUS_WAIT_MS = 8000, MSG_LIMIT = 100, MSG_RETRY_MS = 4000, SUSPECT_MS = 6000;
+  var TICK_MS = 1000, POLL_MS = 5000, STATUS_MS = 15000, STATUS_WAIT_MS = 8000, MSG_LIMIT = 100, MSG_RETRY_MS = 4000, SUSPECT_MS = 6000, CHECK_MS = 15000, BLIND_MS = 900;
 
   // ---------------------------------------------------------------- P6 (shared teams, core-0043): every route and shape in one place.
   // Only for a core whose status says `sharedTeams: true`; with any other none of it shows, and none of these routes is asked.
@@ -359,8 +359,14 @@
     if (/remote\)$/.test(name)) return true;
     return name !== 'team_system' && !members().some(function (x) { return x && x.name === name; });
   }
-  /** a row on the side other people's messages are drawn, of which nothing can be read: it is neither cleared nor given up on */
-  function unread(node) { return !drawnFrom(node) && node.getAttribute('data-message-position') !== 'right'; }
+  /** A message on the side other people's are drawn, of which nothing can be read: it is neither cleared nor given up on. AionUi gives every
+   *  message its position. The rows it makes itself (grouped steps, changed files, artifacts) have such an id too, but no position and no
+   *  sender: they are no messages. */
+  function unread(node) { var at = node.getAttribute('data-message-position'); return at != null && at !== 'right' && !drawnFrom(node); }
+  /** how long this row has been in question */
+  function inQuestion(c, id) { if (!own(c.since, id)) c.since[id] = Date.now(); return Date.now() - c.since[id]; }
+  /** Such a row is marked once a reading of the store didn't have it, or failed, or takes its time. */
+  function blind(c, id, row) { return !!c && !looked(c, id) && unread(row) && (inQuestion(c, id) > BLIND_MS || !!own(c.tries, id) || !!own(c.next, id) || !!c.failed); }
   /** was this row's message already read from the store, by either id? */
   function looked(c, id) {
     if (own(c.seen, id)) return true;
@@ -381,7 +387,7 @@
     members().forEach(function (m) {
       var cid = m.conversation_id;
       if (!cid || !vis[m.slot_id] || P6.remoteOf(m)) return;
-      var c = S.msgs[cid] = S.msgs[cid] || { at: 0, fed: {}, seen: {}, tries: {}, byMsg: {}, seenMsg: {}, next: {}, unknownId: {}, askedMid: {}, page: null, walk: null, ended: false };
+      var c = S.msgs[cid] = S.msgs[cid] || { at: 0, fed: {}, seen: {}, tries: {}, byMsg: {}, seenMsg: {}, next: {}, unknownId: {}, askedMid: {}, since: {}, page: null, walk: null, ended: false };
       if (c.busy) return;
       var unknown = rowsIn(vis[m.slot_id]).filter(function (id) { return !looked(c, id) && !(own(c.next, id) > Date.now()); });
       // the newest page while any row hasn't been looked for; the page around an older row only once it has missed there
@@ -468,10 +474,13 @@
           var waits = S.on ? waitingText(f.msgId) : '';
           text = 'Remote \u00b7 from ' + whose(f.peer) + (waits ? ' \u00b7 ' + waits : '');
           title = 'Sent through federation from ' + whose(f.peer) + ' (PC ' + clean(f.peer.instanceId, 40) + '). The name is as that PC states it.';
-        } else if (suspect(row) || (c && !looked(c, rid) && (own(c.tries, rid) || own(c.next, rid)) && unread(row))) {
+        } else if (suspect(row) || blind(c, rid, row)) {
           var said = !!c && (looked(c, rid) || (c.ended && !!own(c.unknownId, rid)));   // the store has it and names nobody: it stays marked if the core drew it as remote
-          var from = (drawnFrom(row) || {}).content || {}, asRemote = /remote\)$/.test(String(from.senderName || from.sender_name || ''));
-          if (said && !asRemote) { if (have) have.parentNode.removeChild(have); return; }
+          var m0 = drawnFrom(row), from = (m0 && m0.content) || {}, asRemote = /remote\)$/.test(String(from.senderName || from.sender_name || ''));
+          // The core names every sender on another PC "..., remote)": a message that can be read and has no such name isn't called into question
+          // for longer than this, also when the store can't be read. One that can't be read keeps its mark until the store has it.
+          if (m0 && !asRemote && (said || (c && inQuestion(c, rid) > CHECK_MS))) { if (have) have.parentNode.removeChild(have); return; }
+          said = said && !!m0;
           text = said ? 'Remote \u00b7 from a PC that could not be named' : CHECKING;
           title = said ? 'This came from another PC, but not which one was stored.' : CHECKING_WHY;
         } else { if (have) have.parentNode.removeChild(have); return; }
