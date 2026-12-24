@@ -20,12 +20,12 @@ const roots = path.join(os.tmpdir(), 'dx-test-roots');
 fs.mkdirSync(roots, { recursive: true });
 const live = (n) => 'tools/test-live-' + n + '.js';
 const STREAMS = [
-  // the default debugging port
+  // the default debugging port or the default test profile
   ['tools/check-renderer-names.js', 'patches/0027-fast-streams/test.js', 'patches/0028-upstream-fixes/test.js', 'patches/0009-identity/test-wake.js', live('anchors'), live('nobrowser'),
-    live('menu'), 'tools/smoke-standalone.js', live('oct9'), live('files-panel'), live('shortlist'), live('look'), live('undo')],
+    live('menu'), 'tools/smoke-standalone.js', live('oct9'), live('files-panel'), live('shortlist'), live('look'), live('undo'), live('biglinks'), live('theme')],
   // the second drive and its list of chats
   ['patches/0016-data-move/test-place-move.js', 'patches/0016-data-move/test-place-move-second-pc.js', 'patches/0016-data-move/test-place-projects.js', 'patches/0009-identity/test-places-main.js',
-    'patches/0009-identity/test-places-merge.js', live('drive'), live('places'), live('second-pc'), live('biglinks'), 'tools/profile-move/test-profile-move.js', live('follow'), live('theme')],
+    'patches/0009-identity/test-places-merge.js', live('drive'), live('places'), live('second-pc'), 'tools/profile-move/test-profile-move.js', live('follow')],
   // chats and teams with agents
   [live('stopped-effort'), live('chatteam'), live('swap'), live('codex-resume'), live('lane-model'), live('maketeam'), live('attach'), live('model-pick'), live('lane-bolt'), live('dead-stop')],
 ];
@@ -50,8 +50,16 @@ function run(name, args, env, minutes) {
 (async () => {
   await Promise.all(STREAMS.map(async (list) => { for (const f of list) { if (stopped()) return; await run(path.basename(f, '.js') + (/fast-streams|upstream-fixes/.test(f) ? '-' + path.basename(path.dirname(f)) : ''), [f], {}, 8); } }));
   const sections = String(spawnSync(process.execPath, ['tools/dx-harness/run-sections.js', '--list'], { cwd: ROOT, windowsHide: true, encoding: 'utf8' }).stdout).split(/\r?\n/).filter(Boolean);
-  const N = 4;
-  await Promise.all(Array.from({ length: N }, (_, g) => run('click-' + (g + 1), ['tools/dx-harness/run-sections.js'].concat(sections.slice(Math.floor(sections.length * g / N), Math.floor(sections.length * (g + 1) / N))), { AIONDX_CLICK_PORT: String(9370 + g) }, 25)));
+  // four parts of about the same length; no part starts between "accent" and "backgrounds", which works on the page "accent" makes
+  const N = 4, cut = [0];
+  for (let g = 1; g < N; g++) {
+    let i = Math.floor(sections.length * g / N);
+    const from = sections.indexOf('accent'), to = sections.indexOf('backgrounds');
+    if (from >= 0 && i > from && i <= to) i = to + 1;
+    cut.push(i);
+  }
+  cut.push(sections.length);
+  await Promise.all(cut.slice(0, N).map((c, g) => run('click-' + (g + 1), ['tools/dx-harness/run-sections.js'].concat(sections.slice(c, cut[g + 1])), { AIONDX_CLICK_PORT: String(9370 + g) }, 25)));
   spawnSync('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', 'tools\\clean-test-leftovers.ps1', '-OlderThanMinutes', '0'], { cwd: ROOT, windowsHide: true, timeout: 120000 });
   say('DONE');
 })();
