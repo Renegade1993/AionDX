@@ -5027,10 +5027,17 @@ async function pageTarget() {
           hows: [...c.querySelectorAll('.aiondx-whatsnew-how')].map((e) => e.textContent) }; })()`);
       await load('theme=light');
       await sleep(2600);
-      check(sc, 'a brand-new install (nothing saved yet) shows no card, and marks this release seen', !(await card()) && (await js(`localStorage.getItem('aionui.dx.whatsnew.seen')`)) === '0.28.17');
+      check(sc, 'a brand-new install (nothing saved yet) shows no card, and marks this release seen', !(await card()) && (await js(`localStorage.getItem('aionui.dx.whatsnew.seen')`)) === '0.28.18');
       await js(`(() => { localStorage.removeItem('aionui.dx.whatsnew.seen'); localStorage.setItem('aionui.dx.someSetting', '1'); return 0; })()`);
       await load('theme=light&keepls=1');
       await sleep(2600);
+      const c18 = await card();
+      const NEW2818 = ['The Remote label on a team page'];
+      check(sc, 'the update card of 0.28.18 says what is right now', c18 && c18.title === 'New in AionDX 0.28.18' && JSON.stringify(c18.names) === JSON.stringify(NEW2818) && c18.hows[0].length > 20, JSON.stringify(c18));
+      await clogShot('0.28.18', 'The Remote label on a team page', '[data-testid="aiondx-whatsnew"]');
+      await js(`(() => { localStorage.setItem('aionui.dx.whatsnew.seen', '0.28.16'); return 0; })()`);
+      await load('theme=light&keepls=1');
+      await sleep(3600);
       const c = await card();
       const NEW28 = ['Tabs in your docs', 'Comments, the Claude Docs way', 'Suggest edits yourself', 'Questions, approvals, dates and statuses', 'Richer writing and tables', 'More charts, and drawings', 'Docs you can find', '@@ and @@@ in every chat', 'Chats where you choose', 'Skills in every chat', 'One set of skills for every agent', 'DX Skills', 'Skills that improve themselves', 'Agents plan before they build'];
       const NEW281 = ['Install Claude Code from AionDX', 'Docs stay as you left them', 'Skill changes your way', 'Projects are optional', 'Your messages go out as you type them', 'Fixes'];
@@ -5039,7 +5046,7 @@ async function pageTarget() {
       const NEW2816 = ['Big teams stay responsive', 'On time while minimized', 'A lead sees who is idle', 'A teammate that fails keeps its messages', 'Fixes'];
       const NEW2814 = ['Swapping one agent leaves the team running', 'Chats keep saving', 'Fixes'];
       const NEW2812 = ['Run now runs', 'Send later takes files', 'ChatGPT picks up where it left off', 'One usage meter, on the agent button', 'Chats between PCs keep everything', 'Fixes'];
-      const PRE2812 = NEWNEXT.concat(NEW2816, NEW2815, NEW2814, NEW2812);
+      const PRE2812 = NEW2818.concat(NEWNEXT, NEW2816, NEW2815, NEW2814, NEW2812);
       const NEW2811 = ['A new agent in a lane knows its history'];
       const NEW2810 = ['A lane keeps its chat', 'Add an agent', 'ChatGPT accounts', 'Usage for Codex teammates', 'Agents cannot act as you'];
       const NEW289 = ['Send a file with no words', 'Pick a model any time', 'A chat becomes the team', 'Fixes'];
@@ -5050,7 +5057,7 @@ async function pageTarget() {
       const NEW284 = ['Settings, made over', 'The Changelog', 'Tab colours in your docs', 'Pictures full screen', 'Fixes'];
       const NEW283 = ['AionDX settings', 'Chats that share a folder move together', 'Docs go where the chat goes', 'Request notes you can check', 'Ask-first chats are guarded', 'Fixes'];
       const how = (name) => c.hows[c.names.indexOf(name)];
-      check(sc, 'the update card explains pairing, permissions, teams and shared members on other PCs, what archiving a project stops, and what asks you now', c && c.title === 'New in AionDX 0.28.17' && JSON.stringify(c.names) === JSON.stringify(NEWNEXT) &&
+      check(sc, 'the update card explains pairing, permissions, teams and shared members on other PCs, what archiving a project stops, and what asks you now', c && c.title === 'New in AionDX 0.28.18' && JSON.stringify(c.names) === JSON.stringify(NEW2818.concat(NEWNEXT)) &&
         /Add a member from another PC/.test(how(NEWNEXT[3])) && /Requested until the owner of that PC accepts/.test(how(NEWNEXT[3])) && /only Claude agents/.test(how(NEWNEXT[3])) &&
         /Settings > Federation/.test(how(NEWNEXT[4])) && /Nothing runs until you accept/.test(how(NEWNEXT[4])) && /mode stays as you accepted it/.test(how(NEWNEXT[4])) && /press End under Members working here/.test(how(NEWNEXT[4])) &&
         /stops its agents at once/.test(how(NEWNEXT[5])) && /ends for good/.test(how(NEWNEXT[5])) &&
@@ -5066,8 +5073,8 @@ async function pageTarget() {
       await load('theme=light&keepls=1');
       await sleep(3600);
       const c16 = await card();
-      const how16 = c16 && c16.hows.slice(NEWNEXT.length);
-      check(sc, 'someone updating from 0.28.15 also sees 0.28.16, each thing with how to use it', c16 && JSON.stringify(c16.names) === JSON.stringify(NEWNEXT.concat(NEW2816)) &&
+      const how16 = c16 && c16.hows.slice(NEW2818.length + NEWNEXT.length);
+      check(sc, 'someone updating from 0.28.15 also sees 0.28.16, each thing with how to use it', c16 && JSON.stringify(c16.names) === JSON.stringify(NEW2818.concat(NEWNEXT, NEW2816)) &&
         /update about once a second/.test(how16[0]) && /scroll up to load the older ones/.test(how16[0]) && /minimized or covered/.test(how16[1]) &&
         /Tell a team lead who is idle/.test(how16[2]) && /the lead is told why/.test(how16[3]) && /no longer sends the message/.test(how16[4]), JSON.stringify(c16));
       if (CLOG_OUT) { await js(`localStorage.setItem('aionui.dx.whatsnew.seen', '0.28.16'); 0`); await load('theme=light&keepls=1'); await sleep(3600); }   // the pictures show this release's items only
@@ -5084,7 +5091,7 @@ async function pageTarget() {
       await load('theme=light&keepls=1');
       await sleep(3600);
       const c6 = await card();
-      const how15 = c6 && c6.hows.slice(NEWNEXT.length + NEW2816.length, NEWNEXT.length + NEW2816.length + NEW2815.length);
+      const how15 = c6 && c6.hows.slice(NEW2818.length + NEWNEXT.length + NEW2816.length, NEW2818.length + NEWNEXT.length + NEW2816.length + NEW2815.length);
       check(sc, 'the previous release still explains each change', how15 &&
         /one meter for each Claude and ChatGPT plan/.test(how15[0]) && /Usage meter settings/.test(how15[0]) && /at that option, which flashes/.test(how15[1]) &&
         /Idle notices no longer wake/.test(how15[2]) && /Lead wakes/.test(how15[2]) && /Pair a browser/.test(how15[3]) && /each account is allowed on its own/.test(how15[3]) &&
@@ -5149,7 +5156,7 @@ async function pageTarget() {
       await load('theme=dark&keepls=1');
       await sleep(3600);
       const fd = await js(`(() => { const c = document.querySelector('[data-testid="aiondx-whatsnew"]'); if (!c) return null; const r = c.getBoundingClientRect(); return { top: Math.round(r.top), h: Math.round(r.height), n: c.querySelectorAll('.aiondx-whatsnew-item').length }; })()`);
-      check(sc, 'at 1720 x 1392 in dark mode, every item since 0.27.11 fits in a scrolling card at most 520 high', fd && fd.top >= 16 && fd.h <= 520 && fd.n === NEWNEXT.length + 92, JSON.stringify(fd));
+      check(sc, 'at 1720 x 1392 in dark mode, every item since 0.27.11 fits in a scrolling card at most 520 high', fd && fd.top >= 16 && fd.h <= 520 && fd.n === NEW2818.length + NEWNEXT.length + 92, JSON.stringify(fd));
       await shot('whatsnew-dark');
       await send('Emulation.clearDeviceMetricsOverride', {});
     } catch (e) { broke('whatsnew', e); }
@@ -7698,7 +7705,7 @@ async function pageTarget() {
           date: c ? (c.querySelector('.aiondx-clog-date') || {}).textContent : '', hidAgents: getComputedStyle(document.getElementById('aionui-agents')).display }; })()`);
       check(sc, 'Settings > About > Changelog: the group renamed About, Changelog after About and marked, every release newest first with all its items, each asking for its picture',
         cl.group === 'About' && cl.next && cl.on && cl.page && JSON.stringify(cl.rels) === JSON.stringify(cl.want) && cl.items === cl.wantItems && cl.items >= 30 &&
-        cl.firstName === 'Pair PCs on your home network' && /^\.\/aiondx-changelog\/v0-28-17-pair-pcs-on-your-home-network-(light|dark)\.png$/.test(cl.pic) && /^(January|February|March|April|May|June|July|August|September|October|November|December) \d+(st|nd|rd|th), 20\d\d$/.test(cl.date), JSON.stringify(cl));
+        cl.firstName === 'The Remote label on a team page' && /^\.\/aiondx-changelog\/v0-28-18-the-remote-label-on-a-team-page-(light|dark)\.png$/.test(cl.pic) && /^(January|February|March|April|May|June|July|August|September|October|November|December) \d+(st|nd|rd|th), 20\d\d$/.test(cl.date), JSON.stringify(cl));
       await shot('changelog-light');
       await clogShot("0.28.4", "The Changelog", '[data-testid="aiondx-setnav-changelog"]');
       await page('agents');

@@ -233,6 +233,9 @@ Admin requests refuse redirects (`redirect: 'error'`), and the page exposes no s
   then the page around an older row (`anchor_message_id`), with `content_mode=compact`, and not while the window is hidden.
 - **The mark comes first.** A row AionUi drew as another PC's message is marked "checking who sent this" at once, until the store
   has named the sender, and keeps its mark while federation is off. A live row that is no longer on the newest page is looked for backwards through the chat.
+  The rows AionUi makes itself (grouped steps, changed files, artifacts) are no messages and get no mark. A message that the core didn't draw as
+  another PC's loses its mark once the store has answered, or after 15 seconds; one that can't be read keeps it until the store has it. `node patches/0022-federation-ui/test-marks-page.js <folder with
+  the patched app's out/>` checks this on AionUi's real page in headless Edge.
 - **Waiting mail** (`GET inbound?team=`): the badge adds "waiting: <why>", or only "waiting" for a reason the page doesn't know (the lead is on quiet, an agent that hasn't confirmed its mode, a member on another PC that works without asking, team runs without asking, paused, held, team is
   stopped, over their limit, needs your OK), matched by `msgId` (message rows carry no reason), and the strip lists what waits.
   A message that arrives live has a made-up DOM id; it is matched by the `msg_id` on the message React drew (its fiber).

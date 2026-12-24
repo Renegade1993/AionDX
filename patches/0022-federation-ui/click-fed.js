@@ -1255,7 +1255,7 @@ module.exports = async function clickFed({ sc, js, send, load, sleep, humanClick
     M.convMessages.convA = [msg('mA1', 'right', 'Plan the release.'), msg('mA2', 'left', 'please review the map')];
     M.msgFed.mA2 = { msgId: 'fm1', peer: { instanceId: 'ibob', label: 'Bob laptop', personId: 'pbob', personLabel: '<b>Bob</b>' } };
     const col = document.querySelector('[data-slot-id="slotA"]');
-    window.__row = (id, t) => { const r = document.createElement('div'); r.id = 'message-' + id; r.style.cssText = 'position:absolute;left:16px;right:16px;top:' + (44 + 56 * col.querySelectorAll('[id^="message-"]').length) + 'px';
+    window.__row = (id, t) => { const r = document.createElement('div'); r.id = 'message-' + id; r.setAttribute('data-message-position', 'left'); r.style.cssText = 'position:absolute;left:16px;right:16px;top:' + (44 + 56 * col.querySelectorAll('[id^="message-"]').length) + 'px';
       r.innerHTML = '<div class="min-w-0 flex flex-col group"><div data-testid="message-text-content">' + t + '</div></div>'; col.appendChild(r); };
     window.__row('mA1', 'Plan the release.'); window.__row('mA2', 'please review the map');
     return 0; })()`);
