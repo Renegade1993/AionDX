@@ -11,7 +11,7 @@ const fs = require('fs');
 const path = require('path');
 
 const deadline = setTimeout(() => { console.log('DEADLINE'); process.exit(2); }, 60000);
-const src = fs.readFileSync(path.join(__dirname, 'apply.js'), 'utf8');
+const src = fs.readFileSync(path.join(__dirname, 'apply.js'), 'utf8').replace(/\r\n/g, '\n');
 const a = src.indexOf('const HELPER = `');
 const b = src.indexOf('${HELPER_END}\n`;', a);
 // eslint-disable-next-line no-unused-vars
@@ -23,15 +23,18 @@ const start = helper.indexOf('(function __aiondxPlugins() {');
 const end = helper.indexOf('})();', start) + '})();'.length;
 const block = helper.slice(start, end);
 
-const handlers = {};
-const electron = { ipcMain: { handle: (name, fn) => { handlers[name] = fn; } } };
-// eslint-disable-next-line no-new-func
-new Function('require$$0$2', 'path__namespace', 'fs__namespace', 'require', 'process', block)(electron, path, fs, require, process);
+const handlerFor = (proc) => {
+  const handlers = {};
+  const electron = { ipcMain: { handle: (name, fn) => { handlers[name] = fn; } } };
+  // eslint-disable-next-line no-new-func
+  new Function('require$$0$2', 'path__namespace', 'fs__namespace', 'require', 'process', block)(electron, path, fs, require, proc);
+  return handlers['aiondx:plugins'];
+};
 
 const results = [];
 const check = (name, ok, detail) => results.push({ name, ok: !!ok, detail: detail === undefined ? '' : String(detail) });
 (async () => {
-  const run = handlers['aiondx:plugins'];
+  const run = handlerFor(process);
   check('the handler is registered', typeof run === 'function');
   const refused = async (args, re) => { const r = await run(null, { args }); return r.ok === false && re.test(r.error || ''); };
   check('no arguments is refused', await refused([], /bad arguments/));
@@ -41,6 +44,25 @@ const check = (name, ok, detail) => results.push({ name, ok: !!ok, detail: detai
   check('a quote or a control character is refused', await refused(['install', 'x"y'], /bad arguments/) && await refused(['install', 'a\nb'], /bad arguments/));
   check('more than 12 arguments is refused', await refused(new Array(13).fill('x').map((x, i) => (i ? x : 'list')), /bad arguments/));
   check('an option value is skipped, not read as an option', (await run(null, { args: ['list', '--scope', '-weird'] })).error !== 'option not allowed here: -weird');
+
+  // a stand-in for claude with a list as long as wanted
+  const dir = fs.mkdtempSync(path.join(require('os').tmpdir(), 'aiondx-plugins-'));
+  try {
+    fs.writeFileSync(path.join(dir, 'claude.cmd'), `@"${process.execPath}" "%~dp0list.js"\r\n`);
+    fs.writeFileSync(path.join(dir, 'list.js'), `
+      const size = Number(process.env.LIST_BYTES), one = JSON.stringify({ pluginId: 'p@m', description: '\u00e4\u20ac'.repeat(100) });
+      const available = new Array(Math.ceil(size / Buffer.byteLength(one))).fill(one);
+      process.stdout.write('{"installed":[],"available":[' + available.join(',') + ']}');`);
+    const list = (bytes) => handlerFor({ env: { ...process.env, PATH: dir, Path: dir, ComSpec: process.env.ComSpec, LIST_BYTES: String(bytes) } })(null, { args: ['list', '--json', '--available'] });
+    const long = await list(9e6);
+    let j = null;
+    try { j = JSON.parse(long.out); } catch { /* reported below */ }
+    check('a list over 4 MB comes through whole, every character of it', long.ok && j && j.available.length > 9000 && j.available.every((p) => p.description === '\u00e4\u20ac'.repeat(100)),
+      JSON.stringify({ ok: long.ok, error: long.error, length: (long.out || '').length }));
+    const endless = await list(170e6);
+    check('one that is too long gives a sentence and nothing of the text', endless.ok === false && endless.error === "Claude Code's answer is too long to show here." && !endless.out,
+      JSON.stringify({ ok: endless.ok, error: endless.error, length: (endless.out || '').length }));
+  } finally { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 250 }); }
 
   const pathDirs = String(process.env.PATH || '').split(path.delimiter);
   const hasClaude = pathDirs.some((d) => ['claude.exe', 'claude.cmd'].some((n) => { try { return fs.statSync(path.join(d, n)).isFile(); } catch { return false; } }));

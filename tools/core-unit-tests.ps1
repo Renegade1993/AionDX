@@ -19,7 +19,7 @@ $rustupHome = Join-Path $env:USERPROFILE '.rustup'
 # the same flags as build-aioncore.ps1 (keep the two in step)
 $flags = @('-C', 'target-feature=+crt-static',
   "--remap-path-prefix=$cargoHome=C:\cargo", "--remap-path-prefix=$rustupHome=C:\rustup", "--remap-path-prefix=$wt=C:\aioncore",
-  "--remap-path-prefix=$env:USERPROFILE=C:\user", '-C', 'link-arg=/PDBALTPATH:%_PDB%')
+  "--remap-path-prefix=$env:USERPROFILE=C:\user", "--remap-path-prefix=$(Join-Path $root 'vendor\aionrs-src')=C:\aionrs", '-C', 'link-arg=/PDBALTPATH:%_PDB%')
 $env:CARGO_ENCODED_RUSTFLAGS = ($flags -join [string][char]0x1f)
 $env:RUSTFLAGS = $null
 $env:CL = "/d1trimfile:$($env:USERPROFILE)\"

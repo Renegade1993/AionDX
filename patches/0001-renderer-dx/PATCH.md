@@ -281,7 +281,9 @@ The account pill: before AionUi's model picker (`[data-testid^="acp-model-select
 when `aiondx.accounts` exists. A choice asks first, then writes `aiondx.account.conv.<conversation id>`
 (removed when it matches the agent's own account) and restarts the agent
 (`/api/conversations/{id}/runtime/restart`, or the team's `/agents/{slot}/runtime/restart`); refused
-while it works. The router in patch 0002 does the rest. Research:
+while it works, and for an agent that works for a team on another PC (`hosted` in the team's row, read again
+before anything is saved): its account can't be changed here, so its menu offers no other one and
+no swap, and says so. The router in patch 0002 does the rest. Research:
 `! LLM Files\Research\2026-09-25_model-and-account-per-chat.md`.
 
 ## Build `2026-09-25.5`: Unsend on "Unread"; the outbox removed
@@ -1161,3 +1163,116 @@ While a right-click menu is open nothing else floats: the hover card closes, Aio
 Using the lane colour menu puts its tip away.
 
 Click checks: `bubbles` (each row with a real pointer), `tips` (the menu stays alone). Both fail on the code before.
+
+## LAN federation beta
+
+The What's new card and Settings > About > Changelog have six entries on this in `WHATS_NEW`. They cover pairing on a home
+network, permissions for messages and handoffs, seeing teams on other PCs, the two approval fixes (Claude and Codex) and your place in a chat after a lost connection.
+The pairing entry explains that each additional PC must be paired with the others individually.
+The previous release stays in the list for people upgrading from an older version.
+
+Run `node tools\dx-harness\run-sections.js whatsnew dxsettings federation` to check the card, Changelog and controls.
+Generate the light and dark pictures with `node tools\dx-harness\changelog-shots.js --sections whatsnew federation`.
+To undo the entries, restore the previous release at the top of `WHATS_NEW` and remove the matching pictures and checks.
+
+The beta update card and Changelog also say that open chats stay where you were reading after a lost connection, and that an answer being written then is complete once it has finished. See [0027](../0027-live-connection/PATCH.md) and [core-0045](../core-0045-live-connection/PATCH.md).
+
+## An agent's request about teams and accounts asks the user (next update, ships with core-0049)
+
+`aiondx team create`, `aiondx team dissolve` and `aiondx accounts move` reach the window as a request in the settings store. AionCore marks it
+`asks: false` when the agent may act by itself. With any other mark, or none, the window asks the user first (`askForAgent`), and it always
+asks before a team is ended. That question names every member and says whether its chat stays, is archived or is deleted.
+
+- The agent is answered at once, because its command waits 20 seconds only. It reads that the user is being asked, not how it went.
+- One question at a time, one open request for each chat. No answer within 10 minutes is a no, and a notice says so.
+- A member on another PC is listed as deleted, whatever the agent asked for: AionCore ends its place there and deletes its chat here. The user's
+  own dialog says so too and offers no Keep for it.
+- The yes counts for the members that were shown. If the team is another one when the turn ends, or can't be read, nothing is ended and a notice
+  says so. The team is read once more right before it ends, also after the user's own dialog.
+- Names are plain text in an element of their own, without quotes or characters that hide or turn text, and cut to 60 characters. A new team gets
+  exactly the name that was shown. The lead is marked, and members whose names look the same get their place in the team beside the name.
+- The question takes no focus, and its yes button can be pressed after a second. That second counts again after something lay over the
+  button, and the second click of a double-click is no yes.
+- A reload drops an open question, an order that waits for the turn's end and an agent's move to another ChatGPT account that waits. A notice says
+  so; nothing goes on by itself. If the order had begun, the notice says that it may be partly done.
+- Unsend takes an answer only from the chat it asked.
+- Listing accounts and opening the Add an agent window need no question.
+- That window takes no focus when an agent opens it, and one that is open already stays as it is, with the sign-in under way in it. While
+  a question is open it doesn't open at all.
+- Closing or leaving that window also stops a sign-in that is still starting, whoever opened it. A late answer doesn't touch a newer window.
+  The main process ends everything the sign-in or install had started (0009), except programs of other names, such as the browser.
+- Cancel also stops a new start that is still waiting for the cancelled one to end. Of several that wait, only the newest goes on.
+- Escape on the page doesn't close that window while a question lies over it.
+- A date ahead of this PC's clock, in a request of the Loop's or saved earlier, counts as now and once. Later, honest ones still count; of
+  others dated ahead, only one with a later date than the latest seen.
+- A request dated more than a minute from now, either way, isn't taken: its `asks` may no longer be true. The window can be a browser on a
+  device whose clock is off, so the request is left for another window and cleared after a minute that nobody took it.
+
+Limit: two open windows (the app and a browser) both show the question. A no in one doesn't close the other, and each
+window's notices speak for that window only. Names that use look-alike letters of another alphabet aren't recognised as the same.
+
+The notices about an agent's changes to MCP servers go on after AionCore has moved an entry from the future back to now (`takeMcpLog`).
+
+Check: `node tools\dx-harness\run-sections.js agentasks chatteam` and `... solo-fire mcp accounts`; in the built app
+`node tools\test-live-agent-asks.js`.
+
+## An open team page keeps the PC busy (next update)
+
+With running steps on a team page the window's main thread was at work for 73 to 98% of one processor core, also when nothing new arrived, and
+the same without AionDX's scripts. The cause are small endless animations: the pulsing dots and turning circles of running steps are drawn
+anew at every screen refresh, for as long as a step runs. Background commands can run for hours.
+
+Now they draw a few pictures a second (`animation-timing-function: steps(...)`), and the dots stand still. That goes for
+everything endless that is on a chat or team page for as long as an agent works: the steps' dots and circles, the team's warm-up, a member's status
+dot, the mark of an open question, the Loop's own arrow, and the voice buttons (0011).
+
+Measured in a throwaway AionDX, a team of 15 with long chats, one processor core = 100%:
+
+| team page | before | now | before, without our scripts | now, without our scripts |
+|---|---|---|---|---|
+| running steps, nothing new | 79% | 29% | 73% | 24% |
+| 9 step updates a second | 88% | 48% | 91% | 40% |
+
+With nothing running it was 15%. The member's dot and the question's mark were not measured one by one.
+
+These figures are for events fed into the page. With five members really at work the gain is much smaller: the page has more to do as their steps
+pile up, with and without this patch. The stop button matters there: its colours are drawn at every screen refresh even in steps. So it has a pulse of
+its own that changes only the opacity of a layer (`PERF_CSS`), which the graphics card draws. With a button that stood still the page needed 37, 52 and 62%
+instead of 52, 55 and 70% in three comparisons one after the other; with this pulse it was not measured that way.
+
+**AionDX's script comes to rest.** On a page with more than 400 messages its sweeps are spread over time, and one that is skipped books a
+repaint for later. That repaint skipped other sweeps, which booked the next one, so it went on for as long as the page was open: 27 repaints in 9 seconds
+with nothing going on. Now only a repaint for a change books others: 1 to 4 in the same 9 seconds, 5 or 6 after a change (3 to 5 and up to 9 with the regular one below). `__aionDx.repaints()` counts them.
+Three sweeps that have a longer pace of their own are no longer held to the general one as well, or the last change of a page could wait up to
+15 seconds for them. The "Lead wakes" button is repainted when its setting changes elsewhere; the endless repaints had done that.
+What the endless repaints had shown by the way (meters, account names, the permission button's name for screen readers, an open Loop menu) comes with one
+repaint after each check of the agents, every 3 seconds; it books no others. And a repaint booked for a sweep is dropped when the sweep runs before it:
+it came too early for the next one and kept that from being booked, so once in a while the last change was left waiting.
+The script was 6 to 11 points in the table above, which was measured before this; what is left of it was not measured.
+
+Check: `node patches/0001-renderer-dx/test-endless.js <folder with the patched app's out/, unpacked>`, about 35 seconds. (On AionUi's
+unpatched page the script doesn't come to rest; why was not looked into, as nobody runs the two together.) It looks at what is animated, not at the
+load, so it says the same on a busy PC: every endless animation in the app's style sheets, in AionDX's scripts and on a real team page
+with running steps has to run in steps or be on its list with a reason. Then it counts
+the script's repaints and looks whether a sweep still follows the last change of a page. With `--stock-style` the two checks of the page's animations must fail.
+
+Limit: an icon that turns inside a formatted message, and lines a diagram's author has set to move, are drawn in a part of the page this style doesn't reach.
+
+## A settings read during a Stop or a release no longer holds the chat (next update)
+
+A settings read shows the marks of stopped chats as they were when it began. Every read replaced the page's own marks, and a mark without a hold was held
+at once. That went wrong when a read and a Stop, or a release, met:
+
+- Begun before the Stop, answered during it: the page forgot the mark, and the Stop then held nothing, although it said that nothing wakes the chat.
+- Between the Stop's mark and its hold: a second hold went out. The core refuses it while the turn still runs and does nothing new with it afterwards.
+- Begun before your message to a stopped chat, answered after it: the chat was held again right after its release. If that reached the core before the
+  new turn had begun, your message was refused, and the chat stayed held although nothing said so any more.
+
+Now a read never replaces a mark this page changed after the read began (`deadSeq`, `deadMoved`); while the change is being stored it counts as
+newer than any read, and only the newest change of a chat can end that. A Stop leaves the hold to itself. A hold the core didn't take is tried again with the next read, about 3 seconds later, and the
+notice then says "Stopped, but not locked yet." A chat the core doesn't know (404) is asked about once a minute, as before.
+
+Limit: if a Stop couldn't be stored and someone releases the chat in another window, this page holds it again within a minute, until the page is loaded
+again or you send the chat a message from it.
+
+The click test's `deadstop` section forces each of these; with any one of the rules switched off, a check there fails.

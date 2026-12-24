@@ -1,0 +1,60 @@
+diff --git a/crates/aionui-team/src/service.rs b/crates/aionui-team/src/service.rs
+index 4457fd2f0b61e0f5724b5749e841049bd1e8bdc2..c68cb3cb1e79883c00fd3b56520d29afdda31c23 100644
+--- a/crates/aionui-team/src/service.rs
++++ b/crates/aionui-team/src/service.rs
+@@ -3955,6 +3955,12 @@ impl TeamSessionService {
+         let mut only_for_now = Vec::new();
+         let mut kept = Vec::new();
+         for agent in stopped.into_iter().chain(running) {
++            // AionDX core-0052: one that works for a team on another PC stays in the mode it was accepted in, and the check above let only that
++            // one through, in whichever of its backend's words.
++            if agent.hosted.is_some() {
++                switch.done_with(&agent.conversation_id);
++                continue;
++            }
+             // AionDX core-0052: each member gets the mode in its own backend's words, as most don't know the others', and some have the same
+             // word for a freer one. One the user picked for this member stays, if it's no freer than the team's.
+             let modes = async {
+@@ -4602,6 +4608,42 @@ mod tests {
+         }
+     }
+ 
++    /// core-0052: codex's `default` and `auto` are the same mode to the check for a hosted member, but another member would get `read-only`.
++    #[tokio::test]
++    async fn a_hosted_member_is_told_nothing_when_its_teams_mode_is_the_accepted_one() {
++        let tasks = Arc::new(MutableTaskManager::new());
++        let (svc, repo, _, conv_repo, _) =
++            crate::test_utils::workspace_harness::setup_with_backends_and_task_manager(tasks.clone());
++        let team = svc
++            .create_team("user-test", single_agent_team_request("Hosted"))
++            .await
++            .unwrap();
++        let chat = team.assistants[0].conversation_id.clone();
++        let mut agents: serde_json::Value =
++            serde_json::from_str(&repo.get_team("user-test", &team.id).await.unwrap().unwrap().agents).unwrap();
++        agents[0]["backend"] = "codex".into();
++        let link = serde_json::json!({ "seatId": "s", "personId": "p", "instanceId": "i" });
++        agents[0]["hosted"] = serde_json::json!({
++            "link": link, "acceptanceId": "a", "assistantId": "helper", "model": null, "folder": "work", "backend": "codex", "mode": "auto"
++        });
++        let agents = aionui_db::UpdateTeamParams {
++            agents: Some(agents.to_string()),
++            ..Default::default()
++        };
++        repo.update_team("user-test", &team.id, &agents).await.unwrap();
++        let accepted = serde_json::json!({ "session_mode": "auto" });
++        svc.conversation_port
++            .patch_runtime_config(&chat, accepted)
++            .await
++            .unwrap();
++        let agent = AgentInstance::Mock(Arc::new(ModeSettingAgent::rejects_mode(&chat, "told")));
++        tasks.tasks.lock().unwrap().insert(chat.clone(), agent);
++
++        let kept = svc.set_session_mode("user-test", &team.id, "default").await.unwrap();
++        assert!(kept.is_empty());
++        assert_eq!(conv_repo.get_extra(&chat).unwrap()["session_mode"], "auto");
++    }
++
+     // AionDX core-0025: a team goes back to plain chats with nothing deleted, and a plain chat becomes a team's lead in place.
+     #[tokio::test]
+     async fn dissolve_then_make_a_team_from_the_former_lead_in_place() {

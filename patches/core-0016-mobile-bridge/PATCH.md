@@ -1,9 +1,10 @@
 # core-0016: the mobile bridge (encrypted PC ↔ phone API)
 
-Patch: `0001-mobile-bridge.patch` in this folder. Applies after core-0015, and needs its `AuthChannel`.
+Patches, in this order: `0001-mobile-bridge.patch`, `0002-approval-origin.patch`, `0003-phone-shows-all.patch` and
+`0004-phone-answers.patch`, in this folder. They apply after core-0015, and need its `AuthChannel`.
 Target: AionCore v0.2.2 (tag `v0.2.2`, commit `47e66d0d`). Contract: `docs/mobile-bridge/CONTRACT.md` (rev 4.5). Plan:
-`docs/mobile-bridge/IMPLEMENTATION-PLAN.md`. Approved by Nathan on 2026-11-07. Built in phases. This file records what
-each phase added; the patch file is always the whole bridge so far.
+`docs/mobile-bridge/IMPLEMENTATION-PLAN.md`. Approved on 2026-11-07. Built in phases. This file records what
+each phase added; `0001` is the whole bridge up to 0.27.0, the others came later.
 
 ## What it adds
 
@@ -264,6 +265,64 @@ that cite patch numbers were renumbered on the lines this patch adds (launch-ski
 - **The fix:** the close now waits `STOP_GRACE` (2 s), then drops what is left.
 - **Test:** a hanging request is cut off at about 2 s.
 
+## 0.28.17, 2026-12-22: questions from a new team's chats (`0002-approval-origin.patch`)
+
+A new team's chats announce themselves before the team is stored. The bridge looked such a chat up in between, got "not
+found" and remembered that, so the chat's permission questions never reached the phone until AionDX was restarted. It now
+remembers only lookups that succeeded.
+
+**Test:** `a_chat_first_seen_before_its_team_exists_still_shows_its_approvals`; it fails without the fix.
+
+## Next update: the phone allows only what it shows (`0003-phone-shows-all.patch`, `0004-phone-answers.patch`)
+
+The phone app offers Allow for a call only when it gets the call's input. The bridge now sends the input only if the phone shows all of the
+call, and puts everything in the places the phone app shows in full.
+
+| On the phone | What is there |
+| --- | --- |
+| Main line | the command (`command`, or `cmd` for Aion CLI), the file or the address, always whole. A call with none of them shows all its fields |
+| Text below | what the core says about the call, then a shell command's description, then every other field, line by line |
+| Also there | what an ACP agent sends with the call: a diff, a text, other files |
+| Buttons | Aion CLI's "Always allow" says what it covers. A label too long for a button is in the text as well |
+
+- **Too long:** if the other fields come to more than 4,000 characters, the input isn't a set of named fields, or an ACP agent
+  sends something with the call that the bridge doesn't know, the phone offers refusals
+  only and sends the user to the PC.
+- **List of approvals:** it offers "Allow once" only for a short call that fits there completely, otherwise "Review".
+- **Changed calls:** an approval that says something else now is a new one for the phone. An answer to the old text isn't taken.
+- **A call that changes while its question is open:** the phone gets the new version as a new approval with its own buttons, and its Allow
+  counts for that version only. The bridge also takes a newer version from the core's list, if the options there have numbers.
+- **Before an Allow** the bridge looks whether the core still offers it. If not, nothing is sent, and the phone gets the newest version.
+  The same goes for a refusal to an ACP agent, as its value can change too. A refusal to any other agent is always sent.
+- **Ids aren't used twice:** if an agent uses a call's id again, for example after a restart, the phone gets a new approval.
+- **A question that comes again without its input** keeps the text it had only if it says nothing else about the call. Otherwise it's a new
+  approval that can only be refused.
+- **Hidden characters:** what can't be seen, turns the text around, or is a line separator of Unicode, is marked where it stands, like
+  `[U+202E]`. The approval card in the app's window uses the same marks. This goes for every text of an approval, also for the agent's
+  questions. Answers go back in the agent's own words.
+
+### Limits
+
+- Of what an ACP agent sends with a call, the phone shows texts, diffs and files. When there's a picture, a terminal or anything else,
+  core-0062 says so in the approval, and the phone offers refusals only.
+- It goes together with core-0062, which takes an Allow only for the newest version of a call and puts what an ACP agent sends with it into
+  its list too.
+
+### Contract (§6.5)
+
+`inputSummary` is set for every call with an input. `input.description` and `description` are the same text. A refusal can come as
+`reject_always` where the agent has `reject_once`; the `optionId` says which button it is. `approvalId` changes when the text does,
+or when a button is gone or means something else. A call id that comes up again gets another one, also after a restart of the core. Texts
+have hidden characters marked, `input` too. An answer names a question and its labels as the phone got them.
+
+### Storage and log
+
+Nothing new is stored, and there are no new log lines.
+
+### Tests
+
+`cargo test -p aionui-mobile`: 181 pass. Each rule above has a test that fails without it.
+
 ## Hand-off (final, 2026-11-08)
 
 ### State of every phase
@@ -281,7 +340,7 @@ that cite patch numbers were renumbered on the lines this patch adds (launch-ski
 | 5c: AP1 (self-healing approvals), `firewallEnabled`, effective mDNS, netinfo ordering | done; QA's final pass on exe 85f2467c (the last pre-0.27.0 build) | |
 | 0.27.0: rebased onto upstream core-0014-launch-skills (renumbered 0015/0016); audit log; M5b; bounded listener close | done | see "0.27.0" below |
 | 5 desktop: Settings > Mobile | done by Voice UI Engineer, app patch 0020-mobile-settings (was 0018 on `mobile-desktop-ui`) | |
-| LAN live check (mDNS, `[::]`) | approved by Nathan, part of QA's final pass | checklist sent to the lead |
+| LAN live check (mDNS, `[::]`) | approved, part of QA's final pass | checklist sent to the lead |
 
 **Commits (all local, never pushed).**
 - Dev tree `work-core`, branch `aiondx-dev-027` (0.27.0):

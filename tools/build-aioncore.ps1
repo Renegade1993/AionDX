@@ -9,7 +9,13 @@ users must not have to install other software.
     cargo by its full path. The toolchain is the one AionCore pins in rust-toolchain.toml.
   - Source: a git worktree of upstream-aioncore at -Tag, on branch aiondx/<tag>, in vendor\aioncore-src. The
     reference clone's own files are never touched (the tree rule: never edit upstream-aioncore).
-  - -Patched applies every patches\core-*\*.patch in name order with `git apply` onto a clean checkout of the tag.
+  - -Patched applies every patches\core-*\*.patch with `git apply` onto a clean checkout of the tag, in the order of
+    patches\core-order.txt. A patch that isn't in that list stops the build.
+  - The Aion CLI engine (aionrs) is built into AionCore. With patches\engine-*, -Patched also puts a clean clone of the pinned
+    engine into vendor\aionrs-src and applies them there; a core patch points AionCore's Cargo.toml at that folder. The build
+    stops if any part of the engine would still come from the unpatched source.
+    Everything else in vendor\aionrs-src is deleted at each such build, ignored files too: don't work in there.
+  - The packages are those of Cargo.lock. If cargo would take others, the build stops and names them.
   - The build is AionCore's own release build (.github\workflows\release.yml):
       cargo build --release --target x86_64-pc-windows-msvc -p aionui-app   RUSTFLAGS=-C target-feature=+crt-static
     It needs the Visual Studio C++ build tools, which this PC has (2019 and 2022 Build Tools).
@@ -34,8 +40,13 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
+. (Join-Path $PSScriptRoot 'core-patches.ps1')
 $ref = Join-Path $root 'upstream-aioncore'
 $wt = Join-Path $root 'vendor\aioncore-src'
+# The engine AionCore names in its Cargo.toml (tag v0.2.11), by its commit: a tag can be moved.
+$engine = Join-Path $root 'vendor\aionrs-src'
+$engineUrl = 'https://github.com/iOfficeAI/aionrs.git'
+$engineCommit = '8e61a90329fa9f67c4fdf7e97fe02c24dba33f75'
 $log = Join-Path $env:TEMP 'aiondx-aioncore-build.log'
 $stop = Join-Path $env:TEMP 'aiondx-aioncore-build.STOP'
 $deadline = (Get-Date).AddMinutes($DeadlineMinutes)
@@ -52,10 +63,38 @@ Set-Content -LiteralPath $log -Value ('{0}  AionCore build: tag {1}, patched {2}
 if (Test-Path $stop) { Remove-Item -LiteralPath $stop -Force }
 function Say([string]$m) { Add-Content -LiteralPath $log -Value ('{0}  {1}' -f (Get-Date -Format 'HH:mm:ss'), $m) -Encoding utf8 }
 
-# Runs a program hidden, its output appended to the log, until it exits, the deadline passes or the stop file appears.
-function Run([string]$exe, [string[]]$argList, [string]$cwd, [hashtable]$envVars) {
-  $out = Join-Path $env:TEMP ('aiondx-aioncore-step-{0}.out' -f ([guid]::NewGuid().ToString('N').Substring(0, 8)))
-  $err = "$out.err"
+# What a program answers. With 'Stop', PowerShell 5.1 takes any line on its error output for a failure, such as cargo's "waiting for file lock".
+function Ask([scriptblock]$ask) {
+  $ErrorActionPreference = 'Continue'
+  $answer = (& $ask 2>$null) -join "`n"
+  if ($LASTEXITCODE -ne 0) { throw "exit $LASTEXITCODE from:$ask" }
+  $answer.Trim()
+}
+
+# The packages of a Cargo.lock. Their order doesn't count: the renaming changes it, which is also why --locked can't be used.
+function Get-LockedPackages([string]$file) {
+  $blocks = @(((Get-Content -LiteralPath $file -Raw) -split '(?m)^\[\[package\]\]') | Select-Object -Skip 1)
+  if (-not $blocks) { throw "no packages in $file" }
+  $blocks | ForEach-Object {
+    $block = $_
+    (@('name', 'version', 'source', 'checksum') | ForEach-Object { [regex]::Match($block, "(?m)^$_ = `"([^`"]*)`"").Groups[1].Value }) -join ' '
+  } | Sort-Object
+}
+
+function Assert-SameLock([string[]]$before, [string]$file, [string]$step) {
+  $changes = @(Compare-Object $before @(Get-LockedPackages $file) | Sort-Object InputObject, SideIndicator)
+  if (-not $changes) { return }
+  Say "$step changed the packages in Cargo.lock:"
+  foreach ($change in $changes) { Say ('  {0} {1}' -f $(if ($change.SideIndicator -eq '=>') { 'now   ' } else { 'before' }), $change.InputObject.Trim()) }
+  throw "Cargo.lock doesn't fit: $step changed $($changes.Count) entries by itself"
+}
+
+# Runs a program hidden, its output appended to the log, until it exits, the deadline passes or the stop file appears. With -keep, what it
+# answers goes to that file and not into the log.
+function Run([string]$exe, [string[]]$argList, [string]$cwd, [hashtable]$envVars, [string]$keep) {
+  $step = Join-Path $env:TEMP ('aiondx-aioncore-step-{0}.out' -f ([guid]::NewGuid().ToString('N').Substring(0, 8)))
+  $out = if ($keep) { $keep } else { $step }
+  $err = "$step.err"
   $saved = @{}
   if ($envVars) { foreach ($k in $envVars.Keys) { $saved[$k] = [Environment]::GetEnvironmentVariable($k); [Environment]::SetEnvironmentVariable($k, $envVars[$k]) } }
   try {
@@ -85,7 +124,7 @@ function Run([string]$exe, [string[]]$argList, [string]$cwd, [hashtable]$envVars
     }
   }
   $p.WaitForExit()
-  foreach ($f in @($out, $err)) { if (Test-Path $f) { Get-Content -LiteralPath $f -Tail 25 | Where-Object { $_ -match '\S' } | ForEach-Object { Say ('  | ' + $_) }; Remove-Item -LiteralPath $f -Force } }
+  foreach ($f in @($(if (-not $keep) { $out }), $err) | Where-Object { $_ }) { if (Test-Path $f) { Get-Content -LiteralPath $f -Tail 25 | Where-Object { $_ -match '\S' } | ForEach-Object { Say ('  | ' + $_) }; Remove-Item -LiteralPath $f -Force } }
   return $p.ExitCode
 }
 
@@ -139,13 +178,43 @@ try {
 
   # 4. AionDX's AionCore patches.
   if ($Patched) {
-    $list = Get-ChildItem -Path (Join-Path $root 'patches') -Directory -Filter 'core-*' | Sort-Object Name | ForEach-Object { Get-ChildItem -LiteralPath $_.FullName -Filter '*.patch' | Sort-Object Name }
+    $list = @(Get-CorePatches (Join-Path $root 'patches'))
     foreach ($pf in $list) {
-      Say "applying $($pf.Name)"
+      Say "applying $($pf.Directory.Name)/$($pf.Name)"
       $c = Run 'git' @('-C', "`"$wt`"", 'apply', '--whitespace=nowarn', "`"$($pf.FullName)`"") $root $null
       if ($c -ne 0) { throw "git apply $($pf.Name) exit $c" }
     }
     if (-not $list) { Say 'no core patches found' }
+    # 4a. The engine, with AionDX's patches for it.
+    $engineList = Get-ChildItem -Path (Join-Path $root 'patches') -Directory -Filter 'engine-*' | Sort-Object Name | ForEach-Object { Get-ChildItem -LiteralPath $_.FullName -Filter '*.patch' | Sort-Object Name }
+    if ($engineList) {
+      if (-not (Test-Path (Join-Path $engine '.git'))) {
+        Say "cloning the engine into $engine"
+        $c = Run 'git' @('clone', '--quiet', '--no-checkout', '-c', 'core.autocrlf=false', '-c', 'core.longpaths=true', $engineUrl, "`"$engine`"") $root $null
+        if ($c -ne 0) { throw "git clone of the engine exit $c" }
+      }
+      # Inside another repository `git apply` skips every file and still says 0, so the folder has to be a repository of its own.
+      $top = Ask { git -C $engine rev-parse --show-toplevel }
+      if (-not $top -or [IO.Path]::GetFullPath($top) -ne [IO.Path]::GetFullPath($engine)) { throw "$engine is no repository of its own (git says '$top')" }
+      $c = Run 'git' @('-C', "`"$engine`"", 'checkout', '--quiet', '--force', '--detach', $engineCommit) $root $null
+      if ($c -ne 0) { throw "git checkout of the engine exit $c" }
+      # Also what it ignores, and repositories inside it. Only after the check above: elsewhere this would delete someone's files.
+      $c = Run 'git' @('-C', "`"$engine`"", 'clean', '-ffdxq') $root $null
+      if ($c -ne 0) { throw "git clean of the engine exit $c" }
+      $head = Ask { git -C $engine rev-parse HEAD }
+      if ($head -ne $engineCommit) { throw "the engine is at $head, not at $engineCommit" }
+      $wanted = @()
+      foreach ($pf in $engineList) {
+        Say "applying $($pf.Name) to the engine"
+        $c = Run 'git' @('-C', "`"$engine`"", 'apply', '--index', '--whitespace=nowarn', "`"$($pf.FullName)`"") $root $null
+        if ($c -ne 0) { throw "git apply $($pf.Name) exit $c" }
+        $wanted += @(& git -C $engine apply --numstat $pf.FullName | ForEach-Object { ($_ -split "`t")[2] })
+      }
+      $wanted = @($wanted | Sort-Object -Unique)
+      $changed = @(& git -C $engine diff --cached --name-only $engineCommit | Sort-Object -Unique)
+      if (-not $wanted -or (Compare-Object $wanted $changed)) { throw "the engine's changed files are not those of its patches: $($changed -join ', ')" }
+      Say "engine $($engineCommit.Substring(0, 8)) with $($changed.Count) changed files"
+    }
     # 4b. The AionDX names: AionUi is renamed to AionDX across the checkout, except what must stay (tools\brand-names.js lists it).
     $nodeExe = (Get-Command node -ErrorAction Stop).Source
     # The previous run's renamed crate folders: git clean keeps ignored files, and one left behind (crates\aiondx-app\data, November 9th)
@@ -158,6 +227,30 @@ try {
     $c = Run $nodeExe @("`"$root\tools\brand-names.js`"", "`"$wt`"", '--mode', 'core', '--report', "`"$env:TEMP\brand-core-report.json`"") $root $null
     if ($c -ne 0) { throw "brand-names exit $c" }
   }
+  $lockFile = Join-Path $wt 'Cargo.lock'
+  $locked = @(Get-LockedPackages $lockFile)
+  # Cargo only warns about a [patch] that fits nothing, and then takes the unpatched engine.
+  if ($Patched) {
+    $lock = Get-Content -LiteralPath $lockFile -Raw
+    $pointed = (Get-Content -LiteralPath (Join-Path $wt 'Cargo.toml') -Raw) -match '(?m)^aion-agent\s*=\s*\{\s*path\s*='
+    if ($engineList -and -not $pointed) { throw 'there are patches for the engine, but the core does not use them' }
+    if ($pointed -and -not $engineList) { throw 'the core wants the patched engine, and there are no patches for it' }
+    if ($engineList) {
+      if ($lock -match 'git\+https://github\.com/iOfficeAI/aionrs') { throw 'Cargo.lock still takes a part of the engine from its unpatched source' }
+      $metaFile = Join-Path $env:TEMP 'aiondx-aioncore-metadata.json'
+      try {
+        $c = Run $cargo @("+$channel", 'metadata', '--format-version', '1') $wt @{ CARGO_TERM_COLOR = 'never' } $metaFile
+        if ($c -ne 0) { throw "cargo metadata exit $c" }
+        $meta = Get-Content -LiteralPath $metaFile -Raw -Encoding UTF8 | ConvertFrom-Json
+      } finally { if (Test-Path $metaFile) { Remove-Item -LiteralPath $metaFile -Force } }
+      Assert-SameLock $locked $lockFile 'cargo metadata'
+      $parts = @($meta.packages | Where-Object { $_.name -like 'aion-*' })
+      $folder = [IO.Path]::GetFullPath($engine) + '\'
+      $foreign = @($parts | Where-Object { $_.source -or -not [IO.Path]::GetFullPath($_.manifest_path).StartsWith($folder, 'OrdinalIgnoreCase') })
+      if ($foreign -or -not ($parts.name -contains 'aion-agent')) { throw "these parts of the engine are not the patched ones: $($foreign.name -join ', ')" }
+      Say "all $($parts.Count) parts of the engine come from $engine"
+    }
+  }
   $pkg = if ($Patched) { 'aiondx-app' } else { 'aionui-app' }
 
   # 5. The release build, the way AionCore's own release does it.
@@ -168,13 +261,14 @@ try {
   $rustupHome = Join-Path $env:USERPROFILE '.rustup'
   $flags = @('-C', 'target-feature=+crt-static',
     "--remap-path-prefix=$cargoHome=C:\cargo", "--remap-path-prefix=$rustupHome=C:\rustup", "--remap-path-prefix=$wt=C:\aioncore",
-    "--remap-path-prefix=$env:USERPROFILE=C:\user", '-C', 'link-arg=/PDBALTPATH:%_PDB%')
+    "--remap-path-prefix=$env:USERPROFILE=C:\user", "--remap-path-prefix=$engine=C:\aionrs", '-C', 'link-arg=/PDBALTPATH:%_PDB%')
   # The C code the crates compile (cl.exe) writes its source paths into the binary through __FILE__: /d1trimfile drops the user folder from them.
   if ($Clean -and (Test-Path $TargetDir)) { Say "clean build: removing $TargetDir"; Remove-Item -LiteralPath $TargetDir -Recurse -Force }
   Say "cargo target dir: $TargetDir"
   $trim = "/d1trimfile:$($env:USERPROFILE)\"
   $c = Run $cargo @('build', '--release', '--target', $target, '-p', $pkg, '-j', "$Jobs") $wt @{ CARGO_ENCODED_RUSTFLAGS = ($flags -join [string][char]0x1f); RUSTFLAGS = $null; CL = $trim; CARGO_TERM_COLOR = 'never'; CARGO_TARGET_DIR = $TargetDir }
   if ($c -ne 0) { throw "cargo build exit $c" }
+  Assert-SameLock $locked $lockFile 'cargo build'
   $exe = Join-Path $TargetDir "$target\release\aioncore.exe"
   $h = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant()
   Say ('built {0}, {1} bytes, sha256 {2}' -f $exe, (Get-Item $exe).Length, $h)
@@ -191,6 +285,7 @@ try {
       stockSha256 = $(if ($Tag -eq 'v0.2.2') { '67eb02774bab3855b759ec9756c2e540cd17b64b850407fa4b8bad07fd8a0892' } else { '' })
       patches = @($list | ForEach-Object { $_.Directory.Name } | Select-Object -Unique); builtAt = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture)
       toolchain = $channel
+      engine = $(if ($engineList) { [ordered]@{ commit = $engineCommit; patches = @($engineList | ForEach-Object { $_.Directory.Name } | Select-Object -Unique) } } else { $null })
     }
     [IO.File]::WriteAllText((Join-Path $out 'aioncore.json'), ($rec | ConvertTo-Json -Depth 4), (New-Object Text.UTF8Encoding($false)))
     Say "copied to $out with aioncore.json"

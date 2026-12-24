@@ -16,21 +16,19 @@ const path = require('path');
 const EXE = path.join(__dirname, '..', '..', 'vendor', 'release', 'stage', 'AionDX', 'AionDX.exe');
 const PROFILE = path.join(os.tmpdir(), 'aiondx-probe-profile2');
 const PORT = 9557;
-const REG_BACKUP = path.join(os.tmpdir(), 'aiondx-probe2-aionui-protocol.reg');
+const guard = require('../protocol-handler').createGuard();   // puts the user's aionui:// link handler back afterwards
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const reg = (args) => spawnSync('reg.exe', args, { encoding: 'utf8', windowsHide: true, timeout: 15000 });
-let app = null, hadKey = false;
+let app = null, handler = null;
 function done(code, msg) {
   if (msg) console.log(msg);
   if (app && app.pid) spawnSync('taskkill.exe', ['/PID', String(app.pid), '/T', '/F'], { windowsHide: true, timeout: 20000 });
-  try { if (hadKey && fs.existsSync(REG_BACKUP)) reg(['import', REG_BACKUP]); else if (!hadKey) reg(['delete', 'HKCU\\Software\\Classes\\aionui', '/f']); } catch { /* best effort */ }
+  if (handler) { try { guard.end(handler); handler = null; } catch (e) { console.error('!!! ' + e.message); code = code || 1; } }
   process.exit(code);
 }
 setTimeout(() => done(2, 'DEADLINE: 150 s'), 150000).unref();
 
 (async () => {
-  hadKey = reg(['query', 'HKCU\\Software\\Classes\\aionui']).status === 0;
-  if (hadKey) reg(['export', 'HKCU\\Software\\Classes\\aionui', REG_BACKUP, '/y']);
+  handler = guard.begin(EXE);
   fs.rmSync(PROFILE, { recursive: true, force: true });
   fs.mkdirSync(PROFILE, { recursive: true });
   app = spawn(EXE, [`--user-data-dir=${PROFILE}`, `--remote-debugging-port=${PORT}`], {

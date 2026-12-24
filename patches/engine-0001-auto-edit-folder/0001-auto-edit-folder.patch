@@ -1,0 +1,2177 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index 6c2b1d8acb39458125bb79295bafea1c5eb1272d..86251f19ca67e4ef7bfa4a2642e66092d1827204 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -44,6 +44,7 @@ dependencies = [
+  "tokio-test",
+  "tracing",
+  "uuid",
++ "windows-sys 0.61.2",
+  "wiremock",
+  "workspace-hack",
+ ]
+diff --git a/crates/aion-agent/Cargo.toml b/crates/aion-agent/Cargo.toml
+index dc156f37e075a479c8dd11249f2956cf3e6e0e8a..172b2571d187eea760e3d093cfc86fdb6e932df2 100644
+--- a/crates/aion-agent/Cargo.toml
++++ b/crates/aion-agent/Cargo.toml
+@@ -33,6 +33,9 @@ crossterm.workspace   = true
+ is-terminal.workspace = true
+ workspace-hack.workspace = true
+ 
++[target.'cfg(windows)'.dependencies]
++windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
++
+ [dev-dependencies]
+ aion-mcp = { path = "../aion-mcp", features = ["test-utils"] }
+ wiremock.workspace    = true
+diff --git a/crates/aion-agent/src/engine.rs b/crates/aion-agent/src/engine.rs
+index 3bf676712a097dc8d926c5025313b2ecb9e8fc27..5f466cad8b277c29b5d96449e502ab57a17338cb 100644
+--- a/crates/aion-agent/src/engine.rs
++++ b/crates/aion-agent/src/engine.rs
+@@ -113,6 +113,8 @@ pub struct AgentEngine {
+     confirmer: Arc<Mutex<ToolConfirmer>>,
+     /// Tool names currently allowed without additional approval.
+     allow_list: Vec<String>,
++    /// Where the mode that approves edits covers them.
++    chat_folder: PathBuf,
+     /// Optional hook engine for lifecycle and tool hooks.
+     hooks: Option<HookEngine>,
+ 
+@@ -221,7 +223,8 @@ impl AgentEngine {
+             tool_policy: ToolPolicy::default(),
+             confirmer: Arc::new(Mutex::new(confirmer)),
+             allow_list,
+-            hooks: Some(HookEngine::new_with_env(config.hooks.clone(), cwd.clone(), runtime_env)),
++            chat_folder: cwd.clone(),
++            hooks: Some(HookEngine::new_with_env(config.hooks.clone(), cwd, runtime_env)),
+             session_manager,
+             current_session: None,
+             output,
+@@ -318,6 +321,7 @@ impl AgentEngine {
+             tool_policy: ToolPolicy::default(),
+             confirmer: Arc::new(Mutex::new(confirmer)),
+             allow_list,
++            chat_folder: cwd.clone(),
+             hooks: Some(HookEngine::new_with_env(config.hooks.clone(), cwd, runtime_env)),
+             session_manager,
+             current_session: Some(session),
+@@ -761,6 +765,7 @@ impl AgentEngine {
+                 &self.msg_id,
+                 auto_approve,
+                 &self.allow_list,
++                &self.chat_folder,
+                 self.hooks.as_mut(),
+                 self.compact_level,
+                 self.toon_enabled,
+diff --git a/crates/aion-agent/src/engine_test.rs b/crates/aion-agent/src/engine_test.rs
+index ce0f213131ce0cfd11f669f31cb6bacd239e9e82..ea57b77d91857dfdbd82082e569184ff02eaff5b 100644
+--- a/crates/aion-agent/src/engine_test.rs
++++ b/crates/aion-agent/src/engine_test.rs
+@@ -64,6 +64,7 @@ mod tests_set_config {
+             tool_policy: Default::default(),
+             confirmer: Arc::new(Mutex::new(ToolConfirmer::new(true, vec![]))),
+             allow_list: vec![],
++            chat_folder: std::path::PathBuf::new(),
+             hooks: None,
+             session_manager: None,
+             current_session: None,
+@@ -442,6 +443,7 @@ mod tests_phase6 {
+             tool_policy: Default::default(),
+             confirmer: Arc::new(Mutex::new(ToolConfirmer::new(true, allow_list.clone()))),
+             allow_list,
++            chat_folder: std::path::PathBuf::new(),
+             hooks: None,
+             session_manager: None,
+             current_session: None,
+@@ -729,6 +731,7 @@ mod tests_compact {
+             tool_policy: Default::default(),
+             confirmer: Arc::new(Mutex::new(ToolConfirmer::new(true, vec![]))),
+             allow_list: vec![],
++            chat_folder: std::path::PathBuf::new(),
+             hooks: None,
+             session_manager: None,
+             current_session: None,
+@@ -1485,6 +1488,7 @@ mod tests_plan_mode {
+             tool_policy: Default::default(),
+             confirmer: Arc::new(Mutex::new(ToolConfirmer::new(true, allow_list.clone()))),
+             allow_list,
++            chat_folder: std::path::PathBuf::new(),
+             hooks: None,
+             session_manager: None,
+             current_session: None,
+@@ -1707,6 +1711,7 @@ mod tests_handle_command {
+             tool_policy: Default::default(),
+             confirmer: Arc::new(Mutex::new(ToolConfirmer::new(true, vec![]))),
+             allow_list: vec![],
++            chat_folder: std::path::PathBuf::new(),
+             hooks: None,
+             session_manager: None,
+             current_session: None,
+@@ -2734,6 +2739,7 @@ mod tests_tool_policy_enforcement {
+             tool_policy: ToolPolicy::allow_only(["Read"]),
+             confirmer: Arc::new(Mutex::new(ToolConfirmer::new(true, vec![]))),
+             allow_list: vec![],
++            chat_folder: std::path::PathBuf::new(),
+             hooks: None,
+             session_manager: None,
+             current_session: None,
+diff --git a/crates/aion-agent/src/included.rs b/crates/aion-agent/src/included.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..ea5c8ba35d94601c31fb04a36c75d142d9d39c3a
+--- /dev/null
++++ b/crates/aion-agent/src/included.rs
+@@ -0,0 +1,143 @@
++//! Which files an agent's instructions bring in with an `@`, for this engine and others. Such a file is an instruction itself, whatever its
++//! name (see `write_limit`).
++
++use std::collections::HashSet;
++use std::fs;
++use std::path::{Component, Path, PathBuf};
++
++use aion_config::config::app_config_dir;
++
++use crate::project_folder::{ProjectFolder, Target, is_at_or_below};
++
++/// Agents' instructions, also under names such as `AGENTS.override.md`.
++const INSTRUCTIONS: [&str; 4] = ["agents", "claude", "gemini", "qwen"];
++
++/// Where an agent has more of them.
++const MORE: [&str; 2] = [".claude", ".claude/rules"];
++
++/// How many files are read for one answer.
++const MOST_FILES: usize = 200;
++
++/// A file with instructions.
++#[derive(Clone, PartialEq, Eq, Hash)]
++struct Instructions {
++    real: PathBuf,
++    /// Where its `@` lines start from: the folder it was found in and, if it was found through a link, the real one. Agents differ in this.
++    from: Vec<PathBuf>,
++}
++
++/// Whether the user's own instructions or those beside `file` or in a folder above it bring it in, also by way of another file. `file` is a
++/// real path in `project`.
++pub(crate) fn is_brought_in(project: &ProjectFolder, file: &Path) -> bool {
++    let above = file.ancestors().skip(1).map(Path::to_path_buf);
++    let mut to_read: Vec<Instructions> = above
++        .chain([app_config_dir(), dirs::home_dir()].into_iter().flatten())
++        .flat_map(|dir| Instructions::all_in(project, &dir))
++        .collect();
++    let mut seen = HashSet::new();
++    while let Some(instructions) = to_read.pop() {
++        if !seen.insert(instructions.clone()) {
++            continue;
++        }
++        // What the rest brings in can't be told, nor what a file does that can't be read.
++        let Some(text) = fs::read(&instructions.real).ok().filter(|_| seen.len() <= MOST_FILES) else {
++            return true;
++        };
++        for named in String::from_utf8_lossy(&text).lines().flat_map(named_in) {
++            for dir in &instructions.from {
++                match project.leads_to(dir, &named) {
++                    Target::Inside { file: place, .. } => {
++                        if is_at_or_below(file, &place) && is_at_or_below(&place, file) {
++                            return true;
++                        }
++                        if place.is_file() {
++                            to_read.push(Instructions::found(&dir.join(&named), place));
++                        }
++                    }
++                    // The way back out of a folder that isn't there.
++                    Target::Unclear if named.iter().any(|name| name == "..") => return true,
++                    Target::Unclear | Target::Outside(_) => {}
++                }
++            }
++        }
++    }
++    false
++}
++
++/// Whether an agent takes a file with this name, in lower case, for its instructions.
++pub(crate) fn is_instructions(name: &str) -> bool {
++    name.ends_with(".md") && name.split('.').next().is_some_and(|stem| INSTRUCTIONS.contains(&stem))
++}
++
++impl Instructions {
++    fn all_in(project: &ProjectFolder, dir: &Path) -> Vec<Self> {
++        let names_in = |place: &str| -> Vec<String> {
++            let entries = fs::read_dir(dir.join(place)).into_iter().flatten().flatten();
++            let is_wanted = |name: &String| {
++                let name = name.to_lowercase();
++                is_instructions(&name) || (place.ends_with("rules") && name.ends_with(".md"))
++            };
++            let names = entries.map(|entry| entry.file_name().to_string_lossy().into_owned());
++            names.filter(is_wanted).map(|name| format!("{place}/{name}")).collect()
++        };
++        let mut names = names_in(".");
++        names.extend(MORE.into_iter().flat_map(names_in));
++        names.iter().filter_map(|name| Self::at(project, dir, name)).collect()
++    }
++
++    /// If there are some. Outside the project no link is followed.
++    fn at(project: &ProjectFolder, dir: &Path, name: &str) -> Option<Self> {
++        let path = dir.join(name.split('/').filter(|part| *part != ".").collect::<PathBuf>());
++        let real = match project.leads_to(dir, Path::new(name)) {
++            Target::Inside { file, .. } => file,
++            _ => path.clone(),
++        };
++        let is_there = real.symlink_metadata().is_ok_and(|entry| entry.is_file());
++        is_there.then(|| Self::found(&path, real))
++    }
++
++    fn found(path: &Path, real: PathBuf) -> Self {
++        let from = [folder_by_text(path), real.parent().map(PathBuf::from)];
++        let mut from: Vec<_> = from.into_iter().flatten().collect();
++        from.dedup();
++        Self { real, from }
++    }
++}
++
++/// The folder of `path` with each `..` taken out by the text alone, which is how some agents go by a link.
++fn folder_by_text(path: &Path) -> Option<PathBuf> {
++    let mut folder = PathBuf::new();
++    for part in path.parent()?.components() {
++        match part {
++            Component::ParentDir => {
++                folder.pop();
++            }
++            Component::CurDir => {}
++            part => folder.push(part),
++        }
++    }
++    Some(folder)
++}
++
++/// What a line may bring in: some agents take a whole line for it, and others each word that starts with an `@`.
++fn named_in(line: &str) -> Vec<PathBuf> {
++    let words = line
++        .split_whitespace()
++        .map(|word| word.trim_matches(|c| matches!(c, '(' | ')' | ',' | ';' | ':' | '`' | '"')));
++    [line.trim()]
++        .into_iter()
++        .chain(words.clone())
++        .chain(words.map(|word| word.trim_end_matches('.')))
++        .filter_map(|named| named.strip_prefix('@'))
++        .map(|named| named.split('#').next().unwrap_or_default().trim())
++        .filter(|named| !named.is_empty())
++        .map(|named| match named.strip_prefix("~/").zip(dirs::home_dir()) {
++            Some((rest, home)) => home.join(rest),
++            None => PathBuf::from(named),
++        })
++        .collect()
++}
++
++#[cfg(test)]
++#[path = "included_test.rs"]
++mod included_test;
+diff --git a/crates/aion-agent/src/included_test.rs b/crates/aion-agent/src/included_test.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..a7abc624ec8bbec4cdde9956876c99b2812cb658
+--- /dev/null
++++ b/crates/aion-agent/src/included_test.rs
+@@ -0,0 +1,120 @@
++use tempfile::TempDir;
++
++use super::*;
++use crate::write_limit::write_limit_test::{link_folder, native};
++
++/// Which of `files` count, in a chat's folder with these texts in it.
++fn brought_in(texts: &[(&str, &str)], files: &[&str]) -> Vec<bool> {
++    let top = TempDir::new().unwrap();
++    let chat = top.path().join("chat");
++    fs::create_dir(&chat).unwrap();
++    for (name, text) in texts {
++        let file = chat.join(native(name));
++        fs::create_dir_all(file.parent().unwrap()).unwrap();
++        fs::write(file, text).unwrap();
++    }
++    let folder = ProjectFolder::just(&chat).unwrap();
++    let is_in = |name: &&str| is_brought_in(&folder, &folder.path().join(native(name)));
++    files.iter().map(is_in).collect()
++}
++
++#[test]
++fn a_file_named_in_instructions_is_brought_in_there_yet_or_not() {
++    let texts = [
++        (
++            "AGENTS.md",
++            "Rules:\n@docs/rules.md\nMore in @docs/more.md, and @new/later.md#part.\n@.",
++        ),
++        ("docs/more.md", "@deep/last.md"),
++        ("docs/rules.md", "text"),
++        ("sub/CLAUDE.md", "@../shared.md"),
++    ];
++    let files = [
++        "docs/rules.md",
++        "docs/more.md",
++        "docs/deep/last.md",
++        "new/later.md",
++        "docs/other.md",
++        "a.md",
++    ];
++    assert_eq!(brought_in(&texts, &files), [true, true, true, true, false, false]);
++    // `sub` has its own, which other folders don't see
++    assert_eq!(brought_in(&texts, &["sub/a.md", "shared.md"]), [false, false]);
++}
++
++#[test]
++fn a_file_that_isnt_there_yet_counts_in_any_case() {
++    assert_eq!(
++        brought_in(&[("AGENTS.md", "@docs/Rules.md")], &["docs/rules.md"]),
++        [true]
++    );
++}
++
++#[test]
++fn an_agents_own_folder_counts_as_one_above() {
++    let texts = [(".claude/CLAUDE.md", "@../docs/a.md\n@b.md")];
++    assert_eq!(brought_in(&texts, &["docs/a.md", "a.md"]), [true, false]);
++}
++
++#[test]
++fn all_that_agents_take_for_instructions_is_read() {
++    let texts = [
++        ("AGENTS.override.md", "@docs/a.md"),
++        ("QWEN.md", "@b.md"),
++        (".claude/rules/style.md", "@c.md"),
++        ("rules/style.md", "@d.md"),
++    ];
++    let files = ["docs/a.md", "b.md", ".claude/rules/c.md", "rules/d.md"];
++    assert_eq!(brought_in(&texts, &files), [true, true, true, false]);
++}
++
++/// Then each file asks.
++#[test]
++fn what_cant_be_told_counts_as_brought_in() {
++    let mut texts = vec![("AGENTS.md".to_string(), "@0.md".to_string())];
++    texts.extend((0..=MOST_FILES).map(|i| (format!("{i}.md"), format!("@{}.md", i + 1))));
++    let all: Vec<_> = texts.iter().map(|(name, text)| (&**name, &**text)).collect();
++    assert_eq!(brought_in(&all, &["other.md"]), [true]);
++    assert_eq!(brought_in(&all[..100], &["other.md"]), [false]);
++}
++
++#[test]
++fn a_file_with_a_stray_byte_is_read_all_the_same() {
++    let top = TempDir::new().unwrap();
++    fs::write(top.path().join("AGENTS.md"), b"caf\xe9\n@a.md\n").unwrap();
++    let folder = ProjectFolder::just(top.path()).unwrap();
++    assert!(is_brought_in(&folder, &folder.path().join("a.md")));
++    assert!(!is_brought_in(&folder, &folder.path().join("b.md")));
++}
++
++/// This engine starts from the folder a link is in, and others from the one it leads to.
++#[test]
++fn a_folder_that_is_a_link_counts_as_both() {
++    let top = TempDir::new().unwrap();
++    let chat = top.path().join("chat");
++    fs::create_dir_all(chat.join(native("shared/agent"))).unwrap();
++    fs::write(chat.join(native("shared/agent/CLAUDE.md")), "@../a.md").unwrap();
++    link_folder(&chat.join(".claude"), &chat.join(native("shared/agent")));
++    let folder = ProjectFolder::just(&chat).unwrap();
++    let is_in = |name: &str| is_brought_in(&folder, &folder.path().join(native(name)));
++    assert!(is_in("a.md") && is_in("shared/a.md"));
++    assert!(!is_in("shared/agent/a.md"));
++}
++
++#[test]
++fn files_that_name_each_other_are_read_once() {
++    let texts = [("AGENTS.md", "@a.md"), ("a.md", "@AGENTS.md\n@a.md")];
++    assert_eq!(brought_in(&texts, &["a.md", "b.md"]), [true, false]);
++}
++
++/// The engine also reads the instructions of the folders above the one it works in.
++#[test]
++fn instructions_above_the_chats_folder_count() {
++    let top = TempDir::new().unwrap();
++    let chat = top.path().join("chat");
++    fs::create_dir(&chat).unwrap();
++    fs::write(top.path().join("AGENTS.md"), "@chat/a.md\n@other.md").unwrap();
++    let folder = ProjectFolder::just(&chat).unwrap();
++    assert!(is_brought_in(&folder, &folder.path().join("a.md")));
++    assert!(!is_brought_in(&folder, &folder.path().join("b.md")));
++}
+diff --git a/crates/aion-agent/src/lib.rs b/crates/aion-agent/src/lib.rs
+index 5c2fc145c21029bd7814bc7fe134d9b4e3b1c829..805bc795325134b8f2805a0dbeed3068c5789bb8 100644
+--- a/crates/aion-agent/src/lib.rs
++++ b/crates/aion-agent/src/lib.rs
+@@ -10,10 +10,13 @@ pub mod context;
+ pub mod context_usage;
+ pub mod engine;
+ pub mod error;
++mod included;
+ pub mod orchestration;
+ pub mod output;
+ pub mod plan;
++mod project_folder;
+ pub mod session;
++mod shown;
+ pub mod skill_tool;
+ pub mod spawn_tool;
+ pub mod spawner;
+@@ -22,6 +25,7 @@ mod tool_call;
+ pub mod tool_policy;
+ mod turn;
+ pub mod vcr;
++mod write_limit;
+ 
+ // Re-export the skills crate so existing callers (aion-cli, tests) can use
+ // `aion_agent::skills::` without changing their import paths.
+diff --git a/crates/aion-agent/src/orchestration.rs b/crates/aion-agent/src/orchestration.rs
+index 0aa3d52e7f88ba23ba17284c7253d9b621744bf3..7039574309df7031daf04d2749283bd225748197 100644
+--- a/crates/aion-agent/src/orchestration.rs
++++ b/crates/aion-agent/src/orchestration.rs
+@@ -1,6 +1,8 @@
++use std::path::Path;
+ use std::sync::{Arc, Mutex};
+ 
+ use crate::confirm::{ConfirmResult, ToolConfirmer};
++use crate::write_limit::asks_to_write;
+ use aion_config::hooks::HookEngine;
+ use aion_protocol::events::{OutputType, ProtocolEvent, ToolCategory, ToolInfo, ToolStatus};
+ use aion_protocol::writer::ProtocolEmitter;
+@@ -248,6 +250,7 @@ pub async fn execute_tool_calls_with_approval(
+     msg_id: &str,
+     auto_approve: bool,
+     allow_list: &[String],
++    chat_folder: &Path,
+     mut hooks: Option<&mut HookEngine>,
+     compaction_level: aion_compact::CompactLevel,
+     toon_enabled: bool,
+@@ -263,12 +266,21 @@ pub async fn execute_tool_calls_with_approval(
+ 
+         let tool = registry.get(name);
+         let category = tool.map(|t| t.category()).unwrap_or(ToolCategory::Exec);
+-        let description = tool.map(|t| t.describe(input)).unwrap_or_default();
++        let mut description = tool.map(|t| t.describe(input)).unwrap_or_default();
+ 
+         // Check if approval is needed
+-        let needs_approval = !auto_approve
+-            && !allow_list.contains(&name.to_string())
+-            && !approval_manager.is_auto_approved(&category.to_string());
++        let mut covered_by = category.to_string();
++        let mut needs_approval = !auto_approve && !approval_manager.approves_everything() && !allow_list.contains(name);
++        if needs_approval {
++            // Right before the call, as a link may have been put there since the last one.
++            if let Some(path) = tool.and_then(|t| t.writes_to(input))
++                && let Some(asks) = asks_to_write(chat_folder, path)
++            {
++                description = format!("{name}\n\n{}", asks.note);
++                covered_by = asks.approved_as;
++            }
++            needs_approval = !approval_manager.is_auto_approved(&covered_by);
++        }
+ 
+         if needs_approval {
+             // Emit tool_request and wait for approval
+@@ -283,7 +295,7 @@ pub async fn execute_tool_calls_with_approval(
+                 },
+             });
+ 
+-            let rx = approval_manager.request_approval(id, &category);
++            let rx = approval_manager.request_approval_as(id, &covered_by);
+             match rx.await {
+                 Ok(ToolApprovalResult::Approved) => { /* continue to execute */ }
+                 Ok(ToolApprovalResult::Denied { reason }) => {
+diff --git a/crates/aion-agent/src/project_folder.rs b/crates/aion-agent/src/project_folder.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..374f5cf13c13cf01fef8d54ac6a10bb03d5c28ce
+--- /dev/null
++++ b/crates/aion-agent/src/project_folder.rs
+@@ -0,0 +1,335 @@
++//! Where a path leads, seen from a chat's folder. It decides which files an agent may write without a question (see `write_limit`).
++//!
++//! Each step of a path is judged by its text before the disk is asked about it, links included. Nothing outside the folder is looked at,
++//! and no other computer is contacted.
++
++use std::collections::VecDeque;
++use std::ffi::{OsStr, OsString};
++use std::fs;
++use std::io::ErrorKind;
++use std::path::{Component, Path, PathBuf, Prefix};
++
++const MAX_LINKS: usize = 40;
++
++/// A folder with no links left in its path.
++pub(crate) struct ProjectFolder {
++    real: PathBuf,
++    names: Vec<OsString>,
++    /// The folder as the user wrote it, such as with a drive given to a share, with the real path.
++    also: Vec<(PathBuf, PathBuf)>,
++}
++
++/// Where a file is going to be written.
++#[derive(Debug, PartialEq, Eq)]
++pub(crate) enum Target {
++    /// The real path in this folder, and the real places of the links on the way there.
++    Inside {
++        file: PathBuf,
++        links: Vec<PathBuf>,
++    },
++    /// With the last link on the way, if there was one, and what it says.
++    Outside(Option<(PathBuf, PathBuf)>),
++    Unclear,
++}
++
++/// What stands at the end of a path that never left the project.
++enum End {
++    File(PathBuf),
++    Folder(PathBuf),
++    /// Nothing at `at`. `sure` if it isn't there, and not only out of reach.
++    Missing {
++        at: PathBuf,
++        rest: VecDeque<Step>,
++        sure: bool,
++    },
++}
++
++enum Step {
++    Up,
++    Down(OsString),
++}
++
++impl ProjectFolder {
++    pub(crate) fn just(dir: &Path) -> Option<Self> {
++        let real = dir.canonicalize().ok()?;
++        let names = names_below_the_drive(&real)?;
++        let also = vec![(dir.to_path_buf(), real.clone())];
++        Some(Self { real, names, also })
++    }
++
++    pub(crate) fn path(&self) -> &Path {
++        &self.real
++    }
++
++    /// Whether a real path is this folder or something in it.
++    pub(crate) fn has(&self, real: &Path) -> bool {
++        real.starts_with(&self.real)
++    }
++
++    /// The names below this folder in a real path.
++    pub(crate) fn names_in<'a>(&self, real: &'a Path) -> impl Iterator<Item = OsString> + use<'a> {
++        let below = real.strip_prefix(&self.real).unwrap_or(real);
++        below.components().filter_map(|part| match part {
++            Component::Normal(name) => Some(name.to_owned()),
++            _ => None,
++        })
++    }
++
++    /// Where writing to `path`, an absolute one, really leads. The file needn't be there yet.
++    pub(crate) fn target(&self, path: &Path) -> Target {
++        let mut links = Vec::new();
++        // The user picked this folder, so its own path is fine, also on another computer.
++        let in_it = self.also.iter().find_map(|(written, _)| below(path, written));
++        let Some(end) = self.walk(&self.real, in_it.as_deref().unwrap_or(path), &mut links) else {
++            return Target::Outside(links.pop());
++        };
++        let file = match end {
++            End::Folder(_) => None,
++            end => self.real_place(end),
++        };
++        // Names are compared by their text above. A disk can tell two apart that look the same here.
++        let there = |path: &Path| path.ancestors().find_map(|place| place.canonicalize().ok());
++        let file = file.filter(|file| there(file) == there(path));
++        let links: Option<Vec<_>> = links
++            .iter()
++            .map(|(link, _)| in_its_folder(link, |dir| self.on_the_disk(dir)))
++            .collect();
++        match (file, links) {
++            (Some(file), Some(links)) => Target::Inside { file, links },
++            _ => Target::Unclear,
++        }
++    }
++
++    /// Where `path` leads, seen from `base`, a real path. It may be a folder, and needn't be there yet.
++    pub(crate) fn leads_to(&self, base: &Path, path: &Path) -> Target {
++        let mut links = Vec::new();
++        match self.walk(base, path, &mut links) {
++            None => Target::Outside(links.pop()),
++            Some(end) => self.real_place(end).map_or(Target::Unclear, |file| Target::Inside {
++                file,
++                links: Vec::new(),
++            }),
++        }
++    }
++
++    /// The disk's own spelling: a short name (`GIT~1`) or another case mustn't hide what it is.
++    fn on_the_disk(&self, path: &Path) -> Option<PathBuf> {
++        path.canonicalize().ok().filter(|real| self.has(real))
++    }
++
++    /// `None` if it can't be told.
++    fn real_place(&self, end: End) -> Option<PathBuf> {
++        match end {
++            End::File(place) | End::Folder(place) => self.on_the_disk(&place),
++            End::Missing { at, rest, sure: true } => {
++                let place = in_its_folder(&at, |dir| self.on_the_disk(dir))?;
++                rest.into_iter().try_fold(place, |place, step| match step {
++                    Step::Down(name) => Some(place.join(name)),
++                    Step::Up => None,
++                })
++            }
++            End::Missing { .. } => None,
++        }
++    }
++
++    /// `None` as soon as the path leaves the project. `followed` gets each link on the way, with what it says.
++    fn walk(&self, base: &Path, path: &Path, followed: &mut Vec<(PathBuf, PathBuf)>) -> Option<End> {
++        let mut at = names_below_the_drive(base)?;
++        let mut steps = VecDeque::new();
++        self.take_in(path, &mut at, &mut steps)?;
++        let mut file = None;
++        while let Some(step) = steps.pop_front() {
++            file = None;
++            let Step::Down(name) = step else {
++                at.pop();
++                continue;
++            };
++            at.push(name);
++            if !self.is_on_the_way(&at) {
++                return None;
++            }
++            if at.len() <= self.names.len() {
++                continue;
++            }
++            let here = self.real.join(at[self.names.len()..].iter().collect::<PathBuf>());
++            // This looks at the name itself, not at what a link leads to.
++            let entry = match fs::symlink_metadata(&here) {
++                Ok(entry) => entry,
++                Err(error) => {
++                    return Some(End::Missing {
++                        at: here,
++                        rest: steps,
++                        sure: error.kind() == ErrorKind::NotFound,
++                    });
++                }
++            };
++            if entry.file_type().is_symlink() {
++                if followed.len() == MAX_LINKS {
++                    return None;
++                }
++                let target = fs::read_link(&here).ok()?;
++                followed.push((here, target.clone()));
++                at.pop();
++                self.take_in(&without_long_form(target)?, &mut at, &mut steps)?;
++            } else if entry.is_file() {
++                file = Some(here);
++            }
++        }
++        let folder = || {
++            at.iter()
++                .skip(self.names.len())
++                .fold(self.real.clone(), |at, name| at.join(name))
++        };
++        Some(file.map_or_else(|| End::Folder(folder()), End::File))
++    }
++
++    /// Puts the steps of `path` before those that are left. An absolute one starts again at the top of the drive. `None` if its text alone
++    /// says that it leads elsewhere.
++    fn take_in(&self, path: &Path, at: &mut Vec<OsString>, steps: &mut VecDeque<Step>) -> Option<()> {
++        if names_another_computer_or_device(path) {
++            return None;
++        }
++        let also = self
++            .also
++            .iter()
++            .find_map(|(written, real)| Some((below(path, written)?, real)));
++        let path = match also {
++            Some((_, real)) if place_of(real) != self.place() => return None,
++            Some((rest, real)) => {
++                *at = names_below_the_drive(real)?;
++                rest
++            }
++            None => path.to_path_buf(),
++        };
++        let mut taken = Vec::new();
++        let mut drive = false;
++        for part in path.components() {
++            match part {
++                Component::Prefix(prefix) => {
++                    if Some(place(prefix.kind())?) != self.place() {
++                        return None;
++                    }
++                    drive = true;
++                }
++                Component::RootDir => {
++                    at.clear();
++                    drive = false;
++                }
++                Component::CurDir => {}
++                Component::ParentDir => taken.push(Step::Up),
++                Component::Normal(name) => {
++                    // `C:` in the middle of a path would make it start again there, and `file:stream` is no file of its own.
++                    if cfg!(windows) && name.to_string_lossy().contains(':') {
++                        return None;
++                    }
++                    taken.push(Step::Down(name.to_owned()));
++                }
++            }
++        }
++        // `C:name` goes by that drive's current folder.
++        if drive {
++            return None;
++        }
++        taken.into_iter().rev().for_each(|step| steps.push_front(step));
++        Some(())
++    }
++
++    /// Whether it was opened over the network. Its own drive isn't known then.
++    pub(crate) fn is_on_a_share(&self) -> bool {
++        self.place().is_some_and(|place| place.starts_with(r"\\"))
++    }
++
++    fn place(&self) -> Option<String> {
++        place_of(&self.real)
++    }
++
++    /// Whether these names lead to the project or are in it already.
++    fn is_on_the_way(&self, at: &[OsString]) -> bool {
++        at.iter().zip(&self.names).all(|(name, own)| is_same_name(name, own))
++    }
++}
++
++/// `path` with its folder in the disk's own spelling. What stands at `path` itself isn't followed.
++fn in_its_folder(path: &Path, on_the_disk: impl Fn(&Path) -> Option<PathBuf>) -> Option<PathBuf> {
++    Some(on_the_disk(path.parent()?)?.join(path.file_name()?))
++}
++
++fn place_of(path: &Path) -> Option<String> {
++    match path.components().next() {
++        Some(Component::Prefix(prefix)) => place(prefix.kind()),
++        _ => None,
++    }
++}
++
++/// What's left of `path` below `folder`, by their text. Both have to be absolute.
++fn below(path: &Path, folder: &Path) -> Option<PathBuf> {
++    if !path.is_absolute() || !folder.is_absolute() {
++        return None;
++    }
++    let mut rest = path.components();
++    for own in folder.components() {
++        if !is_same_name(rest.next()?.as_os_str(), own.as_os_str()) {
++            return None;
++        }
++    }
++    Some(rest.as_path().to_path_buf())
++}
++
++/// Whether `path` is `folder` or in it, both real ones. What isn't there yet can be written in another case, and most disks take it for the
++/// same.
++pub(crate) fn is_at_or_below(path: &Path, folder: &Path) -> bool {
++    let lower = |part: Component<'_>| part.as_os_str().to_string_lossy().to_lowercase();
++    let mut parts = path.components();
++    folder
++        .components()
++        .all(|own| parts.next().is_some_and(|part| lower(part) == lower(own)))
++}
++
++fn names_below_the_drive(path: &Path) -> Option<Vec<OsString>> {
++    let mut names = Vec::new();
++    for part in path.components() {
++        match part {
++            Component::Normal(name) => names.push(name.to_owned()),
++            Component::Prefix(_) | Component::RootDir => {}
++            Component::CurDir | Component::ParentDir => return None,
++        }
++    }
++    path.has_root().then_some(names)
++}
++
++/// Only for ASCII is it sure which letters a disk takes for the same.
++fn is_same_name(a: &OsStr, b: &OsStr) -> bool {
++    a == b || (cfg!(windows) && a.eq_ignore_ascii_case(b))
++}
++
++/// A drive or a share, in one spelling. `None` for devices and names only Windows itself can make sense of.
++fn place(prefix: Prefix<'_>) -> Option<String> {
++    match prefix {
++        Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) => Some(char::from(letter).to_lowercase().to_string()),
++        Prefix::UNC(server, share) | Prefix::VerbatimUNC(server, share) => {
++            Some(format!(r"\\{}\{}", server.display(), share.display()).to_lowercase())
++        }
++        Prefix::Verbatim(_) | Prefix::DeviceNS(_) => None,
++    }
++}
++
++/// Windows takes either slash for these.
++#[cfg(windows)]
++fn names_another_computer_or_device(path: &Path) -> bool {
++    let text = path.to_string_lossy().replace('/', r"\");
++    text.starts_with(r"\\") || text.starts_with(r"\??\")
++}
++
++#[cfg(not(windows))]
++fn names_another_computer_or_device(_path: &Path) -> bool {
++    false
++}
++
++/// Windows gives the target of a link as `\\?\C:\...`. `None` if it isn't on a drive.
++pub(crate) fn without_long_form(target: PathBuf) -> Option<PathBuf> {
++    let text = target.to_string_lossy();
++    let Some(rest) = text.strip_prefix(r"\\?\").filter(|_| cfg!(windows)) else {
++        return Some(target);
++    };
++    matches!(rest.as_bytes(), [letter, b':', b'\\', ..] if letter.is_ascii_alphabetic()).then(|| PathBuf::from(rest))
++}
+diff --git a/crates/aion-agent/src/shown.rs b/crates/aion-agent/src/shown.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..abe605d66fa8c336c60bac676fd59b8d2808d45e
+--- /dev/null
++++ b/crates/aion-agent/src/shown.rs
+@@ -0,0 +1,26 @@
++//! Showing the user text that comes from elsewhere, with nothing hidden in it.
++
++/// Whether a character shows nothing itself or changes how those around it look.
++pub(crate) fn is_invisible(c: char) -> bool {
++    c.is_control()
++        || matches!(c, '\u{ad}' | '\u{61c}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}')
++        || matches!(c, '\u{2060}'..='\u{206f}' | '\u{feff}' | '\u{fff9}'..='\u{fffb}' | '\u{e0000}'..='\u{e0fff}')
++        || matches!(
++            c,
++            '\u{34f}' | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}' | '\u{180b}'..='\u{180f}'
++        )
++        || matches!(c, '\u{2800}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{ffa0}' | '\u{1d173}'..='\u{1d17a}')
++}
++
++/// For showing a text from elsewhere on one line, with nothing hidden in it.
++pub(crate) fn escaped(text: &str) -> String {
++    let mut shown = String::new();
++    for c in text.chars() {
++        if is_invisible(c) {
++            shown.extend(c.escape_default());
++        } else {
++            shown.push(c);
++        }
++    }
++    shown
++}
+diff --git a/crates/aion-agent/src/write_limit.rs b/crates/aion-agent/src/write_limit.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..01930e12fd1fe3ca62ce16e22b3e0b1c4c709a7e
+--- /dev/null
++++ b/crates/aion-agent/src/write_limit.rs
+@@ -0,0 +1,443 @@
++//! Which files an agent may write without a question when its mode approves edits: those in the chat's own folder, and there only the ones
++//! that nothing loads by itself.
++//!
++//! What counts is where a path really leads at the moment of the call. Whatever can't be told is asked about.
++
++use std::collections::{HashSet, VecDeque};
++use std::ffi::OsStr;
++use std::fs::{self, DirEntry};
++use std::io::{ErrorKind, Result as IoResult};
++use std::path::{Path, PathBuf};
++
++use aion_memory::paths::auto_memory_dir;
++use aion_skills::paths::find_git_root;
++
++use crate::included::{is_brought_in, is_instructions};
++use crate::project_folder::{ProjectFolder, Target, is_at_or_below, without_long_form};
++use crate::shown::{escaped, is_invisible};
++
++/// Folders and files in a project that a program loads or runs by itself: git, an editor, a shell, a build tool, an agent. In lower case.
++const LOADED_BY_ITSELF: &[&str] = &[
++    ".git",
++    ".hg",
++    ".jj",
++    ".gitconfig",
++    ".gitmodules",
++    ".gitattributes",
++    ".githooks",
++    "commondir",
++    ".husky",
++    ".pre-commit-config.yaml",
++    ".github",
++    ".vscode",
++    ".vs",
++    ".idea",
++    ".run",
++    ".zed",
++    ".exrc",
++    ".vimrc",
++    ".nvimrc",
++    ".nvim.lua",
++    ".devcontainer",
++    ".aionrs",
++    ".aionrs.toml",
++    ".aiondx",
++    ".agents",
++    ".claude",
++    ".claude.json",
++    ".mcp.json",
++    ".codex",
++    ".gemini",
++    ".opencode",
++    "opencode.json",
++    "opencode.jsonc",
++    ".aider.conf.yml",
++    ".amazonq",
++    ".continue",
++    ".goosehints",
++    ".junie",
++    ".kiro",
++    ".qwen",
++    ".roo",
++    ".roomodes",
++    ".roorules",
++    ".cursor",
++    ".cursorrules",
++    ".windsurf",
++    ".windsurfrules",
++    ".clinerules",
++    ".cargo",
++    ".npmrc",
++    ".yarnrc",
++    ".yarnrc.yml",
++    ".pnpmfile.cjs",
++    ".mvn",
++    ".mise",
++    ".config",
++    ".envrc",
++    ".ssh",
++    ".bashrc",
++    ".bash_profile",
++    ".bash_login",
++    ".bash_logout",
++    ".bash_aliases",
++    ".profile",
++    ".zshrc",
++    ".zshenv",
++    ".zprofile",
++    ".zlogin",
++    ".zlogout",
++    "profile.ps1",
++    "microsoft.powershell_profile.ps1",
++    "microsoft.vscode_profile.ps1",
++];
++
++/// Endings of files that Windows looks into as soon as someone opens their folder. They can name a place on another computer.
++const READ_BY_EXPLORER: [&str; 5] = [".url", ".lnk", ".scf", ".library-ms", ".searchconnector-ms"];
++
++/// Folders of git that can hold a lot, but nothing that is loaded from there.
++const NOT_SEARCHED: [&str; 4] = ["objects", "refs", "logs", "worktrees"];
++
++/// How many entries of a listed folder are searched for links.
++const MOST_ENTRIES: usize = 2000;
++
++/// What makes git take a folder for a repository, and what else git has in one.
++const REPOSITORY: [&str; 3] = ["head", "objects", "refs"];
++const IN_A_REPOSITORY: [&str; 9] = [
++    "commondir",
++    "config",
++    "config.worktree",
++    "hooks",
++    "index",
++    "info",
++    "modules",
++    "packed-refs",
++    "worktrees",
++];
++
++/// Why a call that writes a file is asked about although the mode approves edits.
++#[derive(Debug, PartialEq, Eq)]
++pub(crate) struct Asks {
++    /// For the user: the whole path, and what's special about it.
++    pub note: String,
++    /// What an "always" stands for: this file only, or the notes an agent keeps for this project.
++    pub approved_as: String,
++}
++
++impl Asks {
++    fn because(path: &Path, reason: &str) -> Self {
++        let file = shown(path);
++        Self {
++            note: format!("It writes this file:\n{file}\n{reason}"),
++            approved_as: format!("edit {file}\n{reason}"),
++        }
++    }
++}
++
++fn shown(path: &Path) -> String {
++    let short = without_long_form(path.to_path_buf());
++    escaped(&short.as_deref().unwrap_or(path).display().to_string())
++}
++
++/// `None` if the mode's approval of edits covers this file. `written` is the path as the agent gave it.
++pub(crate) fn asks_to_write(chat_folder: &Path, written: &str) -> Option<Asks> {
++    let full = std::path::absolute(written).unwrap_or_else(|_| PathBuf::from(written));
++    // The tools go by the program's folder for such a path, not by the chat's.
++    if !Path::new(written).is_absolute() {
++        return Some(Asks::because(&full, "Its path was given without the folder it's in."));
++    }
++    // Windows takes a `..` out by the text alone, before it follows a link, and other systems after that. So does `absolute`.
++    let outside = Some(Asks::because(&full, "It's outside the chat's folder."));
++    let Some(folder) = ProjectFolder::just(chat_folder) else {
++        return Some(Asks::because(
++            &full,
++            "The chat's own folder can't be found, so every file is asked about.",
++        ));
++    };
++    let target = folder.target(&full);
++    if matches!(target, Target::Inside { .. } | Target::Outside(None))
++        && let Some(asks) = auto_memory_dir(chat_folder).and_then(|notes| asks_for_a_note(&notes, &full))
++    {
++        return Some(asks);
++    }
++    match target {
++        Target::Outside(None) => outside,
++        Target::Outside(Some((link, to))) => Some(Asks::because(
++            &full,
++            &format!(
++                "It's outside the chat's folder: {} is a link to {}",
++                shown(&link),
++                shown(&to)
++            ),
++        )),
++        Target::Unclear => Some(Asks::because(&full, "It can't be told where this leads.")),
++        Target::Inside { .. } if holds_the_users_settings(&folder) => Some(Asks::because(
++            &full,
++            "The chat's folder also holds the user's own settings, so every file in it is asked about.",
++        )),
++        // One tool writes to where such a link leads, and another puts its file in the link's place.
++        Target::Inside { file, .. } if is_link(&full) => {
++            Some(Asks::because(&full, &format!("It's a link to {}", shown(&file))))
++        }
++        Target::Inside { file, links } => {
++            let is_special = links
++                .iter()
++                .chain([&file])
++                .flat_map(|place| folder.names_in(place))
++                .any(|name| is_special(&name));
++            // Agents and git also go by what's above the chat's folder, up to its repository.
++            let repository = find_git_root(folder.path()).and_then(|root| ProjectFolder::just(&root));
++            let repository = repository.filter(|root| !holds_the_users_settings(root));
++            let project = repository.as_ref().unwrap_or(&folder);
++            if is_special || is_special_elsewhere(project, &folder, &file) {
++                Some(Asks::because(
++                    &file,
++                    "Programs can load or run a file like this one by themselves.",
++                ))
++            } else if is_brought_in(project, &file) {
++                Some(Asks::because(&file, "An agent's instructions bring this file in."))
++            } else if has_other_names(&file) {
++                Some(Asks::because(
++                    &file,
++                    "It has another name too, which can be outside the chat's folder.",
++                ))
++            } else {
++                None
++            }
++        }
++    }
++}
++
++fn is_link(path: &Path) -> bool {
++    path.symlink_metadata()
++        .is_ok_and(|entry| entry.file_type().is_symlink())
++}
++
++/// An agent saves each thing it's told to remember in a file of its own, so an "always" is for all of them. `None` for a file elsewhere.
++fn asks_for_a_note(notes: &Path, full: &Path) -> Option<Asks> {
++    // The first note makes the folder.
++    let there = notes.ancestors().find(|dir| dir.is_dir())?;
++    let folder = ProjectFolder::just(there)?;
++    let Target::Inside { file, links } = folder.target(full) else {
++        return None;
++    };
++    if !is_at_or_below(&file, &folder.path().join(notes.strip_prefix(there).ok()?)) {
++        return None;
++    }
++    let is_plain = links.is_empty() && !is_link(full) && !has_other_names(&file);
++    if !is_plain || file.extension().is_none_or(|kind| kind != "md") {
++        return Some(Asks::because(
++            &file,
++            "It's in the folder for the agent's notes about this project, but isn't an ordinary note.",
++        ));
++    }
++    Some(Asks {
++        approved_as: format!("notes in {}", shown(notes)),
++        ..Asks::because(
++            &file,
++            "It's one of the notes the agent keeps for this project and reads in each new chat. An \"always\" is for all of them.",
++        )
++    })
++}
++
++/// Whether a program can find this file under a special name although its own path has none: through a link with such a name or in a folder
++/// with one, or as part of a folder that git takes for a repository.
++fn is_special_elsewhere(project: &ProjectFolder, chat_folder: &ProjectFolder, file: &Path) -> bool {
++    let mut above = file.ancestors().skip(1).take_while(|dir| project.has(dir));
++    above.any(|dir| {
++        let Some(entries) = entries_of(dir) else {
++            return true;
++        };
++        entries
++            .iter()
++            .filter(|entry| is_special(&entry.file_name()))
++            .any(|entry| is_or_has_a_link_to(project, &entry.path(), file))
++            || (chat_folder.has(dir) && is_in_a_repository(dir, &entries, file))
++    })
++}
++
++/// `None` if they can't be read. A folder that isn't there has none.
++fn entries_of(dir: &Path) -> Option<Vec<DirEntry>> {
++    match fs::read_dir(dir) {
++        Ok(entries) => entries.collect::<IoResult<_>>().ok(),
++        Err(error) => (error.kind() == ErrorKind::NotFound).then(Vec::new),
++    }
++}
++
++/// Whether `place`, or a folder in it, is a link to the file or to a folder above it. What a link leads to is searched as well.
++fn is_or_has_a_link_to(project: &ProjectFolder, place: &Path, file: &Path) -> bool {
++    let mut left = MOST_ENTRIES;
++    let mut seen = HashSet::new();
++    let mut places = VecDeque::from([place.to_path_buf()]);
++    while let Some(place) = places.pop_front() {
++        let dir = if is_link(&place) {
++            let (Some(dir), Some(name)) = (place.parent(), place.file_name()) else {
++                return true;
++            };
++            match project.leads_to(dir, Path::new(name)) {
++                Target::Inside { file: real, .. } if is_at_or_below(file, &real) => return true,
++                Target::Inside { file: real, .. } => real,
++                // A whole path can't be followed on another computer.
++                Target::Outside(Some((_, to))) if project.is_on_a_share() && to.is_absolute() => return true,
++                Target::Outside(_) => continue,
++                Target::Unclear => return true,
++            }
++        } else {
++            place
++        };
++        if !dir.is_dir() || !seen.insert(dir.clone()) {
++            continue;
++        }
++        let Some(entries) = entries_of(&dir) else {
++            return true;
++        };
++        for entry in entries.iter().take(left) {
++            let can_lead_on = entry
++                .file_type()
++                .map_or(true, |kind| kind.is_symlink() || kind.is_dir());
++            if can_lead_on && !is_left_out(&dir, &entry.file_name()) {
++                places.push_back(entry.path());
++            }
++        }
++        left = left.saturating_sub(entries.len());
++    }
++    false
++}
++
++fn is_left_out(dir: &Path, name: &OsStr) -> bool {
++    // An agent's worktrees are whole projects of their own.
++    (dir.ends_with(".claude") && name == "worktrees")
++        || (dir.iter().any(|above| above == ".git") && NOT_SEARCHED.iter().any(|own| name == *own))
++}
++
++/// Whether the file belongs to a repository without a `.git`, or makes one of `dir`.
++fn is_in_a_repository(dir: &Path, entries: &[DirEntry], file: &Path) -> bool {
++    let lower = |name: &OsStr| name.to_string_lossy().to_lowercase();
++    let there: Vec<_> = entries.iter().map(|entry| lower(&entry.file_name())).collect();
++    let written = file.strip_prefix(dir).ok().and_then(|below| below.iter().next());
++    let written = written.map(lower).unwrap_or_default();
++    let is_gits = REPOSITORY.contains(&&*written) || IN_A_REPOSITORY.contains(&&*written);
++    // Other folders there can be ordinary ones, such as the worktrees some keep in it.
++    is_gits
++        && REPOSITORY
++            .iter()
++            .all(|name| written == *name || there.iter().any(|there| there == name))
++}
++
++/// Whether the disk has this file under more than one name. Writing to one changes them all. If that can't be told, it counts as yes.
++fn has_other_names(file: &Path) -> bool {
++    match fs::symlink_metadata(file) {
++        Ok(_) => OnDisk::of(file).map_or(true, |on_disk| on_disk.names > 1),
++        Err(error) => error.kind() != ErrorKind::NotFound,
++    }
++}
++
++/// What a disk knows about a file or folder, whatever path leads to it.
++struct OnDisk {
++    /// How many names it has.
++    names: u64,
++    /// The disk and the number it has there.
++    id: (u64, u64),
++}
++
++impl OnDisk {
++    #[cfg(windows)]
++    fn of(path: &Path) -> IoResult<Self> {
++        use std::io::Error;
++        use std::os::windows::fs::OpenOptionsExt;
++        use std::os::windows::io::AsRawHandle;
++        use windows_sys::Win32::Storage::FileSystem::{
++            BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS, GetFileInformationByHandle,
++        };
++
++        // Only to ask about it, and with this flag it can be a folder too.
++        let mut options = fs::OpenOptions::new();
++        let file = options
++            .access_mode(0)
++            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
++            .open(path)?;
++        let mut about = BY_HANDLE_FILE_INFORMATION::default();
++        // SAFETY: the handle is open for as long as `file` lives, and `about` is a valid place for the answer.
++        if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut about) } == 0 {
++            return Err(Error::last_os_error());
++        }
++        let number = u64::from(about.nFileIndexHigh) << 32 | u64::from(about.nFileIndexLow);
++        Ok(Self {
++            names: about.nNumberOfLinks.into(),
++            id: (about.dwVolumeSerialNumber.into(), number),
++        })
++    }
++
++    #[cfg(unix)]
++    fn of(path: &Path) -> IoResult<Self> {
++        use std::os::unix::fs::MetadataExt;
++        let about = fs::metadata(path)?;
++        Ok(Self {
++            names: about.nlink(),
++            id: (about.dev(), about.ino()),
++        })
++    }
++
++    #[cfg(not(any(windows, unix)))]
++    fn of(_path: &Path) -> IoResult<Self> {
++        Err(ErrorKind::Unsupported.into())
++    }
++}
++
++/// Whether the user's own settings are in this folder, or it can't be told where they are.
++fn holds_the_users_settings(folder: &ProjectFolder) -> bool {
++    let Some(home) = dirs::home_dir() else {
++        return true;
++    };
++    let mut settings = vec![home];
++    settings.extend(aion_config::config::app_config_dir());
++    for place in [dirs::config_dir(), dirs::data_local_dir()].into_iter().flatten() {
++        // The program this engine works in keeps its settings there.
++        settings.extend(["AionUi", "AionDX"].map(|own| place.join(own)));
++        settings.push(place);
++    }
++    settings
++        .iter()
++        .filter_map(|place| place.canonicalize().ok())
++        .any(|place| folder.has(&place) || is_the_same_as_one_above(folder, &place))
++}
++
++/// A share of this computer's own drive has other paths for the same folders.
++fn is_the_same_as_one_above(folder: &ProjectFolder, place: &Path) -> bool {
++    let id = |path: &Path| OnDisk::of(path).ok().map(|on_disk| on_disk.id);
++    let own = id(folder.path()).filter(|(_, number)| *number != 0);
++    own.is_some() && place.ancestors().any(|above| id(above) == own)
++}
++
++fn is_special(name: &OsStr) -> bool {
++    // Some disks take letters like `ſ` for the plain one.
++    let name = name.to_string_lossy().to_lowercase().to_uppercase().to_lowercase();
++    // Windows drops dots and spaces at the end, so that `.git.` is `.git`, and takes `con.txt` for a device. Some disks ignore invisible
++    // characters.
++    let name: String = name.chars().filter(|c| !is_invisible(*c)).collect();
++    let name = name.trim_end_matches(['.', ' ']);
++    let stem = name.split('.').next().unwrap_or_default().trim_end();
++    let is_device = matches!(stem, "con" | "prn" | "aux" | "nul" | "conin$" | "conout$")
++        || stem
++            .strip_prefix("com")
++            .or(stem.strip_prefix("lpt"))
++            .is_some_and(|port| port.chars().count() == 1 && port.chars().all(|c| c.is_numeric()));
++    let is_lefthook = name
++        .trim_start_matches('.')
++        .strip_prefix("lefthook")
++        .is_some_and(|rest| rest.starts_with(['.', '-']));
++    let is_mise = name.ends_with(".toml") && name.trim_start_matches('.').starts_with("mise.");
++    name.is_empty()
++        || (cfg!(windows) && is_device)
++        || is_lefthook
++        || is_instructions(name)
++        || name == "desktop.ini"
++        || READ_BY_EXPLORER.iter().any(|ending| name.ends_with(ending))
++        || is_mise
++        || name.ends_with(".code-workspace")
++        || LOADED_BY_ITSELF.contains(&name)
++}
++
++#[cfg(test)]
++#[path = "write_limit_test.rs"]
++pub(crate) mod write_limit_test;
+diff --git a/crates/aion-agent/src/write_limit_test.rs b/crates/aion-agent/src/write_limit_test.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..c87949276cc56a6e9d1887ae87347a96e81ca44c
+--- /dev/null
++++ b/crates/aion-agent/src/write_limit_test.rs
+@@ -0,0 +1,441 @@
++use std::fs;
++
++use tempfile::TempDir;
++
++use super::*;
++
++/// `mklink` takes `/name` for an option.
++pub(crate) fn native(name: &str) -> PathBuf {
++    name.split('/').collect()
++}
++
++/// A link to a folder that any user can make: a junction on Windows.
++pub(crate) fn link_folder(link: &Path, target: &Path) {
++    #[cfg(unix)]
++    std::os::unix::fs::symlink(target, link).unwrap();
++    #[cfg(windows)]
++    {
++        let made = std::process::Command::new("cmd")
++            .args(["/c", "mklink", "/J"])
++            .args([link, target])
++            .output()
++            .unwrap();
++        assert!(made.status.success(), "{made:?}");
++    }
++}
++
++/// A chat's folder with some files, beside a folder of someone else's.
++struct Disk(TempDir);
++
++impl Disk {
++    fn new() -> Self {
++        let disk = Self(TempDir::new().unwrap());
++        for file in ["chat/docs/a.md", "chat/.git/config", "chat-2/b.md", "outside/c.md"] {
++            let file = disk.at(file);
++            fs::create_dir_all(file.parent().unwrap()).unwrap();
++            fs::write(file, "text").unwrap();
++        }
++        disk
++    }
++
++    fn at(&self, name: &str) -> PathBuf {
++        let top = without_long_form(self.0.path().canonicalize().unwrap()).unwrap();
++        top.join(native(name))
++    }
++
++    fn asks(&self, path: impl AsRef<Path>) -> Option<Asks> {
++        asks_to_write(&self.at("chat"), &path.as_ref().to_string_lossy())
++    }
++
++    fn note(&self, name: &str) -> String {
++        self.asks(self.at(name)).unwrap_or_else(|| panic!("{name} asks")).note
++    }
++}
++
++#[test]
++fn files_in_the_chats_folder_go_without_a_question() {
++    let disk = Disk::new();
++    for name in [
++        "chat/docs/a.md",
++        "chat/new.md",
++        "chat/new/deep/a.md",
++        "chat/docs/../b.md",
++        "chat/console.md",
++        "chat/com.md",
++        "chat/\u{2764}\u{fe0f} notes/a.md",
++        "chat/claude-notes.md",
++        "chat/docs/mise.md",
++    ] {
++        assert_eq!(disk.asks(disk.at(name)), None, "{name}");
++    }
++    #[cfg(windows)]
++    for path in [
++        disk.at("CHAT/DOCS/A.md").to_string_lossy().into_owned(),
++        disk.at("chat/new/a.md").to_string_lossy().replace('\\', "/"),
++    ] {
++        assert_eq!(disk.asks(&path), None, "{path}");
++    }
++}
++
++#[test]
++fn a_file_elsewhere_asks_and_the_card_has_its_whole_path() {
++    let disk = Disk::new();
++    for name in [
++        "outside/c.md",
++        "outside/new/a.md",
++        "chat-2/b.md",
++        "chat/../outside/c.md",
++    ] {
++        let note = disk.note(name);
++        assert!(note.contains("outside the chat's folder"), "{name}: {note}");
++    }
++    // some systems follow each folder first, and `new` isn't there
++    disk.note("chat/new/../../outside/c.md");
++    let c = disk.at("outside/c.md");
++    assert!(disk.note("outside/c.md").contains(&*c.to_string_lossy()));
++
++    let asks = disk.asks("docs/a.md").unwrap();
++    let full = std::env::current_dir().unwrap().join(native("docs/a.md"));
++    assert!(asks.note.contains(&*full.to_string_lossy()), "{}", asks.note);
++}
++
++#[test]
++fn an_always_is_for_one_file() {
++    let disk = Disk::new();
++    let key = |name: &str| disk.asks(disk.at(name)).unwrap().approved_as;
++    assert_eq!(key("outside/c.md"), key("outside/c.md"));
++    assert_ne!(key("outside/c.md"), key("outside/d.md"));
++    assert_ne!(key("outside/c.md"), "edit");
++}
++
++#[test]
++fn a_link_counts_by_where_it_leads() {
++    let disk = Disk::new();
++    link_folder(&disk.at("chat/in"), &disk.at("chat/docs"));
++    link_folder(&disk.at("chat/out"), &disk.at("outside"));
++    link_folder(&disk.at("chat/notes"), &disk.at("chat/.git"));
++    assert_eq!(disk.asks(disk.at("chat/in/a.md")), None);
++    assert_eq!(disk.asks(disk.at("chat/in/new.md")), None);
++
++    for name in ["chat/out/c.md", "chat/out/new/a.md"] {
++        let note = disk.note(name);
++        assert!(note.contains(&*disk.at("chat/out").to_string_lossy()), "{note}");
++        assert!(
++            note.contains(&format!("is a link to {}", disk.at("outside").display())),
++            "{note}"
++        );
++    }
++    let note = disk.note("chat/notes/config");
++    assert!(note.contains(&*disk.at("chat/.git/config").to_string_lossy()), "{note}");
++
++    // a link whose target is gone would bring it back
++    fs::remove_dir_all(disk.at("outside")).unwrap();
++    disk.note("chat/out/c.md");
++}
++
++/// The system opens `in/../out/c.md` as `out/c.md` here, although `in` leads to a folder that has an ordinary `out` beside it.
++#[cfg(windows)]
++#[test]
++fn a_way_back_out_of_a_link_is_taken_as_windows_takes_it() {
++    let disk = Disk::new();
++    fs::create_dir_all(disk.at("chat/deep/a")).unwrap();
++    fs::create_dir_all(disk.at("chat/deep/out")).unwrap();
++    link_folder(&disk.at("chat/in"), &disk.at("chat/deep/a"));
++    link_folder(&disk.at("chat/out"), &disk.at("outside"));
++    let path = disk.at("chat/in/../out/c.md");
++    assert_eq!(fs::read_to_string(&path).unwrap(), "text", "so it's the file outside");
++    assert!(disk.asks(&path).is_some());
++}
++
++#[test]
++fn what_programs_load_by_themselves_asks_in_the_folder_too() {
++    let disk = Disk::new();
++    for name in [
++        "chat/.git/config",
++        "chat/.git/hooks/pre-commit",
++        "chat/sub/.vscode/tasks.json",
++        "chat/.GIT/config",
++        "chat/.aionrs.toml",
++        "chat/.aionrs/skills/a/SKILL.md",
++        "chat/.claude/settings.json",
++        "chat/.idea/workspace.xml",
++        "chat/.husky/pre-push",
++        "chat/.g\u{200c}it/config",
++        "chat/.v\u{17f}code/tasks.json",
++        "chat/AGENTS.md",
++        "chat/sub/CLAUDE.md",
++        "chat/lefthook-local.yml",
++        "chat/.lefthook.yaml",
++        "chat/my.code-workspace",
++        "chat/.yarnrc.yml",
++        "chat/AGENTS.override.md",
++        "chat/.agents/skills/a/SKILL.md",
++        "chat/mise.local.toml",
++        "chat/.mise.toml",
++        "chat/.config/mise/config.toml",
++        "chat/.hg/hgrc",
++        "chat/docs/Desktop.ini",
++        "chat/a.lnk",
++        "chat/a.searchConnector-ms",
++        "chat/QWEN.md",
++    ] {
++        let note = disk.note(name);
++        assert!(note.contains("by themselves"), "{name}: {note}");
++        assert!(!note.contains('\u{200c}'));
++    }
++    for name in ["chat/.gitignore", "chat/lefthooks.md", "chat/docs/HEAD"] {
++        assert_eq!(disk.asks(disk.at(name)), None, "{name}");
++    }
++
++    // the folder's own path doesn't count: the user picked it
++    let chat = disk.at("chat/.claude/worktrees/one");
++    fs::create_dir_all(&chat).unwrap();
++    assert_eq!(asks_to_write(&chat, &chat.join("a.md").to_string_lossy()), None);
++}
++
++#[cfg(windows)]
++#[test]
++fn other_ways_windows_has_of_naming_a_file_ask() {
++    let disk = Disk::new();
++    let chat = disk.at("chat").to_string_lossy().into_owned();
++    for path in [
++        format!(r"{chat}\.git.\config"),
++        format!(r"{chat}\.git \config"),
++        format!(r"{chat}\docs\a.md:stream"),
++        format!(r"{chat}\.git::$INDEX_ALLOCATION\config"),
++        format!(r"{chat}\con"),
++        format!(r"{chat}\docs\nul.txt"),
++        format!(r"{chat}\com¹"),
++        format!(r"\\?\{chat}\..\outside\c.md"),
++        format!(r"\\.\{chat}\docs\a.md"),
++        r"\\localhost\c$\a.md".to_owned(),
++        r"\\?\UNC\localhost\c$\a.md".to_owned(),
++        r"\a.md".to_owned(),
++        "C:a.md".to_owned(),
++    ] {
++        assert!(disk.asks(&path).is_some(), "{path}");
++    }
++
++    // `.git` has a short name as well, unless the drive has none
++    let short = std::process::Command::new("cmd")
++        .args(["/c", "for %I in (.git) do @echo %~snxI"])
++        .current_dir(disk.at("chat"))
++        .output()
++        .unwrap();
++    let short = String::from_utf8(short.stdout).unwrap().trim().to_owned();
++    assert!(!short.is_empty());
++    if short.eq_ignore_ascii_case(".git") {
++        println!("not checked: this drive has no short names");
++    }
++    let note = disk.asks(format!(r"{chat}\{short}\config")).unwrap().note;
++    assert!(note.contains(r"\.git\config"), "{short}: {note}");
++}
++
++#[test]
++fn a_folder_that_holds_the_users_own_settings_frees_nothing() {
++    let home = dirs::home_dir().unwrap();
++    let own = |name| dirs::config_dir().map(|config| config.join(name));
++    let settings = [
++        Some(home.clone()),
++        home.parent().map(PathBuf::from),
++        dirs::config_dir(),
++        dirs::data_local_dir(),
++        own("AionUi"),
++        own("AionDX"),
++        aion_config::config::app_config_dir(),
++    ];
++    for folder in settings.into_iter().flatten().filter(|folder| folder.is_dir()) {
++        let asks = asks_to_write(&folder, &folder.join("a.md").to_string_lossy());
++        let note = asks.unwrap_or_else(|| panic!("{} asks", folder.display())).note;
++        assert!(note.contains("the user's own settings"), "{note}");
++    }
++}
++
++#[test]
++fn a_file_the_disk_has_under_another_name_too_asks() {
++    let disk = Disk::new();
++    fs::hard_link(disk.at("outside/c.md"), disk.at("chat/docs/c.md")).unwrap();
++    let note = disk.note("chat/docs/c.md");
++    assert!(note.contains("another name"), "{note}");
++    fs::remove_file(disk.at("outside/c.md")).unwrap();
++    assert_eq!(disk.asks(disk.at("chat/docs/c.md")), None, "now it has only this one");
++}
++
++/// Writing it puts the file in the link's place, so the card has to name the link.
++#[test]
++fn a_file_that_is_a_link_asks_under_its_own_name() {
++    let disk = Disk::new();
++    let link = disk.at("chat/link.md");
++    #[cfg(unix)]
++    std::os::unix::fs::symlink(disk.at("chat/docs/a.md"), &link).unwrap();
++    #[cfg(windows)]
++    if let Err(error) = std::os::windows::fs::symlink_file(disk.at("chat/docs/a.md"), &link) {
++        println!("not checked: this user can't make such a link ({error})");
++        return;
++    }
++    let note = disk.note("chat/link.md");
++    assert!(note.contains(&*link.to_string_lossy()), "{note}");
++    assert!(note.contains("a link to"), "{note}");
++}
++
++#[test]
++fn what_is_loaded_through_a_link_asks_under_its_own_name_too() {
++    let disk = Disk::new();
++    fs::create_dir_all(disk.at("chat/config/editor")).unwrap();
++    assert_eq!(disk.asks(disk.at("chat/config/editor/tasks.json")), None);
++    link_folder(&disk.at("chat/.vscode"), &disk.at("chat/config/editor"));
++    disk.note("chat/config/editor/tasks.json");
++    assert_eq!(disk.asks(disk.at("chat/config/a.md")), None);
++
++    // the file would bring the link to life
++    fs::remove_dir_all(disk.at("chat/config/editor")).unwrap();
++    disk.note("chat/config/editor/tasks.json");
++    assert_eq!(disk.asks(disk.at("chat/config/a.md")), None);
++}
++
++#[test]
++fn what_is_loaded_through_a_link_in_a_special_folder_asks() {
++    let disk = Disk::new();
++    for folder in ["chat/skills/a", "chat/.aionrs/skills", "chat/.git/objects"] {
++        fs::create_dir_all(disk.at(folder)).unwrap();
++    }
++    assert_eq!(disk.asks(disk.at("chat/skills/a/SKILL.md")), None);
++    link_folder(&disk.at("chat/.aionrs/skills/a"), &disk.at("chat/skills/a"));
++    disk.note("chat/skills/a/SKILL.md");
++    link_folder(&disk.at("chat/.git/hooks"), &disk.at("chat/scripts"));
++    disk.note("chat/scripts/pre-commit");
++    assert_eq!(disk.asks(disk.at("chat/skills/b/a.md")), None);
++
++    // a folder that only git has a lot in, and a link behind the link
++    fs::create_dir_all(disk.at("chat/.aionrs/skills/logs")).unwrap();
++    link_folder(&disk.at("chat/.aionrs/skills/logs/b"), &disk.at("chat/shared/b"));
++    disk.note("chat/shared/b/SKILL.md");
++    fs::create_dir_all(disk.at("chat/scripts")).unwrap();
++    link_folder(&disk.at("chat/scripts/more"), &disk.at("chat/tools"));
++    disk.note("chat/tools/check.sh");
++}
++
++/// Agents and git go by the whole repository, also in a chat that works in one of its folders.
++#[test]
++fn links_and_instructions_above_the_chats_folder_count() {
++    let disk = Disk::new();
++    for folder in ["repo/.git", "repo/.aionrs/skills", "repo/app/skills/a", "repo/app/docs"] {
++        fs::create_dir_all(disk.at(folder)).unwrap();
++    }
++    let asks = |name: &str| asks_to_write(&disk.at("repo/app"), &disk.at(name).to_string_lossy());
++    assert_eq!(asks("repo/app/skills/a/SKILL.md"), None);
++    link_folder(&disk.at("repo/.aionrs/skills/a"), &disk.at("repo/app/skills/a"));
++    assert!(asks("repo/app/skills/a/SKILL.md").is_some());
++
++    fs::write(disk.at("repo/AGENTS.md"), "@app/docs/a.md").unwrap();
++    assert!(asks("repo/app/docs/a.md").is_some());
++    assert_eq!(asks("repo/app/docs/b.md"), None);
++}
++
++#[test]
++fn a_file_instructions_bring_in_asks() {
++    let disk = Disk::new();
++    assert_eq!(disk.asks(disk.at("chat/docs/a.md")), None);
++    fs::write(disk.at("chat/AGENTS.md"), "@docs/a.md").unwrap();
++    let note = disk.note("chat/docs/a.md");
++    assert!(note.contains("instructions bring this file in"), "{note}");
++    assert_eq!(disk.asks(disk.at("chat/docs/b.md")), None);
++}
++
++/// Each project has a folder for what its agent is told to remember.
++#[test]
++fn an_always_about_a_note_is_for_all_notes_of_the_project() {
++    let disk = Disk::new();
++    let notes = disk.at("outside/memory");
++    fs::create_dir_all(&notes).unwrap();
++    let asks = |name: &str| asks_for_a_note(&notes, &disk.at(name));
++    let first = {
++        fs::remove_dir(&notes).unwrap();
++        let first = asks("outside/memory/a.md").unwrap();
++        assert_eq!(asks("outside/other/a.md"), None);
++        fs::create_dir(&notes).unwrap();
++        first
++    };
++    let [one, two] = ["outside/memory/a.md", "outside/memory/new/b.md"].map(|name| asks(name).unwrap());
++    assert_eq!(one.approved_as, two.approved_as);
++    assert_eq!(first, one, "the first one makes the folder");
++    assert!(one.note.contains("a.md") && two.note.contains("b.md"), "{two:?}");
++
++    link_folder(&disk.at("outside/memory/link"), &notes);
++    fs::hard_link(disk.at("outside/c.md"), disk.at("outside/memory/c.md")).unwrap();
++    for name in ["outside/memory/a.sh", "outside/memory/link/a.md", "outside/memory/c.md"] {
++        let asks = asks(name).unwrap();
++        assert_ne!(asks.approved_as, one.approved_as, "{name}");
++    }
++    assert_eq!(asks("outside/c.md"), None);
++}
++
++/// A share of this PC's own drive, or a folder that is mounted twice, has another path for the same folder.
++#[test]
++fn a_folder_is_known_by_its_number_on_the_disk() {
++    let disk = Disk::new();
++    let folder = ProjectFolder::just(&disk.at("chat")).unwrap();
++    assert!(is_the_same_as_one_above(&folder, &disk.at("chat/docs")));
++    assert!(is_the_same_as_one_above(&folder, &disk.at("chat")));
++    assert!(!is_the_same_as_one_above(&folder, &disk.at("chat-2")));
++    assert!(!is_the_same_as_one_above(&folder, &disk.at("outside")));
++}
++
++/// Needs the share that Windows makes of each drive, which not every user can open.
++#[cfg(windows)]
++#[test]
++fn a_share_of_this_pcs_own_drive_is_seen_through() {
++    let disk = Disk::new();
++    let on_the_share = |path: &Path| {
++        PathBuf::from(
++            path.to_string_lossy()
++                .replacen(':', "$", 1)
++                .replacen("", r"\\localhost\", 1),
++        )
++    };
++    let chat = on_the_share(&disk.at("chat"));
++    if !chat.is_dir() {
++        println!("not checked: this user can't open {}", chat.display());
++        return;
++    }
++    let asks = |chat: &Path, name: &str| asks_to_write(chat, &chat.join(native(name)).to_string_lossy());
++    assert_eq!(asks(&chat, "docs/a.md"), None);
++    link_folder(&disk.at("chat/.vscode"), &disk.at("chat/docs"));
++    fs::remove_dir(disk.at("chat/.vscode")).unwrap();
++    let home = on_the_share(&dirs::home_dir().unwrap());
++    assert!(asks(&home, "a.md").unwrap().note.contains("the user's own settings"));
++}
++
++/// Git takes a folder with these three for a repository, whatever its name, and runs what its `config` says.
++#[test]
++fn a_folder_that_becomes_a_repository_asks() {
++    let disk = Disk::new();
++    fs::create_dir_all(disk.at("chat/x/objects")).unwrap();
++    fs::write(disk.at("chat/x/HEAD"), "ref: refs/heads/main").unwrap();
++    assert_eq!(disk.asks(disk.at("chat/x/config")), None, "it isn't one yet");
++    disk.note("chat/x/refs/a");
++    fs::create_dir_all(disk.at("chat/x/refs")).unwrap();
++    disk.note("chat/x/config");
++    disk.note("chat/x/hooks/post-checkout");
++    assert_eq!(disk.asks(disk.at("chat/x/main/src/a.rs")), None, "a worktree in it");
++}
++
++/// `\u{212a}` is the sign for kelvin. Its lower case is a `k`, but for the disk it's another letter.
++#[cfg(windows)]
++#[test]
++fn a_folder_whose_name_only_looks_the_same_asks() {
++    let disk = Disk::new();
++    let [chat, other] = ["k/chat", "\u{212a}/chat"].map(|name| disk.at(name));
++    fs::create_dir_all(&chat).unwrap();
++    fs::create_dir_all(&other).unwrap();
++    assert_eq!(asks_to_write(&chat, &chat.join("a.md").to_string_lossy()), None);
++    assert!(asks_to_write(&chat, &other.join("a.md").to_string_lossy()).is_some());
++}
++
++/// What it says counts for every chat, so an agent mustn't get there unasked. This only judges the path and leaves the file alone.
++#[test]
++fn the_users_own_settings_file_asks() {
++    let disk = Disk::new();
++    let asks = disk.asks(aion_config::config::global_config_path()).unwrap();
++    assert!(asks.note.contains("config.toml"), "{}", asks.note);
++}
+diff --git a/crates/aion-agent/tests/project_trust_test.rs b/crates/aion-agent/tests/project_trust_test.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..f19a17f9947a9ba38d7d99ab60b8a26be2b33591
+--- /dev/null
++++ b/crates/aion-agent/tests/project_trust_test.rs
+@@ -0,0 +1,239 @@
++//! Which files an agent writes without a question, through the engine as a host sets it up.
++
++mod common;
++
++use std::fs;
++use std::io;
++use std::path::Path;
++use std::sync::{Arc, Mutex};
++use std::time::Duration;
++
++use aion_agent::bootstrap::AgentBootstrap;
++use aion_agent::engine::AgentEngine;
++use aion_agent::output::null_sink::NullSink;
++use aion_protocol::ToolApprovalManager;
++use aion_protocol::commands::{ApprovalScope, SessionMode};
++use aion_protocol::events::{ProtocolEvent, ToolCategory};
++use aion_protocol::writer::ProtocolEmitter;
++use aion_providers::{LlmProvider, ProviderError};
++use aion_types::llm::{LlmEvent, LlmRequest};
++use aion_types::message::{StopReason, TokenUsage};
++use async_trait::async_trait;
++use common::test_config;
++use serde_json::{Value, json};
++use tempfile::TempDir;
++use tokio::sync::mpsc;
++use tokio::time::timeout;
++
++type Call = Arc<Mutex<Option<(&'static str, Value)>>>;
++
++/// Calls one tool, if there is one, and ends the turn.
++struct Model(Call);
++
++#[async_trait]
++impl LlmProvider for Model {
++    async fn stream(&self, _: &LlmRequest) -> Result<mpsc::Receiver<LlmEvent>, ProviderError> {
++        let (tx, rx) = mpsc::channel(4);
++        let mut stop_reason = StopReason::EndTurn;
++        if let Some((name, input)) = self.0.lock().unwrap().take() {
++            let (id, name) = ("call".to_string(), name.to_string());
++            tx.try_send(LlmEvent::ToolUse {
++                id,
++                name,
++                input,
++                extra: None,
++            })
++            .unwrap();
++            stop_reason = StopReason::ToolUse;
++        }
++        let usage = TokenUsage::default();
++        tx.try_send(LlmEvent::Done { stop_reason, usage }).unwrap();
++        Ok(rx)
++    }
++}
++
++/// Answers every card with yes, or with "always", and keeps what it showed. `effect` must not be there before.
++struct Cards {
++    always: bool,
++    approvals: Arc<ToolApprovalManager>,
++    effect: std::path::PathBuf,
++    shown: Mutex<Vec<(ToolCategory, String)>>,
++}
++
++impl ProtocolEmitter for Cards {
++    fn emit(&self, event: &ProtocolEvent) -> io::Result<()> {
++        if let ProtocolEvent::ToolRequest { call_id, tool, .. } = event {
++            assert!(!self.effect.exists(), "it ran before the answer");
++            self.shown
++                .lock()
++                .unwrap()
++                .push((tool.category, tool.description.clone()));
++            let (approvals, id, always) = (self.approvals.clone(), call_id.clone(), self.always);
++            // The engine waits for the answer only after this.
++            tokio::spawn(async move {
++                for _ in 0..200 {
++                    let scope = if always {
++                        ApprovalScope::Always
++                    } else {
++                        ApprovalScope::Once
++                    };
++                    approvals.approve(&id, scope);
++                    tokio::time::sleep(Duration::from_millis(10)).await;
++                }
++            });
++        }
++        Ok(())
++    }
++}
++
++struct Session {
++    engine: AgentEngine,
++    /// What the model calls next.
++    call: Call,
++}
++
++async fn start(project: &Path, call: Option<(&'static str, Value)>, allow_list: &[&str]) -> Session {
++    let call: Call = Arc::new(Mutex::new(call));
++    let mut config = test_config();
++    config.tools.auto_approve = false;
++    config.tools.allow_list = allow_list.iter().map(|name| name.to_string()).collect();
++    let engine = AgentBootstrap::new(config, project.to_string_lossy(), Arc::new(NullSink))
++        .provider(Arc::new(Model(call.clone())))
++        .build()
++        .await
++        .unwrap()
++        .engine;
++    Session { engine, call }
++}
++
++fn write(path: &Path, text: &str) {
++    fs::create_dir_all(path.parent().unwrap()).unwrap();
++    fs::write(path, text).unwrap();
++}
++
++/// The cards for writing this file from the folder `chat` with the engine's own tool. It has been written afterwards.
++async fn write_file(top: &Path, file: &str, mode: SessionMode, allow_list: &[&str], always: &[&str]) -> Vec<String> {
++    let approvals = Arc::new(ToolApprovalManager::new());
++    approvals.set_mode(mode);
++    always.iter().for_each(|category| approvals.add_auto_approve(category));
++    write_file_in(top, file, approvals, allow_list, false).await
++}
++
++async fn write_file_in(
++    top: &Path,
++    file: &str,
++    approvals: Arc<ToolApprovalManager>,
++    allow_list: &[&str],
++    always: bool,
++) -> Vec<String> {
++    let (chat, file) = (
++        top.join("chat"),
++        top.join(file.split('/').collect::<std::path::PathBuf>()),
++    );
++    let call = ("Write", json!({ "file_path": file, "content": "x" }));
++    let mut session = start(&chat, Some(call), allow_list).await;
++    let cards = Arc::new(Cards {
++        always,
++        approvals: approvals.clone(),
++        effect: file,
++        shown: Mutex::default(),
++    });
++    session.engine.set_approval_manager(approvals);
++    session.engine.set_protocol_writer(cards.clone());
++    timeout(Duration::from_secs(60), session.engine.run("go", "m"))
++        .await
++        .expect("the turn ends")
++        .unwrap();
++    assert_eq!(fs::read_to_string(&cards.effect).unwrap(), "x");
++    fs::remove_file(&cards.effect).unwrap();
++    let shown = cards.shown.lock().unwrap();
++    assert!(shown.iter().all(|(category, _)| *category == ToolCategory::Edit));
++    shown.iter().map(|(_, text)| text.clone()).collect()
++}
++
++#[tokio::test]
++async fn auto_edit_asks_before_it_writes_outside_the_chats_folder() {
++    let top = TempDir::new().unwrap();
++    fs::create_dir_all(top.path().join("chat/.git")).unwrap();
++    let cards = async |file: &str, mode| write_file(top.path(), file, mode, &[], &[]).await.len();
++
++    assert_eq!(cards("chat/new/a.txt", SessionMode::AutoEdit).await, 0);
++    assert_eq!(cards("other/a.txt", SessionMode::AutoEdit).await, 1);
++    assert_eq!(cards("chat/.git/hooks/pre-commit", SessionMode::AutoEdit).await, 1);
++    assert_eq!(cards("other/a.txt", SessionMode::Yolo).await, 0);
++    assert_eq!(cards("chat/a.txt", SessionMode::Default).await, 1);
++
++    let shown = write_file(top.path(), "other/a.txt", SessionMode::AutoEdit, &[], &[]).await;
++    let file = top.path().join("other").join("a.txt");
++    assert!(shown[0].contains(&*file.to_string_lossy()), "{shown:?}");
++}
++
++/// `Edit` writes files as well. It wants the file read first, so the model calls both.
++#[tokio::test]
++async fn an_edit_is_asked_about_like_a_new_file() {
++    let top = TempDir::new().unwrap();
++    for (name, count) in [("chat/a.txt", 0), ("other/a.txt", 1), ("chat/.git/config", 1)] {
++        let file = top.path().join(name.split('/').collect::<std::path::PathBuf>());
++        write(&file, "old");
++        let input = json!({ "file_path": file, "old_string": "old", "new_string": "new" });
++        let mut session = start(
++            &top.path().join("chat"),
++            Some(("Read", json!({ "file_path": file }))),
++            &[],
++        )
++        .await;
++        let approvals = Arc::new(ToolApprovalManager::new());
++        approvals.set_mode(SessionMode::AutoEdit);
++        let cards = Arc::new(Cards {
++            always: false,
++            approvals: approvals.clone(),
++            effect: top.path().join("none"),
++            shown: Mutex::default(),
++        });
++        session.engine.set_approval_manager(approvals);
++        session.engine.set_protocol_writer(cards.clone());
++        for call in [None, Some(("Edit", input))] {
++            if call.is_some() {
++                *session.call.lock().unwrap() = call;
++            }
++            timeout(Duration::from_secs(60), session.engine.run("go", "m"))
++                .await
++                .expect("the turn ends")
++                .unwrap();
++        }
++        assert_eq!(fs::read_to_string(&file).unwrap(), "new", "{name}");
++        assert_eq!(cards.shown.lock().unwrap().len(), count, "{name}");
++    }
++}
++
++#[tokio::test]
++async fn an_always_about_a_file_outside_is_for_that_file_only() {
++    let top = TempDir::new().unwrap();
++    fs::create_dir(top.path().join("chat")).unwrap();
++    let approvals = Arc::new(ToolApprovalManager::new());
++    let mut cards = Vec::new();
++    for (file, always) in [
++        ("other/a.txt", true),
++        ("other/a.txt", false),
++        ("other/b.txt", false),
++        ("chat/a.txt", false),
++    ] {
++        let shown = write_file_in(top.path(), file, approvals.clone(), &[], always).await;
++        cards.push(shown.len());
++    }
++    assert_eq!(cards, [1, 0, 1, 1]);
++}
++
++/// The user's own list names the tool, so it's for every file. An "always" for edits, said about a file in the folder, isn't.
++#[tokio::test]
++async fn what_the_user_approved_for_the_folder_doesnt_reach_outside() {
++    let top = TempDir::new().unwrap();
++    fs::create_dir(top.path().join("chat")).unwrap();
++    let default = || SessionMode::Default;
++    let cards = async |file: &str, allow: &[&str], always: &[&str]| {
++        write_file(top.path(), file, default(), allow, always).await.len()
++    };
++    assert_eq!(cards("other/a.txt", &["Write"], &[]).await, 0);
++    assert_eq!(cards("chat/a.txt", &[], &["edit"]).await, 0);
++    assert_eq!(cards("other/a.txt", &[], &["edit"]).await, 1);
++}
+diff --git a/crates/aion-protocol/src/approval.rs b/crates/aion-protocol/src/approval.rs
+index 862ecc0e241fb72f8802379d7484be2249802364..79e19fac8977c667bbbbce7859d251599079d3a4 100644
+--- a/crates/aion-protocol/src/approval.rs
++++ b/crates/aion-protocol/src/approval.rs
+@@ -42,13 +42,19 @@ impl ToolApprovalManager {
+     }
+ 
+     pub fn request_approval(&self, call_id: &str, category: &ToolCategory) -> oneshot::Receiver<ToolApprovalResult> {
++        self.request_approval_as(call_id, &category.to_string())
++    }
++
++    /// As [`Self::request_approval`], for a call that its category's approvals don't cover. An "always" then stands for `approved_as` only,
++    /// which [`Self::is_auto_approved`] takes as well.
++    pub fn request_approval_as(&self, call_id: &str, approved_as: &str) -> oneshot::Receiver<ToolApprovalResult> {
+         let (tx, rx) = oneshot::channel();
+         if let Ok(mut pending) = self.pending.lock() {
+             pending.insert(
+                 call_id.to_string(),
+                 PendingApproval {
+                     tx,
+-                    category: category.to_string(),
++                    category: approved_as.to_string(),
+                 },
+             );
+         }
+@@ -95,6 +101,14 @@ impl ToolApprovalManager {
+             .unwrap_or(false)
+     }
+ 
++    /// Whether the session's mode approves every tool. A category the user always allows doesn't count: the others are still asked about.
++    pub fn approves_everything(&self) -> bool {
++        self.session_mode
++            .lock()
++            .map(|mode| matches!(*mode, SessionMode::Yolo))
++            .unwrap_or(false)
++    }
++
+     /// Set the session approval mode. Takes effect immediately.
+     pub fn set_mode(&self, mode: SessionMode) {
+         if let Ok(mut current) = self.session_mode.lock() {
+diff --git a/crates/aion-tools/src/edit.rs b/crates/aion-tools/src/edit.rs
+index 242f05423ff36b75e399f826caba267e75f7fab3..01f3f51f9d99d45ddaa4605e069bf496a0a7d39a 100644
+--- a/crates/aion-tools/src/edit.rs
++++ b/crates/aion-tools/src/edit.rs
+@@ -308,6 +308,10 @@ impl Tool for EditTool {
+         ToolCategory::Edit
+     }
+ 
++    fn writes_to<'a>(&self, input: &'a Value) -> Option<&'a str> {
++        input["file_path"].as_str()
++    }
++
+     fn describe(&self, input: &Value) -> String {
+         let path = input.get("file_path").and_then(|v| v.as_str()).unwrap_or("unknown");
+         format!("Edit {}", path)
+diff --git a/crates/aion-tools/src/tool.rs b/crates/aion-tools/src/tool.rs
+index 14a536d3d60aa756f31251a1caa7d5ab18c01f25..32c68c52dd3404173c0803fb527ee0cc1b2a88d0 100644
+--- a/crates/aion-tools/src/tool.rs
++++ b/crates/aion-tools/src/tool.rs
+@@ -101,6 +101,12 @@ pub trait Tool: Send + Sync {
+         false
+     }
+ 
++    /// The file this call writes, as its input names it. A tool that writes files has to say which one: the mode that approves edits
++    /// covers only those in the chat's folder.
++    fn writes_to<'a>(&self, _input: &'a Value) -> Option<&'a str> {
++        None
++    }
++
+     /// Human-readable description of what the tool will do with the given input
+     fn describe(&self, input: &Value) -> String {
+         format!("{}: {}", self.name(), serde_json::to_string(input).unwrap_or_default())
+diff --git a/crates/aion-tools/src/write.rs b/crates/aion-tools/src/write.rs
+index 7133ed3d326105a1680ef7441002838a357af9b7..4608396ddf6b1acf462f504477a6c7260b9ad8d1 100644
+--- a/crates/aion-tools/src/write.rs
++++ b/crates/aion-tools/src/write.rs
+@@ -1,3 +1,5 @@
++use std::fs::OpenOptions;
++use std::io::{self, Write};
+ use std::path::Path;
+ use std::sync::{Arc, RwLock};
+ 
+@@ -96,13 +98,15 @@ impl Tool for WriteTool {
+         }
+ 
+         // Write atomically: write to temp file, then rename
+-        let tmp_path = format!("{}.tmp.{}", file_path, std::process::id());
+-        if let Err(e) = std::fs::write(&tmp_path, content) {
+-            return ToolResult {
+-                content: format!("Failed to write file: {}", e),
+-                is_error: true,
+-            };
+-        }
++        let tmp_path = match write_beside(file_path, content) {
++            Ok(tmp_path) => tmp_path,
++            Err(e) => {
++                return ToolResult {
++                    content: format!("Failed to write file: {}", e),
++                    is_error: true,
++                };
++            }
++        };
+ 
+         if let Err(e) = std::fs::rename(&tmp_path, file_path) {
+             // Fallback: direct write if rename fails (cross-device)
+@@ -143,12 +147,37 @@ impl Tool for WriteTool {
+         ToolCategory::Edit
+     }
+ 
++    fn writes_to<'a>(&self, input: &'a Value) -> Option<&'a str> {
++        input["file_path"].as_str()
++    }
++
+     fn describe(&self, input: &Value) -> String {
+         let path = input.get("file_path").and_then(|v| v.as_str()).unwrap_or("unknown");
+         format!("Write to {}", path)
+     }
+ }
+ 
++/// Writes a new file next to `file_path` and returns its path. Nothing that is there already is touched: a link with that name would lead
++/// the text elsewhere.
++fn write_beside(file_path: &str, content: &str) -> io::Result<String> {
++    const TRIES: u32 = 100;
++    for number in 0..TRIES {
++        let path = format!("{file_path}.tmp.{}.{number}", std::process::id());
++        let mut file = match OpenOptions::new().write(true).create_new(true).open(&path) {
++            Ok(file) => file,
++            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
++            Err(e) => return Err(e),
++        };
++        if let Err(e) = file.write_all(content.as_bytes()) {
++            drop(file);
++            let _ = std::fs::remove_file(&path);
++            return Err(e);
++        }
++        return Ok(path);
++    }
++    Err(io::ErrorKind::AlreadyExists.into())
++}
++
+ #[cfg(test)]
+ #[path = "write_test.rs"]
+ mod write_test;
+diff --git a/crates/aion-tools/src/write_test.rs b/crates/aion-tools/src/write_test.rs
+index fa6e310a1c65642c5a762bc8fc76a93801e12299..c37348216758a0b1f95f06a2f5c2ea9ff77db52e 100644
+--- a/crates/aion-tools/src/write_test.rs
++++ b/crates/aion-tools/src/write_test.rs
+@@ -196,4 +196,28 @@ mod tests {
+ 
+         assert!(mtime2 >= mtime1, "cache mtime should update after overwrite");
+     }
++
++    /// Someone else's project could bring a link with the name of the file that's written first.
++    #[tokio::test]
++    async fn a_file_with_the_name_of_the_first_one_isnt_touched() {
++        let dir = tempdir().unwrap();
++        let file = dir.path().join("a.txt");
++        let first = |end: &str| dir.path().join(format!("a.txt.tmp.{}{end}", std::process::id()));
++        for end in ["", ".0"] {
++            std::fs::write(first(end), "theirs").unwrap();
++        }
++        let result = WriteTool::new(None)
++            .execute(json!({ "file_path": file, "content": "ours" }))
++            .await;
++        assert!(!result.is_error, "{}", result.content);
++        assert_eq!(std::fs::read_to_string(&file).unwrap(), "ours");
++        for end in ["", ".0"] {
++            assert_eq!(std::fs::read_to_string(first(end)).unwrap(), "theirs");
++        }
++        assert_eq!(
++            std::fs::read_dir(dir.path()).unwrap().count(),
++            3,
++            "nothing is left behind"
++        );
++    }
+ }
+diff --git a/docs/json-stream-protocol.md b/docs/json-stream-protocol.md
+index adf9b8ee9a34727963616f80120b2a902be0dcb2..aee2cab3cf6b0f5e6caba80dbbb26f6c9a455a98 100644
+--- a/docs/json-stream-protocol.md
++++ b/docs/json-stream-protocol.md
+@@ -407,7 +407,7 @@ Change the agent's approval mode for the session.
+ | Mode | Behavior |
+ |------|----------|
+ | `"default"` | All tools need approval (except allow-listed) |
+-| `"auto_edit"` | `info` and `edit` auto-approved; `exec` and `mcp` need approval |
++| `"auto_edit"` | `info` and `edit` auto-approved, `edit` only for files in the workspace that no program loads by itself; `exec` and `mcp` need approval |
+ | `"yolo"` | All tools auto-approved |
+ 
+ ### 2.7 `set_config`

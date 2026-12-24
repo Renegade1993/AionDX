@@ -15,9 +15,9 @@
   - **(a)9** vectors: sent alongside this rev.
   - **Also found while verifying:** AionCore's task board can't edit a task's subject or clear its owner. core-0016
     adds both (§6.7).
-- **Rev 4 (2026-11-07):** Nathan approved all nine §11 items as recommended. §11 is now a record of those decisions.
+- **Rev 4 (2026-11-07):** the owner approved all nine §11 items as recommended. §11 is now a record of those decisions.
   The `[PENDING SIGN-OFF]` markers are removed, and `tasks.write` is on by default (§6.1, §6.7). The Claude
-  "Allow Always" relabel wording is fixed in §6.5. §8 adds Private Party Net (WireGuard) as a to-verify item.
+  "Allow Always" relabel wording is fixed in §6.5. §8 adds a WireGuard-based network as a to-verify item.
 - **Rev 4.5 (2026-11-08):** §6.3 `Agent.shutdown`: no `approved` state (the agent's removal means it agreed), and a
   new terminal `expired` state after 10 minutes without an answer.
   - §6.5: a repeat answer within 10 minutes of resolution is `409 already_resolved` with `details.resolution`.
@@ -53,7 +53,7 @@
 **Backend:** AionDX on AionUi 2.2.2 (AionPro edition) + AionCore v0.2.2, with AionDX core patches core-0001..core-0016:
 core-0015-auth-channel (K1) and core-0016-mobile-bridge (this contract) on top of core-0001..core-0014.
 
-All design decisions in this document were approved by Nathan on 2026-11-07; §11 records them. Everything on the
+All design decisions in this document were approved by the owner on 2026-11-07; §11 records them. Everything on the
 wire is versioned (`v: 1`).
 
 ---
@@ -374,7 +374,7 @@ markers.
 
 Sending a chat message to an agent running in YOLO mode is as powerful as an approval. App-level lock (biometric on
 open or resume after 5 min, done client-side) is the control for that. Gating every chat send would make chat
-unusable. Nathan approved this tradeoff (§11 #3).
+unusable. The owner approved this tradeoff (§11 #3).
 
 ### 5.2 Phones without enrolled biometrics
 
@@ -475,7 +475,7 @@ by offset.
 
 `GET /v1/host` →
 ```json
-{ "hostId": "…", "hostName": "Nathan-Desk", "appVersion": "0.26.0", "coreVersion": "0.2.2", "bridgeVersion": 1,
+{ "hostId": "…", "hostName": "Desk-PC", "appVersion": "0.26.0", "coreVersion": "0.2.2", "bridgeVersion": 1,
   "serverTime": 1794023000000,
   "device": { "deviceId": "…", "name": "Pixel 9", "pairedAt": 0, "requireConfirm": true, "confirmMode": "biometric" },
   "capabilities": ["changes.longpoll", "tasks.write", "approvals.questions"] }
@@ -1045,7 +1045,7 @@ only". A relay would be the first AionDX-operated service, with uptime, cost and
 Bring-your-own Tailscale/WireGuard works today with no bridge changes: add the tunnel address to `extraUrls`. Still to verify:
 which Windows firewall profile the Tailscale adapter gets, because the Private-only rule must match it.
 
-**To verify: Private Party Net.** Nathan is building a WireGuard-based network called Private Party Net. If it is used
+**To verify: a WireGuard-based network.** If one is used
 as a bring-your-own tunnel, two things must be checked against the bridge:
 - **Address range:** its peer addresses must be in a range the listener's private-peer filter accepts (§2): RFC 1918,
   CGNAT `100.64/10`, link-local, or IPv6 ULA / link-local. If it uses anything else, the filter needs that range
@@ -1102,7 +1102,7 @@ Nothing is decided here yet.
 
 ## 11. Decisions record
 
-All nine items were **approved by Nathan on 2026-11-07, as recommended**. The mobile lead relayed the list and Nathan
+All nine items were **approved by the owner on 2026-11-07, as recommended**. The mobile lead relayed the list and the owner
 confirmed it directly to the AionDX lead.
 
 | # | Decision | Where |

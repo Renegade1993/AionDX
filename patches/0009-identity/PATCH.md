@@ -123,7 +123,9 @@ A request (a tester's suggestion): add Claude Code's `/plugin` browser. AionUi's
 `--available`, `--scope`, `--config`, `--accept-command`, `--keep-data`, `--all`; no quotes or control characters,
 at most 12 arguments. `-y` is refused: a marketplace's own install command runs only with `--accept-command` and the
 hash the user was shown. A `claude.cmd` goes through `cmd.exe` and refuses `& | < > ^ % ! ( )`. The preload exposes
-`window.aiondxPlugins.run(args)`. `test-plugins.js` 10/10 (the refusals, and a real `claude plugin list --json`).
+`window.aiondxPlugins.run(args)`. `test-plugins.js` 12/12 (the refusals, a list over 4 MB, one without an end, and a real
+`claude plugin list --json`). An answer can be up to 64 MB: on 2026-12-23 the list had 7,212 plugins on offer and 4.4 MB. When it can't be
+read, the panel asks for the installed plugins alone and says that the ones on offer are missing.
 
 Measured while building it: `claude plugin` ignores `CLAUDE_CONFIG_DIR` when started through the developer's launcher, so a test
 install went into the owner's own `~/.claude` (removed again the same minute: plugin uninstalled, `enabledPlugins` taken back
@@ -220,3 +222,37 @@ out of settings.json, the cache folders deleted). Test plugin changes only throu
 - `aiondx-dxdocs-main.js`: one `destroyed` listener per window (a `WeakSet`), which stops every watch that window had. One listener per
   watch call passed Electron's limit of ten ("MaxListenersExceededWarning: 11 destroyed listeners added to [WebContents]").
 - Verify: `node patches\0009-identity\test-places-merge.js` (44), `test-places-main.js` (40), `test-dxdocs-main.js` (44).
+
+## December 22nd, 2026 (0.28.17): what a page may load, and where a window may go
+
+- `aiondx-window-guard.js` (new, installed from the main process): no page loads a file from another PC, in any session, the hidden window that
+  draws a DX Doc included; and AionDX's own windows stay on their own page: a web link nobody else handles opens the system browser, anything
+  else is cancelled. The one exception is the server AionDX itself was started from. Electron keeps one `onBeforeRequest` listener per
+  session, so another one has to be added there. It listens to `file:` addresses only (`file://*/*`). Checked with Electron
+  37.10.3: that includes addresses with a server's name.
+- The preview of a web page has a session of its own, in memory only: no sign-in, and no permissions except full screen and copying. The page
+  loads files only from its own folder and below: style sheets (`.css`), scripts, pictures, fonts, sound, video, and pages in a frame. This
+  goes for a saved file and for text that isn't saved yet. Its folder is the one of the file the preview was opened with.
+- Any other web address in a web view goes to the built-in browser's session, with the same rules: the browser tab, a web page in a preview
+  tab, and the Office preview, which officecli serves on a port of its own. Only what comes from the core itself (a PDF) stays in the app's
+  session, as it needs the sign-in, and such a view can't go to another address. The guard learns the core's port when the page is signed in.
+- Permissions in the app's own session: AionDX's own window on its own page gets what it asks for (the microphone, notices), a web view only
+  full screen and copying.
+- A page in the app's session runs script files from the app's own folder only, and shows no file in a frame or an object.
+- `script-rule.js` (new): `index.html` says which scripts the page may run: its own files, and the three written into the page itself, by
+  their hash. It also rules out a `<base>` and embedded objects. `apply.js` writes the rule last. `tools\build-release.ps1` writes it again
+  after the names step, which changes one of those scripts, and stops if it doesn't fit. Whoever changes a script in `index.html` after that
+  has to run it again.
+- In the page: `wavedrom` and `wavejson` blocks show as code; a web link in an Office preview opens in the system browser, and the page viewer
+  takes web addresses only; in the browser version the HTML preview's frame isn't part of the app's page.
+- Limits: a page in the preview that uses files from a folder above its own shows without them; opening it in the browser helps. A page right on
+  a drive only gets the files next to it. The preview of a page on a network share (`\\nas\...`) stays empty, but a path with a drive letter
+  works. A page opened from a project's file list shows without the files next to it, as before: the preview gets its text, not its path.
+  So does a file whose address is typed into an open browser tab. Wave diagrams aren't drawn. Pages in the built-in browser can't use the
+  microphone, the camera or the location. In the browser version, HTML previews show without their scripts.
+- `aiondx-menu.js`: "Open in photo viewer" opens picture files only (no SVG) and shows any other file in its folder.
+- A `mailto:` link that reaches the window is cancelled as well; the right-click menu copies its address.
+- With it, patch 0010: the install button in Settings goes through the checksum check, like the update card's. Patches 0001 and 0007: the texts
+  about file links say that some files are only shown in their folder (core-0057).
+- Verify: `node patches\0009-identity\test-window-guard.js` (121), `test-menu.js` (59), and in the built app `node tools\test-live-window-guard.js`
+  (44; it needs a copy of the stage prepared for it, see its first lines).

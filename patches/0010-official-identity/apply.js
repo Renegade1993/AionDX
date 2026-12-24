@@ -260,6 +260,10 @@ const ctrl = chunk('update controller', '.openFile.invoke(', 'showItemInFolder.i
 edit(ctrl, 'update: install runs the installer silently', /([\w$]+)\.openFile\.invoke\(([\w$]+)\.downloadPath\)/,
   (m, k, h) => '(window.aiondxInstallUpdate?window.aiondxInstallUpdate(' + h + '.downloadPath,()=>' + k + '.openFile.invoke(' + h + '.downloadPath)):' + k + '.openFile.invoke(' + h + '.downloadPath))',
   { count: 2, done: 'window.aiondxInstallUpdate?' });
+const settings = chunk('system settings', 'update.includePrerelease', 'Failed to open link:', '.openFile.invoke(');
+edit(settings, 'settings: install runs the installer silently', /([\w$]+)\.openFile\.invoke\(([\w$]+)\.filePath\)/,
+  (m, k, u) => '(window.aiondxInstallUpdate?window.aiondxInstallUpdate(' + u + '.filePath,()=>' + k + '.openFile.invoke(' + u + '.filePath)):' + k + '.openFile.invoke(' + u + '.filePath))',
+  { done: 'window.aiondxInstallUpdate?' });
 const PRELOAD = path.join(ext, 'out', 'preload', 'index.js');
 edit(PRELOAD, 'preload: aiondxUpdate', 'const backendPort = electron.ipcRenderer.sendSync("get-backend-port");',
   '/* ' + MARK + ': the update install (patches/0010-official-identity, main process aiondx:update-install) */\n' +

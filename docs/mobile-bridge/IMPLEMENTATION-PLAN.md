@@ -52,7 +52,7 @@ and `voice-core-elevenlabs`, but not local `main`. On 2026-11-07, all 13 existin
 throwaway copy of the v0.2.2 source (91 files, +4606/−259). New patches are numbered after them: **core-0015** (K1)
 and **core-0016** (bridge).
 
-**What would be installed, and where (needs Nathan's approval before anything happens):** with the findings above,
+**What would be installed, and where (needs the owner's approval before anything happens):** with the findings above,
 **nothing needs installing.** Network activity during a build that isn't an install:
 - the AionCore clone above;
 - cargo downloading crates from crates.io into `%USERPROFILE%\.cargo\registry` (654 lockfile packages; some may
@@ -140,5 +140,5 @@ rather than live agents.
 1. Go-ahead to clone AionCore into `AionDX\upstream-aioncore`. It's a download, not an install.
 2. Which branch the core patches go on: on top of `origin/main` or `voice-core-elevenlabs` (both have core-0001..0013).
    The `mobile-bridge-contract` docs branch is still based on the older local `main` and would need rebasing.
-3. Only if the first build needs it: installing NASM. That's a system install and needs Nathan's approval.
+3. Only if the first build needs it: installing NASM. That's a system install and needs the owner's approval.
 4. Phase 5: creating the Windows firewall rule on users' PCs (UAC prompt through `elevate.exe`) is a product decision.

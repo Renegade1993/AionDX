@@ -114,13 +114,17 @@ function routerConfig() {
   return null;
 }
 function envFor(row, cfg) {
-  const env = Object.assign({}, process.env);
+  const env = catalog.claudeNames(process.env);
+  if (catalog.otherProvider(env)) catalog.dropProvider(env);   // a provider in AionDX's own environment goes with its key
   for (const k of Object.keys(env)) {
     if (/^AIONDX_/i.test(k) || /^(CLAUDE_CONFIG_DIR|CLAUDE_SECURESTORAGE_CONFIG_DIR|CLAUDE_CODE_OAUTH_TOKEN|ANTHROPIC_AUTH_TOKEN|ANTHROPIC_API_KEY)$/i.test(k)) delete env[k];
   }
   const list = (s) => { const v = parse(s); return Array.isArray(v) ? v : []; };
-  for (const e of list(row.env).concat(list(row.env_override))) if (e && typeof e.name === 'string' && typeof e.value === 'string') env[e.name] = e.value;
-  const acct = cfg && cfg.accounts ? cfg.accounts[row.agent_id] : null;
+  const own = {};
+  for (const e of list(row.env).concat(list(row.env_override))) if (e && typeof e.name === 'string' && typeof e.value === 'string') own[catalog.claudeName(e.name)] = e.value;
+  Object.assign(env, own);
+  // as in the launcher: the account tied to an agent stays out when the agent's own variables name another provider
+  const acct = cfg && cfg.accounts && !catalog.otherProvider(own) ? cfg.accounts[row.agent_id] : null;
   if (acct) {
     if (acct.home) { env.HOME = acct.home; env.USERPROFILE = acct.home; }
     if (acct.configDir) { env.CLAUDE_CONFIG_DIR = acct.configDir; env.CLAUDE_SECURESTORAGE_CONFIG_DIR = acct.configDir; }
@@ -343,8 +347,10 @@ const claudeProvider = {
       const short = [];
       for (const row of ctx.rows) {
         if (row.enabled === 0) continue;
+        const e = envFor(row, cfg);
+        if (catalog.otherProvider(e.env)) continue;   // the folder's catalog isn't this provider's; the full run asks
         let cat = [];
-        try { cat = (JSON.parse(fs.readFileSync(path.join(envFor(row, cfg).dir, 'aiondx-models.json'), 'utf8')).models || []).map((m) => m && m.value).filter((v) => v && v !== 'default'); } catch (e) { short.push(row.name || row.agent_id); continue; }
+        try { cat = (JSON.parse(fs.readFileSync(path.join(e.dir, 'aiondx-models.json'), 'utf8')).models || []).map((m) => m && m.value).filter((v) => v && v !== 'default'); } catch (e) { short.push(row.name || row.agent_id); continue; }
         const am = parse(row.available_models || 'null');
         if (row.enabled === 0 || (am !== null && (typeof am !== 'object' || !Array.isArray(am.available_models)))) continue;   // the full run leaves these alone too
         const have = new Set(am && Array.isArray(am.available_models) ? am.available_models.map((m) => m && m.id) : []);
@@ -357,7 +363,7 @@ const claudeProvider = {
     const groups = new Map();   // config folder -> { env, rows }
     for (const row of ctx.rows) {
       const e = envFor(row, cfg);
-      const key = path.resolve(e.dir).toLowerCase() + '|' + (e.env.CLAUDE_CODE_OAUTH_TOKEN ? 't' : '');
+      const key = path.resolve(e.dir).toLowerCase() + '|' + (e.env.CLAUDE_CODE_OAUTH_TOKEN ? 't' : '') + (catalog.otherProvider(e.env) ? 'p' : '');
       if (!groups.has(key)) groups.set(key, { env: e.env, dir: e.dir, rows: [] });
       groups.get(key).rows.push(row);
     }

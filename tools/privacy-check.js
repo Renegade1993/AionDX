@@ -39,7 +39,8 @@ function terms() {
     }
   }
   // Not an address: a DLL entry point (Inno Setup's name@library.dll). Reserved and example domains are fine.
-  out.push({ name: 'e-mail address', re: /[A-Za-z0-9._%+-]+@(?!(?:[a-z0-9-]+\.)*(?:example\.(?:com|org|net)|users\.noreply\.github\.com|anthropic\.com)\b)(?!github\.com\b)(?:[A-Za-z0-9-]+\.)+(?!(?:dll|exe|sys|invalid|test|localhost|example)\b)[A-Za-z]{2,}\b/ });
+  // "\n@notes.md" in a source text is a line break and a file mention
+  out.push({ name: 'e-mail address', re: /(?!(?<=\\)[nrt]@[A-Za-z0-9.-]+\.md\b)[A-Za-z0-9._%+-]+@(?!(?:[a-z0-9-]+\.)*(?:example\.(?:com|org|net)|users\.noreply\.github\.com|anthropic\.com)\b)(?!github\.com\b)(?:[A-Za-z0-9-]+\.)+(?!(?:dll|exe|sys|invalid|test|localhost|example)\b)[A-Za-z]{2,}\b/ });
   out.push({ name: 'user folder', re: /\b[A-Za-z]:[\\/]+Users[\\/]+(?!(?:Public|Default|tester|you|me|name|someone|USERNAME|user)\b)(?![<%$({])[A-Za-z0-9._-]+/i });
   out.push({ name: 'key', re: /sk-ant-[A-Za-z0-9_-]{16,}|\bghp_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,}|\bxox[bp]-[A-Za-z0-9-]{20,}|\bAKIA[0-9A-Z]{16}\b|-----BEGIN [A-Z ]*PRIVATE KEY|\bAIza[0-9A-Za-z_-]{35}\b/ });
   return out;

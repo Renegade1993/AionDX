@@ -1,0 +1,714 @@
+diff --git a/crates/aionui-ai-agent/src/capability/backend_protocol_sink.rs b/crates/aionui-ai-agent/src/capability/backend_protocol_sink.rs
+index 9ac4dc6aa78ce64ab567c2b5ba5e04e46592998d..f3f915ffc1c89f9feb9b1b3721e4fd9764a56029 100644
+--- a/crates/aionui-ai-agent/src/capability/backend_protocol_sink.rs
++++ b/crates/aionui-ai-agent/src/capability/backend_protocol_sink.rs
+@@ -39,6 +39,7 @@ impl BackendProtocolSink {
+             action: Some(tool_name.to_string()),
+             description: description.to_string(),
+             questions: None,
++            raw_input: None,
+             command_type,
+             options: vec![
+                 ConfirmationOption {
+diff --git a/crates/aionui-ai-agent/src/manager/acp/permission_router.rs b/crates/aionui-ai-agent/src/manager/acp/permission_router.rs
+index 569d34d79198647d13818979fc0ffad57d9cb905..dae02b673c319e76d3fed854f65ba6e7d8149755 100644
+--- a/crates/aionui-ai-agent/src/manager/acp/permission_router.rs
++++ b/crates/aionui-ai-agent/src/manager/acp/permission_router.rs
+@@ -285,6 +285,7 @@ mod tests {
+             id: call_id.to_owned(),
+             call_id: call_id.to_owned(),
+             questions: None,
++            raw_input: None,
+             title: Some("Write file".to_owned()),
+             action: None,
+             description: "Write /tmp/current_time.txt".to_owned(),
+diff --git a/crates/aionui-ai-agent/src/protocol/events/permission.rs b/crates/aionui-ai-agent/src/protocol/events/permission.rs
+index 1b72fe0a816fc19cf14fb6ee8c3b26841fc0df76..a26779d411949956b866a0aeb7720c655e93bfe5 100644
+--- a/crates/aionui-ai-agent/src/protocol/events/permission.rs
++++ b/crates/aionui-ai-agent/src/protocol/events/permission.rs
+@@ -1,5 +1,5 @@
+ use agent_client_protocol::schema::v1::Meta as SdkMeta;
+-use aionui_common::{Confirmation, ConfirmationOption};
++use aionui_common::{Confirmation, ConfirmationOption, ToolInput};
+ use serde::{Deserialize, Serialize};
+ use serde_json::Value;
+ 
+@@ -104,9 +104,8 @@ impl AcpPermissionRequestData {
+             // Recovery carries the structured questions when the agent put them
+             // in raw_input (qwen/kimi smuggle ask_user_question through the
+             // permission channel). Without this the recovered card has NO source
+-            // for the question text at all — `Confirmation` has no raw_input
+-            // field, so the frontend's raw-input fallback cannot run on the
+-            // recovery path. Shape-keyed only, no per-agent branching: an array
++            // for the question text at all: the frontend draws a question card from
++            // `questions` only. Shape-keyed only, no per-agent branching: an array
+             // under `questions` whose entries carry `question` + `options`.
+             questions: self
+                 .tool_call
+@@ -122,6 +121,7 @@ impl AcpPermissionRequestData {
+                     })
+                 })
+                 .cloned(),
++            raw_input: self.tool_call.raw_input.clone().map(ToolInput),
+             options: self
+                 .options
+                 .iter()
+@@ -176,8 +176,7 @@ mod to_confirmation_tests {
+         assert_eq!(conf.description, "Write /tmp/a.txt");
+     }
+ 
+-    /// Recovery source for the question text: `Confirmation` has no raw_input
+-    /// field, so without this the recovered card shows no question at all.
++    /// Recovery source for the question text: the frontend draws a question card from `questions` only.
+     #[test]
+     fn questions_ride_along_for_structured_asks() {
+         let conf = request(json!({
+@@ -188,6 +187,15 @@ mod to_confirmation_tests {
+         assert_eq!(qs[0]["question"], "早餐吃什么？");
+     }
+ 
++    /// AionDX core-0051: a restored card shows what the first one showed.
++    #[test]
++    fn the_tools_input_rides_along_unchanged() {
++        let input = json!({ "command": "rm notes.txt", "description": "Remove a file", "timeout": 5 });
++        let conf = request(input.clone()).to_confirmation();
++        assert_eq!(serde_json::to_value(&conf).unwrap()["raw_input"], input);
++        assert!(!format!("{conf:?}").contains("rm notes.txt"), "never by way of a log");
++    }
++
+     /// Shape-keyed, not agent-keyed: a `questions` value that is not a list of
+     /// {question, options} entries must not be mistaken for an ask.
+     #[test]
+diff --git a/crates/aionui-ai-agent/src/session_agent.rs b/crates/aionui-ai-agent/src/session_agent.rs
+index d8a44efcca48d88b55d6c64f6df579563fbbc3e3..f7dc98ecf37c5f74b371f03a8ac94563b7a73c69 100644
+--- a/crates/aionui-ai-agent/src/session_agent.rs
++++ b/crates/aionui-ai-agent/src/session_agent.rs
+@@ -867,17 +867,20 @@ impl SessionAgentTask {
+                 } else {
+                     options
+                 };
++                // The sentence on the first card is the input's own `description`.
++                let said = p.input.as_ref().and_then(|input| input.0.get("description")?.as_str());
+                 aionui_common::Confirmation {
++                    description: said.unwrap_or_default().to_owned(),
+                     id: p.request_id.clone(),
+                     call_id: p.request_id,
+                     title: (!p.tool_name.is_empty()).then(|| p.tool_name.clone()),
+                     action: None,
+-                    description: String::new(),
+                     command_type: None,
+                     // The full question payload rides along so the frontend
+                     // recovery rebuilds the REAL question card; the flattened
+                     // options above stay as the fallback for older frontends.
+                     questions: if is_ask { p.questions.clone() } else { None },
++                    raw_input: if is_ask { None } else { p.input },
+                     options: options
+                         .into_iter()
+                         .map(|o| aionui_common::ConfirmationOption {
+@@ -9370,6 +9373,7 @@ mod pump_tests {
+                         request_id: "r".into(),
+                         tool_name: "Bash".into(),
+                         questions: None,
++                        input: None,
+                     });
+                 asks.into_iter().collect()
+             }
+@@ -10088,6 +10092,7 @@ mod pump_tests {
+                 "question": "Which?",
+                 "options": [{"label": "A"}, {"label": "B"}]
+             }])),
++            input: None,
+         }));
+         let task = SessionAgentTask::new(
+             AgentType::Acp,
+@@ -10118,6 +10123,9 @@ mod pump_tests {
+             request_id: "req-tool".into(),
+             tool_name: "Bash".into(),
+             questions: None,
++            input: Some(aionui_common::ToolInput(
++                serde_json::json!({ "command": "ls", "description": "List" }),
++            )),
+         }));
+         let task = SessionAgentTask::new(
+             AgentType::Acp,
+@@ -10135,6 +10143,12 @@ mod pump_tests {
+             .filter_map(|o| o.value.as_str().map(str::to_owned))
+             .collect();
+         assert_eq!(vals, vec!["allow", "allow_always", "reject"]);
++        assert_eq!(confs[0].description, "List");
++        // AionDX core-0051: what it's about, as on the first card
++        assert_eq!(
++            serde_json::to_value(&confs[0]).unwrap()["raw_input"],
++            serde_json::json!({ "command": "ls", "description": "List" })
++        );
+     }
+ 
+     /// Backend whose capabilities advertise modes+models but whose current_* never
+diff --git a/crates/aionui-api-types/src/confirmation.rs b/crates/aionui-api-types/src/confirmation.rs
+index aa434f398f70d33ce8b599510c9a1eeefa60bfba..284bc4ee935cfead8b55e8296ce5f796581a09aa 100644
+--- a/crates/aionui-api-types/src/confirmation.rs
++++ b/crates/aionui-api-types/src/confirmation.rs
+@@ -112,6 +112,7 @@ mod tests {
+     fn confirmation_list_response_is_vec() {
+         let list: ConfirmationListResponse = vec![Confirmation {
+             questions: None,
++            raw_input: None,
+             id: "c1".into(),
+             call_id: "call-1".into(),
+             title: Some("Test".into()),
+diff --git a/crates/aionui-app/tests/agent_integration_e2e.rs b/crates/aionui-app/tests/agent_integration_e2e.rs
+index 1f8642dee750ad6fc2e11cf0c8cd19b5793c5b0d..4c70f14ecec6ca4f457d85699b480a04c883871c 100644
+--- a/crates/aionui-app/tests/agent_integration_e2e.rs
++++ b/crates/aionui-app/tests/agent_integration_e2e.rs
+@@ -17,6 +17,7 @@ use aionui_ai_agent::agent_task::{AgentInstance, IAgentTask, IMockAgent};
+ use aionui_ai_agent::protocol::events::TextEventData;
+ use aionui_ai_agent::types::{BuildTaskOptions, SendMessageData};
+ use aionui_ai_agent::{AgentError, AgentStreamEvent, IWorkerTaskManager};
++use aionui_ai_agent::{RuntimeTokenScope, TEAM_RUNTIME_TOKEN_SESSION_GENERATION};
+ use aionui_api_types::AgentSource;
+ use aionui_common::{AgentKillReason, AgentType, Confirmation, ConversationStatus, TimestampMs, now_ms};
+ use aionui_db::UpsertAgentMetadataParams;
+@@ -516,6 +517,60 @@ async fn list_confirmations_empty() {
+     assert!(json["data"].as_array().unwrap().is_empty());
+ }
+ 
++/// AionDX core-0051: the user gets what the tool is about to be called with, so a restored card isn't a blind one. An agent, which may list
++/// the same chat with its runtime token, doesn't: a command can hold a password.
++#[tokio::test]
++async fn a_restored_card_tells_the_user_what_its_about_and_no_agent() {
++    let (mut app, services, mock_tm) = build_app_with_mock_tasks().await;
++    let (token, csrf) = setup_and_login(&mut app, &services, "admin", "Pass123!").await;
++    let conv_id = create_conversation(&mut app, &token, &csrf, "Restored card").await;
++    let input = json!({ "command": "deploy --key hunter2", "description": "Deploy" });
++    mock_tm
++        .insert(&conv_id, "/mock-workspace")
++        .confirmations
++        .lock()
++        .unwrap()
++        .push(Confirmation {
++            questions: None,
++            raw_input: Some(aionui_common::ToolInput(input.clone())),
++            id: "conf-1".into(),
++            call_id: "conf-1".into(),
++            title: Some("Bash".into()),
++            action: None,
++            description: "Deploy".into(),
++            command_type: None,
++            options: vec![],
++        });
++    let uri = format!("/api/conversations/{conv_id}/confirmations");
++
++    let resp = app.clone().oneshot(get_with_token(&uri, &token)).await.unwrap();
++    assert_eq!(resp.status(), StatusCode::OK);
++    assert_eq!(body_json(resp).await["data"][0]["raw_input"], input);
++
++    let owner = services.user_repo.find_by_username("admin").await.unwrap().unwrap().id;
++    let agent = services
++        .runtime_token_service
++        .issue(
++            &owner,
++            "another-chat",
++            TEAM_RUNTIME_TOKEN_SESSION_GENERATION,
++            [RuntimeTokenScope::ConversationHelper],
++        )
++        .token;
++    let request = axum::http::Request::builder()
++        .uri(&uri)
++        .header("x-aionui-user-id", &owner)
++        .header("x-aionui-conversation-id", "another-chat")
++        .header("x-aionui-runtime-token", agent)
++        .body(axum::body::Body::empty())
++        .unwrap();
++    let resp = app.oneshot(request).await.unwrap();
++    assert_eq!(resp.status(), StatusCode::OK, "reading the cards stays open");
++    let body = body_json(resp).await;
++    assert_eq!(body["data"][0]["title"], "Bash");
++    assert!(!body.to_string().contains("hunter2"), "{body}");
++}
++
+ #[tokio::test]
+ async fn confirm_and_check_approval() {
+     let (mut app, services, mock_tm) = build_app_with_mock_tasks().await;
+@@ -526,6 +581,7 @@ async fn confirm_and_check_approval() {
+     // Pre-populate a pending confirmation so the confirm endpoint can find it
+     agent.confirmations.lock().unwrap().push(Confirmation {
+         questions: None,
++        raw_input: None,
+         id: "conf-1".into(),
+         call_id: "call-42".into(),
+         title: Some("Allow file edit".into()),
+diff --git a/crates/aionui-common/src/lib.rs b/crates/aionui-common/src/lib.rs
+index 062b5ff827a6cbcd3edd50b7994a7bf9d6576bbf..27e46865bf6bcfbd7f322e396670d724d8bf6888 100644
+--- a/crates/aionui-common/src/lib.rs
++++ b/crates/aionui-common/src/lib.rs
+@@ -36,5 +36,7 @@ pub use hooks::{OnConversationDelete, OnConversationTurnCancelled, TurnCancelCau
+ pub use id::{fnv1a_hex8, generate_id, generate_id_with_length, generate_prefixed_id, generate_short_id};
+ pub use pagination::PaginatedResult;
+ pub use timestamp::{TimestampMs, now_ms};
+-pub use types::{CommandSpec, Confirmation, ConfirmationOption, EnvVar, ProviderWithModel, UpdateType, VersionInfo};
++pub use types::{
++    CommandSpec, Confirmation, ConfirmationOption, EnvVar, ProviderWithModel, ToolInput, UpdateType, VersionInfo,
++};
+ pub use user_paths::{UserDirNameError, user_dir_name};
+diff --git a/crates/aionui-common/src/types.rs b/crates/aionui-common/src/types.rs
+index 20400a85d2801b45c880fc0f23abfa70f02d0edd..2a87d12412263f386fa7b728e2d9b63d78e2a5d0 100644
+--- a/crates/aionui-common/src/types.rs
++++ b/crates/aionui-common/src/types.rs
+@@ -47,6 +47,18 @@ pub struct ProviderWithModel {
+     pub use_model: Option<String>,
+ }
+ 
++/// AionDX core-0051: what a tool is about to be called with (a command, a file, an address), kept while its question is open so the card
++/// can show it. It can hold passwords. `{:?}` prints no content, so it can't get into a log by way of the type it's in.
++#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
++#[serde(transparent)]
++pub struct ToolInput(pub serde_json::Value);
++
++impl std::fmt::Debug for ToolInput {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        f.write_str("ToolInput(..)")
++    }
++}
++
+ /// A pending tool-call confirmation item.
+ #[derive(Debug, Clone, Serialize, Deserialize)]
+ pub struct Confirmation {
+@@ -65,6 +77,11 @@ pub struct Confirmation {
+     /// `None` for ordinary tool approvals; skipped on the wire when absent.
+     #[serde(default, skip_serializing_if = "Option::is_none")]
+     pub questions: Option<serde_json::Value>,
++    /// AionDX core-0051: the same input as on the first card (`tool_call.raw_input`), so a card restored after a reload shows what it's
++    /// about. None for a question, which has `questions`, and for agents that put it into `description`. Agents reading the list with their
++    /// runtime token don't get it.
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub raw_input: Option<ToolInput>,
+ }
+ 
+ /// A single option within a confirmation dialog.
+@@ -151,6 +168,7 @@ mod tests {
+             description: "Execute shell command".into(),
+             command_type: Some("bash".into()),
+             questions: None,
++            raw_input: None,
+             options: vec![ConfirmationOption {
+                 label: "Allow".into(),
+                 value: serde_json::json!(true),
+diff --git a/crates/aionui-conversation/src/routes.rs b/crates/aionui-conversation/src/routes.rs
+index ed65e46875cfa926fe25b3a5152bc8bed3de36b7..24e0dfa69ba4b622e5e70b36e229f13c3b36f211 100644
+--- a/crates/aionui-conversation/src/routes.rs
++++ b/crates/aionui-conversation/src/routes.rs
+@@ -580,13 +580,19 @@ async fn search_messages(
+ async fn list_confirmations(
+     State(state): State<ConversationRouterState>,
+     Extension(user): Extension<CurrentUser>,
++    channel: Option<Extension<AuthChannel>>,
+     Path(id): Path<String>,
+ ) -> Result<Json<ApiResponse<ConfirmationListResponse>>, ApiError> {
+-    let items = state
++    let mut items = state
+         .service
+         .list_confirmations(&user.id, &id, &state.task_manager)
+         .await
+         .map_err(ApiError::from)?;
++    // AionDX core-0051: what a tool is about to be called with is for whoever answers. An agent can list every chat of its user, and has no
++    // use for it.
++    if !matches!(channel.as_deref(), Some(AuthChannel::Session | AuthChannel::Local)) {
++        items.iter_mut().for_each(|item| item.raw_input = None);
++    }
+     Ok(Json(ApiResponse::ok(items)))
+ }
+ 
+diff --git a/crates/aionui-conversation/src/service_test.rs b/crates/aionui-conversation/src/service_test.rs
+index e0617c6648c8e9b134f2fa2191fb2fa764340089..09f09f164043340406178a264a6e8b6a36a225b7 100644
+--- a/crates/aionui-conversation/src/service_test.rs
++++ b/crates/aionui-conversation/src/service_test.rs
+@@ -4487,7 +4487,7 @@ async fn steer_active_turn_reports_what_is_not_available_and_changes_nothing() {
+         .runtime_state()
+         .try_claim_turn(&conv.id, "turn_active")
+         .expect("claim the active turn");
+-    agent.confirmations.lock().unwrap().push(Confirmation { id: "c1".into(), call_id: "call-1".into(), title: None, action: Some("edit_file".into()), description: "Edit main.rs".into(), command_type: None, questions: None, options: vec![] });
++    agent.confirmations.lock().unwrap().push(Confirmation { id: "c1".into(), call_id: "call-1".into(), title: None, action: Some("edit_file".into()), description: "Edit main.rs".into(), command_type: None, questions: None, raw_input: None, options: vec![] });
+     let card = svc
+         .steer_active_turn("user_1", &conv.id, "hello", Vec::new(), true, &task_mgr_dyn)
+         .await
+@@ -4571,6 +4571,7 @@ async fn midturn_send_during_pending_confirmation_stays_409() {
+         description: "Edit main.rs".into(),
+         command_type: Some("bash".into()),
+         questions: None,
++        raw_input: None,
+         options: vec![],
+     }];
+     let task_mgr = Arc::new(MockTaskManager::new());
+@@ -7888,6 +7889,7 @@ fn make_test_confirmations() -> Vec<Confirmation> {
+             description: "Edit main.rs".into(),
+             command_type: Some("bash".into()),
+             questions: None,
++            raw_input: None,
+             options: vec![],
+         },
+         Confirmation {
+@@ -7898,6 +7900,7 @@ fn make_test_confirmations() -> Vec<Confirmation> {
+             description: "Read config.toml".into(),
+             command_type: None,
+             questions: None,
++            raw_input: None,
+             options: vec![],
+         },
+     ]
+@@ -11634,6 +11637,7 @@ async fn a_hosted_member_may_not_leave_its_plan_mode() {
+         command_type: None,
+         options: Vec::new(),
+         questions: None,
++        raw_input: None,
+     };
+     let task_mgr = Arc::new(MockTaskManager::new());
+     let tasks: Arc<dyn IWorkerTaskManager> = task_mgr.clone();
+diff --git a/crates/aionui-mobile/src/approvals.rs b/crates/aionui-mobile/src/approvals.rs
+index dcb63878d3d4b626dbb25f8039636a8bb8d22f08..00de5d35a5c82ea6a8e6a09a56ae3606e9256399 100644
+--- a/crates/aionui-mobile/src/approvals.rs
++++ b/crates/aionui-mobile/src/approvals.rs
+@@ -312,7 +312,7 @@ fn parse_confirmation(data: &Value) -> Option<Parsed> {
+         command_type: str_of(data, "command_type"),
+         tool_name: title.clone(),
+         title,
+-        input: None,
++        input: data.get("raw_input").filter(|v| !v.is_null()).cloned(),
+         options,
+         questions: normalize_questions(data.get("questions")),
+         from_ask: false,
+@@ -1142,6 +1142,19 @@ mod tests {
+         );
+     }
+ 
++    #[test]
++    fn a_recovery_listing_that_has_the_input_gives_the_phone_the_whole_card() {
++        let t = ApprovalTracker::new();
++        let input = json!({ "command": "npx expo install x", "description": "Install x" });
++        let listed = vec![json!({
++            "id": "call-7", "call_id": "call-7", "title": "Bash", "description": "Install x", "raw_input": input,
++            "options": [ { "label": "Allow", "value": "allow" } ]
++        })];
++        let (added, _) = t.reconcile(&origin(BackendKind::ClaudeSession), &listed, 50);
++        assert_eq!(added[0].input, Some(input));
++        assert_eq!(added[0].input_summary.as_deref(), Some("npx expo install x"));
++    }
++
+     #[test]
+     fn recovery_first_has_null_input_and_a_live_frame_fills_it() {
+         let t = ApprovalTracker::new();
+diff --git a/crates/aionui-session-message/tests/common/mod.rs b/crates/aionui-session-message/tests/common/mod.rs
+index 4fc414cc6e253d08f369f7407deb4e3088630d19..76bfed74625a22080b599d094ace795f6a9c236b 100644
+--- a/crates/aionui-session-message/tests/common/mod.rs
++++ b/crates/aionui-session-message/tests/common/mod.rs
+@@ -443,6 +443,7 @@ impl Ctx {
+             command_type: None,
+             options: Vec::new(),
+             questions: None,
++            raw_input: None,
+         }));
+         self.stub_task_manager.insert(id, AgentInstance::Mock(agent.clone()));
+         (claim, agent)
+diff --git a/crates/aionui-session/src/backend/antigravity/conn.rs b/crates/aionui-session/src/backend/antigravity/conn.rs
+index 926f09551c1410866ec95b6e529b3791cca0b890..08394eacb1c8f9e055ec939a3f6c3d3dc4873f00 100644
+--- a/crates/aionui-session/src/backend/antigravity/conn.rs
++++ b/crates/aionui-session/src/backend/antigravity/conn.rs
+@@ -20,8 +20,8 @@ use std::collections::{HashMap, VecDeque};
+ use std::sync::Arc;
+ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+ 
+-use aionui_common::CommandSpec;
+ use aionui_common::remote_delivery::{SendPermit, may_send};
++use aionui_common::{CommandSpec, ToolInput};
+ use aionui_process::Spawner;
+ use futures_util::stream::BoxStream;
+ use tokio::sync::{Mutex, broadcast, oneshot};
+@@ -379,6 +379,7 @@ type QueuedText = (Vec<ContentBlock>, Option<SendPermit>);
+ 
+ struct PendingPermission {
+     tool_name: String,
++    input: ToolInput,
+     answer: oneshot::Sender<PermissionDecision>,
+ }
+ 
+@@ -1117,6 +1118,7 @@ impl SessionBackend for AntigravitySessionBackend {
+                 // agy has no AskUserQuestion equivalent: every hook request is a
+                 // plain allow/deny on a tool.
+                 questions: None,
++                input: Some(entry.input.clone()),
+             })
+             .collect()
+     }
+@@ -1146,6 +1148,7 @@ impl SessionBackend for AntigravitySessionBackend {
+             request_id.clone(),
+             PendingPermission {
+                 tool_name: tool_name.clone(),
++                input: ToolInput(input.clone()),
+                 answer: tx,
+             },
+         );
+@@ -1348,12 +1351,20 @@ mod tests {
+     async fn a_hook_request_parks_until_the_user_answers() {
+         let b = backend_for_permissions().await;
+         let asker = Arc::clone(&b);
+-        let waiting =
+-            tokio::spawn(async move { asker.request_external_permission("run_command".into(), json!({})).await });
++        let waiting = tokio::spawn(async move {
++            asker
++                .request_external_permission("run_command".into(), json!({ "CommandLine": "ls" }))
++                .await
++        });
+ 
+         // Wait for the request to register, then answer it as the UI would.
+         let request_id = loop {
+             if let Some(view) = b.pending_permission_requests().first() {
++                assert_eq!(
++                    view.input,
++                    Some(ToolInput(json!({ "CommandLine": "ls" }))),
++                    "the restored card shows it"
++                );
+                 break view.request_id.clone();
+             }
+             tokio::task::yield_now().await;
+diff --git a/crates/aionui-session/src/backend/claude_conn.rs b/crates/aionui-session/src/backend/claude_conn.rs
+index dba386f86898db4d34253389243bf6ed4342760b..32cb09d6c3ce46dc475c8c5780ec04f52f8cfa6c 100644
+--- a/crates/aionui-session/src/backend/claude_conn.rs
++++ b/crates/aionui-session/src/backend/claude_conn.rs
+@@ -15,6 +15,7 @@
+ 
+ use std::sync::Arc;
+ 
++use aionui_common::ToolInput;
+ use aionui_common::remote_delivery::may_send;
+ use aionui_process::Spawner;
+ use tokio::sync::{Mutex, broadcast};
+@@ -3656,8 +3657,8 @@ impl SessionBackend for ClaudeSessionBackend {
+     /// pending-permission registry IS the set of currently-unanswered permissions
+     /// (insert on each `can_use_tool` control_request, remove on `AnswerPermission`
+     /// and on `control_cancel_request`). Map each entry to a safe view — `request_id`
+-    /// (the card's id/call_id) + `tool_name` (the title). The raw tool `input` is NOT
+-    /// exposed (TIO-13: it carries command bodies / args). claude does not advertise
++    /// (the card's id/call_id) + `tool_name` (the title) + `input` (what it's about, core-0051:
++    /// shown to the approver, never logged). claude does not advertise
+     /// options, so the recovered card's options default is synthesized frontend-side.
+     fn pending_permission_requests(&self) -> Vec<PendingPermissionView> {
+         self.pending_perms
+@@ -3667,8 +3668,7 @@ impl SessionBackend for ClaudeSessionBackend {
+             .map(|(request_id, perm)| {
+                 // AskUserQuestion recovery: surface input.questions so the REST
+                 // /confirmations path rebuilds a question card (symmetric to the live
+-                // ConfirmationAdded projection in turn_finalizer). Only AskUserQuestion
+-                // carries `input`, so questions stays None for ordinary tools.
++                // ConfirmationAdded projection in turn_finalizer).
+                 let questions = if perm.tool_name == "AskUserQuestion" {
+                     perm.input.get("questions").cloned()
+                 } else {
+@@ -3677,6 +3677,7 @@ impl SessionBackend for ClaudeSessionBackend {
+                 PendingPermissionView {
+                     request_id: request_id.clone(),
+                     tool_name: perm.tool_name.clone(),
++                    input: questions.is_none().then(|| ToolInput(perm.input.clone())),
+                     questions,
+                 }
+             })
+@@ -5188,11 +5189,16 @@ mod tests {
+         .unwrap_or(false);
+         assert!(saw, "can_use_tool registered the pending permission");
+ 
+-        // The recovery view lists it: request_id + tool_name, NO raw input exposed.
++        // The recovery view lists it with what it's about, and doesn't print that.
+         let pending = backend.pending_permission_requests();
+         assert_eq!(pending.len(), 1, "one outstanding permission, got {pending:?}");
+         assert_eq!(pending[0].request_id, "req-9");
+         assert_eq!(pending[0].tool_name, "Bash");
++        assert_eq!(
++            pending[0].input,
++            Some(ToolInput(serde_json::json!({ "command": "ls" })))
++        );
++        assert!(!format!("{pending:?}").contains("ls\""), "{pending:?}");
+ 
+         // Answering it removes it from the pending set → recovery lists nothing
+         // (the card is no longer outstanding, so it must not re-surface on reload).
+diff --git a/crates/aionui-session/src/backend/codex_conn.rs b/crates/aionui-session/src/backend/codex_conn.rs
+index d537800ed9ebfdf5d5997680e20cce52be9ab479..6a8aa053e2e2e7e0425b4ca2b5ee873388188d0a 100644
+--- a/crates/aionui-session/src/backend/codex_conn.rs
++++ b/crates/aionui-session/src/backend/codex_conn.rs
+@@ -26,6 +26,7 @@ use std::collections::HashMap;
+ use std::sync::Arc;
+ use std::sync::atomic::{AtomicU64, Ordering};
+ 
++use aionui_common::ToolInput;
+ use aionui_common::remote_delivery::{SendPermit, may_send};
+ use aionui_process::Spawner;
+ use serde_json::{Value, json};
+@@ -912,14 +913,14 @@ pub struct CodexSessionBackend {
+     /// tool/file/elicitation approval requests, keyed by the SAME request_id the
+     /// backend surfaced on `SessionEvent::Permission` (so the recovered card's
+     /// id==call_id matches the live frame and de-dups). The value is a safe title
+-    /// label derived from the reverse-RPC method (NOT the command body — TIO-13).
++    /// label derived from the reverse-RPC method, and the input the live frame carried (core-0051).
+     /// Lifecycle: the reader inserts on each `*/requestApproval` (+ elicitation)
+     /// reverse-RPC, removes on `serverRequest/resolved` (codex retracted/answered it)
+     /// and `dispatch(AnswerPermission)` (we answered it). `std::sync::Mutex` because
+     /// the sync `pending_permission_requests()` trait method reads it without await —
+     /// mirrors claude's `pending_perms`. Behind an Arc so the reader (cloned into
+     /// every post-wake reader via `reader_state`) shares the one registry.
+-    pending_tool_approvals: Arc<std::sync::Mutex<HashMap<String, String>>>,
++    pending_tool_approvals: PendingApprovals,
+     /// GAP-A: rpc-id → [`PendingSend`] correlation for in-flight `turn/start`
+     /// (and review/compact/logout) requests. codex IS a bidirectional JSON-RPC
+     /// client: `turn/start` gets a synchronous response
+@@ -1051,7 +1052,7 @@ struct CodexReaderState {
+     thread_binding: Arc<Mutex<Option<String>>>,
+     active_turn_id: Arc<Mutex<Option<String>>>,
+     pending_auth_id: Arc<Mutex<Option<Value>>>,
+-    pending_tool_approvals: Arc<std::sync::Mutex<HashMap<String, String>>>,
++    pending_tool_approvals: PendingApprovals,
+     pending_sends: Arc<Mutex<HashMap<u64, PendingSend>>>,
+     pending_discovery: Arc<Mutex<HashMap<u64, DiscoveryKind>>>,
+     pending_set: Arc<Mutex<HashMap<u64, String>>>,
+@@ -1683,7 +1684,7 @@ async fn reader_task(
+     thread_binding: Arc<Mutex<Option<String>>>,
+     active_turn_id: Arc<Mutex<Option<String>>>,
+     pending_auth_id: Arc<Mutex<Option<Value>>>,
+-    pending_tool_approvals: Arc<std::sync::Mutex<HashMap<String, String>>>,
++    pending_tool_approvals: PendingApprovals,
+     pending_sends: Arc<Mutex<HashMap<u64, PendingSend>>>,
+     pending_discovery: Arc<Mutex<HashMap<u64, DiscoveryKind>>>,
+     pending_set: Arc<Mutex<HashMap<u64, String>>>,
+@@ -2687,7 +2688,10 @@ fn rollback_to_turn(result: &Value) -> u64 {
+ /// `ELICIT_PREFIX`-tagged key — so try the raw id first, then the prefixed form, so
+ /// a resolved notification clears either entry shape. `dispatch(AnswerPermission)`
+ /// passes the exact stored key (raw or prefixed), which the first lookup catches.
+-fn remove_pending_tool_approval(pending: &Arc<std::sync::Mutex<HashMap<String, String>>>, request_id: &str) {
++/// The open approvals by request id: the card's title and what it's about.
++type PendingApprovals = Arc<std::sync::Mutex<HashMap<String, (String, Option<ToolInput>)>>>;
++
++fn remove_pending_tool_approval(pending: &PendingApprovals, request_id: &str) {
+     let mut map = pending.lock().unwrap_or_else(|e| e.into_inner());
+     if map.remove(request_id).is_none() {
+         map.remove(&format!("{ELICIT_PREFIX}{request_id}"));
+@@ -2713,7 +2717,7 @@ async fn handle_reverse_rpc(
+     turn_gen: &Arc<AtomicU64>,
+     event_tx: &broadcast::Sender<SessionEnvelope>,
+     pending_auth_id: &Arc<Mutex<Option<Value>>>,
+-    pending_tool_approvals: &Arc<std::sync::Mutex<HashMap<String, String>>>,
++    pending_tool_approvals: &PendingApprovals,
+     stdin: &Arc<Mutex<Option<aionui_process::BoxedStdin>>>,
+ ) {
+     let cur = turn_gen.load(Ordering::SeqCst);
+@@ -2776,18 +2780,18 @@ async fn handle_reverse_rpc(
+             // raised before the client subscribed (or after a page reload) must be
+             // rebuildable, else the turn hangs waiting for an answer that can never be
+             // given. Keyed by the SAME request_id we surface, so a duplicate live+
+-            // recovered pair de-dups; the value is a safe title (the approval class,
+-            // NOT the command body — TIO-13). Cleared on serverRequest/resolved or
++            // recovered pair de-dups; the value is a safe title (the approval class)
++            // and the request's params, for the card only (TIO-13: never logged). Cleared on serverRequest/resolved or
+             // dispatch(AnswerPermission).
+             let title = if method == "item/fileChange/requestApproval" {
+                 "FileChange"
+             } else {
+                 "CommandExecution"
+             };
+-            pending_tool_approvals
+-                .lock()
+-                .unwrap_or_else(|e| e.into_inner())
+-                .insert(request_id.clone(), title.to_string());
++            pending_tool_approvals.lock().unwrap_or_else(|e| e.into_inner()).insert(
++                request_id.clone(),
++                (title.to_string(), frame.get("params").cloned().map(ToolInput)),
++            );
+             emit(
+                 event_tx,
+                 session_id,
+@@ -2832,11 +2836,11 @@ async fn handle_reverse_rpc(
+             });
+             // Register for REST recovery, keyed by the ELICIT_PREFIX-tagged request_id
+             // (the same id we surface + dispatch(AnswerPermission) answers). Title is
+-            // the safe approval class, not the elicitation message body (TIO-13).
+-            pending_tool_approvals
+-                .lock()
+-                .unwrap_or_else(|e| e.into_inner())
+-                .insert(request_id.clone(), "Elicitation".to_string());
++            // the safe approval class; the input is for the card only (TIO-13: never logged).
++            pending_tool_approvals.lock().unwrap_or_else(|e| e.into_inner()).insert(
++                request_id.clone(),
++                ("Elicitation".to_string(), Some(ToolInput(input.clone()))),
++            );
+             emit(
+                 event_tx,
+                 session_id,
+@@ -4753,16 +4757,17 @@ impl SessionBackend for CodexSessionBackend {
+     /// card's id==call_id==request_id, matching the live `Permission` frame so a
+     /// duplicate live+recovered pair de-dups. codex approvals carry no question
+     /// payload (AskUserQuestion is claude-only), so `questions` is always `None`;
+-    /// the raw command body is NOT exposed (TIO-13) — only the approval-class title.
++    /// `input` is what the live card showed (core-0051), and never logged (TIO-13).
+     fn pending_permission_requests(&self) -> Vec<PendingPermissionView> {
+         self.pending_tool_approvals
+             .lock()
+             .unwrap_or_else(|e| e.into_inner())
+             .iter()
+-            .map(|(request_id, title)| PendingPermissionView {
++            .map(|(request_id, (title, input))| PendingPermissionView {
+                 request_id: request_id.clone(),
+                 tool_name: title.clone(),
+                 questions: None,
++                input: input.clone(),
+             })
+             .collect()
+     }
+@@ -5428,6 +5433,11 @@ mod tests {
+         assert_eq!(open[0].request_id, request_id, "recovered id == live request_id");
+         assert_eq!(open[0].tool_name, "CommandExecution");
+         assert!(open[0].questions.is_none(), "codex approvals carry no question payload");
++        assert_eq!(
++            open[0].input,
++            Some(ToolInput(json!({ "command": "rm -rf /" }))),
++            "what the first card showed"
++        );
+ 
+         // ANSWER: dispatch(AnswerPermission) → the registry entry is dropped.
+         backend
+diff --git a/crates/aionui-session/src/backend/types.rs b/crates/aionui-session/src/backend/types.rs
+index e52c6e4085455b99665284fae93eb157cf2f4136..06365102df220e06efc257db3eae43867d7c590c 100644
+--- a/crates/aionui-session/src/backend/types.rs
++++ b/crates/aionui-session/src/backend/types.rs
+@@ -176,9 +176,7 @@ pub struct QuestionAnswer {
+ 
+ /// Read-only snapshot of ONE currently-open (unanswered) permission request, for
+ /// REST recovery (`GET /confirmations`) of a reloaded `waiting_confirmation`
+-/// conversation. Transient adapter-side state — NOT reducer/FSM/persisted. Carries
+-/// only the safe correlation + title surface (`request_id`/`tool_name`); the raw
+-/// tool `input` (command body / args) is deliberately NOT exposed (TIO-13).
++/// conversation. Transient adapter-side state — NOT reducer/FSM/persisted.
+ #[derive(Debug, Clone, PartialEq, Eq)]
+ pub struct PendingPermissionView {
+     /// The control correlation key (claude `request_id`); the recovery card's
+@@ -192,10 +190,12 @@ pub struct PendingPermissionView {
+     /// consumers re-wrap if they need the tool-input shape) when
+     /// `tool_name == "AskUserQuestion"`, else `None`. Lets the REST `/confirmations`
+     /// recovery path rebuild a question card symmetric to the live `ConfirmationAdded`
+-    /// frame (rather than degrading to an Allow/Deny permission card). Only
+-    /// AskUserQuestion carries `input` from the adapter, so this is `None` for every
++    /// frame (rather than degrading to an Allow/Deny permission card). `None` for every
+     /// ordinary tool.
+     pub questions: Option<serde_json::Value>,
++    /// AionDX core-0051: the `input` its `SessionEvent::Permission` carried, so the restored card shows what the first one did. TIO-13 holds:
++    /// the type doesn't print it. None for AskUserQuestion, which has `questions`.
++    pub input: Option<aionui_common::ToolInput>,
+ }
+ 
+ /// Per-command metadata (§C1). `client_msg_id` is the pending-queue correlation
+diff --git a/crates/aionui-team/tests/session_service_integration.rs b/crates/aionui-team/tests/session_service_integration.rs
+index 1767aada2ed0c5193d3534950cee8b21acf5d767..673f1a010fb85ebdd34216592c035c9f8718f136 100644
+--- a/crates/aionui-team/tests/session_service_integration.rs
++++ b/crates/aionui-team/tests/session_service_integration.rs
+@@ -1726,6 +1726,7 @@ fn confirmations_factory(count: usize) -> AgentFactory {
+                 description: format!("Confirm tool {idx}"),
+                 command_type: None,
+                 questions: None,
++                raw_input: None,
+                 options: vec![],
+             })
+             .collect::<Vec<_>>();

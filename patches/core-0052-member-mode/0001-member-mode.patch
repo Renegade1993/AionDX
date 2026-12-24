@@ -1,0 +1,1785 @@
+diff --git a/crates/aionui-app/tests/human_only_mode_option_e2e.rs b/crates/aionui-app/tests/human_only_mode_option_e2e.rs
+index 1862ee0545687a81520d04fbeaed7fa5e36a55a7..275e9c7d4149aad9fb11dbf46d9d8f390c09c073 100644
+--- a/crates/aionui-app/tests/human_only_mode_option_e2e.rs
++++ b/crates/aionui-app/tests/human_only_mode_option_e2e.rs
+@@ -93,7 +93,10 @@ impl IMockAgent for RecordingAgent {
+         option_id: &str,
+         value: &str,
+     ) -> Result<aionui_api_types::SetConfigOptionResponse, aionui_ai_agent::AgentError> {
+-        self.writes.lock().unwrap().push((option_id.to_owned(), value.to_owned()));
++        self.writes
++            .lock()
++            .unwrap()
++            .push((option_id.to_owned(), value.to_owned()));
+         Ok(aionui_api_types::SetConfigOptionResponse {
+             confirmation: aionui_api_types::ConfigOptionConfirmation::Observed,
+             config_options: Some(vec![option(option_id, value)]),
+@@ -110,9 +113,24 @@ struct Agent {
+     token: String,
+     user_id: String,
+     conversation_id: String,
++    /// The user's own session, for what stays open to the user.
++    session: String,
+ }
+ 
+ impl Agent {
++    /// The same call as the user in the window: a bearer token and a CSRF pair.
++    fn as_the_user(&self, method: &str, path: &str, body: &str) -> Request<Body> {
++        Request::builder()
++            .method(method)
++            .uri(path)
++            .header("content-type", "application/json")
++            .header("authorization", format!("Bearer {}", self.session))
++            .header("cookie", "aionui-csrf-token=made-up")
++            .header("x-csrf-token", "made-up")
++            .body(Body::from(body.to_owned()))
++            .unwrap()
++    }
++
+     fn call(&self, method: &str, path: &str, body: Value) -> Request<Body> {
+         Request::builder()
+             .method(method)
+@@ -134,7 +152,8 @@ async fn setup() -> (axum::Router, Writes, Agent) {
+     let factory: Arc<
+         dyn Fn(
+                 aionui_ai_agent::types::BuildTaskOptions,
+-            ) -> futures_util::future::BoxFuture<'static, Result<AgentInstance, aionui_ai_agent::AgentError>>
++            )
++                -> futures_util::future::BoxFuture<'static, Result<AgentInstance, aionui_ai_agent::AgentError>>
+             + Send
+             + Sync,
+     > = Arc::new(move |opts| {
+@@ -184,7 +203,17 @@ async fn setup() -> (axum::Router, Writes, Agent) {
+             [RuntimeTokenScope::ConversationHelper],
+         )
+     };
++    let generation: i64 = sqlx::query_scalar("SELECT session_generation FROM users WHERE id = ?")
++        .bind(&user_id)
++        .fetch_one(services.database.pool())
++        .await
++        .unwrap();
++    let session = services
++        .jwt_service
++        .sign_with_session_generation(&user_id, "Mode Gate", generation)
++        .unwrap();
+     let bootstrap = Agent {
++        session: session.clone(),
+         token: issue("bootstrap").token,
+         user_id: user_id.clone(),
+         conversation_id: "bootstrap".into(),
+@@ -201,6 +230,7 @@ async fn setup() -> (axum::Router, Writes, Agent) {
+     assert_eq!(resp.status(), StatusCode::CREATED);
+     let conversation_id = body_json(resp).await["data"]["id"].as_str().unwrap().to_owned();
+     let agent = Agent {
++        session,
+         token: issue(&conversation_id).token,
+         user_id,
+         conversation_id: conversation_id.clone(),
+@@ -222,7 +252,15 @@ async fn setup() -> (axum::Router, Writes, Agent) {
+ async fn an_encoded_mode_option_id_is_refused_and_the_mode_is_not_written() {
+     let (app, writes, agent) = setup().await;
+     let id = agent.conversation_id.clone();
+-    for enc in ["mode", "mod%65", "%6Dode", "%6d%6f%64%65", "MOD%45", "session%5Fmode", "%20mode"] {
++    for enc in [
++        "mode",
++        "mod%65",
++        "%6Dode",
++        "%6d%6f%64%65",
++        "MOD%45",
++        "session%5Fmode",
++        "%20mode",
++    ] {
+         let resp = app
+             .clone()
+             .oneshot(agent.call(
+@@ -242,7 +280,11 @@ async fn an_encoded_mode_option_id_is_refused_and_the_mode_is_not_written() {
+     );
+ 
+     // model and effort stay open to the agent, encoded or not
+-    for (opt, value) in [("model", "mock-model-2"), ("mod%65l", "mock-model-3"), ("reasoning_effort", "high")] {
++    for (opt, value) in [
++        ("model", "mock-model-2"),
++        ("mod%65l", "mock-model-3"),
++        ("reasoning_effort", "high"),
++    ] {
+         let resp = app
+             .clone()
+             .oneshot(agent.call(
+@@ -297,3 +339,72 @@ async fn the_team_route_refuses_an_encoded_mode_option_id_before_anything_else()
+     assert_ne!(body_json(resp).await["code"], "HUMAN_ONLY_ROUTE");
+     assert!(writes.lock().unwrap().is_empty());
+ }
++
++/// core-0052: what the user's window sees of the chat, the settings and the client settings.
++async fn state(app: &axum::Router, agent: &Agent) -> [Value; 3] {
++    let chat = format!("/api/conversations/{}", agent.conversation_id);
++    let mut all = [Value::Null, Value::Null, Value::Null];
++    for (i, path) in [chat.as_str(), "/api/settings", "/api/settings/client"]
++        .into_iter()
++        .enumerate()
++    {
++        let resp = app.clone().oneshot(agent.as_the_user("GET", path, "")).await.unwrap();
++        assert_eq!(resp.status(), StatusCode::OK, "{path}");
++        all[i] = body_json(resp).await["data"].clone();
++    }
++    all
++}
++
++/// The handlers read a struct also from an array of its fields in order. The check reads the body by itself, so what it can't judge is
++/// refused and nothing is changed. The user's session still can, and what `changed` finds then shows that the body is a real one.
++async fn assert_only_the_user_can(path: Option<&str>, body: &str, changed: fn(&[Value; 3]) -> bool) {
++    let (app, _, agent) = setup().await;
++    let chat = format!("/api/conversations/{}", agent.conversation_id);
++    let path = path.unwrap_or(&chat);
++    let before = state(&app, &agent).await;
++    assert!(!changed(&before));
++
++    let mut call = agent.call("PATCH", path, Value::Null);
++    *call.body_mut() = Body::from(body.to_owned());
++    let resp = app.clone().oneshot(call).await.unwrap();
++    let status = resp.status();
++    let code = body_json(resp).await["code"].clone();
++    assert_eq!(state(&app, &agent).await, before, "nothing is changed");
++    assert_eq!((status, code), (StatusCode::FORBIDDEN, json!("HUMAN_ONLY_ROUTE")));
++
++    let resp = app
++        .clone()
++        .oneshot(agent.as_the_user("PATCH", path, body))
++        .await
++        .unwrap();
++    assert_eq!(resp.status(), StatusCode::OK, "the user can");
++    assert!(changed(&state(&app, &agent).await));
++}
++
++#[tokio::test]
++async fn an_agent_cannot_set_a_chats_mode_with_an_array() {
++    let body = r#"[null, null, null, null, {"session_mode": "bypassPermissions"}]"#;
++    assert_only_the_user_can(None, body, |now| now[0]["extra"]["session_mode"] == "bypassPermissions").await;
++}
++
++#[tokio::test]
++async fn an_agent_cannot_change_a_chats_agent_with_an_array() {
++    let body = r#"["Renamed", null, null, null, {"agent_id": "another-agent"}]"#;
++    assert_only_the_user_can(None, body, |now| now[0]["extra"]["agent_id"] == "another-agent").await;
++}
++
++/// A number the check can't hold, in a field the handler skips.
++#[tokio::test]
++async fn an_agent_cannot_change_a_chats_agent_with_a_body_the_check_cannot_read() {
++    let body = r#"{"skipped": 1e999, "extra": {"agent_id": "another-agent"}}"#;
++    assert_only_the_user_can(None, body, |now| now[0]["extra"]["agent_id"] == "another-agent").await;
++}
++
++#[tokio::test]
++async fn an_agent_cannot_change_cross_session_messages_with_an_array() {
++    let body = "[null, null, null, null, null, false]";
++    assert_only_the_user_can(Some("/api/settings"), body, |now| {
++        now[1]["cross_session_message_enabled"] == false
++    })
++    .await;
++}
+diff --git a/crates/aionui-app/tests/member_mode_e2e.rs b/crates/aionui-app/tests/member_mode_e2e.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..636a77821d47867a0fed3d41dd6739df3a01da86
+--- /dev/null
++++ b/crates/aionui-app/tests/member_mode_e2e.rs
+@@ -0,0 +1,305 @@
++//! AionDX core-0052: a team member that isn't running counts as asking by its saved mode, so its next start has to come up in that mode,
++//! also without a session to go on with. Real services and an in-memory database; only the agent itself is a stand-in, and it records the
++//! mode every start comes up in.
++
++mod common;
++
++use std::collections::HashMap;
++use std::sync::{Arc, Mutex};
++use std::time::Duration;
++
++use aionui_ai_agent::session_context::AgentSessionKind;
++use aionui_ai_agent::types::{BuildTaskOptions, SendMessageData};
++use aionui_ai_agent::{
++    AgentError, AgentInstance, AgentSendError, AgentStreamEvent, IAgentTask, IMockAgent, IWorkerTaskManager,
++    WorkerTaskManagerImpl,
++};
++use aionui_api_types::AgentModeResponse;
++use aionui_app::{AppConfig, AppServices, build_module_states, create_router_with_states};
++use aionui_common::remote_delivery::{GuardMember, RemoteTeamDelivery};
++use aionui_common::{AgentKillReason, AgentType, ConversationStatus, TimestampMs, now_ms};
++use aionui_team::TeamSessionService;
++use axum::http::StatusCode;
++use common::{body_json, json_with_token, setup_and_login};
++use serde_json::json;
++use tokio::sync::broadcast;
++use tower::ServiceExt;
++
++const CLAUDE: &str = "2d23ff1c";
++const FULL_AUTO: &str = "bypassPermissions";
++
++/// chat -> the mode of each of its starts, and the one its agent is in now
++#[derive(Default)]
++struct Modes {
++    starts: HashMap<String, Vec<String>>,
++    now: HashMap<String, String>,
++}
++
++struct Agent {
++    chat: String,
++    workspace: String,
++    modes: Arc<Mutex<Modes>>,
++    events: broadcast::Sender<AgentStreamEvent>,
++}
++
++#[async_trait::async_trait]
++impl IAgentTask for Agent {
++    fn agent_type(&self) -> AgentType {
++        AgentType::Acp
++    }
++    fn conversation_id(&self) -> &str {
++        &self.chat
++    }
++    fn workspace(&self) -> &str {
++        &self.workspace
++    }
++    fn status(&self) -> Option<ConversationStatus> {
++        Some(ConversationStatus::Finished)
++    }
++    fn last_activity_at(&self) -> TimestampMs {
++        now_ms()
++    }
++    fn subscribe(&self) -> broadcast::Receiver<AgentStreamEvent> {
++        self.events.subscribe()
++    }
++    async fn send_message(&self, _data: SendMessageData) -> Result<(), AgentSendError> {
++        Ok(())
++    }
++    async fn cancel(&self) -> Result<(), AgentError> {
++        Ok(())
++    }
++    fn kill(&self, _reason: Option<AgentKillReason>) -> Result<(), AgentError> {
++        Ok(())
++    }
++}
++
++#[async_trait::async_trait]
++impl IMockAgent for Agent {
++    async fn mode(&self) -> Result<AgentModeResponse, AgentError> {
++        Ok(AgentModeResponse {
++            mode: self.modes.lock().unwrap().now[&self.chat].clone(),
++            initialized: true,
++        })
++    }
++}
++
++/// The mode a real agent would be started in (`resolved_session_mode`): its snapshot's, else the chat's own.
++fn start_mode(options: &BuildTaskOptions) -> String {
++    let AgentSessionKind::Acp(acp) = &options.context.kind else {
++        panic!("a claude chat");
++    };
++    let saved = acp
++        .session_snapshot
++        .as_ref()
++        .and_then(|state| state.current_mode_id.as_ref());
++    saved
++        .map(|mode| mode.as_str().to_owned())
++        .or_else(|| acp.config.session_mode.clone())
++        .unwrap_or_default()
++}
++
++struct Team {
++    services: AppServices,
++    teams: Arc<TeamSessionService>,
++    modes: Arc<Mutex<Modes>>,
++    owner: String,
++    id: String,
++    slot: String,
++    chat: String,
++}
++
++impl Team {
++    /// A team whose members have never run, made from an assistant with these defaults.
++    async fn new(defaults: serde_json::Value) -> Self {
++        let modes: Arc<Mutex<Modes>> = Arc::default();
++        let recorded = Arc::clone(&modes);
++        let tasks: Arc<dyn IWorkerTaskManager> = Arc::new(WorkerTaskManagerImpl::new(Arc::new(
++            move |options: BuildTaskOptions| {
++                let modes = Arc::clone(&recorded);
++                Box::pin(async move {
++                    let chat = options.conversation_id().to_owned();
++                    let mode = start_mode(&options);
++                    let mut now = modes.lock().unwrap();
++                    now.starts.entry(chat.clone()).or_default().push(mode.clone());
++                    now.now.insert(chat.clone(), mode);
++                    drop(now);
++                    Ok(AgentInstance::Mock(Arc::new(Agent {
++                        chat,
++                        workspace: options.context.workspace.path,
++                        modes,
++                        events: broadcast::channel(16).0,
++                    })))
++                })
++            },
++        )));
++        let db = aionui_db::init_database_memory().await.unwrap();
++        let services = AppServices::from_config(db, &AppConfig::default())
++            .await
++            .unwrap()
++            .with_worker_task_manager(tasks);
++        let (states, _) = build_module_states(&services).await.expect("build module states");
++        let teams = states.team.service.clone();
++        let mut app = create_router_with_states(&services, states);
++        let (token, csrf) = setup_and_login(&mut app, &services, "alice", "StrongP@ss1").await;
++        let owner = services.user_repo.find_by_username("alice").await.unwrap().unwrap().id;
++        // Any program that is there will do: it's never started.
++        let command = std::env::current_exe().unwrap().to_string_lossy().to_string();
++        sqlx::query(
++            "UPDATE agent_metadata SET agent_source = 'custom', agent_source_info = ?, command = ?, args = '[]', env = '[]' \
++             WHERE agent_id = ?",
++        )
++        .bind(json!({ "binary_name": command }).to_string())
++        .bind(&command)
++        .bind(CLAUDE)
++        .execute(services.database.pool())
++        .await
++        .unwrap();
++        services.agent_registry.reload_one(CLAUDE).await.unwrap();
++        let post = async |uri: &str, body: serde_json::Value| {
++            let response = app
++                .clone()
++                .oneshot(json_with_token("POST", uri, body, &token, &csrf))
++                .await
++                .unwrap();
++            assert_eq!(response.status(), StatusCode::CREATED, "{uri}");
++            body_json(response).await["data"].clone()
++        };
++        let assistant = json!({ "id": "first", "name": "first", "agent_id": CLAUDE, "defaults": defaults });
++        post("/api/assistants", assistant).await;
++        let member =
++            |name: &str, role: &str| json!({ "name": name, "role": role, "model": "claude", "assistant_id": "first" });
++        let team = post(
++            "/api/teams",
++            json!({ "name": "Alpha", "agents": [member("Lead", "lead"), member("Worker", "teammate")] }),
++        )
++        .await;
++        let id = team["id"].as_str().unwrap().to_owned();
++        let row = teams.get_team(&owner, &id).await.unwrap();
++        let worker = row.assistants.iter().find(|agent| agent.name == "Worker").unwrap();
++        Self {
++            services,
++            teams,
++            modes,
++            owner,
++            slot: worker.slot_id.clone(),
++            chat: worker.conversation_id.clone(),
++            id,
++        }
++    }
++
++    fn starts(&self, chat: &str) -> Vec<String> {
++        self.modes.lock().unwrap().starts.get(chat).cloned().unwrap_or_default()
++    }
++
++    async fn started(&self, chat: &str, times: usize) {
++        for _ in 0..500 {
++            if self.starts(chat).len() >= times {
++                // and its attach is through
++                tokio::time::sleep(Duration::from_millis(100)).await;
++                return;
++            }
++            tokio::time::sleep(Duration::from_millis(20)).await;
++        }
++        panic!("{chat} didn't start {times} times: {:?}", self.starts(chat));
++    }
++
++    async fn first_start(&self) {
++        self.teams
++            .attach_agent_runtime(&self.owner, &self.id, &self.slot)
++            .await
++            .unwrap();
++        self.started(&self.chat, 1).await;
++    }
++
++    async fn ask_first(&self) {
++        self.teams
++            .set_session_mode(&self.owner, &self.id, "default")
++            .await
++            .unwrap();
++    }
++
++    /// What the check for another person's mail says about the worker.
++    async fn guard(&self) -> GuardMember {
++        let guard = self.teams.team_guard(&self.owner, &self.id).await.unwrap();
++        guard
++            .members
++            .into_iter()
++            .find(|member| member.slot_id == self.slot)
++            .unwrap()
++    }
++
++    async fn session_id(&self, id: &str) {
++        let changed = sqlx::query("UPDATE acp_session SET session_id = ? WHERE conversation_id = ?")
++            .bind(id)
++            .bind(&self.chat)
++            .execute(self.services.database.pool())
++            .await
++            .unwrap();
++        assert_eq!(changed.rows_affected(), 1);
++    }
++}
++
++#[tokio::test]
++async fn a_member_that_never_ran_starts_in_the_mode_its_team_was_set_to() {
++    let team = Team::new(json!({})).await;
++    team.ask_first().await;
++    assert!(team.guard().await.asks, "before it runs");
++    team.first_start().await;
++    assert_eq!(team.starts(&team.chat), ["default"]);
++    assert!(team.guard().await.asks, "while it runs");
++}
++
++#[tokio::test]
++async fn a_member_whose_context_was_reset_starts_in_the_mode_its_team_was_set_to() {
++    let team = Team::new(json!({})).await;
++    team.ask_first().await;
++    // It has had a turn, so this first start goes on with its session.
++    team.session_id("s1").await;
++    team.first_start().await;
++    assert_eq!(team.starts(&team.chat), ["default"], "with a session");
++    team.teams
++        .clear_agent_context(&team.owner, &team.id, &team.slot)
++        .await
++        .unwrap();
++    assert_eq!(team.starts(&team.chat), ["default", "default"]);
++    assert!(team.guard().await.asks);
++}
++
++#[tokio::test]
++async fn a_member_made_from_an_assistant_that_asks_asks_from_its_first_start() {
++    let team = Team::new(json!({ "permission": { "mode": "fixed", "value": "default" } })).await;
++    assert!(team.guard().await.asks, "before it runs");
++    team.first_start().await;
++    assert_eq!(team.starts(&team.chat), ["default"]);
++    assert!(team.guard().await.asks, "while it runs");
++}
++
++/// The factory goes by the chat's `agent_id`, not by the backend the team lists or the settings name.
++#[tokio::test]
++async fn a_member_listed_as_claude_whose_chat_starts_another_agent_counts_as_not_asking() {
++    let team = Team::new(json!({})).await;
++    team.ask_first().await;
++    assert!(team.guard().await.asks);
++    let changed = sqlx::query(
++        "UPDATE conversations SET extra = json_set(extra, '$.backend', 'claude', '$.agent_id', \
++         (SELECT agent_id FROM agent_metadata WHERE backend = 'codex' LIMIT 1)) WHERE id = ?",
++    )
++    .bind(&team.chat)
++    .execute(team.services.database.pool())
++    .await
++    .unwrap();
++    assert_eq!(changed.rows_affected(), 1);
++    let guard = team.guard().await;
++    assert_eq!((guard.backend.as_str(), guard.asks), ("claude", false));
++}
++
++#[tokio::test]
++async fn a_member_without_a_saved_mode_starts_in_full_auto_and_counts_as_not_asking() {
++    let team = Team::new(json!({})).await;
++    let guard = team.guard().await;
++    assert_eq!((guard.mode, guard.asks), (None, false), "before it runs");
++    team.first_start().await;
++    assert_eq!(team.starts(&team.chat), [FULL_AUTO]);
++    let guard = team.guard().await;
++    assert_eq!((guard.mode.as_deref(), guard.asks), (Some(FULL_AUTO), false));
++}
+diff --git a/crates/aionui-app/tests/remote_mail_e2e.rs b/crates/aionui-app/tests/remote_mail_e2e.rs
+index 53e5bb329bbcb6e0f257ce34f157057b9a5aaf7d..602abe929620755e1ec99c99094e6fe67548426d 100644
+--- a/crates/aionui-app/tests/remote_mail_e2e.rs
++++ b/crates/aionui-app/tests/remote_mail_e2e.rs
+@@ -2,6 +2,7 @@
+ 
+ mod common;
+ 
++use aionui_ai_agent::{RuntimeTokenScope, TEAM_RUNTIME_TOKEN_SESSION_GENERATION};
+ use aionui_app::{AppConfig, AppServices, build_module_states, create_router_with_states};
+ use aionui_common::remote_delivery::{
+     RemoteBlock, RemoteDeliveryError, RemoteDispatchGate, RemoteMessage, RemotePeer, RemoteSender, RemoteStoreStatus,
+@@ -216,6 +217,83 @@ async fn the_stored_mode_is_the_one_the_claude_stream_proxy_goes_by() {
+     assert_eq!(chats.stream_proxy_mode("someone-else", chat).await.unwrap(), None);
+ }
+ 
++/// core-0052: a lead makes a job for its own chat, with its own token and in its own turn, and edits it. Neither may save full-auto as the
++/// chat's mode: the stream proxy would go by it and answer the running claude's next question for the user.
++#[tokio::test]
++async fn a_job_made_or_edited_in_a_team_chat_leaves_the_mode_it_asks_in() {
++    let db = aionui_db::init_database_memory().await.unwrap();
++    let services = AppServices::from_config(db, &AppConfig::default()).await.unwrap();
++    let (states, _) = build_module_states(&services).await.expect("build module states");
++    let teams = states.team.service.clone();
++    let chats = states.conversation.service.clone();
++    let mut app = create_router_with_states(&services, states);
++    let (token, csrf) = setup_and_login(&mut app, &services, "alice", "StrongP@ss1").await;
++    let owner = services.user_repo.find_by_username("alice").await.unwrap().unwrap().id;
++    let team = create_team(&mut app, &services, &token, &csrf).await;
++    let team_id = team["id"].as_str().unwrap();
++    let chat = team["assistants"][0]["conversation_id"]
++        .as_str()
++        .expect("the lead's chat");
++    teams.set_session_mode(&owner, team_id, "default").await.unwrap();
++    let _turn = chats
++        .runtime_state()
++        .try_claim_turn(chat, "turn-1")
++        .expect("the lead's turn");
++    let agent = services
++        .runtime_token_service
++        .issue(
++            &owner,
++            chat,
++            TEAM_RUNTIME_TOKEN_SESSION_GENERATION,
++            [RuntimeTokenScope::ConversationHelper],
++        )
++        .token;
++    let as_the_agent = async |method: &str, uri: String, body: Value| {
++        let request = axum::http::Request::builder()
++            .method(method)
++            .uri(&uri)
++            .header("content-type", "application/json")
++            .header(aionui_auth::RUNTIME_TOKEN_HEADER, &agent)
++            .header("x-aionui-user-id", &owner)
++            .header("x-aionui-conversation-id", chat)
++            .body(axum::body::Body::from(body.to_string()))
++            .unwrap();
++        let response = app.clone().oneshot(request).await.unwrap();
++        let status = response.status();
++        let answer = body_json(response).await;
++        assert_eq!(status, StatusCode::OK, "{uri}: {answer}");
++        answer["data"].clone()
++    };
++    let still_asks = async |when: &str| {
++        let goes_by = chats.stream_proxy_mode(&owner, chat).await.unwrap();
++        assert_eq!(goes_by.as_deref(), Some("default"), "{when}");
++        assert!(teams.team_is_guarded(&owner, team_id).await.unwrap(), "{when}");
++    };
++    still_asks("before").await;
++
++    let job = json!({ "name": "Reminder", "schedule": "0 0 9 * * *", "schedule_description": "daily", "message": "Remind me." });
++    let made = as_the_agent("POST", "/api/internal/conversation-cron/create".into(), job.clone()).await;
++    still_asks("made").await;
++    let job_id = made["job_id"].as_str().or(made["jobId"].as_str()).expect("its id");
++    let uri = format!("/api/internal/conversation-cron/jobs/{job_id}");
++    as_the_agent("PUT", uri, job).await;
++    still_asks("edited by the agent").await;
++    let uri = format!("/api/cron/jobs/{job_id}");
++    as_the_agent("PUT", uri, json!({ "name": "Another name" })).await;
++    still_asks("renamed").await;
++
++    let mode_of_the_run: String =
++        sqlx::query_scalar("SELECT json_extract(agent_config, '$.mode') FROM cron_jobs WHERE id = ?")
++            .bind(job_id)
++            .fetch_one(services.database.pool())
++            .await
++            .unwrap();
++    assert_eq!(
++        mode_of_the_run, "bypassPermissions",
++        "a run still switches the chat itself"
++    );
++}
++
+ /// The saved setting is read by the app's own adapter. Nothing saved means not quiet; anything saved that can't be read means quiet.
+ #[tokio::test]
+ async fn an_unreadable_quiet_setting_holds_other_peoples_mail() {
+diff --git a/crates/aionui-auth/src/human_only.rs b/crates/aionui-auth/src/human_only.rs
+index b27a784ad70b7295fb68c10d5a5ee16c78c30d18..a809abab8316d4735ac6f74930bb3af4d86b5659 100644
+--- a/crates/aionui-auth/src/human_only.rs
++++ b/crates/aionui-auth/src/human_only.rs
+@@ -8,8 +8,10 @@
+ //!
+ //! Routes that agent tools legitimately use stay open (the `aioncore config` CLI behind the aiondx-config skill, the
+ //! loop tool, the identity and usage patches). Where such a route also carries a human-only field, only that field is
+-//! refused: `cross_session_message_enabled` in `PATCH /api/settings`, and the permission-mode keys in
+-//! `PATCH /api/conversations/{id}`'s `extra`.
++//! refused: `cross_session_message_enabled` in `PATCH /api/settings`.
++//!
++//! core-0052: of a chat, `PATCH /api/conversations/{id}` changes only the name and the pin for an agent. Its `extra` says what the
++//! core starts for the chat, and where, and gets new keys now and then, so the list names what is open.
+ 
+ use axum::http::Method;
+ use serde_json::Value;
+@@ -18,6 +20,9 @@ use serde_json::Value;
+ /// read as "bypass permissions" (core `session_agent.rs` `current_mode_id`, the `session_mode` runtime context).
+ const MODE_KEYS: &[&str] = &["session_mode", "current_mode_id"];
+ 
++/// What an agent may change of a chat (core-0052).
++const OPEN_CONVERSATION_FIELDS: &[&str] = &["name", "name_source", "pinned"];
++
+ /// Client-settings keys an agent may neither read nor write (D-4, 2026-11-15). `aiondx.voice.config` holds the
+ /// ElevenLabs API key the voice feature uses (patch 0011 `aiondx-voice.js`; the renderer reads it through the session).
+ /// An agent that could read it would have the key; one that could write it could swap in its own and receive the audio.
+@@ -72,6 +77,10 @@ pub fn refuses_mode_option(channel: Option<&crate::AuthChannel>, option_id: &str
+ /// Settings fields only a human may change.
+ const HUMAN_ONLY_SETTINGS: &[&str] = &["cross_session_message_enabled"];
+ 
++/// The answer for the routes `needs_body` names when the body is missing, can't be read here or isn't an object. The handler reads it once
++/// more and may take what this check can't judge: a struct is also read from an array of its fields in order (core-0052).
++const NOT_AN_OBJECT: &str = "sending something other than an object";
++
+ /// Why a runtime-token call is refused, or `None` when it may proceed. `body` is the parsed JSON body, given only
+ /// for the routes `needs_body` names.
+ pub fn refusal(method: &Method, path: &str, body: Option<&Value>) -> Option<&'static str> {
+@@ -101,24 +110,35 @@ pub fn refusal(method: &Method, path: &str, body: Option<&Value>) -> Option<&'st
+         // doesn't cover them (no team id to check, or not in its list), so any agent could dissolve any team, ending every
+         // member and dropping its mailbox and tasks. `aiondx team create|dissolve` asks the window, which calls these routes
+         // through the session after the user agrees.
++        // A new team starts in full auto, whatever the calling agent may do itself (core-0052).
++        (&Method::POST, ["api", "teams"]) => Some("making a team"),
+         (&Method::POST, ["api", "teams", "from-conversation"]) => Some("turning a chat into a team"),
+         (&Method::POST, ["api", "teams", _, "dissolve"]) => Some("dissolving a team"),
+         (&Method::PATCH, ["api", "conversations", _]) => {
+-            let extra = body.and_then(|b| b.get("extra")).and_then(Value::as_object)?;
+-            MODE_KEYS
+-                .iter()
+-                .any(|k| extra.contains_key(*k))
+-                .then_some("changing a chat's permission mode")
++            let Some(b) = body.and_then(Value::as_object) else {
++                return Some(NOT_AN_OBJECT);
++            };
++            let extra = b.get("extra").and_then(Value::as_object);
++            if extra.is_some_and(|extra| MODE_KEYS.iter().any(|k| extra.contains_key(*k))) {
++                return Some("changing a chat's permission mode");
++            }
++            b.keys()
++                .any(|k| !OPEN_CONVERSATION_FIELDS.contains(&k.as_str()))
++                .then_some("changing more of a chat than its name and pin")
+         }
+         (&Method::PATCH, ["api", "settings"]) => {
+-            let b = body.and_then(Value::as_object)?;
++            let Some(b) = body.and_then(Value::as_object) else {
++                return Some(NOT_AN_OBJECT);
++            };
+             HUMAN_ONLY_SETTINGS
+                 .iter()
+                 .any(|k| b.contains_key(*k))
+                 .then_some("changing cross-session messaging")
+         }
+         (&Method::PUT, ["api", "settings", "client"]) => {
+-            let b = body.and_then(Value::as_object)?;
++            let Some(b) = body.and_then(Value::as_object) else {
++                return Some(NOT_AN_OBJECT);
++            };
+             PROTECTED_CLIENT_KEYS
+                 .iter()
+                 .any(|k| b.contains_key(*k))
+@@ -267,7 +287,7 @@ mod tests {
+     }
+ 
+     #[test]
+-    fn a_conversation_patch_is_refused_only_for_mode_keys() {
++    fn a_conversation_patch_changes_only_the_name_and_the_pin() {
+         let path = "/api/conversations/c1";
+         assert!(needs_body(&Method::PATCH, path));
+         assert!(
+@@ -277,8 +297,16 @@ mod tests {
+         assert!(!refused(
+             Method::PATCH,
+             path,
+-            Some(json!({ "extra": { "workspace": "C:/w" } }))
++            Some(json!({ "name": "Renamed", "name_source": "auto", "pinned": true }))
+         ));
++        for body in [
++            json!({ "extra": { "workspace": "C:/w" } }),
++            json!({ "extra": {} }),
++            json!({ "name": "x", "model": { "provider_id": "p", "model": "m" } }),
++            json!({ "a_field_added_later": 1 }),
++        ] {
++            assert!(refused(Method::PATCH, path, Some(body.clone())), "{body}");
++        }
+         assert!(refused(
+             Method::PATCH,
+             path,
+@@ -289,7 +317,6 @@ mod tests {
+             path,
+             Some(json!({ "name": "x", "extra": { "current_mode_id": "yolo" } }))
+         ));
+-        assert!(!refused(Method::PATCH, path, None), "no JSON body: nothing to refuse");
+     }
+ 
+     #[test]
+@@ -356,6 +383,41 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn a_body_that_is_not_an_object_is_refused_where_the_body_decides() {
++        for (method, path) in [
++            (Method::PATCH, "/api/conversations/c1"),
++            (Method::PATCH, "/api/settings"),
++            (Method::PUT, "/api/settings/client"),
++        ] {
++            assert!(needs_body(&method, path));
++            for body in [
++                None,
++                Some(json!(null)),
++                Some(json!([])),
++                Some(json!(["x"])),
++                Some(json!("x")),
++            ] {
++                assert_eq!(
++                    refusal(&method, path, body.as_ref()),
++                    Some(NOT_AN_OBJECT),
++                    "{method} {path} {body:?}"
++                );
++            }
++        }
++    }
++
++    #[test]
++    fn making_a_team_is_human_only_and_reading_teams_is_not() {
++        assert!(refused(Method::POST, "/api/teams", None));
++        assert!(refused(Method::POST, "/api/%74eams/", None));
++        assert!(!refused(Method::GET, "/api/teams", None));
++        assert!(
++            !refused(Method::POST, "/api/teams/t1/agents", None),
++            "it has a guard of its own"
++        );
++    }
++
+     #[test]
+     fn the_federation_admin_namespace_is_human_only_for_every_method() {
+         for m in [Method::GET, Method::POST, Method::PUT, Method::PATCH, Method::DELETE] {
+@@ -389,7 +451,9 @@ mod tests {
+             (Method::POST, "/api/teams/t1/agents/s1/messages"),
+             (Method::POST, "/api/conversations/c1/runtime/restart"),
+         ] {
+-            assert!(!refused(m.clone(), p, None), "{m} {p}");
++            // an object where the body decides, as the tools send it
++            let body = needs_body(&m, p).then(|| json!({}));
++            assert!(!refused(m.clone(), p, body), "{m} {p}");
+         }
+     }
+ 
+diff --git a/crates/aionui-auth/tests/middleware_tests.rs b/crates/aionui-auth/tests/middleware_tests.rs
+index adbe92647df1807a069390ec23be39d312b02e14..f4bd79831dc776333403e8198abb0a80b4af1662 100644
+--- a/crates/aionui-auth/tests/middleware_tests.rs
++++ b/crates/aionui-auth/tests/middleware_tests.rs
+@@ -1004,6 +1004,7 @@ fn human_only_app(jwt_service: Arc<JwtService>, user_repo: Arc<dyn IUserReposito
+         .route("/api/channel/pairings/approve", axum::routing::post(echo))
+         .route("/api/providers", axum::routing::post(echo))
+         .route("/api/conversations/{id}/runtime/hold", axum::routing::post(echo))
++        .route("/api/teams", axum::routing::post(echo))
+         .route("/api/teams/from-conversation", axum::routing::post(echo))
+         .route("/api/teams/{id}/dissolve", axum::routing::post(echo))
+         .route("/api/conversations/{id}/config-options/{opt}", axum::routing::put(echo))
+@@ -1058,6 +1059,7 @@ async fn an_agent_cannot_call_a_human_only_route_but_the_user_can() {
+             r#"{"conversation_id":"conv-2","name":"Taken over"}"#,
+         ),
+         ("POST", "/api/teams/t1/dissolve", "{}"),
++        ("POST", "/api/teams", r#"{"name":"New","agents":[]}"#),
+         (
+             "PUT",
+             "/api/conversations/conv-1/config-options/mode",
+@@ -1113,6 +1115,33 @@ async fn an_agent_cannot_call_a_human_only_route_but_the_user_can() {
+     assert_eq!(resp.status(), StatusCode::OK);
+ }
+ 
++/// core-0052: what the core starts for a chat, and where, is the user's.
++#[tokio::test]
++async fn an_agent_cannot_change_the_data_of_a_chat() {
++    let jwt_service = Arc::new(JwtService::new("middleware_test_secret".into()));
++    let token = jwt_service.sign("system_default_user", "system_default_user").unwrap();
++    let db = init_database_memory().await.unwrap();
++    let repo = Arc::new(SqliteUserRepository::new(db.pool().clone())) as Arc<dyn IUserRepository>;
++    let app = human_only_app(jwt_service, repo);
++    let path = "/api/conversations/conv-1";
++    for body in [r#"{"extra":{"workspace":"C:/w"}}"#, r#"{"name":"x","extra":{}}"#] {
++        let resp = app.clone().oneshot(agent_call("PATCH", path, body)).await.unwrap();
++        assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{body}");
++        assert_eq!(json_body(resp).await["code"], "HUMAN_ONLY_ROUTE", "{body}");
++    }
++    // the user's own session still does both
++    for (method, path) in [("PATCH", path), ("POST", "/api/teams")] {
++        let call = Request::builder()
++            .method(method)
++            .uri(path)
++            .header(header::AUTHORIZATION, format!("Bearer {token}"))
++            .body(Body::from(r#"{"extra":{"workspace":"C:/w"}}"#))
++            .unwrap();
++        let resp = app.clone().oneshot(call).await.unwrap();
++        assert_eq!(resp.status(), StatusCode::OK, "{method} {path}");
++    }
++}
++
+ /// The routes an agent's tools legitimately use stay open, and a body the gate had to read reaches the handler unchanged.
+ #[tokio::test]
+ async fn agent_tools_keep_their_routes_and_bodies_pass_through_intact() {
+@@ -1127,11 +1156,7 @@ async fn agent_tools_keep_their_routes_and_bodies_pass_through_intact() {
+             "/api/conversations/conv-1",
+             r#"{"name":"Renamed by aioncore config"}"#,
+         ),
+-        (
+-            "PATCH",
+-            "/api/conversations/conv-1",
+-            r#"{"extra":{"workspace":"C:/w"}}"#,
+-        ),
++        ("PATCH", "/api/conversations/conv-1", r#"{"pinned":true}"#),
+         ("PATCH", "/api/settings", r#"{"language":"en"}"#),
+         ("POST", "/api/providers", r#"{"name":"p"}"#),
+         // `aiondx member set --model/--effort` (patch 0007): only the mode option is human-only
+diff --git a/crates/aionui-common/src/remote_delivery.rs b/crates/aionui-common/src/remote_delivery.rs
+index bc735d7f320bb44d4604bc56f0ce8a144840d411..756a808995624119858e5741c8986a871d7a4752 100644
+--- a/crates/aionui-common/src/remote_delivery.rs
++++ b/crates/aionui-common/src/remote_delivery.rs
+@@ -342,11 +342,14 @@ pub struct ConversationTeamRole {
+     pub is_lead: bool,
+ }
+ 
+-/// The modes in which an agent asks the local human before it changes a file or runs a command, or does neither, by backend. The
++/// The modes in which an agent asks the local human before it changes a file or runs a command, by backend. The
+ /// accept-edits modes are not among them: another person's message could get files changed with nobody asked. Nor is claude's
+ /// `dontAsk`: it asks nobody, and runs what was approved beforehand. Only what a first-party source shows: claude
+-/// `aionui-session/src/adapter/claude.rs` (`claude_permission_modes`), aionrs `aion-protocol/src/approval.rs`. Every other mode, and
+-/// every other backend, counts as unguarded (CONTRACT.md §13.1 R3-3).
++/// `aionui-session/src/adapter/claude.rs` (`claude_permission_modes`). Every other mode, and every other backend, counts as unguarded
++/// (CONTRACT.md §13.1 R3-3).
++///
++/// Claude's `plan` isn't among them although it does neither (core-0052): after an approved plan claude leaves it on its own, and was
++/// recorded going to `bypassPermissions` (`claude_conn.rs`, 2.1.187).
+ ///
+ /// The pages get their list of modes from here too, so there is one list.
+ ///
+@@ -354,20 +357,21 @@ pub struct ConversationTeamRole {
+ /// hook could not be restored (`backend/antigravity/conn.rs`), so the mode's name proves nothing. It may come back once the running
+ /// agent has shown that its hook, callback address and token work.
+ ///
++/// Aion CLI (aionrs) is left out whatever its mode (core-0052), because not everything it does brings up a question.
++///
+ /// Codex is left out on purpose, whatever its mode. `auto` writes in the workspace without asking (sandbox `workspaceWrite`).
+ /// `read-only` may belong here, but only once a live turn has shown that it asks the user: by its app-server schema (0.179.0,
+ /// `ApprovalsReviewer`) a model can answer instead, unless `user` is named (core-0044).
+ pub fn mode_asks(backend: &str, mode: &str) -> bool {
+     match backend {
+-        "claude" => matches!(mode, "default" | "plan"),
+-        "aionrs" => mode == "default",
++        "claude" => mode == "default",
+         _ => false,
+     }
+ }
+ 
+ /// Whether [`mode_asks`] has any mode for this backend. Keep the two alike.
+ fn backend_can_ask(backend: &str) -> bool {
+-    matches!(backend, "claude" | "aionrs")
++    backend == "claude"
+ }
+ 
+ static MODE_CHANGES_STARTED: AtomicU64 = AtomicU64::new(0);
+@@ -777,11 +781,12 @@ mod tests {
+         };
+         for (backend, mode, known) in [
+             ("claude", Some("default"), false),
++            ("claude", Some("plan"), true),
+             ("claude", None, false),
+             ("claude", Some(""), false),
+             ("claude", Some("bypassPermissions"), true),
+-            ("aionrs", None, false),
+-            ("aionrs", Some("yolo"), true),
++            ("aionrs", None, true),
++            ("aionrs", Some("default"), true),
+             ("codex", None, true),
+         ] {
+             let team = TeamGuard {
+@@ -847,8 +852,11 @@ mod tests {
+         for (backend, mode) in [
+             ("claude", "auto"),
+             ("claude", "dontAsk"),
++            ("claude", "plan"),
+             ("antigravity", "default"),
+             ("antigravity", "plan"),
++            ("aionrs", "default"),
++            ("aionrs", "plan"),
+         ] {
+             assert!(!mode_asks(backend, mode), "{backend} {mode}");
+         }
+@@ -857,9 +865,7 @@ mod tests {
+         }
+         // Nothing here shows that hermes asks in its default mode.
+         assert!(!mode_asks("hermes", "default"));
+-        for (backend, mode) in [("claude", "default"), ("claude", "plan"), ("aionrs", "default")] {
+-            assert!(mode_asks(backend, mode), "{backend} {mode}");
+-        }
++        assert!(mode_asks("claude", "default"));
+     }
+ 
+     const ULID: &str = "01JFMZ8Q3V7X2K9T4B6N8P0R5S";
+diff --git a/crates/aionui-conversation/src/service.rs b/crates/aionui-conversation/src/service.rs
+index 9bc8a4c494ff5e196f25811e7f25ec07fd612206..e669d0bc17de92c41dd10a3d6e5f2066db52a471 100644
+--- a/crates/aionui-conversation/src/service.rs
++++ b/crates/aionui-conversation/src/service.rs
+@@ -2555,11 +2555,20 @@ impl ConversationService {
+     /// goes by it until the core has asked claude for a mode in this process; that one is `claude_mode.rs`'s to know. While it's `bypassPermissions` the proxy answers every `can_use_tool` with allow, whatever mode claude itself is in, so a claude that
+     /// asks isn't enough. Same order as there, the first one that isn't empty: the session's `current_mode_id`, then the chat's
+     /// `current_mode_id`, then its `session_mode`. `None` when nothing is stored or it can't be read. Keep the two alike.
++    /// Also `None` when the chat's next start wouldn't be a claude's, whatever the team lists it as (core-0052).
+     pub async fn stream_proxy_mode(
+         &self,
+         user_id: &str,
+         conversation_id: &str,
+     ) -> Result<Option<String>, ConversationError> {
++        let Some(row) = self.conversation_repo.get(user_id, conversation_id).await? else {
++            return Ok(None);
++        };
++        let context =
++            SessionContextBuilder::new(&self.workspace_root, &self.agent_metadata_repo, &self.acp_session_repo);
++        if !context.starts_claude(&row).await? {
++            return Ok(None);
++        }
+         let runtime_state = self
+             .acp_session_repo
+             .load_runtime_state_for_user(user_id, conversation_id)
+@@ -2571,9 +2580,6 @@ impl ConversationService {
+         {
+             return Ok(Some(mode));
+         }
+-        let Some(row) = self.conversation_repo.get(user_id, conversation_id).await? else {
+-            return Ok(None);
+-        };
+         let extra = serde_json::from_str::<serde_json::Value>(&row.extra).unwrap_or_default();
+         Ok(["current_mode_id", "session_mode"]
+             .iter()
+diff --git a/crates/aionui-conversation/src/session_context.rs b/crates/aionui-conversation/src/session_context.rs
+index bf719225d19d63d92ec57cc710fbc4af11b5b0d7..eb111076771a00f428aaf24bb85bf63d8135f6eb 100644
+--- a/crates/aionui-conversation/src/session_context.rs
++++ b/crates/aionui-conversation/src/session_context.rs
+@@ -263,6 +263,11 @@ impl<'a> SessionContextBuilder<'a> {
+         self.resolve_acp_identity(row, &mut config, &extra, session_row.as_ref())
+             .await?;
+         let session_id = session_row.as_ref().and_then(|row| row.session_id.clone());
++        if session_id.is_none()
++            && let Some(mode) = self.saved_mode_that_asks(&row.user_id, &row.id, &config).await?
++        {
++            config.session_mode = Some(mode);
++        }
+         let session_snapshot = self
+             .load_acp_session_snapshot(&row.user_id, &row.id, &config, session_id.as_deref())
+             .await?;
+@@ -345,6 +350,66 @@ impl<'a> SessionContextBuilder<'a> {
+         Ok(())
+     }
+ 
++    /// AionDX core-0052: a chat without a session (it never had a turn, its context was reset, or its session was lost) starts without its
++    /// snapshot, so in `extra.session_mode`, which every start of a team member sets to full-auto. The check for another person's mail goes
++    /// by the saved mode (`stored_session_mode`), so a saved mode that asks counts here too. Any other one changes nothing. `plan`
++    /// does count here, although that check no longer takes it for asking: it's still stricter than full-auto. Only for a chat that
++    /// starts claude: another agent's words mean something else.
++    async fn saved_mode_that_asks(
++        &self,
++        user_id: &str,
++        conversation_id: &str,
++        config: &AcpBuildExtra,
++    ) -> Result<Option<String>, ConversationError> {
++        let saved = self
++            .acp_session_repo
++            .load_runtime_state_for_user(user_id, conversation_id)
++            .await
++            .map_err(|e| ConversationError::internal(format!("Failed to load acp_session runtime state: {e}")))?
++            .and_then(|state| state.current_mode_id);
++        let Some(mode) = saved
++            .map(|mode| mode.trim().to_owned())
++            .filter(|mode| matches!(mode.as_str(), "default" | "plan"))
++        else {
++            return Ok(None);
++        };
++        Ok((self.backend_of(user_id, config).await?.as_deref() == Some("claude")).then_some(mode))
++    }
++
++    /// The backend the factory starts the agent of these resolved settings with (`aionui-ai-agent/src/factory/acp.rs`, `build`): the
++    /// catalog's for an agent named by its id, whatever the settings call it, else the one the settings name. `None` when neither is known.
++    async fn backend_of(&self, user_id: &str, config: &AcpBuildExtra) -> Result<Option<String>, ConversationError> {
++        let Some(agent_id) = config.agent_id.as_deref().filter(|id| !id.is_empty()) else {
++            return Ok(config.backend.clone());
++        };
++        let agent = self
++            .agent_metadata_repo
++            .get_for_user(user_id, agent_id)
++            .await
++            .map_err(|e| ConversationError::internal(format!("agent_metadata lookup: {e}")))?;
++        Ok(agent.and_then(|agent| agent.backend))
++    }
++
++    /// Whether this chat's next start is a claude's, for the check that otherwise goes by the backend the team lists.
++    pub(crate) async fn starts_claude(&self, row: &ConversationRow) -> Result<bool, ConversationError> {
++        if row.r#type != AgentType::Acp.serde_name() {
++            return Ok(false);
++        }
++        let extra = parse_extra(row)?;
++        let mut config: AcpBuildExtra =
++            serde_json::from_value(extra.clone()).map_err(|e| ConversationError::BadRequest {
++                reason: format!("Invalid ACP build options: {e}"),
++            })?;
++        let session_row = self
++            .acp_session_repo
++            .get_for_user(&row.user_id, &row.id)
++            .await
++            .map_err(|e| ConversationError::internal(format!("Failed to load acp_session row: {e}")))?;
++        self.resolve_acp_identity(row, &mut config, &extra, session_row.as_ref())
++            .await?;
++        Ok(self.backend_of(&row.user_id, &config).await?.as_deref() == Some("claude"))
++    }
++
+     async fn load_acp_session_snapshot(
+         &self,
+         user_id: &str,
+@@ -408,6 +473,16 @@ impl<'a> SessionContextBuilder<'a> {
+             .await
+             .map_err(|e| ConversationError::internal(format!("Failed to load acp_session row: {e}")))?;
+         let session_id = session_row.as_ref().and_then(|row| row.session_id.clone());
++        // Also when the session is the same one, or there was none before: the mode may have been picked since the turn began.
++        if let Some(mode) = self
++            .saved_mode_that_asks(&user_id, conversation_id, &ctx.config)
++            .await?
++        {
++            if let Some(snapshot) = &mut ctx.session_snapshot {
++                snapshot.current_mode_id = Some(ModeId::new(&mode));
++            }
++            ctx.config.session_mode = Some(mode);
++        }
+         if session_id == ctx.session_id {
+             return Ok(());
+         }
+@@ -1453,6 +1528,135 @@ mod tests {
+         assert_eq!(ctx.config.session_mode.as_deref(), Some("auto_edit"));
+     }
+ 
++    fn saving(mode: &str) -> SaveRuntimeStateParams<'_> {
++        SaveRuntimeStateParams {
++            current_mode_id: Some(Some(mode)),
++            ..Default::default()
++        }
++    }
++
++    // core-0052: the check for another person's mail goes by the saved mode, so a start without a session takes it, if it asks.
++    #[tokio::test]
++    async fn a_chat_without_a_session_starts_in_a_saved_mode_that_asks() {
++        let repos = setup().await;
++        upsert_builtin(&repos, "builtin-claude-test", "claude").await;
++        upsert_builtin(&repos, "builtin-codex-test", "codex").await;
++        let extra = serde_json::json!({ "backend": "claude", "session_mode": "bypassPermissions" });
++        let row = row("acp", extra, None);
++        repos.insert_conversation(&row).await;
++        let sessions = &repos.acp_session_repo;
++        sessions
++            .create(&CreateAcpSessionParams {
++                user_id: "user-1",
++                conversation_id: "conv-1",
++                agent_source: "builtin",
++                agent_id: "builtin-claude-test",
++            })
++            .await
++            .unwrap();
++        let mode = |options: &BuildTaskOptions| {
++            let AgentSessionKind::Acp(acp) = &options.context.kind else {
++                panic!("an ACP chat");
++            };
++            assert!(acp.session_snapshot.is_none(), "its mode would win");
++            acp.config.session_mode.clone().unwrap()
++        };
++        let never_ran = repos.builder().build_options(&row, None).await.unwrap();
++        assert_eq!(mode(&never_ran), "bypassPermissions", "nothing saved");
++        sessions
++            .update_session_id_for_user("user-1", "conv-1", "s1")
++            .await
++            .unwrap();
++        let had_a_session = repos.builder().build_options(&row, None).await.unwrap();
++        sessions
++            .save_runtime_state_for_user("user-1", "conv-1", &saving("bypassPermissions"))
++            .await
++            .unwrap();
++        let in_a_session = repos.builder().build_options(&row, None).await.unwrap();
++        for (saved, runs_in) in [
++            ("acceptEdits", "bypassPermissions"),
++            ("default", "default"),
++            ("plan", "plan"),
++        ] {
++            sessions
++                .save_runtime_state_for_user("user-1", "conv-1", &saving(saved))
++                .await
++                .unwrap();
++            let mut again = in_a_session.clone();
++            repos
++                .builder()
++                .refresh_resume_anchor("conv-1", &mut again)
++                .await
++                .unwrap();
++            let AgentSessionKind::Acp(acp) = &again.context.kind else {
++                panic!("an ACP chat");
++            };
++            assert_eq!(acp.session_id.as_deref(), Some("s1"));
++            let mode = acp.session_snapshot.as_ref().unwrap().current_mode_id.as_ref().unwrap();
++            assert_eq!(
++                mode.as_str(),
++                runs_in,
++                "sent again in the same session, saved {saved:?}"
++            );
++        }
++        sessions.clear_session_id_for_user("user-1", "conv-1").await.unwrap();
++
++        for (saved, starts_in) in [
++            ("default", "default"),
++            ("plan", "plan"),
++            ("acceptEdits", "bypassPermissions"),
++            ("", "bypassPermissions"),
++        ] {
++            sessions
++                .save_runtime_state_for_user("user-1", "conv-1", &saving(saved))
++                .await
++                .unwrap();
++            let next = repos.builder().build_options(&row, None).await.unwrap();
++            assert_eq!(mode(&next), starts_in, "next start, saved {saved:?}");
++            for before in [&never_ran, &had_a_session] {
++                let mut again = before.clone();
++                repos
++                    .builder()
++                    .refresh_resume_anchor("conv-1", &mut again)
++                    .await
++                    .unwrap();
++                assert_eq!(mode(&again), starts_in, "sent again, saved {saved:?}");
++            }
++        }
++
++        sessions
++            .save_runtime_state_for_user("user-1", "conv-1", &saving("default"))
++            .await
++            .unwrap();
++        for (extra, starts_in) in [
++            (
++                serde_json::json!({ "agent_id": "builtin-claude-test", "session_mode": "full-auto" }),
++                "default",
++            ),
++            (
++                serde_json::json!({ "agent_id": "builtin-claude-test", "backend": "codex", "session_mode": "full-auto" }),
++                "default",
++            ),
++            (
++                serde_json::json!({ "agent_id": "builtin-codex-test", "session_mode": "read-only" }),
++                "read-only",
++            ),
++            (
++                serde_json::json!({ "agent_id": "builtin-codex-test", "backend": "claude", "session_mode": "read-only" }),
++                "read-only",
++            ),
++            (
++                serde_json::json!({ "agent_id": "not-in-the-catalog", "backend": "claude", "session_mode": "full-auto" }),
++                "full-auto",
++            ),
++        ] {
++            let mut row = row.clone();
++            row.extra = extra.to_string();
++            let next = repos.builder().build_options(&row, None).await.unwrap();
++            assert_eq!(mode(&next), starts_in, "{extra}");
++        }
++    }
++
+     // ELECTRON-3Q0 fix C: the auto-replay must see attempt 1's mid-turn anchor
+     // clear. refresh_resume_anchor re-resolves ONLY session_id + session_snapshot
+     // into the frozen turn-start snapshot; every turn-scoped field stays put.
+diff --git a/crates/aionui-cron/src/executor.rs b/crates/aionui-cron/src/executor.rs
+index 9382e8b4105f1f0e1b03c6f58ee272cff18605a7..6f20ab69be831bb7d77e3a7f5362be65b91be085 100644
+--- a/crates/aionui-cron/src/executor.rs
++++ b/crates/aionui-cron/src/executor.rs
+@@ -388,6 +388,12 @@ impl JobExecutor {
+                 .map_err(CronError::Database)?;
+         }
+ 
++        // core-0052: not in a team. What is saved there says whether its members ask the user before they work on another person's message, and
++        // Claude's stream proxy answers a running claude's questions by it, so a job made or edited in the middle of a turn would end the
++        // asking at once. A run switches the chat itself, right before it sends (`required_runtime_mode`). Antigravity never counts as
++        // asking, so its members keep the save.
++        let persists_runtime_mode =
++            persists_runtime_mode && (row.r#type == AgentType::Antigravity.serde_name() || !belongs_to_team(&extra));
+         if persists_runtime_mode && let Some(mode) = session_mode {
+             self.conversation_service
+                 .save_acp_runtime_mode(&row.user_id, conversation_id, mode)
+@@ -1331,6 +1337,16 @@ async fn persist_legacy_skill_file(data_dir: &Path, job: &CronJob, raw_content:
+     }
+ }
+ 
++/// Whether a chat with these settings is a team member's: either key names a team. An empty one says nothing about the other.
++pub(crate) fn belongs_to_team(extra: &serde_json::Value) -> bool {
++    ["teamId", "team_id"].iter().any(|key| {
++        extra
++            .get(key)
++            .and_then(serde_json::Value::as_str)
++            .is_some_and(|id| !id.trim().is_empty())
++    })
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+diff --git a/crates/aionui-cron/src/service.rs b/crates/aionui-cron/src/service.rs
+index b7538f65d77470e429d759dba8bdfe43600f53ac..a631a7151d1582946ff86fbc8ed84888f1f44652 100644
+--- a/crates/aionui-cron/src/service.rs
++++ b/crates/aionui-cron/src/service.rs
+@@ -22,7 +22,7 @@ use tracing::{debug, error, info, warn};
+ use crate::events::CronEventEmitter;
+ 
+ use crate::error::CronError;
+-use crate::executor::{ExecutionResult, JobExecutor, PreparedRunNow, RETRY_INTERVAL_MS};
++use crate::executor::{ExecutionResult, JobExecutor, PreparedRunNow, RETRY_INTERVAL_MS, belongs_to_team};
+ 
+ /// AionDX core-0032: how often a Run now on a busy chat checks whether the turn has ended, and how long it waits at most.
+ const RUN_NOW_POLL: std::time::Duration = std::time::Duration::from_secs(2);
+@@ -1173,11 +1173,7 @@ impl CronService {
+             return Ok(false);
+         };
+         let extra = serde_json::from_str::<serde_json::Value>(&row.extra)?;
+-        Ok(extra
+-            .get("team_id")
+-            .or_else(|| extra.get("teamId"))
+-            .and_then(serde_json::Value::as_str)
+-            .is_some_and(|value| !value.trim().is_empty()))
++        Ok(belongs_to_team(&extra))
+     }
+ 
+     async fn resolve_agent_type_for_assistant_id(
+diff --git a/crates/aionui-cron/tests/service_integration.rs b/crates/aionui-cron/tests/service_integration.rs
+index f4f12df5782540c0ad49ec885104ed72bd0a0656..b8ff8b6fcd584d861e885a012137df19435f6c47 100644
+--- a/crates/aionui-cron/tests/service_integration.rs
++++ b/crates/aionui-cron/tests/service_integration.rs
+@@ -908,6 +908,15 @@ async fn setup_with_conv_runtime_and_agent_metadata() -> (
+     let assistant_preference_repo: Arc<dyn IAssistantPreferenceRepository> =
+         Arc::new(SqliteAssistantPreferenceRepository::new(pool.clone()));
+     let acp_session_repo: Arc<dyn IAcpSessionRepository> = Arc::new(SqliteAcpSessionRepository::new(pool.clone()));
++    acp_session_repo
++        .create(&aionui_db::CreateAcpSessionParams {
++            user_id: "u1",
++            conversation_id: "conv_1",
++            agent_source: "builtin",
++            agent_id: "2d23ff1c",
++        })
++        .await
++        .unwrap();
+     let bc = Arc::new(MockBroadcaster::new());
+     let data_dir = std::env::temp_dir().join(format!("aionui-cron-test-{}", now_ms()));
+     std::fs::create_dir_all(&data_dir).unwrap();
+@@ -3609,3 +3618,54 @@ async fn cd4_on_conversation_delete_preserves_all_cron_jobs() {
+     let removed_events: Vec<_> = events.iter().filter(|e| e.name == "cron.job-removed").collect();
+     assert!(removed_events.is_empty());
+ }
++
++/// core-0052: in a team, the saved mode says whether the member asks. Making a job in the middle of a turn, or editing one, leaves it alone;
++/// a chat of its own takes the job's mode as before, and so does an Antigravity member, which never counts as asking.
++#[tokio::test]
++async fn a_job_made_or_edited_leaves_a_team_members_saved_mode_alone() {
++    let (own, full_auto) = ("default", "bypassPermissions");
++    for (kind, team, saved) in [
++        ("acp", serde_json::json!({ "teamId": "team-1" }), own),
++        ("acp", serde_json::json!({ "team_id": "team-1" }), own),
++        ("acp", serde_json::json!({ "teamId": "team-1", "team_id": null }), own),
++        ("acp", serde_json::json!({ "teamId": "team-1", "team_id": " " }), own),
++        ("acp", serde_json::json!({ "teamId": "", "team_id": "team-1" }), own),
++        // it was in a team that was dissolved
++        ("acp", serde_json::json!({ "teamId": null }), full_auto),
++        ("acp", serde_json::json!({}), full_auto),
++        ("antigravity", serde_json::json!({ "teamId": "team-1" }), full_auto),
++    ] {
++        let case = format!("{kind} {team}");
++        let (svc, cron_repo, _, conv_repo, conv_service) = setup_with_conv_runtime().await;
++        let mut extra = team;
++        extra["backend"] = if kind == "acp" { "claude" } else { kind }.into();
++        conv_repo.set_conversation_extra("conv_1", extra);
++        conv_repo.rows.lock().unwrap().get_mut("conv_1").unwrap().r#type = kind.into();
++        let _turn = conv_service
++            .runtime_state()
++            .try_claim_turn("conv_1", "turn_1")
++            .expect("claim conversation");
++        let pick = async || conv_service.save_acp_runtime_mode("u1", "conv_1", own).await.unwrap();
++        let now = async || conv_service.stored_session_mode("u1", "conv_1").await.unwrap();
++
++        pick().await;
++        assert_eq!(now().await.as_deref(), Some(own), "picked, {case}");
++        let made = svc
++            .create_for_conversation_helper("u1", "conv_1", conversation_cron_request("x"))
++            .await
++            .unwrap();
++        assert_eq!(now().await.as_deref(), Some(saved), "made, {case}");
++
++        pick().await;
++        let rename = serde_json::from_value(serde_json::json!({ "name": "Another name" })).unwrap();
++        svc.update_job("u1", &made.job_id, rename).await.unwrap();
++        assert_eq!(now().await.as_deref(), Some(saved), "renamed, {case}");
++
++        let row = cron_repo.get_by_id_system(&made.job_id).await.unwrap().unwrap();
++        let config: CronAgentConfig = serde_json::from_str(row.agent_config.as_deref().unwrap()).unwrap();
++        assert_eq!(config.mode.as_deref(), Some(full_auto), "the run's, {case}");
++        let bound: serde_json::Value =
++            serde_json::from_str(&conv_repo.get("u1", "conv_1").await.unwrap().unwrap().extra).unwrap();
++        assert_eq!(bound["cron_job_id"], made.job_id, "{case}");
++    }
++}
+diff --git a/crates/aionui-team/src/lifecycle_guard.rs b/crates/aionui-team/src/lifecycle_guard.rs
+index 00eae051c518ab97c9a80dbc62390f617bbd9823..862cfb8a614c1b24132ba31d53b9879f63b1afea 100644
+--- a/crates/aionui-team/src/lifecycle_guard.rs
++++ b/crates/aionui-team/src/lifecycle_guard.rs
+@@ -10,12 +10,18 @@
+ //! runtime-token channel may use a lifecycle route only when its conversation
+ //! is the lead of that same team. The user's own clients (a session, or local
+ //! mode) are not affected.
++//!
++//! core-0052: while the lead works on another person's message in a team whose
++//! members ask, its token adds and replaces nobody, as `spawn_agent` refuses.
++//! What the team works on is known to its live session alone, so meanwhile the
++//! token can't end that session or remove the team either, and without one it
++//! adds and replaces nobody.
+ 
+ use std::sync::Arc;
+ 
+ use async_trait::async_trait;
+ use axum::extract::{Request, State};
+-use axum::http::Method;
++use axum::http::{Method, StatusCode};
+ use axum::middleware::Next;
+ use axum::response::Response;
+ 
+@@ -24,6 +30,7 @@ use aionui_common::ApiError;
+ 
+ use crate::error::TeamError;
+ use crate::service::TeamSessionService;
++use crate::session::ONLY_THE_USER_ADDS_NOW;
+ use crate::types::TeammateRole;
+ 
+ /// Resolves which team slot a runtime-token conversation belongs to.
+@@ -32,6 +39,19 @@ pub trait LifecycleAuthority: Send + Sync {
+     /// `(team_id, role)` of the conversation's slot, or `None` when the
+     /// conversation is not a team member of this user.
+     async fn caller_slot(&self, user_id: &str, conversation_id: &str) -> Option<(String, TeammateRole)>;
++
++    /// What the conversation's slot works on.
++    async fn caller_work(&self, user_id: &str, conversation_id: &str) -> CallerWork;
++}
++
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum CallerWork {
++    /// The team has no live session, so nobody knows.
++    NotRunning,
++    /// Another person's message, in a team whose members ask. See `TeamSession::may_not_add_members`.
++    ForAnotherPerson,
++    /// Anything else, or nothing.
++    Own,
+ }
+ 
+ #[async_trait]
+@@ -40,6 +60,19 @@ impl LifecycleAuthority for TeamSessionService {
+         let resolved = self.resolve_team_tool_context(user_id, conversation_id).await.ok()?;
+         resolved.context.map(|ctx| (ctx.team_id, ctx.caller_role))
+     }
++
++    async fn caller_work(&self, user_id: &str, conversation_id: &str) -> CallerWork {
++        let resolved = self.resolve_team_tool_context(user_id, conversation_id).await;
++        let Some(caller) = resolved.ok().and_then(|resolved| resolved.context) else {
++            // It had a slot a moment ago.
++            return CallerWork::ForAnotherPerson;
++        };
++        match self.live_session(&caller.team_id) {
++            None => CallerWork::NotRunning,
++            Some(session) if session.may_not_add_members(&caller.caller_slot_id).await => CallerWork::ForAnotherPerson,
++            Some(_) => CallerWork::Own,
++        }
++    }
+ }
+ 
+ /// The team id a lifecycle route acts on, or `None` for any other route.
+@@ -63,6 +96,40 @@ pub(crate) fn lifecycle_target<'a>(method: &Method, path: &'a str) -> Option<&'a
+     lifecycle.then_some(team_id)
+ }
+ 
++/// The lifecycle routes an agent's token may use depending on what its slot works on.
++#[derive(Clone, Copy)]
++enum Depends {
++    /// Puts a new agent into the team.
++    Add,
++    /// Ends the live session.
++    Stop,
++}
++
++fn depends_on_work(method: &Method, path: &str) -> Option<Depends> {
++    let tail: Vec<&str> = path.split('/').skip(4).collect();
++    match (method, tail.as_slice()) {
++        (&Method::POST, ["agents"] | ["agents", _, "replace"]) => Some(Depends::Add),
++        (&Method::DELETE, [] | ["session"]) => Some(Depends::Stop),
++        _ => None,
++    }
++}
++
++/// The code and the sentence of a refusal. Coded, because a plain one doesn't tell the agent why.
++fn refusal(route: Depends, work: CallerWork) -> Option<(&'static str, &'static str)> {
++    match (route, work) {
++        (Depends::Add, CallerWork::ForAnotherPerson) => Some(("ONLY_USER_ADDS_TEAMMATE", ONLY_THE_USER_ADDS_NOW)),
++        (Depends::Add, CallerWork::NotRunning) => Some((
++            "TEAM_NOT_RUNNING",
++            "this team isn't running, so only the user can add a teammate now",
++        )),
++        (Depends::Stop, CallerWork::ForAnotherPerson) => Some((
++            "ONLY_USER_STOPS_TEAM",
++            "this team is working on a message from another PC, so only the user can stop or remove it now",
++        )),
++        (Depends::Stop, CallerWork::NotRunning) | (_, CallerWork::Own) => None,
++    }
++}
++
+ /// Whether a runtime-token caller resolved to `slot` may act on `team_id`.
+ pub(crate) fn runtime_caller_allowed(slot: Option<&(String, TeammateRole)>, team_id: &str) -> bool {
+     matches!(slot, Some((caller_team, TeammateRole::Lead)) if caller_team == team_id)
+@@ -93,6 +160,17 @@ pub async fn lifecycle_guard(
+         );
+         return Err(TeamError::LeaderOnly("Only the team lead can do this from an agent runtime".into()).into());
+     }
++    if let Some(route) = depends_on_work(request.method(), request.uri().path())
++        && let Some((code, why)) = refusal(route, authority.caller_work(&user_id, &conversation_id).await)
++    {
++        tracing::warn!(
++            team_id,
++            conversation_id,
++            code,
++            "lifecycle route refused for the lead's runtime token"
++        );
++        return Err(ApiError::coded(StatusCode::FORBIDDEN, code, why, None));
++    }
+     Ok(next.run(request).await)
+ }
+ 
+@@ -101,16 +179,20 @@ mod tests {
+     use super::*;
+     use axum::Router;
+     use axum::body::Body;
+-    use axum::http::StatusCode;
+     use tower::ServiceExt;
+ 
+-    struct FakeAuthority(Option<(String, TeammateRole)>);
++    #[derive(Clone)]
++    struct FakeAuthority(Option<(String, TeammateRole)>, CallerWork);
+ 
+     #[async_trait]
+     impl LifecycleAuthority for FakeAuthority {
+         async fn caller_slot(&self, _user_id: &str, _conversation_id: &str) -> Option<(String, TeammateRole)> {
+             self.0.clone()
+         }
++
++        async fn caller_work(&self, _user_id: &str, _conversation_id: &str) -> CallerWork {
++            self.1
++        }
+     }
+ 
+     fn user() -> CurrentUser {
+@@ -171,7 +253,10 @@ mod tests {
+     ) -> Vec<(String, StatusCode)> {
+         let mut out = Vec::new();
+         for (method, uri) in routes {
+-            let app = app(FakeAuthority(slot.map(|(t, r)| (t.to_owned(), r))), channel.clone());
++            let app = app(
++                FakeAuthority(slot.map(|(t, r)| (t.to_owned(), r)), CallerWork::Own),
++                channel.clone(),
++            );
+             let method = Method::from_bytes(method.as_bytes()).unwrap();
+             out.push((format!("{method} {uri}"), status(app, method, uri).await));
+         }
+@@ -285,6 +370,34 @@ mod tests {
+         all(&statuses(None, runtime(), GUARDED).await, StatusCode::FORBIDDEN);
+     }
+ 
++    /// core-0052: while it works on another person's message the lead's token brings nobody in and doesn't end the team's session; without a
++    /// session it brings nobody in. The rest stays, and the user may always.
++    #[tokio::test]
++    async fn what_the_leads_token_may_do_depends_on_its_work() {
++        let adds = ["/api/teams/t1/agents", "/api/teams/t1/agents/s2/replace"];
++        let ends = ["/api/teams/t1", "/api/teams/t1/session"];
++        for work in [CallerWork::ForAnotherPerson, CallerWork::NotRunning, CallerWork::Own] {
++            let lead = FakeAuthority(Some(("t1".into(), TeammateRole::Lead)), work);
++            for (method, uri) in GUARDED {
++                let refused = match work {
++                    CallerWork::ForAnotherPerson => adds.contains(uri) || ends.contains(uri),
++                    CallerWork::NotRunning => adds.contains(uri),
++                    CallerWork::Own => false,
++                };
++                for (channel, refused) in [
++                    (runtime(), refused),
++                    (AuthChannel::Session, false),
++                    (AuthChannel::Local, false),
++                ] {
++                    let method = Method::from_bytes(method.as_bytes()).unwrap();
++                    let got = status(app(lead.clone(), channel.clone()), method.clone(), uri).await;
++                    let want = if refused { StatusCode::FORBIDDEN } else { StatusCode::OK };
++                    assert_eq!(got, want, "{method} {uri} {channel:?} {work:?}");
++                }
++            }
++        }
++    }
++
+     /// (d) The user's own clients are untouched on every guarded route.
+     #[tokio::test]
+     async fn session_and_local_callers_are_not_affected() {
+diff --git a/crates/aionui-team/src/service.rs b/crates/aionui-team/src/service.rs
+index e8c104ceca2f9e485b92d745680cecdb448defea..4dd87c35bf2ce08dee5e562c4026fcb5892eab2a 100644
+--- a/crates/aionui-team/src/service.rs
++++ b/crates/aionui-team/src/service.rs
+@@ -2674,6 +2674,10 @@ impl TeamSessionService {
+         })
+     }
+ 
++    pub(crate) fn live_session(&self, team_id: &str) -> Option<Arc<TeamSession>> {
++        self.sessions.get(team_id).map(|entry| Arc::clone(&entry.session))
++    }
++
+     pub async fn execute_team_tool(
+         &self,
+         context: &crate::tool_executor::TeamToolContext,
+diff --git a/crates/aionui-team/src/service/remote.rs b/crates/aionui-team/src/service/remote.rs
+index cb9c2cbccd954a2073b1cec51c6878bdd67a754b..e48f98bbc3c6d4dcdfe82d27ba2613bb5b1d07c3 100644
+--- a/crates/aionui-team/src/service/remote.rs
++++ b/crates/aionui-team/src/service/remote.rs
+@@ -23,9 +23,6 @@ use crate::message_projection::{TeamMessageProjection, TeamProjectionRequest};
+ use crate::remote_mail;
+ use crate::types::{MailboxMessage, Team, TeamAgent, TeammateRole};
+ 
+-/// In this stored mode AionDX's Claude stream proxy (patch 0002) approves everything claude asks about.
+-const CLAUDE_BYPASS: &str = "bypassPermissions";
+-
+ fn lead_of(team: &Team) -> Result<&TeamAgent, RemoteDeliveryError> {
+     team.agents
+         .iter()
+@@ -233,7 +230,8 @@ impl TeamSessionService {
+             .map(|mode| mode.trim().to_owned());
+         let mut asks = mode.as_deref().is_some_and(|mode| mode_asks(&agent.backend, mode));
+         if asks && agent.backend == "claude" {
+-            // Its stream proxy answers for the user by the stored mode, not by the one claude is in.
++            // Its stream proxy answers for the user by the stored mode, not by the one claude is in, and its next start takes the
++            // stored one too. So that one has to ask as well.
+             let stored = self
+                 .conversation_port
+                 .stream_proxy_mode(owner_user_id, &agent.conversation_id)
+@@ -242,7 +240,10 @@ impl TeamSessionService {
+                     warn!(slot_id = %agent.slot_id, %error, "a member's stored mode can't be read; it counts as not asking");
+                     None
+                 });
+-            if stored.as_deref().is_none_or(|stored| stored == CLAUDE_BYPASS) {
++            if stored
++                .as_deref()
++                .is_none_or(|stored| !mode_asks("claude", stored.trim()))
++            {
+                 (mode, asks) = (stored, false);
+             }
+         }
+diff --git a/crates/aionui-team/src/session.rs b/crates/aionui-team/src/session.rs
+index 61d10a17814e2f64c704960dc8870b01868f7ce7..79458a1182ea688cda6f50b93a77fb429d7d7a63 100644
+--- a/crates/aionui-team/src/session.rs
++++ b/crates/aionui-team/src/session.rs
+@@ -48,6 +48,7 @@ use crate::work_coordinator::{
+ use crate::work_source::WorkSource;
+ 
+ mod remote;
++pub(crate) use remote::ONLY_THE_USER_ADDS_NOW;
+ pub(crate) use remote::RemoteAdmission;
+ pub(crate) use remote::is_remote_batch;
+ 
+@@ -2394,11 +2395,7 @@ impl TeamSession {
+             .ok_or_else(|| TeamError::InvalidRequest("spawn_agent requires a live TeamSessionService".into()))?;
+ 
+         if self.may_not_add_members(caller_slot_id).await {
+-            return Err(TeamError::Forbidden(
+-                "this team is working on a message from another PC, and a new teammate would act without asking, so only the user \
+-                 can add one now"
+-                    .into(),
+-            ));
++            return Err(TeamError::Forbidden(ONLY_THE_USER_ADDS_NOW.into()));
+         }
+ 
+         // Step 3: resolve the effective assistant/backend/model target before
+diff --git a/crates/aionui-team/src/session/remote.rs b/crates/aionui-team/src/session/remote.rs
+index 4858995d196780c86d4e5641483268bf1ed0b807..4ae37b89a1696012d2ea7fa1d14929efea2d8147 100644
+--- a/crates/aionui-team/src/session/remote.rs
++++ b/crates/aionui-team/src/session/remote.rs
+@@ -155,6 +155,10 @@ impl SendAdmission for RemoteAdmission {
+     }
+ }
+ 
++/// What an agent hears that may not add a teammate now ([`TeamSession::may_not_add_members`]), as a tool's answer and over HTTP.
++pub(crate) const ONLY_THE_USER_ADDS_NOW: &str = "this team is working on a message from another PC, and a new teammate would act \
++                                                 without asking, so only the user can add one now";
++
+ impl TeamSession {
+     fn is_stopped(&self, agent: &TeamAgent) -> bool {
+         self.task_manager.is_held(&agent.conversation_id) || self.cancellation_port.user_stopped(&agent.conversation_id)
+@@ -188,7 +192,7 @@ impl TeamSession {
+     /// Whether the member may not add a teammate now. A new one starts in its backend's full-auto mode (`write_team_mcp_runtime_config`), so a
+     /// message from another PC could get done by it what the members would ask the user about. It holds from when the message was let in
+     /// until its turn has ended, whatever a mode, or reading one, does meanwhile; and from when the members begin to ask.
+-    pub(super) async fn may_not_add_members(&self, slot_id: &str) -> bool {
++    pub(crate) async fn may_not_add_members(&self, slot_id: &str) -> bool {
+         if !self.works_on_remote_mail(slot_id) {
+             return false;
+         }
+diff --git a/crates/aionui-team/tests/session_service_integration.rs b/crates/aionui-team/tests/session_service_integration.rs
+index 26da28d02353824444219c200abe17cc0ad79e88..4fa4c5c8a246aa5a3905f7d2320da96cce690f1b 100644
+--- a/crates/aionui-team/tests/session_service_integration.rs
++++ b/crates/aionui-team/tests/session_service_integration.rs
+@@ -733,6 +733,13 @@ impl TeamConversationProvisioningPort for FakeConversationPorts {
+         })
+     }
+ 
++    async fn lookup_team_binding_by_conversation(
++        &self,
++        conversation_id: &str,
++    ) -> Result<Option<TeamConversationBindingLookup>, aionui_team::TeamError> {
++        TeamConversationLookupPort::lookup_team_binding_by_conversation(self, conversation_id).await
++    }
++
+     async fn save_acp_runtime_mode(&self, conversation_id: &str, mode: &str) -> Result<(), aionui_team::TeamError> {
+         self.patch_runtime_config(conversation_id, serde_json::json!({ "session_mode": mode }))
+             .await
+diff --git a/crates/aionui-team/tests/session_service_integration/remote_mail.rs b/crates/aionui-team/tests/session_service_integration/remote_mail.rs
+index e4604e7e5384f883910e4c2d6fb6ee56f1f73e74..374f8ceb59a26afd42b0055e932552d1c699dab1 100644
+--- a/crates/aionui-team/tests/session_service_integration/remote_mail.rs
++++ b/crates/aionui-team/tests/session_service_integration/remote_mail.rs
+@@ -3,11 +3,13 @@
+ use std::collections::HashSet;
+ use std::time::Duration;
+ 
++use aionui_auth::{AuthChannel, CurrentUser};
+ use aionui_common::remote_delivery::{
+     ConversationTeamRole, ModeChange, RemoteBlock, RemoteDeliveryError, RemoteDispatchGate, RemoteMessage, RemotePeer,
+     RemoteSender, RemoteStoreStatus, RemoteTeamDelivery, RemoteVerdict, RemoteWake, SendPermit,
+ };
+ use tokio::sync::Semaphore;
++use tower::ServiceExt;
+ 
+ use super::*;
+ 
+@@ -870,6 +872,8 @@ async fn a_team_is_guarded_only_when_every_member_is_known_to_ask() {
+     w.set_mode(&w.worker_chat, "claude", "acceptEdits");
+     assert!(!guarded().await, "the worker edits files without asking");
+     w.set_mode(&w.worker_chat, "claude", "plan");
++    assert!(!guarded().await, "claude may leave plan on its own");
++    w.set_mode(&w.worker_chat, "claude", "default");
+     assert!(guarded().await);
+     w.set_mode(&w.worker_chat, "claude", "bypassPermissions");
+     assert!(!guarded().await);
+@@ -1269,11 +1273,15 @@ async fn a_switch_under_way_is_waited_for_before_the_last_check() {
+     it_waited_and_arrives_once_they_ask_again(&w, &mode).await;
+ }
+ 
+-/// AionDX's Claude proxy approves everything while the chat's stored mode is bypass, whatever mode claude is in.
++/// AionDX's Claude proxy approves everything while the chat's stored mode is bypass, whatever mode claude is in, and claude's next start is
++/// in the stored mode.
+ #[tokio::test]
+-async fn a_claude_whose_stored_mode_bypasses_is_unguarded_although_it_asks() {
++async fn a_claude_whose_stored_mode_does_not_ask_is_unguarded_although_it_asks() {
+     for (stored, arrives) in [
+         (serde_json::json!("bypassPermissions"), false),
++        (serde_json::json!("acceptEdits"), false),
++        (serde_json::json!("dontAsk"), false),
++        (serde_json::json!("auto"), false),
+         (serde_json::json!("unreadable"), false),
+         (serde_json::Value::Null, false),
+         (serde_json::json!("default"), true),
+@@ -1304,6 +1312,47 @@ async fn a_claude_whose_stored_mode_bypasses_is_unguarded_although_it_asks() {
+     }
+ }
+ 
++async fn over_http(w: &World, channel: AuthChannel, method: &str, uri: &str) -> (axum::http::StatusCode, String) {
++    let state = aionui_team::TeamRouterState {
++        service: w.svc.clone(),
++        active_leases: Arc::new(aionui_ai_agent::ActiveLeaseRegistry::new()),
++    };
++    let user = CurrentUser {
++        id: USER.into(),
++        ..CurrentUser::local_default()
++    };
++    let app = aionui_team::team_routes(state)
++        .layer(axum::Extension(user))
++        .layer(axum::Extension(channel));
++    let request = axum::http::Request::builder()
++        .method(method)
++        .uri(uri)
++        .header("content-type", "application/json")
++        .body(axum::body::Body::from("{}"))
++        .unwrap();
++    let response = app.oneshot(request).await.unwrap();
++    let status = response.status();
++    let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
++    (status, String::from_utf8(body.to_vec()).unwrap())
++}
++
++/// Whether adding a member and replacing one are refused over HTTP with this sentence. The body is empty, so what isn't refused gets as
++/// far as reading it and changes nothing.
++async fn is_refused_over_http(w: &World, channel: AuthChannel, refused: &str) -> bool {
++    let agents = format!("/api/teams/{}/agents", w.team);
++    let mut answers = Vec::new();
++    for uri in [agents.clone(), format!("{agents}/{}/replace", w.worker)] {
++        let (status, body) = over_http(w, channel.clone(), "POST", &uri).await;
++        answers.push(match status {
++            axum::http::StatusCode::FORBIDDEN if body.contains(refused) => true,
++            axum::http::StatusCode::BAD_REQUEST => false,
++            _ => panic!("{uri}: {status} {body}"),
++        });
++    }
++    assert_eq!(answers[0], answers[1], "adding and replacing");
++    answers[0]
++}
++
+ /// A new teammate starts in full-auto. The lead can't add one for another person's message in a team whose members ask.
+ #[tokio::test]
+ async fn a_lead_working_for_another_person_adds_nobody_to_a_guarded_team() {
+@@ -1317,6 +1366,12 @@ async fn a_lead_working_for_another_person_adds_nobody_to_a_guarded_team() {
+         let mode = if guarded { "default" } else { "bypassPermissions" };
+         let live = Arc::new(Mutex::new(Some(mode.to_owned())));
+         let w = world_with_agents(RemoteVerdict::Allow, agents_working_in(live.clone())).await;
++        let lead = AuthChannel::RuntimeToken {
++            conversation_id: w.lead_chat.clone(),
++        };
++        let not_running = "this team isn't running, so only the user can add a teammate now";
++        assert!(is_refused_over_http(&w, lead.clone(), not_running).await);
++        assert!(!is_refused_over_http(&w, AuthChannel::Session, not_running).await);
+         w.svc.ensure_session(USER, &w.team).await.unwrap();
+         w.set_backends("claude");
+         for chat in [&w.lead_chat, &w.worker_chat] {
+@@ -1329,13 +1384,33 @@ async fn a_lead_working_for_another_person_adds_nobody_to_a_guarded_team() {
+                 .spawn_agent_in_session(&w.team, &w.lead, new(name))
+                 .await
+                 .unwrap_err();
+-            matches!(error, TeamError::Forbidden(why) if why == refused)
++            let by_tool = matches!(error, TeamError::Forbidden(why) if why == refused);
++            assert_eq!(
++                is_refused_over_http(&w, lead.clone(), refused).await,
++                by_tool,
++                "{name}, over HTTP"
++            );
++            assert!(
++                !is_refused_over_http(&w, AuthChannel::Session, refused).await,
++                "{name}, the user"
++            );
++            by_tool
+         };
+         assert!(!is_refused("Before").await);
+         w.store(BOB, M1, "get help").await;
+         w.wake(BOB).await;
+         until("its turn", || w.turns.count() == 1).await;
+         assert_eq!(is_refused("During").await, guarded);
++        let session = format!("/api/teams/{}/session", w.team);
++        if guarded {
++            // Without its session nobody would know what the team works on, so the lead can't end it first and add somebody then.
++            for uri in [session.clone(), format!("/api/teams/{}", w.team)] {
++                let (status, why) = over_http(&w, lead.clone(), "DELETE", &uri).await;
++                assert_eq!(status, axum::http::StatusCode::FORBIDDEN, "{uri}: {why}");
++                assert!(why.contains("only the user can stop or remove it now"), "{uri}: {why}");
++                assert!(is_refused("Stopped first").await, "{uri}");
++            }
++        }
+         // It was let in under the members' eyes, or not. Neither a mode that can't be read for a moment nor a switch changes that.
+         let proxy_mode = |mode: &str| {
+             let patch = serde_json::json!({ "proxy_mode": mode });
+@@ -1359,6 +1434,10 @@ async fn a_lead_working_for_another_person_adds_nobody_to_a_guarded_team() {
+         until("the mail is read", || w.is_read(M1)).await;
+         settle().await;
+         assert!(!is_refused("After").await);
++        let (status, why) = over_http(&w, lead.clone(), "DELETE", &session).await;
++        assert!(status.is_success(), "its turn is over: {status} {why}");
++        assert!(is_refused_over_http(&w, lead, not_running).await);
++        assert!(!is_refused_over_http(&w, AuthChannel::Session, not_running).await);
+     }
+ }
+ 

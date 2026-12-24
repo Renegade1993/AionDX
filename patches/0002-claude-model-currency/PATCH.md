@@ -282,7 +282,7 @@ making agents wait for a manual approval of every Bash command in YOLO mode.
   and nudge lines (patch 0007) read them. `"usageMeter": false` in the config, or `AIONDX_NO_USAGE=1`, switches the tap
   off; **the owner's config had `false` from the probe period, so the tap does nothing until it is `true` (done October 1st,
   backup `claude-account-router.config.json.bak-20261001`).**
-- YOLO means YOLO (`makeApprover`). A `can_use_tool` request on a chat whose stored mode (`conversations.extra
+- YOLO means YOLO (`makeApprover`; which mode counts changed on December 22nd, see the end). A `can_use_tool` request on a chat whose stored mode (`conversations.extra
   .current_mode_id`, read from AionUi's database) is `bypassPermissions` is answered at once with allow, and AionCore never
   sees it. Claude asks even in bypass mode for what its own safety checks flag (a dangerous `rm`, say). Reply format
   proven on a real Claude (`tools\probe-claude-stream.js perm`): `{"type":"control_response","response":{"subtype":
@@ -431,3 +431,125 @@ claude-stream-proxy.js and aiondx-model-refresh.js show "Opus 5.6" where Claude 
 The run at AionDX's start asks each account's Claude catalog again (before, one under six hours old was reused, so a model released since was
 missed). A Codex provider asks `codex app-server` for `model/list` on every ChatGPT sign-in on the PC and writes the Codex picker: the models
 of all sign-ins, effort levels from the current model, as AionCore builds it. Test: `test-model-refresh.js` (41, two for Codex).
+
+## December 22nd, 2026: "ask first" asks
+
+The approver read a chat's mode from `conversations.extra` only. In AionCore 0.2.2 a switch in the chat's or the lane's picker changes
+`acp_session.session_config`, `runtime.current_mode_id`, and `extra` keeps the mode the chat was made with. The team-wide switch also changes
+`extra.session_mode`, but `extra.current_mode_id` was read first. So a Claude chat made in `bypassPermissions` and switched to `default`:
+
+- was still approved here, and AionCore never saw the request;
+- was put back into `bypassPermissions` by the repair, at its first request after the switch. Claude reported that mode, and AionCore stored it.
+
+The other way round, a chat made in `default` and switched up to `bypassPermissions` was not approved here.
+
+Which mode counts now, the first one there is: what AionCore last set in this process (`set_permission_mode` on stdin), `acp_session`
+`runtime.current_mode_id`, `extra.current_mode_id`, `extra.session_mode`, the mode the process was started in. The last one counts only when the
+database can be read and holds nothing for the chat, or for a launch that is no AionDX chat.
+
+- The database is read fresh for every approval and for the repair, up to three times when it is busy. When it can't be read, the user is asked.
+- The repair runs only when AionCore has set no mode in this process.
+- While a line from AionCore is only half here, nothing is decided: it may be the switch away from bypass. A request that comes in meanwhile waits
+  for the rest of the line, is decided then, and goes on to AionCore when it is no longer ours to approve. The last line before the end of input
+  counts too, also without its line end.
+
+A chat an earlier version put back into `bypassPermissions` is stored that way and can't be told from one that was meant to be there: its owner
+has to switch it once more.
+
+- Tests: `test-stream-proxy.js` 103/103. With the proxy from before December 22nd, 21 of them fail.
+- Live: `node tools/test-live-ask-first.js --stage <stage>`, 24/24 on the real core with this launcher and proxy and a stand-in for Claude
+  (`tools/fake-claude-asks.js`: no sign-in, no paid call), also after a restart of the app. With the proxy from before,
+  the switches don't hold. `--proxy <file>` runs it with another proxy.
+
+## December 22nd, 2026: claude.cmd takes node from the PATH only
+
+`claude.cmd` looks for `node.exe` (then `.com`, `.bat`, `.cmd`) on the PATH and starts it by its full path. The search runs from the Windows
+folder, so an empty or relative PATH entry, `.` included, doesn't mean the working folder. Claude still starts in the folder it was called
+in, with the PATH and variables it had, and a project's own `build.bat` still runs by its bare name. Entries in quotes work.
+
+- Without node, Claude itself starts, as before. Its exit code now comes back, and an argument with a `)` no longer breaks that start.
+- AionDX's chats start through `claude.exe` (patch 0005) when it is there. `claude.cmd` is for when it isn't, and for a direct call.
+- The longest command line it takes is about 30 characters shorter, because node's full path is on it.
+- Tests: `node patches\0002-claude-model-currency\test-claude-cmd.js` (50 checks, a few seconds).
+
+## December 22nd, 2026: a message doesn't make Claude open the files it names
+
+AionCore tells every Claude chat not to read files on its own because a message names them with `@` (core-0048). Claude Code understands that
+since 2.1.299. A native Claude used only through AionDX doesn't update itself, so an older one can stay on a PC for months. For those the
+launcher sees to it:
+
+- `claude-account-router.js` knows the version of the Claude it starts, now also when the config names one (`claudeExe`). A version it can't
+  tell counts as old.
+- For a Claude older than 2.1.299, `claude-stream-proxy.js` writes `\@` for `@` in the text of messages from AionCore. The agent still sees the
+  path and can open the file itself, with the chat's permissions. Mail addresses stay as they are. Other lines keep their bytes.
+- 2.1.299 and newer read no file, but tell the agent that the user mentioned those files and that it should read them. For a message from
+  another person's PC that is wrong. So the proxy changes the `@` there as well, in the whole message as soon as it holds AionCore's marker
+  (`[[AION_REMOTE_MESSAGE]]`). Every other message keeps its bytes: a hand-typed `@path` still gets Claude's own hint, and pasted code stays
+  as it is.
+- An older Claude that has to start without the proxy (`"streamProxy": false`, or the proxy can't be loaded) starts with
+  `CLAUDE_CODE_DISABLE_ATTACHMENTS=1`. It then gets none of Claude Code's own attachments, not only no files.
+- The chat shows the message as it was written: AionCore keeps its own copy and takes only the id from Claude's echo.
+
+Limits: a newer Claude that starts without the proxy still gives that hint, for another person's message too. All of this holds for chats
+that start through the launcher. Only if the launcher's own files are missing does `claude.exe` (patch 0005) start Claude directly, and an
+older one then works as before. A PC without Node.js is covered: the installed app brings its own. In Claude's own history a changed message
+has the backslash.
+
+- Tests: `node patches\0002-claude-model-currency\test-old-claude.js` (32 checks, about 10 seconds).
+- With the real 2.1.283 and a stand-in for the model: no named file and no folder reaches the model, with the proxy and without it. Without
+  this change they do. With 2.1.354 the hint is gone from another person's message and stays for the user's own.
+
+## December 22nd, 2026: an agent that works for a team on another PC
+
+AionCore starts such an agent with `AIONDX_HOSTED_MEMBER=1` (exactly that value; it doesn't set the variable for any other start) and
+decides itself what the agent gets. It names no chat for it, so the launcher picks only the program and the account, like this:
+
+1. If the variables it is started with name a sign-in or a provider, that counts: `CLAUDE_CONFIG_DIR`, `CLAUDE_CODE_OAUTH_TOKEN`,
+   `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_API_KEY`, `ANTHROPIC_BASE_URL`, `ANTHROPIC_PROFILE`, `ANTHROPIC_FEDERATION_RULE_ID`, one of Claude
+   Code's switches for a cloud provider (`CLAUDE_CODE_USE_BEDROCK` and the like), or a user folder other than this PC's own. A `CLAUDE_CONFIG_DIR` that is
+   the user's own `.claude` doesn't count, as a portable AionDX sets it for every start. The agent's own variables are among them, and so is
+   a provider chosen in cc-switch. The default account's key never goes to a provider's address.
+2. Otherwise it runs on the default account of the launcher's list (`defaultAccount`).
+3. Without a list or a default account, or if the list can't be read, it runs on this PC's own Claude sign-in.
+
+In an ordinary chat the default account wins over the agent's own key or folder. A provider wins over it there too (see the end).
+
+It moves at its next start when the default account changes. An entry of the list for the agent itself doesn't count yet, and neither do the
+settings that move a chat to another agent or account (`aiondx.agent.conv.<chat>`, `aiondx.account.conv.<chat>`).
+
+The launcher adds no folders (`--add-dir`), no pinned skills and no plan hooks (`--settings`), keeps `--strict-mcp-config`, and leaves
+claude.ai's connectors and artifacts off, whatever the project of the chat says. AionCore's arguments go on unchanged and in order, an empty
+one too. If the launcher itself fails, Claude still starts with the connectors off.
+
+- Without the chat's id, the launcher also leaves out what it does for other chats at a start: the proxy, the refresh of the model list, the
+  launch record, and moving a command line of more than 30,000 characters into files. Windows takes one of up to 32,767.
+- As for other chats, the session it goes on with is brought along when the account has changed, and an AionDX on a drive keeps a copy of its
+  history there. The user's own notes about the folder (`memory`) are not brought along.
+- Tests: `node patches\0002-claude-model-currency\test-hosted-member.js` (45 checks): started as
+  AionCore does it now, and with a chat named. On the launcher before this change, nine of them fail.
+
+## December 22nd, 2026: work on another person's message asks
+
+With core-0050, AionCore asks the user about each call an agent makes for a message from another person's PC, through a hook of its own. The
+approver would say yes to such a question in the user's place when the chat is switched to `bypassPermissions` just as the message is let in.
+So a question whose `decision_reason` begins with `Asked because this is work on a message from` goes on to AionCore, whatever the mode. Any
+other question is handled as before.
+
+- The text is `FOR_OTHERS` in `claude-stream-proxy.js` and `ASKED_FOR_OTHERS` in AionCore (`aionui-common/src/others_work.rs`). A test on each
+  side has it written out, so changing one makes a test fail that names the other.
+- Without core-0050 no question begins that way, and nothing changes.
+- Tests: `test-stream-proxy.js` 106/106. Without the new condition, two of the three new checks fail.
+
+## December 23rd, 2026: an account and another provider
+
+When a chat's start names another provider (an address, a cloud provider or an Anthropic profile), the default account of the launcher's list
+stays out and the chat runs on that provider. A helper program on this PC (`127.0.0.1`, `localhost`) counts as one only if the start brings a
+key for it. An account tied to an agent stays out as well when that agent's own variables name the provider. An account the user picked
+for the chat wins, and all of the provider's variables go. The default account also stays out when its sign-in would come from a token file
+and the `settings.json` in its folder names a provider.
+
+- A chat moved to another agent gets that agent's variables, with those the user added to it, in place of its own agent's. If the new agent has a
+  sign-in or a provider of its own, the start's provider stays behind.
+- The refresh of the model list keeps to the same rule: it asks for an account's models at Anthropic, and for those of an agent whose own
+  variables name a provider there. The model list in a folder's settings isn't refreshed from another provider.
+- Test: `node patches\0002-claude-model-currency\test-account-address.js` (93 checks, about 25 seconds).

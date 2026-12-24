@@ -1,0 +1,116 @@
+diff --git a/crates/aionui-ai-agent/src/capability/backend_protocol_sink.rs b/crates/aionui-ai-agent/src/capability/backend_protocol_sink.rs
+index f3f915ffc1c89f9feb9b1b3721e4fd9764a56029..26c9acb6b19650b83a73b891035f5c3c3fc3ae80 100644
+--- a/crates/aionui-ai-agent/src/capability/backend_protocol_sink.rs
++++ b/crates/aionui-ai-agent/src/capability/backend_protocol_sink.rs
+@@ -1,8 +1,8 @@
+ use std::sync::{Arc, RwLock};
+ 
+-use aion_protocol::events::{ProtocolEvent, ToolCategory};
++use aion_protocol::events::{ProtocolEvent, ToolInfo};
+ use aion_protocol::writer::ProtocolEmitter;
+-use aionui_common::{Confirmation, ConfirmationOption, generate_id};
++use aionui_common::{Confirmation, ConfirmationOption, ToolInput, generate_id};
+ use serde_json::json;
+ use tokio::sync::broadcast;
+ use tracing::debug;
+@@ -28,7 +28,13 @@ impl BackendProtocolSink {
+         }
+     }
+ 
+-    fn build_confirmation(call_id: &str, tool_name: &str, category: &ToolCategory, description: &str) -> Confirmation {
++    fn build_confirmation(call_id: &str, tool: &ToolInfo) -> Confirmation {
++        let ToolInfo {
++            name: tool_name,
++            category,
++            args,
++            description,
++        } = tool;
+         let title = format!("{} wants to use: {}", category, tool_name);
+         let command_type = Some(category.to_string());
+ 
+@@ -36,10 +42,11 @@ impl BackendProtocolSink {
+             id: generate_id(),
+             call_id: call_id.to_string(),
+             title: Some(title),
+-            action: Some(tool_name.to_string()),
+-            description: description.to_string(),
++            action: Some(tool_name.clone()),
++            description: description.clone(),
+             questions: None,
+-            raw_input: None,
++            // All of it: `description` can be about a part only.
++            raw_input: Some(ToolInput(args.clone())),
+             command_type,
+             options: vec![
+                 ConfirmationOption {
+@@ -66,7 +73,7 @@ impl ProtocolEmitter for BackendProtocolSink {
+     fn emit(&self, event: &ProtocolEvent) -> std::io::Result<()> {
+         match event {
+             ProtocolEvent::ToolRequest { call_id, tool, .. } => {
+-                let confirmation = Self::build_confirmation(call_id, &tool.name, &tool.category, &tool.description);
++                let confirmation = Self::build_confirmation(call_id, tool);
+ 
+                 if let Ok(mut confs) = self.confirmations.write() {
+                     confs.push(confirmation.clone());
+@@ -111,7 +118,7 @@ impl ProtocolEmitter for BackendProtocolSink {
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+-    use aion_protocol::events::ToolInfo;
++    use aion_protocol::events::ToolCategory;
+ 
+     fn make_sink() -> (
+         BackendProtocolSink,
+@@ -154,6 +161,34 @@ mod tests {
+         assert_eq!(stored[0].call_id, "c1");
+     }
+ 
++    /// The user says yes to what the card shows, so nothing of the call may be missing: on the first card and on one that comes back.
++    #[test]
++    fn a_question_carries_the_whole_input() {
++        let (sink, mut rx, confs) = make_sink();
++        let args = json!({ "cmd": format!("git status{}\n\necho {} END", " ".repeat(300), "\u{1f980}".repeat(40)) });
++        let tool = ToolInfo {
++            name: "ExecCommand".into(),
++            category: ToolCategory::Exec,
++            args: args.clone(),
++            // As the released engine describes it.
++            description: format!("Execute: git status{}", " ".repeat(70)),
++        };
++        sink.emit(&ProtocolEvent::ToolRequest {
++            msg_id: "m1".into(),
++            call_id: "c1".into(),
++            tool,
++        })
++        .unwrap();
++        let AgentStreamEvent::AcpPermission(AcpPermissionEventData::Confirmation(first)) = rx.try_recv().unwrap()
++        else {
++            panic!("expected a question");
++        };
++        let kept = confs.read().unwrap()[0].clone();
++        for question in [first, kept] {
++            assert_eq!(serde_json::to_value(question).unwrap()["raw_input"], args);
++        }
++    }
++
+     #[test]
+     fn tool_running_is_ignored() {
+         let (sink, mut rx, _) = make_sink();
+@@ -235,8 +270,15 @@ mod tests {
+ 
+     #[test]
+     fn confirmation_has_three_options() {
+-        let conf =
+-            BackendProtocolSink::build_confirmation("c1", "Write", &ToolCategory::Edit, "Write file /tmp/test.txt");
++        let conf = BackendProtocolSink::build_confirmation(
++            "c1",
++            &ToolInfo {
++                name: "Write".into(),
++                category: ToolCategory::Edit,
++                args: json!({}),
++                description: "Write file /tmp/test.txt".into(),
++            },
++        );
+         assert_eq!(conf.options.len(), 3);
+         assert_eq!(conf.options[0].value, json!("proceed_once"));
+         assert_eq!(conf.options[1].value, json!("proceed_always"));

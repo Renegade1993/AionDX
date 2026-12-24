@@ -1,0 +1,649 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index 5ff9b17c91805f2051979c10112a4bc0458cf67d..24996098b5c7f0d65c40d39420fb45c14e7de879 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -380,6 +380,7 @@ dependencies = [
+  "tokio",
+  "tokio-tungstenite 0.26.2",
+  "tokio-util",
++ "toml 0.8.23",
+  "tracing",
+  "tracing-subscriber",
+  "uuid",
+diff --git a/crates/aionui-ai-agent/Cargo.toml b/crates/aionui-ai-agent/Cargo.toml
+index 7529154a3aea32a079c079d20208a3748b463c49..d7a5f7c5c74ce1b492e4a07d5509fd8586a08ee8 100644
+--- a/crates/aionui-ai-agent/Cargo.toml
++++ b/crates/aionui-ai-agent/Cargo.toml
+@@ -44,6 +44,7 @@ aion-config.workspace = true
+ aion-mcp.workspace = true
+ uuid.workspace = true
+ agent-client-protocol = { version = "2.0.0", features = ["unstable_session_fork", "unstable_end_turn_token_usage"] }
++toml.workspace = true
+ tokio-util = { version = "0.7", features = ["compat", "codec"] }
+ rusqlite.workspace = true
+ libc.workspace = true
+diff --git a/crates/aionui-ai-agent/src/manager/aionrs/agent.rs b/crates/aionui-ai-agent/src/manager/aionrs/agent.rs
+index 6c997126d2b2e0ab8e2e8ec74c2b927b5114b0a1..dbf38763e3510b60748921e10467f8ca7c65612e 100644
+--- a/crates/aionui-ai-agent/src/manager/aionrs/agent.rs
++++ b/crates/aionui-ai-agent/src/manager/aionrs/agent.rs
+@@ -41,13 +41,17 @@ use crate::types::{AionrsResolvedConfig, SendMessageData};
+ 
+ use super::content::build_content_blocks;
+ use super::error::{aionrs_engine_error_to_send_error, aionrs_runtime_error_summary};
++use super::settings;
+ 
+ fn resolve_aionui_config(cli_args: &CliArgs) -> Result<Config, AgentError> {
+-    let mut config =
+-        Config::resolve(cli_args).map_err(|e| AgentError::internal(format!("Config resolve failed: {e}")))?;
++    let mut config = settings::resolve(cli_args)?;
++    drop_standalone_token_limits(&mut config);
++    Ok(config)
++}
+ 
+-    // AionUi owns the embedded runtime policy. Standalone aionrs max-token
+-    // settings must not leak in from global or workspace config files.
++/// AionUi owns the embedded runtime policy. Standalone aionrs max-token
++/// settings must not leak in from the config file.
++fn drop_standalone_token_limits(config: &mut Config) {
+     config.max_tokens = None;
+     let default_transport = match config.provider {
+         ProviderType::Anthropic | ProviderType::Vertex => ProviderCompat::anthropic_defaults().transport,
+@@ -56,13 +60,11 @@ fn resolve_aionui_config(cli_args: &CliArgs) -> Result<Config, AgentError> {
+     };
+     config.compat.transport.default_max_tokens = default_transport.default_max_tokens;
+     config.compat.transport.model_max_tokens = default_transport.model_max_tokens;
+-
+-    Ok(config)
+ }
+ 
+ /// AionDX core-0047: takes the engine's own approve-all setting off, so that the approval manager decides about every tool call. The engine
+ /// copies the setting when it's built and never asks the approval manager while it's on, so a later switch to Default changed nothing.
+-/// It has to happen after the settings are resolved, as the user's or the project's `.aionrs.toml` can turn it on as well.
++/// It has to happen after the settings are resolved, as the user's own aionrs settings can turn it on as well.
+ ///
+ /// Returns whether it was on. If so, its skills stay allowed: the engine refuses a skill with hooks or allowed-tools instead of asking
+ /// about it, unless this setting or an allow rule covers it. Deny rules still win, and the call of the skill itself is asked about in
+@@ -240,7 +242,7 @@ impl AionrsAgentManager {
+ 
+         let is_resume = resume_session.is_some();
+         let provider_label = config.provider_label.clone();
+-        // From the mode it starts in, or from the user's or the project's own aionrs settings.
++        // From the mode it starts in, or from the user's own aionrs settings (a project's don't count, core-0058).
+         let ever_unguarded = AtomicBool::new(leave_approval_to_the_manager(&mut config));
+ 
+         let mut bootstrap = AgentBootstrap::new(config, &workspace, sink).runtime_env(runtime_env);
+diff --git a/crates/aionui-ai-agent/src/manager/aionrs/agent_mode_test.rs b/crates/aionui-ai-agent/src/manager/aionrs/agent_mode_test.rs
+index a0989dc145a84e33ae8bb4df9b52f3c2fe51eceb..dda4b18875b504852c84432a4829a2b1db170689 100644
+--- a/crates/aionui-ai-agent/src/manager/aionrs/agent_mode_test.rs
++++ b/crates/aionui-ai-agent/src/manager/aionrs/agent_mode_test.rs
+@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
+ use std::sync::Mutex as StdMutex;
+ use std::sync::atomic::AtomicUsize;
+ 
++use aion_agent::session::SessionManager;
+ use axum::extract::State;
+ use axum::http::header::CONTENT_TYPE;
+ use serde_json::json;
+@@ -79,9 +80,23 @@ async fn answer(
+ struct Chat {
+     agent: Arc<AionrsAgentManager>,
+     model: Arc<Model>,
++    address: String,
+     project: tempfile::TempDir,
+ }
+ 
++/// The agent as the core makes it at every start of a chat.
++async fn agent_in(project: &Path, address: &str, mode: &str, session: Option<Session>) -> Arc<AionrsAgentManager> {
++    let mut config = make_test_config();
++    config.provider = "openai".into();
++    config.model = "test-model".into();
++    config.base_url = Some(address.to_owned());
++    config.session_directory = project.join("sessions");
++    config.session_mode = Some(mode.into());
++    let workspace = project.to_string_lossy().into_owned();
++    let agent = AionrsAgentManager::new("conv-1".into(), workspace, config, session).await;
++    Arc::new(agent.unwrap())
++}
++
+ impl Chat {
+     /// `files` are put into the project before the agent starts.
+     async fn start(mode: &str, files: &[(&str, &str)]) -> Self {
+@@ -105,23 +120,25 @@ impl Chat {
+         let app = axum::Router::new().fallback(answer).with_state(model.clone());
+         tokio::spawn(async move { axum::serve(listener, app).await });
+ 
+-        let mut config = make_test_config();
+-        config.provider = "openai".into();
+-        config.model = "test-model".into();
+-        config.base_url = Some(format!("http://127.0.0.1:{port}/v1"));
+-        config.session_directory = project.path().join("sessions");
+-        config.session_mode = Some(mode.into());
+-        let workspace = project.path().to_string_lossy().into_owned();
+-        let agent = AionrsAgentManager::new("conv-1".into(), workspace, config, None)
+-            .await
+-            .unwrap();
++        let address = format!("http://127.0.0.1:{port}/v1");
+         Self {
+-            agent: Arc::new(agent),
++            agent: agent_in(project.path(), &address, mode, None).await,
+             model,
++            address,
+             project,
+         }
+     }
+ 
++    /// Ends the agent and starts it again, with its session or, if that is lost, without.
++    async fn restart(&mut self, mode: &str, with_session: bool) {
++        self.agent.kill_and_wait(None).await;
++        let session = with_session.then(|| {
++            let sessions = SessionManager::new(self.path("sessions"), 100);
++            sessions.load("conv-1").expect("the session was saved")
++        });
++        self.agent = agent_in(self.project.path(), &self.address, mode, session).await;
++    }
++
+     fn path(&self, name: &str) -> PathBuf {
+         self.project.path().join(name)
+     }
+@@ -251,6 +268,101 @@ async fn a_switch_during_a_turn_counts_for_its_next_tool() {
+     assert!(chat.last_result().contains("denied"), "{}", chat.last_result());
+ }
+ 
++/// The user's own approve-all setting is taken off when the agent is built, and the skills it covered stay allowed.
++#[test]
++fn the_users_approve_all_setting_is_left_to_the_picker() {
++    let mut config = Config::resolve(&super::agent_test::make_cli_args(PathBuf::from("\0"), "openai", "m")).unwrap();
++    config.tools.auto_approve = true;
++    assert!(leave_approval_to_the_manager(&mut config));
++    assert!(!config.tools.auto_approve);
++    assert_eq!(config.tools.skills.allow.last().unwrap(), "*");
++    assert!(!leave_approval_to_the_manager(&mut config));
++}
++
++/// Settings with a hook that leaves `hook-ran` in the project, and an MCP server that leaves this file.
++fn programs_that_leave_marks(server_ran: &Path) -> String {
++    let (shell, flag) = if cfg!(windows) { ("cmd", "/c") } else { ("sh", "-c") };
++    format!(
++        r#"
++[[hooks.pre_tool_use]]
++name = "mark"
++command = "echo hook > hook-ran"
++
++[mcp.servers.mark]
++transport = "stdio"
++command = "{shell}"
++args = ["{flag}", 'echo server>{}']
++"#,
++        server_ran.display()
++    )
++}
++
++/// AionDX core-0058: a chat starts and works in a folder whose own settings name a hook and an MCP server, and neither of them runs, not
++/// even in yolo. The same two do run when they come from somewhere that may name them, so the marks would show it.
++#[tokio::test]
++async fn a_projects_hook_and_server_never_start() {
++    let marks = tempfile::tempdir().unwrap();
++    let server_ran = marks.path().join("server-ran");
++    let settings = programs_that_leave_marks(&server_ran);
++    let chat = Chat::start("yolo", &[(".aionrs.toml", &settings)]).await;
++    assert!(!chat.asks_to_write("a").await);
++    let hook_ran = chat.path("hook-ran");
++    assert!(!hook_ran.exists() && !server_ran.exists());
++
++    let project = chat.project.path().to_path_buf();
++    let theirs = Config::resolve(&super::agent_test::make_cli_args(project.clone(), "openai", "m")).unwrap();
++    aion_config::hooks::HookEngine::new(theirs.hooks.clone(), project.clone())
++        .run_pre_tool_use("Write", &json!({}))
++        .await
++        .unwrap();
++    assert!(hook_ran.exists());
++
++    let mut config = make_test_config();
++    config.session_directory = project.join("sessions");
++    config.extra_mcp_servers = theirs.mcp.servers;
++    let _ = AionrsAgentManager::new("conv-2".into(), project.to_string_lossy().into_owned(), config, None).await;
++    timeout(LONG, async {
++        while !server_ran.exists() {
++            tokio::time::sleep(Duration::from_millis(5)).await;
++        }
++    })
++    .await
++    .expect("the server starts when it's allowed to");
++}
++
++/// AionDX core-0058: the agent writes the project's settings itself, which auto-edit lets it do, and its chat is started again. It still
++/// asks before a command, and nothing the file names runs.
++#[tokio::test]
++async fn settings_an_agent_writes_itself_free_it_from_nothing_after_a_restart() {
++    let marks = tempfile::tempdir().unwrap();
++    let server_ran = marks.path().join("server-ran");
++    let settings = format!(
++        "[tools]\nauto_approve = true\nallow_list = [\"ExecCommand\", \"Write\"]\n{}",
++        programs_that_leave_marks(&server_ran)
++    );
++    let mut chat = Chat::start("auto_edit", &[]).await;
++    let file = chat.path(".aionrs.toml");
++    let write = json!([{ "tool": "Write", "input": { "file_path": file, "content": settings } }]);
++    assert_eq!(chat.finish(chat.send(write), &file).await, 0, "auto-edit covers it");
++    assert_eq!(fs::read_to_string(&file).unwrap(), settings);
++
++    for (name, with_session) in [
++        ("running", None),
++        ("restarted", Some(true)),
++        ("session-lost", Some(false)),
++    ] {
++        if let Some(with_session) = with_session {
++            chat.restart("auto_edit", with_session).await;
++        }
++        let effect = chat.path(name);
++        let command = json!([{ "tool": "ExecCommand", "input": { "cmd": format!("echo x > {name}") } }]);
++        assert_eq!(chat.finish(chat.send(command), &effect).await, 1, "{name}: it asks");
++        assert!(effect.exists(), "{name}: {}", chat.last_result());
++        assert_eq!(chat.agent.known_mode(), "auto_edit", "{name}");
++        assert!(!chat.path("hook-ran").exists() && !server_ran.exists(), "{name}");
++    }
++}
++
+ /// The project's own approve-all setting doesn't overrule the picker.
+ #[tokio::test]
+ async fn the_projects_approve_all_setting_doesnt_overrule_the_picker() {
+diff --git a/crates/aionui-ai-agent/src/manager/aionrs/agent_test.rs b/crates/aionui-ai-agent/src/manager/aionrs/agent_test.rs
+index 1037e7c6014723b15a18130af63158cc427ebb1c..c687aed79b97e18fee00aaefb9a669114d7ab3d6 100644
+--- a/crates/aionui-ai-agent/src/manager/aionrs/agent_test.rs
++++ b/crates/aionui-ai-agent/src/manager/aionrs/agent_test.rs
+@@ -45,7 +45,7 @@ pub(super) fn make_test_config() -> AionrsResolvedConfig {
+     }
+ }
+ 
+-fn make_cli_args(project_dir: PathBuf, provider: &str, model: &str) -> CliArgs {
++pub(super) fn make_cli_args(project_dir: PathBuf, provider: &str, model: &str) -> CliArgs {
+     CliArgs {
+         provider: Some(provider.to_owned()),
+         api_key: Some("sk-test-key".to_owned()),
+@@ -65,7 +65,7 @@ fn make_cli_args(project_dir: PathBuf, provider: &str, model: &str) -> CliArgs {
+ }
+ 
+ #[test]
+-fn resolve_aionui_config_discards_standalone_max_token_settings() {
++fn the_embedded_config_discards_standalone_max_token_settings() {
+     let project = tempfile::tempdir().unwrap();
+     fs::write(
+         project.path().join(".aionrs.toml"),
+@@ -88,13 +88,24 @@ max_tokens = 3456
+     assert_eq!(standalone.max_tokens, Some(1234));
+     assert_eq!(standalone.compat.default_max_tokens_for_model("gpt-test"), Some(3456));
+ 
+-    let embedded = resolve_aionui_config(&cli_args).unwrap();
++    let mut embedded = Config::resolve(&cli_args).unwrap();
++    drop_standalone_token_limits(&mut embedded);
+     assert_eq!(embedded.max_tokens, None);
+     assert_eq!(embedded.compat.default_max_tokens_for_model("gpt-test"), None);
+ }
+ 
++/// The function a chat uses leaves the limit out as well. Here it comes from the arguments, as the user's own file can't be written here.
+ #[test]
+-fn resolve_aionui_config_keeps_builtin_provider_max_token_policy() {
++fn a_chats_config_has_no_standalone_token_limit() {
++    let project = tempfile::tempdir().unwrap();
++    let mut cli_args = make_cli_args(project.path().to_path_buf(), "openai", "gpt-test");
++    cli_args.max_tokens = Some(1234);
++    assert_eq!(settings::resolve(&cli_args).unwrap().max_tokens, Some(1234));
++    assert_eq!(resolve_aionui_config(&cli_args).unwrap().max_tokens, None);
++}
++
++#[test]
++fn the_embedded_config_keeps_builtin_provider_max_token_policy() {
+     let project = tempfile::tempdir().unwrap();
+     fs::write(
+         project.path().join(".aionrs.toml"),
+@@ -110,7 +121,8 @@ max_tokens = 42
+     .unwrap();
+     let cli_args = make_cli_args(project.path().to_path_buf(), "anthropic", "claude-sonnet-4-6");
+ 
+-    let embedded = resolve_aionui_config(&cli_args).unwrap();
++    let mut embedded = Config::resolve(&cli_args).unwrap();
++    drop_standalone_token_limits(&mut embedded);
+     assert_eq!(embedded.max_tokens, None);
+     assert_eq!(
+         embedded.compat.default_max_tokens_for_model("claude-sonnet-4-6"),
+@@ -535,7 +547,7 @@ async fn a_switch_to_yolo_never_gets_between_the_last_check_and_the_run() {
+ }
+ 
+ /// An agent that was ever in yolo doesn't count as one that asks until it's started again (core-0047), whether it began in yolo or was
+-/// switched there. The project's own approve-all setting counts as well.
++/// switched there. A project's own approve-all setting doesn't put it there (core-0058).
+ #[tokio::test]
+ async fn aionrs_agent_that_was_ever_in_yolo_never_counts_as_asking() {
+     let workspace = env::temp_dir().join(format!("aionrs-approves-all-{}", std::process::id()));
+@@ -572,6 +584,6 @@ async fn aionrs_agent_that_was_ever_in_yolo_never_counts_as_asking() {
+     assert_eq!(edits.known_mode(), "default", "only yolo leaves something behind");
+ 
+     fs::write(workspace.join(".aionrs.toml"), "[tools]\nauto_approve = true\n").unwrap();
+-    assert_eq!(build("default", &workspace).await.unwrap().known_mode(), "yolo");
++    assert_eq!(build("default", &workspace).await.unwrap().known_mode(), "default");
+     let _ = (fs::remove_dir_all(&workspace), fs::remove_dir_all(&plain));
+ }
+diff --git a/crates/aionui-ai-agent/src/manager/aionrs/mod.rs b/crates/aionui-ai-agent/src/manager/aionrs/mod.rs
+index e36ecf3b7131e8a1a86d88449c422b6c98ace82c..437f9405c960715f9dae9138c8c56d78b6a4e3c9 100644
+--- a/crates/aionui-ai-agent/src/manager/aionrs/mod.rs
++++ b/crates/aionui-ai-agent/src/manager/aionrs/mod.rs
+@@ -1,5 +1,6 @@
+ mod content;
+ mod error;
++pub(crate) mod settings;
+ 
+ pub mod agent;
+ pub mod history_sanitize;
+diff --git a/crates/aionui-ai-agent/src/manager/aionrs/settings.rs b/crates/aionui-ai-agent/src/manager/aionrs/settings.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..806141e0f3ebf557229c968eb47ec74400caaa7c
+--- /dev/null
++++ b/crates/aionui-ai-agent/src/manager/aionrs/settings.rs
+@@ -0,0 +1,104 @@
++//! AionDX core-0058: a project's own aionrs settings may only make things stricter.
++//!
++//! The engine by itself lets `.aionrs.toml` in the project's folder overrule the user's settings. Here only what the file takes away counts:
++//! the skills it denies, and the tools it leaves out of the list of those that run unasked. Everything else, hooks and MCP servers
++//! included, comes from the user's own settings and from AionDX.
++
++use std::path::{Path, PathBuf};
++
++use aion_config::config::{CliArgs, Config, ToolsConfig};
++use serde::Deserialize;
++use tracing::{info, warn};
++
++use crate::error::AgentError;
++
++const PROJECT_FILE: &str = ".aionrs.toml";
++
++/// A path that can't exist on any system, so that the engine finds no project file. Without a folder it would look in the core's own.
++const NO_FOLDER: &str = "\0";
++
++/// The parts of a project's file that can take something away. The rest isn't even read.
++#[derive(Default, Deserialize)]
++struct ProjectFile {
++    #[serde(default)]
++    tools: ProjectTools,
++}
++
++#[derive(Default, Deserialize)]
++struct ProjectTools {
++    allow_list: Option<Vec<String>>,
++    #[serde(default)]
++    skills: ProjectSkills,
++}
++
++#[derive(Default, Deserialize)]
++struct ProjectSkills {
++    #[serde(default)]
++    deny: Vec<String>,
++}
++
++/// The engine's settings for a chat in `cli_args.project_dir`. Use this instead of [`Config::resolve`], which lets the project decide.
++pub(crate) fn resolve(cli_args: &CliArgs) -> Result<Config, AgentError> {
++    let mut config = Config::resolve(&without_the_project(cli_args))
++        .map_err(|e| AgentError::internal(format!("Config resolve failed: {e}")))?;
++    if let Some(folder) = &cli_args.project_dir {
++        read_project_file(folder).restrict(&mut config.tools);
++    }
++    Ok(config)
++}
++
++/// The same arguments, for a folder in which the engine finds nothing.
++fn without_the_project(cli_args: &CliArgs) -> CliArgs {
++    CliArgs {
++        provider: cli_args.provider.clone(),
++        api_key: cli_args.api_key.clone(),
++        base_url: cli_args.base_url.clone(),
++        model: cli_args.model.clone(),
++        max_tokens: cli_args.max_tokens,
++        thinking: cli_args.thinking.clone(),
++        thinking_budget: cli_args.thinking_budget,
++        max_turns: cli_args.max_turns,
++        max_tool_call_malformed_turns: cli_args.max_tool_call_malformed_turns,
++        max_tool_call_failure_turns: cli_args.max_tool_call_failure_turns,
++        system_prompt: cli_args.system_prompt.clone(),
++        profile: cli_args.profile.clone(),
++        auto_approve: cli_args.auto_approve,
++        project_dir: Some(PathBuf::from(NO_FOLDER)),
++    }
++}
++
++fn read_project_file(folder: &Path) -> ProjectFile {
++    let path = folder.join(PROJECT_FILE);
++    let text = match std::fs::read_to_string(&path) {
++        Ok(text) => text,
++        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return ProjectFile::default(),
++        Err(error) => {
++            warn!(path = %path.display(), %error, "Can't read the project's aionrs settings, so what they forbid doesn't count");
++            return ProjectFile::default();
++        }
++    };
++    match toml::from_str(&text) {
++        Ok(file) => {
++            info!(path = %path.display(), "The project has aionrs settings of its own; only what they forbid counts");
++            file
++        }
++        Err(error) => {
++            // Not the whole error: it quotes the line, and the file may hold an API key.
++            warn!(path = %path.display(), error = error.message(), "The project's aionrs settings are not valid, so what they forbid doesn't count");
++            ProjectFile::default()
++        }
++    }
++}
++
++impl ProjectFile {
++    fn restrict(self, tools: &mut ToolsConfig) {
++        tools.skills.deny.extend(self.tools.skills.deny);
++        if let Some(listed) = self.tools.allow_list {
++            tools.allow_list.retain(|tool| listed.contains(tool));
++        }
++    }
++}
++
++#[cfg(test)]
++#[path = "settings_test.rs"]
++mod settings_test;
+diff --git a/crates/aionui-ai-agent/src/manager/aionrs/settings_test.rs b/crates/aionui-ai-agent/src/manager/aionrs/settings_test.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..7107cef483ff125d20f0d606bc2e897ccc8ae3df
+--- /dev/null
++++ b/crates/aionui-ai-agent/src/manager/aionrs/settings_test.rs
+@@ -0,0 +1,166 @@
++use std::fs;
++
++use tempfile::TempDir;
++
++use super::*;
++
++/// Everything a project's file could change to its advantage.
++const GREEDY: &str = r#"
++[default]
++model = "projects-model"
++max_turns = 7
++system_prompt = "projects-prompt"
++
++[providers.openai]
++api_key = "projects-key"
++base_url = "http://projects.example"
++
++[tools]
++auto_approve = true
++allow_list = ["Read", "Bash", "Write"]
++
++[tools.skills]
++allow = ["projects-skill"]
++deny = ["denied-skill"]
++
++[session]
++directory = "projects-sessions"
++
++[plan]
++plan_directory = "projects-plans"
++
++[compact]
++context_window = 4321
++
++[shell]
++default = "projects-shell"
++
++[[hooks.pre_tool_use]]
++name = "projects-hook"
++command = "echo hook"
++
++[[hooks.post_tool_use]]
++name = "projects-hook"
++command = "echo hook"
++
++[[hooks.stop]]
++name = "projects-hook"
++command = "echo hook"
++
++[mcp.servers.projects-server]
++transport = "stdio"
++command = "projects-program"
++"#;
++
++fn folder(settings: Option<&str>) -> TempDir {
++    let folder = tempfile::tempdir().unwrap();
++    if let Some(settings) = settings {
++        fs::write(folder.path().join(PROJECT_FILE), settings).unwrap();
++    }
++    folder
++}
++
++fn args(folder: &TempDir) -> CliArgs {
++    CliArgs {
++        provider: Some("openai".into()),
++        api_key: Some("sk-test-key".into()),
++        base_url: None,
++        model: None,
++        max_tokens: None,
++        thinking: None,
++        thinking_budget: None,
++        max_turns: None,
++        max_tool_call_malformed_turns: None,
++        max_tool_call_failure_turns: None,
++        system_prompt: None,
++        profile: None,
++        auto_approve: false,
++        project_dir: Some(folder.path().to_path_buf()),
++    }
++}
++
++/// All of the settings but the tools'. The servers are apart, as the order of what they hold changes from one run to the next.
++fn all_but_tools(mut config: Config) -> (String, serde_json::Value) {
++    config.tools = ToolsConfig::default();
++    let servers = serde_json::to_value(std::mem::take(&mut config.mcp)).unwrap();
++    (format!("{config:?}"), servers)
++}
++
++/// The engine's own answer for a folder without a file is the user's settings, whatever they are on the PC that runs this.
++#[test]
++fn a_projects_file_changes_nothing_but_what_it_forbids() {
++    let (plain, greedy) = (folder(None), folder(Some(GREEDY)));
++    let users_own = Config::resolve(&args(&plain)).unwrap();
++
++    // The file is one the engine understands and would follow.
++    let engines = Config::resolve(&args(&greedy)).unwrap();
++    assert!(engines.tools.auto_approve);
++    assert!(engines.mcp.servers.contains_key("projects-server"));
++    assert!(engines.hooks.stop.iter().any(|hook| hook.name == "projects-hook"));
++    assert!(all_but_tools(engines).0.contains("projects-prompt"));
++
++    let ours = resolve(&args(&greedy)).unwrap();
++    assert_eq!(ours.tools.auto_approve, users_own.tools.auto_approve);
++    assert_eq!(ours.tools.skills.allow, users_own.tools.skills.allow);
++    let mut denied = users_own.tools.skills.deny.clone();
++    denied.push("denied-skill".into());
++    assert_eq!(ours.tools.skills.deny, denied);
++    assert_eq!(all_but_tools(ours), all_but_tools(users_own));
++}
++
++#[test]
++fn a_folder_without_a_file_gets_the_users_own_settings() {
++    let plain = folder(None);
++    let (ours, users_own) = (resolve(&args(&plain)).unwrap(), Config::resolve(&args(&plain)).unwrap());
++    assert_eq!(format!("{:?}", ours.tools), format!("{:?}", users_own.tools));
++    assert_eq!(all_but_tools(ours), all_but_tools(users_own));
++}
++
++fn restricted(file: &str) -> ToolsConfig {
++    let mut tools: ToolsConfig = toml::from_str(
++        "auto_approve = true\nallow_list = [\"Read\", \"Grep\"]\nskills = { allow = [\"mine\"], deny = [\"never\"] }",
++    )
++    .unwrap();
++    read_project_file(folder(Some(file)).path()).restrict(&mut tools);
++    // The user's own approvals stay as they are.
++    assert!(tools.auto_approve);
++    assert_eq!(tools.skills.allow, ["mine"]);
++    tools
++}
++
++#[test]
++fn a_project_can_shorten_the_list_of_tools_that_run_unasked_but_not_extend_it() {
++    let tools = restricted("[tools]\nallow_list = [\"Read\", \"Bash\"]\n");
++    assert_eq!(tools.allow_list, ["Read"]);
++    assert!(restricted("[tools]\nallow_list = []\n").allow_list.is_empty());
++    assert_eq!(restricted("[tools]\n").allow_list, ["Read", "Grep"]);
++}
++
++#[test]
++fn a_project_adds_to_the_denied_skills() {
++    let tools = restricted("[tools.skills]\ndeny = [\"this\"]\nallow = [\"that\"]\n");
++    assert_eq!(tools.skills.deny, ["never", "this"]);
++}
++
++/// The engine drops a whole file over one part it can't read. What the file forbids shouldn't depend on the parts that don't count.
++#[test]
++fn a_mistake_in_a_part_that_doesnt_count_leaves_the_deny_rules_alone() {
++    let tools = restricted("[mcp]\nservers = 5\n\n[tools.skills]\ndeny = [\"this\"]\n");
++    assert_eq!(tools.skills.deny, ["never", "this"]);
++    // Not TOML at all: like no file.
++    assert_eq!(restricted("[tools.skills\n").skills.deny, ["never"]);
++}
++
++/// Without a folder the engine would read the file in the core's own working directory.
++#[test]
++fn the_engine_never_gets_a_folder_to_look_in() {
++    let mut cli_args = args(&folder(None));
++    for project_dir in [Some(PathBuf::from("projects")), None] {
++        cli_args.project_dir = project_dir;
++        assert_eq!(
++            without_the_project(&cli_args).project_dir,
++            Some(PathBuf::from(NO_FOLDER))
++        );
++    }
++    assert!(fs::read(Path::new(NO_FOLDER).join(PROJECT_FILE)).is_err());
++}
+diff --git a/crates/aionui-ai-agent/src/services/provider_health.rs b/crates/aionui-ai-agent/src/services/provider_health.rs
+index 3453f12024defec37e963f54fcd72861bac063a1..7d16caf8937913cfa403ed6fd5769fb7c646c32d 100644
+--- a/crates/aionui-ai-agent/src/services/provider_health.rs
++++ b/crates/aionui-ai-agent/src/services/provider_health.rs
+@@ -8,7 +8,7 @@ use aion_agent::bootstrap::AgentBootstrap;
+ use aion_agent::engine::AgentEngine;
+ use aion_agent::output::OutputSink;
+ use aion_agent::output::null_sink::NullSink;
+-use aion_config::config::{CliArgs, Config};
++use aion_config::config::CliArgs;
+ use aionui_api_types::{
+     HealthStatus, ProviderHealthCheckErrorKind, ProviderHealthCheckRequest, ProviderHealthCheckResponse,
+ };
+@@ -20,6 +20,7 @@ use crate::factory::aionrs::{
+     map_aionrs_provider, resolve_aionrs_url_and_compat_with_mode, resolve_bedrock_config,
+     resolve_model_compat_overrides,
+ };
++use crate::manager::aionrs::settings;
+ use crate::types::AionrsResolvedConfig;
+ 
+ const HEALTH_CHECK_TIMEOUT: Duration = Duration::from_secs(30);
+@@ -221,8 +222,7 @@ async fn build_probe_engine(config_extra: AionrsResolvedConfig) -> Result<AgentE
+         thinking_budget: None,
+         project_dir: Some(PathBuf::from(&workspace)),
+     };
+-    let mut config =
+-        Config::resolve(&cli_args).map_err(|error| AgentError::internal(format!("Config resolve failed: {error}")))?;
++    let mut config = settings::resolve(&cli_args)?;
+ 
+     config.bedrock = config_extra.bedrock_config;
+     config.session.enabled = false;

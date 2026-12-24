@@ -10,8 +10,10 @@ Built against AionUi 0.25.x as installed (the asar `do_patch.ps1` extracts) and 
   AionDX's start puts its bin folder first on PATH (patch 0009), so AionCore's `codex app-server` reaches this launcher first. It reads the
   chat's id (`AIONUI_CONVERSATION_ID`, or `AIONDX_CONVERSATION_ID`) and `aiondx-codex-accounts.json` in AionDX's data folder (followed to a
   drive when `AionDX-location.json` points there), sets `CODEX_HOME` to that chat's ChatGPT account folder when it has one, and starts
-  Codex's own `codex.exe` with the command line passed whole (CreateProcessW, stdio inherited, CREATE_NO_WINDOW, a kill-on-close job so
-  Codex ends with it). It finds `codex.exe` on PATH (passing over any folder with `aiondx.exe`, its own included) or under npm's
+  Codex's own `codex.exe` with the command line passed whole (CreateProcessW, stdio inherited, CREATE_NO_WINDOW). It joins a
+  kill-on-close job before it starts Codex, so Codex ends with it at whatever moment that is. (Up to 0.28.16 Codex was started suspended and
+  put into the job afterwards; one whose launcher was ended in between stayed behind, frozen. That way is kept only for a launcher
+  that Windows doesn't let join.) It finds `codex.exe` on PATH (passing over any folder with `aiondx.exe`, its own included) or under npm's
   `@openai\codex-win32-x64\vendor\...\bin`; with only `codex.cmd` it falls back to `cmd.exe /d /c codex.cmd`, as before. One line per start
   in `aiondx-codex.log` (data folder, cut at 200 KB). `aiondx activate` copies it only where Codex is installed; the Install Codex button
   copies it right after its install.
@@ -44,8 +46,8 @@ provider that signs in through the browser, with the name typed at the top and n
 
 ## How to verify
 
-- `node patches\0025-chatgpt\test-codex-launcher.js` (16 checks: arguments whole, CODEX_HOME per chat, a moved data folder, npm layout,
-  the cmd.exe fallback, Codex ends with the launcher).
+- `node patches\0025-chatgpt\test-codex-launcher.js` (17 checks: arguments whole, CODEX_HOME per chat, a moved data folder, npm layout,
+  the cmd.exe fallback, Codex ends with the launcher, also when it's ended at 240 moments of its start: `tools\starter-killed.js`).
 - `node patches\0025-chatgpt\test-codex-accounts.js` (28 checks: each sign-in way, no key in any answer, bind and the session copy,
   install and the launcher copy).
 - `node patches\0009-identity\test-accounts.js`, `node patches\0002-claude-model-currency\test-docs-strict.js` (the name as typed, "any").

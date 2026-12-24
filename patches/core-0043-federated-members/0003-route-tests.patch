@@ -1,0 +1,25 @@
+diff --git a/crates/aionui-app/tests/hosted_member_access_e2e.rs b/crates/aionui-app/tests/hosted_member_access_e2e.rs
+index a3c0ef09de201171ae4f229f126ae9186ac93562..6ef8e869885454e9aee5f818ef54394a4b4fe064 100644
+--- a/crates/aionui-app/tests/hosted_member_access_e2e.rs
++++ b/crates/aionui-app/tests/hosted_member_access_e2e.rs
+@@ -1619,7 +1619,10 @@ async fn its_chat_and_team_arent_there_for_other_agents() {
+         "GET /api/conversations/{id}/associated",
+         "GET /api/conversations/{id}/usage",
+         "GET /api/conversations/{id}/workspace",
++        "PATCH /api/conversations/{id}",
+         "DELETE /api/conversations/{id}",
++        "POST /api/conversations/{id}/messages",
++        "POST /api/conversations/{id}/reset",
+         "POST /api/conversations/{id}/cancel",
+         "POST /api/conversations/{id}/fork",
+         "POST /api/conversations/{id}/active-lease",
+@@ -1632,6 +1635,9 @@ async fn its_chat_and_team_arent_there_for_other_agents() {
+         "GET /api/teams/{id}/activity",
+         "GET /api/teams/{id}/run-state",
+         "GET /api/teams/{id}/conversations/{conversation_id}/config-options",
++        "DELETE /api/teams/{id}",
++        "POST /api/teams/{id}/agents/{slot_id}/steer",
++        "POST /api/sidebar/conversation/{id}/archive",
+         "GET /api/cron/jobs/{id}",
+         "GET /api/cron/jobs/{id}/conversations",
+         "DELETE /api/cron/jobs/{id}",

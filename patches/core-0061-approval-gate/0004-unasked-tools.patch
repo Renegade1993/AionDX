@@ -1,0 +1,1392 @@
+diff --git a/crates/aionui-ai-agent/src/session_agent.rs b/crates/aionui-ai-agent/src/session_agent.rs
+index 7d77575f68bbb7897ae3ac10f623feeb42c81311..2fef42851badcb8e877140556d72c22735a579c8 100644
+--- a/crates/aionui-ai-agent/src/session_agent.rs
++++ b/crates/aionui-ai-agent/src/session_agent.rs
+@@ -845,6 +845,12 @@ impl SessionAgentTask {
+         self.backend.request_external_permission(tool_name, input).await
+     }
+ 
++    /// AionDX core-0061: Antigravity's hook has called for this chat; to be told before [`Self::request_external_permission`]. `process`
++    /// is what the hook sent as [`aionui_session::HOOK_TURN_ENV`].
++    pub fn external_permission_called(&self, process: Option<&str>) {
++        self.backend.external_permission_called(process);
++    }
++
+     pub fn get_confirmations(&self) -> Vec<aionui_common::Confirmation> {
+         self.backend
+             .pending_permission_requests()
+diff --git a/crates/aionui-api-types/src/antigravity_hook.rs b/crates/aionui-api-types/src/antigravity_hook.rs
+index c0088f511df793a69559f9f3784a0353b4ef0537..5d4471851c85b6cca45a6c342dc61f823b97ecaf 100644
+--- a/crates/aionui-api-types/src/antigravity_hook.rs
++++ b/crates/aionui-api-types/src/antigravity_hook.rs
+@@ -36,6 +36,8 @@ impl AntigravityHookConfig {
+     pub const ENV_CONVERSATION_ID: &'static str = "AIONUI_ANTIGRAVITY_HOOK_CONVERSATION_ID";
+     /// Header carrying [`Self::ENV_TOKEN`] on the callback request.
+     pub const TOKEN_HEADER: &'static str = "x-aionui-hook-token";
++    /// AionDX core-0061: header carrying `aionui_session::HOOK_TURN_ENV`, which agy process the call comes from.
++    pub const TURN_HEADER: &'static str = "x-aionui-hook-turn";
+     /// Name under which the bridge registers itself in `hooks.json`.
+     pub const HOOK_NAME: &'static str = "aionui-permission-bridge";
+ }
+diff --git a/crates/aionui-app/src/commands/cmd_antigravity_hook.rs b/crates/aionui-app/src/commands/cmd_antigravity_hook.rs
+index 869171c9327592e80301ab2911e4e28ba550e16e..043df89fbaa4d766bde80b6ce00e861515e4b603 100644
+--- a/crates/aionui-app/src/commands/cmd_antigravity_hook.rs
++++ b/crates/aionui-app/src/commands/cmd_antigravity_hook.rs
+@@ -44,6 +44,7 @@ struct Callback {
+     base_url: Option<String>,
+     token: String,
+     conversation_id: Option<String>,
++    turn: Option<String>,
+ }
+ 
+ impl Callback {
+@@ -53,6 +54,7 @@ impl Callback {
+             base_url: set(AntigravityHookConfig::ENV_BASE_URL),
+             token: std::env::var(AntigravityHookConfig::ENV_TOKEN).unwrap_or_default(),
+             conversation_id: set(AntigravityHookConfig::ENV_CONVERSATION_ID),
++            turn: set(aionui_session::HOOK_TURN_ENV),
+         }
+     }
+ }
+@@ -87,14 +89,13 @@ async fn decide(mut request: impl AsyncRead + Unpin, callback: Callback) -> Anti
+         Err(e) => return AntigravityHookOutput::deny(format!("aionui hook could not build its client: {e}")),
+     };
+ 
+-    match client
++    let mut call = client
+         .post(&url)
+-        .header(AntigravityHookConfig::TOKEN_HEADER, callback.token)
+-        .body(raw)
+-        .header("content-type", "application/json")
+-        .send()
+-        .await
+-    {
++        .header(AntigravityHookConfig::TOKEN_HEADER, callback.token);
++    if let Some(turn) = callback.turn {
++        call = call.header(AntigravityHookConfig::TURN_HEADER, turn);
++    }
++    match call.body(raw).header("content-type", "application/json").send().await {
+         Ok(resp) => {
+             let status = resp.status();
+             let body = resp.text().await.unwrap_or_default();
+@@ -150,6 +151,7 @@ mod tests {
+             base_url,
+             token: "made-up-token".into(),
+             conversation_id: Some("chat-1".into()),
++            turn: None,
+         }
+     }
+ 
+diff --git a/crates/aionui-app/src/router/antigravity_hook.rs b/crates/aionui-app/src/router/antigravity_hook.rs
+index 30d66f91443bded02c6292cc82a13f7b2396b7f1..609f59eeee03bdff48f41fce4bc3f93865f9a816 100644
+--- a/crates/aionui-app/src/router/antigravity_hook.rs
++++ b/crates/aionui-app/src/router/antigravity_hook.rs
+@@ -71,6 +71,10 @@ async fn handle_hook(
+         ));
+     };
+ 
++    // AionDX core-0061: before anything else. The chat takes a finished tool without a call for a hook that agy doesn't load.
++    let turn = headers.get(AntigravityHookConfig::TURN_HEADER);
++    task.external_permission_called(turn.and_then(|turn| turn.to_str().ok()));
++
+     // Blocks until the user answers, the turn ends, or the session is torn
+     // down; every one of those paths resolves the request rather than leaving
+     // the hook (and agy's tool call) hanging.
+@@ -220,6 +224,115 @@ mod tests {
+         }
+     }
+ 
++    /// AionDX core-0061: what the chat may take for a call of its agy's hook. Without one, a tool that ran ends the turn.
++    #[tokio::test]
++    async fn only_a_call_with_the_chats_own_token_counts_as_asked() {
++        for (own_token, turn, goes_on) in [
++            (true, Some("1"), true),
++            (true, None, true),
++            (true, Some("0"), false),
++            (false, Some("1"), false),
++        ] {
++            let folder = tempfile::tempdir().unwrap();
++            let step = |state: &str| {
++                let tool = serde_json::json!({"name": "run_command", "output": "done"});
++                serde_json::json!({"event": "step_update", "step_update": {
++                    "step_index": 1, "state": state, "step_type": "tool", "tool_info": tool,
++                }})
++            };
++            let lines = format!("{}\n{}\n", step("ACTIVE"), step("DONE"));
++            std::fs::write(folder.path().join("lines.ndjson"), lines).unwrap();
++            let agy = Arc::new(CallsFirst::default());
++            let config = aionui_session::SessionConfig {
++                mode: Some("default".into()),
++                cwd: Some(folder.path().to_string_lossy().into_owned()),
++                permission_hook_body: Some(r#"{"ours":{}}"#.into()),
++                ..Default::default()
++            };
++            let (st, tokens) = state_with(config, agy.clone()).await;
++            let own = tokens.issue("conv-1");
++            let mut headers = headers_with(Some(if own_token { &own } else { "made up" }));
++            if let Some(turn) = turn {
++                headers.insert(AntigravityHookConfig::TURN_HEADER, turn.parse().unwrap());
++            }
++            let AgentInstance::Session(task) = st.task_manager.get_task("conv-1").unwrap() else {
++                panic!("Antigravity runs as a session")
++            };
++            *agy.0.lock().unwrap() = Some((st, headers));
++
++            use aionui_ai_agent::agent_task::IAgentTask as _;
++            use aionui_ai_agent::protocol::events::AgentStreamEvent;
++            let mut events = task.subscribe();
++            let text = aionui_ai_agent::types::SendMessageData {
++                content: "hello".into(),
++                msg_id: "message".into(),
++                turn_id: None,
++                files: vec![],
++                inject_skills: vec![],
++                not_typed: false,
++                permit: None,
++            };
++            let sending = task.clone();
++            let sending = tokio::spawn(async move { sending.send_message(text).await });
++            let stopped = async {
++                loop {
++                    if let AgentStreamEvent::Error(error) = events.recv().await.unwrap() {
++                        return error.message;
++                    }
++                }
++            };
++            let wait = std::time::Duration::from_secs(if goes_on { 3 } else { 30 });
++            let stopped = tokio::time::timeout(wait, stopped).await;
++            assert_eq!(stopped.is_err(), goes_on, "{own_token} {turn:?}: {stopped:?}");
++            if let Ok(reason) = stopped {
++                assert!(reason.contains("it used \"run_command\" without asking"), "{reason}");
++            }
++            task.cancel().await.unwrap();
++            sending.abort();
++        }
++    }
++
++    /// In place of agy: its hook calls, then it shows the lines in its folder and waits.
++    #[derive(Default)]
++    struct CallsFirst(std::sync::Mutex<Option<(AntigravityHookRouterState, HeaderMap)>>);
++
++    #[async_trait::async_trait]
++    impl aionui_process::Spawner for CallsFirst {
++        async fn spawn(
++            &self,
++            spec: aionui_common::CommandSpec,
++            env: &[(String, String)],
++            _: &str,
++        ) -> Result<Arc<aionui_process::ManagedProcess>, aionui_process::ProcessError> {
++            // Not the questions for its models and its version.
++            if !spec.args.iter().any(|arg| arg == "-p") {
++                return Err(aionui_process::ProcessError::BadRequest("only turns".into()));
++            }
++            let (st, headers) = self.0.lock().unwrap().take().expect("one turn");
++            let call = handle_hook(
++                State(st),
++                Path("conv-1".to_owned()),
++                headers,
++                Json(request("run_command")),
++            );
++            // The card stays open; the call has been noted by then.
++            let _ = tokio::time::timeout(std::time::Duration::from_millis(200), call).await;
++            let (command, args) = if cfg!(windows) {
++                const LINE: &str = "type lines.ndjson & ping -n 60 127.0.0.1 >nul";
++                ("cmd", ["/d", "/c", LINE].as_slice())
++            } else {
++                ("sh", ["-c", "cat lines.ndjson; sleep 60"].as_slice())
++            };
++            let spec = aionui_common::CommandSpec {
++                command: command.into(),
++                args: args.iter().map(|arg| (*arg).to_owned()).collect(),
++                env: Vec::new(),
++                cwd: spec.cwd,
++            };
++            aionui_process::ManagedProcess::spawn(spec, env).await.map(Arc::new)
++        }
++    }
++
+     /// Starts nothing: no turn runs in these tests.
+     struct NoPrograms;
+ 
+@@ -236,18 +349,28 @@ mod tests {
+     }
+ 
+     async fn state_with_live_chat(mode: &'static str) -> (AntigravityHookRouterState, Arc<HookTokenRegistry>) {
++        let config = aionui_session::SessionConfig {
++            mode: Some(mode.into()),
++            ..Default::default()
++        };
++        state_with(config, Arc::new(NoPrograms)).await
++    }
++
++    async fn state_with(
++        config: aionui_session::SessionConfig,
++        programs: Arc<dyn aionui_process::Spawner>,
++    ) -> (AntigravityHookRouterState, Arc<HookTokenRegistry>) {
+         use aionui_ai_agent::session_context::*;
+-        use aionui_session::{AntigravityConnection, BackendConnection as _, SessionConfig, SessionSpec};
++        use aionui_session::{AntigravityConnection, BackendConnection as _, SessionSpec};
++        let config = std::sync::Mutex::new(Some(config));
+         let factory: AgentFactory = Arc::new(move |_| {
++            let config = config.lock().unwrap().take().expect("one agent");
++            let programs = programs.clone();
+             async move {
+-                let config = SessionConfig {
+-                    mode: Some(mode.into()),
+-                    ..Default::default()
+-                };
+                 let spec = SessionSpec::Fresh {
+                     session_id: "conv-1".into(),
+                 };
+-                let connection = AntigravityConnection::new(Arc::new(NoPrograms));
++                let connection = AntigravityConnection::new(programs);
+                 let backend = connection.open_session(spec, config).await.unwrap();
+                 Ok(AgentInstance::Session(
+                     aionui_ai_agent::session_agent::SessionAgentTask::new(
+diff --git a/crates/aionui-app/tests/antigravity_hook_cli_e2e.rs b/crates/aionui-app/tests/antigravity_hook_cli_e2e.rs
+index 4f9303dd7fbf80cd031646f560bdf54d05f0bef3..839329e011dd62fc1c1a021ce8c5cc6cf10ebe4c 100644
+--- a/crates/aionui-app/tests/antigravity_hook_cli_e2e.rs
++++ b/crates/aionui-app/tests/antigravity_hook_cli_e2e.rs
+@@ -24,6 +24,7 @@ async fn ask_and(base_url: String, proxy: String, stays_open: bool) -> Antigravi
+             .env(AntigravityHookConfig::ENV_BASE_URL, base_url)
+             .env(AntigravityHookConfig::ENV_TOKEN, "made-up-token")
+             .env(AntigravityHookConfig::ENV_CONVERSATION_ID, "chat-1")
++            .env(aionui_session::HOOK_TURN_ENV, "7")
+             .stdin(Stdio::piped())
+             .stdout(Stdio::piped())
+             .stderr(Stdio::null());
+@@ -51,6 +52,7 @@ async fn the_hook_asks_this_pc_and_not_the_users_proxy() {
+     Mock::given(method("POST"))
+         .and(path("/internal/antigravity-hook/chat-1"))
+         .and(header(AntigravityHookConfig::TOKEN_HEADER, "made-up-token"))
++        .and(header(AntigravityHookConfig::TURN_HEADER, "7"))
+         .respond_with(ResponseTemplate::new(200).set_body_json(AntigravityHookOutput::allow("full auto")))
+         .expect(1)
+         .mount(&aiondx)
+diff --git a/crates/aionui-conversation/src/service_test/refused_agent_test.rs b/crates/aionui-conversation/src/service_test/refused_agent_test.rs
+index 6d0f1a9054d8b03ecd3255deca01be876ae56e8d..be835adeb790dacce9b8ae8757ea812fd170231e 100644
+--- a/crates/aionui-conversation/src/service_test/refused_agent_test.rs
++++ b/crates/aionui-conversation/src/service_test/refused_agent_test.rs
+@@ -23,6 +23,16 @@ struct Refused {
+ }
+ 
+ async fn refused(how: Refuses) -> Refused {
++    let error = match how {
++        Refuses::AtOnce => AgentSendError::invalid_request(REASON),
++        Refuses::AfterWaiting => AgentSendError::from_agent_error(AgentError::bad_gateway(REASON)),
++    };
++    let events = vec![AgentStreamEvent::Error(error.stream_error().clone())];
++    chat_with(events, matches!(how, Refuses::AtOnce).then_some(error)).await
++}
++
++/// A chat whose agent shows `events` in each of two turns.
++async fn chat_with(events: Vec<AgentStreamEvent>, send_error: Option<AgentSendError>) -> Refused {
+     let repo = Arc::new(MockRepo::new());
+     let tasks = Arc::new(MockTaskManager::new());
+     let svc = ConversationService::new(
+@@ -40,17 +50,12 @@ async fn refused(how: Refuses) -> Refused {
+     request.extra["agent_id"] = json!("agy");
+     let id = svc.create("user_1", request).await.unwrap().id;
+ 
+-    let error = match how {
+-        Refuses::AtOnce => AgentSendError::invalid_request(REASON),
+-        Refuses::AfterWaiting => AgentSendError::from_agent_error(AgentError::bad_gateway(REASON)),
+-    };
+-    let events = vec![AgentStreamEvent::Error(error.stream_error().clone())];
+     let agent = ScriptedAgent::new(&id, vec![events.clone(), events])
+         .with_agent_type(AgentType::Antigravity)
+         .with_workspace(ensure_test_workspace_path());
+-    let agent = Arc::new(match how {
+-        Refuses::AtOnce => agent.with_send_error(error),
+-        Refuses::AfterWaiting => agent,
++    let agent = Arc::new(match send_error {
++        Some(error) => agent.with_send_error(error),
++        None => agent,
+     });
+     tasks.insert_agent(&id, AgentInstance::Mock(agent.clone()));
+     Refused {
+@@ -141,3 +146,55 @@ async fn a_sender_from_elsewhere_hears_the_reason() {
+         assert_eq!(heard.ok(), aionui_ai_agent::refusal_for_agents(REASON), "{how:?}");
+     }
+ }
++
++/// The agent was stopped in the middle of its turn, because a tool ran without a question. The turn ends like a refused one, though the
++/// agent had shown something by then, and nobody sends the text again by itself.
++#[tokio::test]
++async fn a_turn_that_is_stopped_after_its_first_tool_fails_with_the_reason() {
++    const STOPPED: &str =
++        "Antigravity can't ask for your approval in this folder: it used \"run_command\" without asking.";
++    for waits in [true, false] {
++        let tool = AgentStreamEvent::ToolCall(ToolCallEventData {
++            call_id: "call-1".into(),
++            name: "run_command".into(),
++            args: json!({}),
++            status: ToolCallStatus::Completed,
++            input: None,
++            output: None,
++            description: None,
++            parent_call_id: None,
++        });
++        let error = AgentSendError::from_agent_error(AgentError::bad_gateway(STOPPED));
++        let events = vec![tool, AgentStreamEvent::Error(error.stream_error().clone())];
++        let chat = chat_with(events, None).await;
++        let words = aionui_ai_agent::refusal_for_agents(STOPPED).unwrap();
++        assert!(words.contains("used a tool without asking"), "{words}");
++        if waits {
++            let request = ConversationAgentTurnRequest {
++                user_id: "user_1".into(),
++                conversation_id: chat.id.clone(),
++                content: "the task".into(),
++                files: Vec::new(),
++                inject_skills: Vec::new(),
++                not_typed: false,
++                required_runtime_mode: None,
++                persist_user_message: false,
++                user_message_hidden: false,
++                on_started: None,
++            };
++            let outcome = chat.svc.run_agent_turn(request).await.unwrap();
++            assert_eq!(outcome.status, ConversationAgentTurnStatus::Failed);
++            assert_eq!(outcome.error_message.as_deref(), Some(STOPPED));
++        } else {
++            let (tell, heard) = tokio::sync::oneshot::channel();
++            chat.svc
++                .send_message_of_agent("user_1", &chat.id, make_send_req(), &chat.tasks, Some(tell))
++                .await
++                .unwrap();
++            let heard = tokio::time::timeout(Duration::from_secs(10), heard).await.unwrap();
++            assert_eq!(heard.ok(), Some(words));
++        }
++        assert_eq!(chat.shown().await.0, [STOPPED], "waits: {waits}");
++        assert_eq!(chat.agent.sent_contents().len(), 1, "waits: {waits}");
++    }
++}
+diff --git a/crates/aionui-session/src/backend/antigravity/conn.rs b/crates/aionui-session/src/backend/antigravity/conn.rs
+index a93bd0e93e73974ef0216d743dbd8df700c1fa7a..ae724f728f3b8e770eac9bb9d9359926f6178e87 100644
+--- a/crates/aionui-session/src/backend/antigravity/conn.rs
++++ b/crates/aionui-session/src/backend/antigravity/conn.rs
+@@ -27,11 +27,12 @@ use futures_util::stream::BoxStream;
+ use tokio::sync::{Mutex, broadcast, oneshot};
+ 
+ use super::argv::{ArgvInput, build_argv};
+-use super::gate::{PermissionHookError, ensure_permission_hook};
++use super::gate::{PermissionHookError, ensure_permission_hook, shown_tool};
+ use super::models::probe_models;
+ use super::skills::skill_commands_from_dirs;
+ use super::translate::Translator;
+-use super::wire::parse_line;
++use super::unasked::{self, HOOK_TURN_ENV, HookCalls, LastStep, Then, ToolSteps, Unasked};
++use super::wire::{AgyEvent, parse_line};
+ use crate::backend::cli_version::session_drift_notice;
+ use crate::backend::types::{
+     Admission, BackendError, CancelTarget, Command, CommandReceipt, ContentBlock, PendingPermissionView,
+@@ -294,6 +295,8 @@ impl BackendConnection for AntigravityConnection {
+             in_flight: Arc::new(AtomicBool::new(false)),
+             terminated: AtomicBool::new(false),
+             turn_started_hooked: Arc::new(AtomicBool::new(false)),
++            hook_calls: std::sync::Mutex::default(),
++            last_step: Arc::default(),
+             deferred_mode_confirm: Arc::new(Mutex::new(None)),
+             queued: Arc::new(Mutex::new(VecDeque::new())),
+         });
+@@ -365,6 +368,10 @@ pub struct AntigravitySessionBackend {
+     /// Recorded at spawn rather than derived from the current mode, because the current
+     /// mode is exactly what the user just changed.
+     turn_started_hooked: Arc<AtomicBool>,
++    /// AionDX core-0061: whether the hook of the newest agy process has called.
++    hook_calls: std::sync::Mutex<Arc<HookCalls>>,
++    /// AionDX core-0061: how far earlier turns have followed agy's steps.
++    last_step: Arc<std::sync::Mutex<LastStep>>,
+     /// A mode switch accepted while the running turn could not hear it. Confirmed at the
+     /// next spawn, where argv finally carries it.
+     deferred_mode_confirm: Arc<Mutex<Option<String>>>,
+@@ -607,6 +614,9 @@ impl AntigravitySessionBackend {
+             (None, _) => Err(PermissionHookError::NoFolder),
+             (Some(cwd), Some(body)) => ensure_permission_hook(std::path::Path::new(cwd), body),
+         };
++        // AionDX core-0061: agy didn't mind the entry, so its being there says nothing.
++        let unasked = unasked::known(&self.session_id).filter(|_| !is_full_auto(mode));
++        let ensured = unasked.map_or(ensured, |unasked| Err(PermissionHookError::NotAsked(unasked)));
+         match ensured {
+             Ok(()) => Ok(true),
+             Err(error) if is_full_auto(mode) => {
+@@ -754,6 +764,12 @@ impl AntigravitySessionBackend {
+                 value: cwd.to_owned(),
+             });
+         }
++        let calls = Arc::new(HookCalls::of(turn_gen.to_string()));
++        *self.hook_calls.lock().unwrap_or_else(|e| e.into_inner()) = calls.clone();
++        spawn_env.push(aionui_common::EnvVar {
++            name: HOOK_TURN_ENV.to_owned(),
++            value: turn_gen.to_string(),
++        });
+         let spec = CommandSpec {
+             command: self
+                 .config
+@@ -780,7 +796,7 @@ impl AntigravitySessionBackend {
+             self.settle_turn_end().await;
+             return Ok(turn_gen);
+         }
+-        self.spawn_reader(Arc::clone(&proc), turn_gen);
++        self.spawn_reader(Arc::clone(&proc), turn_gen, calls);
+         Ok(turn_gen)
+     }
+ 
+@@ -811,6 +827,29 @@ impl AntigravitySessionBackend {
+         Ok(())
+     }
+ 
++    /// AionDX core-0061: `tool` has finished and the hook of this agy never called. Whether that ends the turn.
++    ///
++    /// In full auto it doesn't. But from then on a switch to a mode that asks is refused, during this turn too.
++    fn ran_unasked(&self, tool: &str) -> bool {
++        if !self.turn_started_hooked.load(Ordering::SeqCst) {
++            return false;
++        }
++        let unasked = |then| Unasked {
++            tool: tool.to_owned(),
++            then,
++        };
++        // Remembered before the mode is looked at, so that a later switch finds it.
++        if unasked::remember(&self.session_id, unasked(Then::WentOn)) && self.is_full_auto() {
++            tracing::warn!(session_id = %self.session_id, tool = %shown_tool(tool), "antigravity: agy doesn't call the approval hook; full auto goes on");
++        }
++        if self.is_full_auto() {
++            return false;
++        }
++        unasked::remember(&self.session_id, unasked(Then::Stopped));
++        tracing::error!(session_id = %self.session_id, tool = %shown_tool(tool), "antigravity: agy ran a tool without calling the approval hook, so it's stopped");
++        true
++    }
++
+     /// Ends the turn that runs. The next text starts another one.
+     async fn stop_turn(&self) {
+         if let Some(proc) = self.current.lock().await.take() {
+@@ -822,7 +861,7 @@ impl AntigravitySessionBackend {
+ 
+     /// Drain the process's stdout, translating each NDJSON line, and close the
+     /// turn out when the process exits.
+-    fn spawn_reader(&self, proc: Arc<aionui_process::ManagedProcess>, turn_gen: u64) {
++    fn spawn_reader(&self, proc: Arc<aionui_process::ManagedProcess>, turn_gen: u64, calls: Arc<HookCalls>) {
+         let backend = self.weak_self.get().cloned();
+         let event_tx = self.event_tx.clone();
+         let session_id = self.session_id.clone();
+@@ -831,12 +870,16 @@ impl AntigravitySessionBackend {
+         // to outlive this reader task.
+         let anchor = Arc::clone(&self.anchor);
+         let current = Arc::clone(&self.current);
++        let last_step = Arc::clone(&self.last_step);
+ 
+         tokio::spawn(async move {
+             use tokio::io::{AsyncBufReadExt, BufReader};
+ 
+             let mut translator = Translator::default();
+             let mut saw_terminal = false;
++            let mut steps = ToolSteps::after(last_step.lock().unwrap_or_else(|e| e.into_inner()).clone());
++            let mut unasked = None;
++            let mut still_runs = false;
+ 
+             // agy corrupts multi-byte characters when it splits `text_delta`
+             // (it cuts on byte boundaries, so a Chinese character straddling
+@@ -851,6 +894,17 @@ impl AntigravitySessionBackend {
+                 let mut lines = BufReader::new(stdout).lines();
+                 while let Ok(Some(line)) = lines.next_line().await {
+                     let Some(ev) = parse_line(&line) else { continue };
++                    // AionDX core-0061: the call came before the tool ran, if there was one. So it's looked at now and not after a while,
++                    // when the tool itself could have made one.
++                    let mut ran = None;
++                    if let AgyEvent::StepUpdate(step) = &ev {
++                        ran = steps.has_run(step, translator.backend_session_id());
++                        if calls.any() {
++                            ran = None;
++                        } else if let Some(tool) = steps.first_unknown(step) {
++                            tracing::info!(session_id = %session_id, tool = %tool, "antigravity: a tool that isn't known to change anything ran without a call of the approval hook");
++                        }
++                    }
+                     for out in translator.translate(ev) {
+                         match out {
+                             SessionEvent::MessageDelta { item_id, text } => {
+@@ -891,6 +945,21 @@ impl AntigravitySessionBackend {
+                             }
+                         }
+                     }
++                    if let Some(tool) = ran
++                        && let Some(backend) = backend.as_ref().and_then(|w| w.upgrade())
++                        && backend.ran_unasked(&tool)
++                    {
++                        let mut then = Then::Stopped;
++                        if let Err(error) = proc.kill(std::time::Duration::ZERO).await {
++                            tracing::error!(session_id = %session_id, error = %error, "antigravity: agy, which doesn't ask, couldn't be stopped");
++                            (then, still_runs) = (Then::StillRuns, true);
++                        }
++                        backend.deny_all_pending().await;
++                        let known = Unasked { tool, then };
++                        unasked::remember(&session_id, known.clone());
++                        unasked = Some(known);
++                        break;
++                    }
+                 }
+             }
+ 
+@@ -908,6 +977,23 @@ impl AntigravitySessionBackend {
+                 });
+             }
+ 
++            *last_step.lock().unwrap_or_else(|e| e.into_inner()) = steps.last();
++            if let Some(unasked) = unasked {
++                saw_terminal = true;
++                let reason = BackendError::PermissionHookMissing(PermissionHookError::NotAsked(unasked));
++                let _ = event_tx.send(SessionEnvelope {
++                    session_id: session_id.clone(),
++                    turn_gen,
++                    event: SessionEvent::TurnResult {
++                        is_error: true,
++                        api_error_status: None,
++                        result_text: reason.to_string(),
++                        epoch: 0,
++                        outcome: TurnOutcome::Failed,
++                    },
++                });
++            }
++
+             if let Some(id) = translator.backend_session_id() {
+                 *anchor.lock().await = Some(id.to_owned());
+             }
+@@ -945,9 +1031,9 @@ impl AntigravitySessionBackend {
+                 });
+             }
+             // The turn owns no process any more; leaving a dead handle here
+-            // would make a later Cancel try to kill an exited pid.
++            // would make a later Cancel try to kill an exited pid. AionDX core-0061: one that couldn't be stopped stays, for the next try.
+             let mut slot = current.lock().await;
+-            if slot.as_ref().is_some_and(|p| Arc::ptr_eq(p, &proc)) {
++            if !still_runs && slot.as_ref().is_some_and(|p| Arc::ptr_eq(p, &proc)) {
+                 *slot = None;
+             }
+             drop(slot);
+@@ -1170,6 +1256,10 @@ impl SessionBackend for AntigravitySessionBackend {
+         self.stop_turn().await;
+     }
+ 
++    fn external_permission_called(&self, process: Option<&str>) {
++        self.hook_calls.lock().unwrap_or_else(|e| e.into_inner()).note(process);
++    }
++
+     async fn request_external_permission(&self, tool_name: String, input: serde_json::Value) -> PermissionDecision {
+         // Full auto answers itself. The hook file is there in every mode, since
+         // other chats of the folder need it (core-0061). Without this a teammate
+@@ -1390,6 +1480,8 @@ mod tests {
+             in_flight: Arc::new(AtomicBool::new(false)),
+             terminated: AtomicBool::new(false),
+             turn_started_hooked: Arc::new(AtomicBool::new(false)),
++            hook_calls: std::sync::Mutex::default(),
++            last_step: Arc::default(),
+             deferred_mode_confirm: Arc::new(Mutex::new(None)),
+             queued: Arc::new(Mutex::new(VecDeque::new())),
+         })
+@@ -1536,6 +1628,8 @@ mod tests {
+             in_flight: Arc::new(AtomicBool::new(false)),
+             terminated: AtomicBool::new(false),
+             turn_started_hooked: Arc::new(AtomicBool::new(false)),
++            hook_calls: std::sync::Mutex::default(),
++            last_step: Arc::default(),
+             deferred_mode_confirm: Arc::new(Mutex::new(None)),
+             queued: Arc::new(Mutex::new(VecDeque::new())),
+         })
+@@ -1824,6 +1918,8 @@ mod tests {
+             in_flight: Arc::new(AtomicBool::new(false)),
+             terminated: AtomicBool::new(false),
+             turn_started_hooked: Arc::new(AtomicBool::new(false)),
++            hook_calls: std::sync::Mutex::default(),
++            last_step: Arc::default(),
+             deferred_mode_confirm: Arc::new(Mutex::new(None)),
+             queued: Arc::new(Mutex::new(VecDeque::new())),
+         };
+@@ -1901,6 +1997,8 @@ mod tests {
+             in_flight: Arc::new(AtomicBool::new(false)),
+             terminated: AtomicBool::new(false),
+             turn_started_hooked: Arc::new(AtomicBool::new(false)),
++            hook_calls: std::sync::Mutex::default(),
++            last_step: Arc::default(),
+             deferred_mode_confirm: Arc::new(Mutex::new(None)),
+             queued: Arc::new(Mutex::new(VecDeque::new())),
+         };
+@@ -2044,6 +2142,8 @@ mod tests {
+             in_flight: Arc::new(AtomicBool::new(false)),
+             terminated: AtomicBool::new(false),
+             turn_started_hooked: Arc::new(AtomicBool::new(false)),
++            hook_calls: std::sync::Mutex::default(),
++            last_step: Arc::default(),
+             deferred_mode_confirm: Arc::new(Mutex::new(None)),
+             queued: Arc::new(Mutex::new(VecDeque::new())),
+         }
+diff --git a/crates/aionui-session/src/backend/antigravity/conn_gate_test.rs b/crates/aionui-session/src/backend/antigravity/conn_gate_test.rs
+index 5b6e80f3e69405ae1c60f7b88e9578aec15da2db..923fa721d39db77346746c114ebb3142a4c1cad6 100644
+--- a/crates/aionui-session/src/backend/antigravity/conn_gate_test.rs
++++ b/crates/aionui-session/src/backend/antigravity/conn_gate_test.rs
+@@ -10,6 +10,10 @@ use super::*;
+ use crate::backend::types::CommandMeta;
+ use crate::capability::ModeSwitchEffect;
+ 
++/// What an agy does that doesn't call the hook.
++#[path = "conn_unasked_test.rs"]
++mod unasked_tests;
++
+ const BODY: &str = r#"{"ours":{"enabled":true}}"#;
+ 
+ type Act = Box<dyn FnOnce() -> futures_util::future::BoxFuture<'static, ()> + Send>;
+@@ -20,12 +24,22 @@ struct Programs {
+     /// Done while the next program is starting.
+     meanwhile: std::sync::Mutex<Option<Act>>,
+     fails: AtomicBool,
++    /// What `HOOK_TURN_ENV` said to each.
++    turns: std::sync::Mutex<Vec<String>>,
++    /// A file whose lines the program shows before it waits.
++    lines: std::sync::Mutex<Option<std::path::PathBuf>>,
+ }
+ 
+ impl Programs {
+     fn count(&self) -> usize {
+         self.started.lock().unwrap().len()
+     }
++
++    fn says(&self, folder: &Path, lines: Vec<serde_json::Value>) {
++        let text: String = lines.iter().map(|line| format!("{line}\n")).collect();
++        std::fs::write(folder.join("lines.ndjson"), text).unwrap();
++        *self.lines.lock().unwrap() = Some(folder.to_owned());
++    }
+ }
+ 
+ #[async_trait::async_trait]
+@@ -37,6 +51,8 @@ impl Spawner for Programs {
+         _: &str,
+     ) -> Result<Arc<aionui_process::ManagedProcess>, aionui_process::ProcessError> {
+         self.started.lock().unwrap().push(spec.args);
++        let turn = spec.env.into_iter().find(|entry| entry.name == HOOK_TURN_ENV);
++        self.turns.lock().unwrap().extend(turn.map(|entry| entry.value));
+         let meanwhile = self.meanwhile.lock().unwrap().take();
+         if let Some(act) = meanwhile {
+             act().await;
+@@ -44,7 +60,13 @@ impl Spawner for Programs {
+         if self.fails.swap(false, Ordering::SeqCst) {
+             return Err(aionui_process::ProcessError::BadRequest("it doesn't start".into()));
+         }
+-        let (command, args) = if cfg!(windows) {
++        let folder = self.lines.lock().unwrap().clone();
++        let (command, args) = if folder.is_some() && cfg!(windows) {
++            const LINE: &str = "type lines.ndjson & ping -n 120 127.0.0.1 >nul";
++            ("cmd", ["/d", "/c", LINE].as_slice())
++        } else if folder.is_some() {
++            ("sh", ["-c", "cat lines.ndjson; sleep 120"].as_slice())
++        } else if cfg!(windows) {
+             ("ping", ["-n", "120", "127.0.0.1"].as_slice())
+         } else {
+             ("sleep", ["120"].as_slice())
+@@ -53,7 +75,7 @@ impl Spawner for Programs {
+             command: command.into(),
+             args: args.iter().map(|arg| (*arg).to_owned()).collect(),
+             env: Vec::new(),
+-            cwd: None,
++            cwd: folder.map(|folder| folder.to_string_lossy().into_owned()),
+         };
+         aionui_process::ManagedProcess::spawn(spec, env).await.map(Arc::new)
+     }
+@@ -65,10 +87,14 @@ struct Chat {
+ }
+ 
+ fn chat(folder: Option<&Path>, mode: &str, body: Option<&str>) -> Chat {
++    chat_named("chat", folder, mode, body)
++}
++
++fn chat_named(name: &str, folder: Option<&Path>, mode: &str, body: Option<&str>) -> Chat {
+     let programs = Arc::new(Programs::default());
+     let (event_tx, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
+     let backend = Arc::new(AntigravitySessionBackend {
+-        session_id: "chat".into(),
++        session_id: name.into(),
+         slash_commands: Vec::new(),
+         mode_override: Arc::default(),
+         models: Arc::default(),
+@@ -89,6 +115,8 @@ fn chat(folder: Option<&Path>, mode: &str, body: Option<&str>) -> Chat {
+         in_flight: Arc::default(),
+         terminated: AtomicBool::new(false),
+         turn_started_hooked: Arc::default(),
++        hook_calls: Default::default(),
++        last_step: Arc::default(),
+         deferred_mode_confirm: Arc::default(),
+         queued: Arc::default(),
+     });
+diff --git a/crates/aionui-session/src/backend/antigravity/conn_unasked_test.rs b/crates/aionui-session/src/backend/antigravity/conn_unasked_test.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..4752c4c4f4e5f69975827c51757eeb92024d3491
+--- /dev/null
++++ b/crates/aionui-session/src/backend/antigravity/conn_unasked_test.rs
+@@ -0,0 +1,202 @@
++//! AionDX core-0061: an agy that runs tools without calling the hook, through whole turns. A harmless program shows agy's lines and stays.
++
++use super::*;
++
++const OWN: &str = "agys-own";
++
++fn init() -> serde_json::Value {
++    json!({"event": "init", "conversation_id": OWN, "init": {"cwd": "/w"}})
++}
++
++fn step(index: u64, state: &str, tool: &str) -> serde_json::Value {
++    let info = json!({"name": tool, "parameters": {"CommandLine": "ls"}});
++    json!({"event": "step_update", "step_update": {
++        "conversation_id": OWN, "step_index": index, "state": state, "step_type": "tool", "tool_name": tool, "tool_info": info,
++    }})
++}
++
++fn runs(tool: &str) -> Vec<serde_json::Value> {
++    vec![init(), step(1, "ACTIVE", tool), step(1, "DONE", tool)]
++}
++
++/// A chat of its own name: what agy did is remembered by it, for the whole process.
++fn chat_of(name: &str, folder: &Path, mode: &str, lines: Vec<serde_json::Value>) -> Chat {
++    let chat = chat_named(name, Some(folder), mode, Some(BODY));
++    chat.programs.says(folder, lines);
++    chat
++}
++
++impl Chat {
++    /// How the turn that runs ended, or `None` if it's still running a while after the last line.
++    async fn ends(&self, events: &mut BoxStream<'static, SessionEnvelope>) -> Option<(bool, String)> {
++        let mut shown = false;
++        loop {
++            let wait = Duration::from_millis(if shown { 700 } else { 30_000 });
++            match tokio::time::timeout(wait, events.next()).await {
++                Err(_) if shown => return None,
++                Err(_) => panic!("agy's lines never came"),
++                Ok(event) => match event.unwrap().event {
++                    SessionEvent::ToolResult { .. } => shown = true,
++                    SessionEvent::TurnResult {
++                        is_error, result_text, ..
++                    } => return Some((is_error, result_text)),
++                    _ => {}
++                },
++            }
++        }
++    }
++}
++
++#[tokio::test]
++async fn an_agy_that_never_calls_is_stopped_and_the_chat_refuses_from_then_on() {
++    for mode in ["default", "accept-edits", "plan"] {
++        let folder = tempfile::tempdir().unwrap();
++        let name = format!("unasked-{mode}");
++        let chat = chat_of(&name, folder.path(), mode, runs("run_command"));
++        let mut events = chat.backend.events();
++        chat.send("one").await.unwrap();
++        let agy = chat.backend.current.lock().await.clone().unwrap();
++        chat.send("waits").await.unwrap();
++        let (is_error, reason) = chat.ends(&mut events).await.expect("the turn is ended");
++        assert!(
++            is_error && reason.starts_with(crate::backend::NO_APPROVAL_HOOK),
++            "{reason}"
++        );
++        assert!(
++            reason.contains("it used \"run_command\" without asking") && reason.contains("That tool has run"),
++            "{reason}"
++        );
++        assert!(
++            tokio::time::timeout(Duration::from_secs(5), agy.wait_for_exit())
++                .await
++                .is_ok()
++        );
++        assert_eq!(
++            chat.ends(&mut events).await,
++            Some((true, reason.clone())),
++            "the text that waited"
++        );
++        assert_eq!(no_gate(chat.send("two").await), reason);
++        assert_eq!(chat.programs.count(), 1, "{mode}");
++
++        // The chat's agent is built anew.
++        let again = chat_of(&name, folder.path(), mode, runs("run_command"));
++        assert_eq!(no_gate(again.send("three").await), reason);
++        assert_eq!(no_gate(again.switch("plan").await), reason);
++        again.switch("yolo").await.unwrap();
++        let mut events = again.backend.events();
++        again.send("four").await.unwrap();
++        assert_eq!(again.ends(&mut events).await, None, "full auto asks nobody");
++        again.end_turn().await;
++
++        // As after a scheduled job's run. If the agent refuses to go back, it's stopped, and the next one starts in the chat's own mode.
++        assert_eq!(no_gate(again.switch(mode).await), reason);
++        let own = chat_of(&name, folder.path(), mode, runs("run_command"));
++        assert_eq!(no_gate(own.send("five").await), reason);
++        assert_eq!(
++            (again.programs.count(), own.programs.count()),
++            (1, 0),
++            "no tool ran in between"
++        );
++    }
++}
++
++#[tokio::test]
++async fn a_turn_whose_hook_has_called_goes_on() {
++    for (process, stays) in [(Some("1"), true), (None, true), (Some("0"), false)] {
++        let folder = tempfile::tempdir().unwrap();
++        let name = format!("called-{process:?}");
++        let chat = chat_of(&name, folder.path(), "default", runs("write_file"));
++        let backend = chat.backend.clone();
++        // While agy starts: its lines come after that.
++        *chat.programs.meanwhile.lock().unwrap() = Some(Box::new(move || {
++            Box::pin(async move { backend.external_permission_called(process) })
++        }));
++        let mut events = chat.backend.events();
++        chat.send("one").await.unwrap();
++        assert_eq!(chat.ends(&mut events).await.is_none(), stays, "{process:?}");
++        if stays {
++            chat.end_turn().await;
++        }
++    }
++}
++
++#[tokio::test]
++async fn harmless_failed_and_old_tools_and_full_auto_stop_nothing() {
++    let failed = vec![
++        init(),
++        step(1, "ACTIVE", "run_command"),
++        step(1, "ERROR", "run_command"),
++    ];
++    // Shown again by a resumed conversation.
++    let old = vec![init(), step(1, "DONE", "run_command")];
++    let cases = [
++        ("harmless", "default", runs("read_file")),
++        ("unknown", "default", runs("brand_new")),
++        ("failed", "default", failed),
++        ("old", "default", old),
++        ("full auto", "yolo", runs("run_command")),
++    ];
++    for (name, mode, lines) in cases {
++        let folder = tempfile::tempdir().unwrap();
++        let chat = chat_of(name, folder.path(), mode, lines);
++        let mut events = chat.backend.events();
++        chat.send("one").await.unwrap();
++        assert_eq!(chat.ends(&mut events).await, None, "{name}");
++        assert_eq!(unasked::known(name).is_some(), name == "full auto", "{name}");
++        chat.end_turn().await;
++    }
++}
++
++/// Full auto has shown that this agy doesn't ask, so no mode that asks is taken after that, and no tool has to run first.
++#[tokio::test]
++async fn after_a_full_auto_turn_that_never_called_a_switch_is_refused() {
++    let folder = tempfile::tempdir().unwrap();
++    let chat = chat_of("found in full auto", folder.path(), "yolo", runs("run_command"));
++    let mut events = chat.backend.events();
++    chat.send("one").await.unwrap();
++    assert_eq!(chat.ends(&mut events).await, None, "full auto goes on");
++    let reason = no_gate(chat.switch("default").await);
++    assert!(
++        reason.contains("That was in Full Auto") && !reason.contains("stopped it"),
++        "{reason}"
++    );
++    assert_eq!(chat.backend.effective_mode().as_deref(), Some("yolo"));
++    assert!(chat.backend.deferred_mode_confirm.lock().await.is_none());
++    chat.end_turn().await;
++    assert_eq!(no_gate(chat.switch("plan").await), reason, "after the turn too");
++
++    let anew = chat_of("found in full auto", folder.path(), "default", runs("run_command"));
++    assert_eq!(no_gate(anew.send("two").await), reason);
++    assert_eq!((chat.programs.count(), anew.programs.count()), (1, 0));
++}
++
++/// The switch was taken just before the first tool of a full-auto turn is known to have run unasked.
++#[tokio::test]
++async fn a_full_auto_turn_that_was_switched_before_its_first_tool_is_stopped() {
++    let folder = tempfile::tempdir().unwrap();
++    let chat = chat_of("switched before", folder.path(), "yolo", runs("run_command"));
++    let backend = chat.backend.clone();
++    *chat.programs.meanwhile.lock().unwrap() = Some(Box::new(move || {
++        Box::pin(async move {
++            let mode = "default".into();
++            backend.dispatch(Command::SetMode { mode }).await.unwrap();
++        })
++    }));
++    let mut events = chat.backend.events();
++    chat.send("one").await.unwrap();
++    let (is_error, reason) = chat.ends(&mut events).await.expect("the turn is ended");
++    assert!(is_error && reason.contains("so AionDX stopped it"), "{reason}");
++}
++
++/// agy hands the hook its own environment.
++#[tokio::test]
++async fn each_agy_gets_a_number_of_its_own_for_its_hook() {
++    let folder = tempfile::tempdir().unwrap();
++    let chat = chat_of("numbers", folder.path(), "default", vec![init()]);
++    for _ in 0..2 {
++        chat.send("one").await.unwrap();
++        chat.end_turn().await;
++    }
++    assert_eq!(*chat.programs.turns.lock().unwrap(), ["1", "2"]);
++}
+diff --git a/crates/aionui-session/src/backend/antigravity/gate.rs b/crates/aionui-session/src/backend/antigravity/gate.rs
+index 526a16004b53f6fc60382e2929c9eebbab080beb..bda62222c33fdf6ea4bfe5a36b10e67e8e192644 100644
+--- a/crates/aionui-session/src/backend/antigravity/gate.rs
++++ b/crates/aionui-session/src/backend/antigravity/gate.rs
+@@ -17,6 +17,8 @@ use std::sync::{Arc, Mutex};
+ use serde::de::{Deserialize, Deserializer, Error as _, MapAccess, SeqAccess, Visitor};
+ use serde_json::{Map, Value};
+ 
++use super::unasked::{Then, Unasked};
++
+ const HOOKS_FILE: &str = "hooks.json";
+ const AGENTS_DIR: &str = ".agents";
+ /// Other names agy may take for the same folder. Nothing is ever written there.
+@@ -46,6 +48,26 @@ pub enum PermissionHookError {
+         quoted(names)
+     )]
+     OtherHooks { path: PathBuf, names: Vec<String> },
++    #[error("it used {} without asking, though AionDX's entry is in place{}. AionDX tries again after its next start", shown_tool(&.0.tool), then(.0.then))]
++    NotAsked(Unasked),
++}
++
++fn then(then: Then) -> &'static str {
++    match then {
++        Then::WentOn => ". That was in Full Auto, but in another mode it wouldn't ask either",
++        Then::Stopped => ", so AionDX stopped it. That tool has run, and another may have begun: check what they did",
++        Then::StillRuns => {
++            ", and AionDX couldn't stop it. It may still be working: end agy yourself, and check what it did"
++        }
++    }
++}
++
++/// A tool's name as the chat and the log show it. An MCP server chose a part of it.
++pub(super) fn shown_tool(name: &str) -> String {
++    match aionui_common::remote_delivery::clean_line(name, "/", SHOWN_NAME_CHARS) {
++        name if name.is_empty() => "a tool without a readable name".to_owned(),
++        name => format!("\"{name}\""),
++    }
+ }
+ 
+ /// The file with its folder, `.agents/hooks.json`. One above the chat's folder is given as `../.agents/hooks.json` and shown like that.
+@@ -93,6 +115,9 @@ pub fn refusal_for_agents(reason: &str) -> Option<&'static str> {
+     } else if why.starts_with("AionDX's entry can't be written") {
+         "Antigravity didn't start, because it can't ask for approval in its folder: AionDX's entry couldn't be written there. The user \
+          sees the details in the Antigravity chat."
++    } else if why.starts_with("it used ") {
++        "Antigravity can't be used in its chat at the moment, because it used a tool without asking for approval. The user sees the \
++         details in the Antigravity chat."
+     } else {
+         "Antigravity didn't start, because it can't ask for approval in its folder. The user sees the details in the Antigravity chat."
+     })
+@@ -601,6 +626,27 @@ mod tests {
+         assert!(!refusal_for_agents(&told).unwrap().contains("gnore"));
+     }
+ 
++    #[test]
++    fn a_chat_that_wasnt_asked_reads_what_became_of_agy() {
++        let mut words = BTreeSet::new();
++        for (then, part) in [
++            (Then::WentOn, "That was in Full Auto"),
++            (Then::Stopped, "so AionDX stopped it"),
++            (Then::StillRuns, "couldn't stop it"),
++        ] {
++            let tool = "files/`delete`".to_owned();
++            let text =
++                crate::BackendError::PermissionHookMissing(PermissionHookError::NotAsked(Unasked { tool, then }));
++            let text = text.to_string();
++            assert!(
++                text.contains("it used \"files/delete\" without asking") && text.contains(part),
++                "{text}"
++            );
++            words.insert(refusal_for_agents(&text).unwrap());
++        }
++        assert_eq!(words.len(), 1);
++    }
++
+     #[test]
+     fn agents_are_told_the_kind_of_refusal_in_fixed_words() {
+         let path = PathBuf::from("/secret/.agents/hooks.json");
+@@ -619,6 +665,13 @@ mod tests {
+             (PermissionHookError::NotReadable { path: path.clone() }, "can't be read"),
+             (PermissionHookError::NotWritable { path, reason }, "couldn't be written"),
+             (PermissionHookError::NoFolder, "in its folder. The user"),
++            (
++                PermissionHookError::NotAsked(Unasked {
++                    tool: format!("secret/{evil}"),
++                    then: Then::Stopped,
++                }),
++                "used a tool without asking",
++            ),
+         ] {
+             let text = crate::BackendError::PermissionHookMissing(error).to_string();
+             let words = refusal_for_agents(&text).unwrap();
+diff --git a/crates/aionui-session/src/backend/antigravity/mod.rs b/crates/aionui-session/src/backend/antigravity/mod.rs
+index 6327f9d7567a24a86892b0e7a2e3ded6bbc38ace..0d81b7fe30547dd2429ac89cbacee8f358432534 100644
+--- a/crates/aionui-session/src/backend/antigravity/mod.rs
++++ b/crates/aionui-session/src/backend/antigravity/mod.rs
+@@ -20,8 +20,10 @@ mod gate;
+ mod models;
+ mod skills;
+ mod translate;
++mod unasked;
+ mod wire;
+ 
+ pub use conn::{AGY_HOOK_TIMEOUT, PERMISSION_ANSWER_DEADLINE};
+ pub use conn::{AntigravityConnection, AntigravitySessionBackend, antigravity_capabilities};
++pub use unasked::HOOK_TURN_ENV;
+ pub use gate::{PermissionHookError, ensure_permission_hook, hooks_in_home, refusal_for_agents};
+diff --git a/crates/aionui-session/src/backend/antigravity/translate.rs b/crates/aionui-session/src/backend/antigravity/translate.rs
+index ded0a0c3abdf3db575cca9aa24c579222e2c4bb1..f90c6a5aef54dd0465d0806c66850f2253e0c566 100644
+--- a/crates/aionui-session/src/backend/antigravity/translate.rs
++++ b/crates/aionui-session/src/backend/antigravity/translate.rs
+@@ -156,7 +156,7 @@ impl Translator {
+     /// puts the real target in the parameters. Left as-is, a team conversation
+     /// renders as a run of identical `call_mcp_tool` steps with no indication
+     /// of what the agent actually did.
+-    fn display_tool_name(name: &str, params: Option<&serde_json::Value>) -> String {
++    pub(super) fn display_tool_name(name: &str, params: Option<&serde_json::Value>) -> String {
+         if name != "call_mcp_tool" {
+             return name.to_owned();
+         }
+diff --git a/crates/aionui-session/src/backend/antigravity/unasked.rs b/crates/aionui-session/src/backend/antigravity/unasked.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..3e2b42fa8e614e70bd6e86cdb23aa035deb673c7
+--- /dev/null
++++ b/crates/aionui-session/src/backend/antigravity/unasked.rs
+@@ -0,0 +1,304 @@
++//! AionDX core-0061: finds out that agy runs tools without asking, although AionDX's approval hook is in place.
++//!
++//! agy updates itself, and whether it reads the project's `hooks.json` is up to the version. The host hears of a missing call only from
++//! agy's own stream, once a tool is done. So that one tool has run by then; this keeps the next ones from it.
++//!
++//! No waiting is needed between the two: agy runs a tool only after its hook has ended, and the hook ends only after the host has taken its
++//! call. A call that isn't noted when the finished tool is read was never made. This finds a hook that agy doesn't load. It isn't a
++//! protection against an agent that works against it.
++
++use std::collections::BTreeMap;
++use std::collections::btree_map::Entry;
++use std::sync::Mutex;
++use std::sync::atomic::{AtomicBool, Ordering};
++
++use super::translate::Translator;
++use super::wire::{AgyState, AgyStepType, AgyStepUpdate};
++
++/// Goes to agy, and from there to the hook, which sends it back: which of the chat's processes a call belongs to.
++pub const HOOK_TURN_ENV: &str = "AIONUI_ANTIGRAVITY_HOOK_TURN";
++
++/// agy's tools that change something, by <https://antigravity.google/docs/hooks>. It calls the last two "retired legacy names".
++const CHANGING_TOOLS: [&str; 6] = [
++    "run_command",
++    "write_file",
++    "edit_file",
++    "call_mcp_tool",
++    "write_to_file",
++    "replace_file_content",
++];
++/// "eager MCP tools (mcp_<server>_<tool>)", from the same page.
++const EAGER_MCP_TOOL: &str = "mcp_";
++
++fn changes_something(tool: &str) -> bool {
++    CHANGING_TOOLS.contains(&tool) || tool.starts_with(EAGER_MCP_TOOL)
++}
++
++/// Whether the hook of one agy process has called.
++#[derive(Debug, Default)]
++pub(super) struct HookCalls {
++    process: String,
++    any: AtomicBool,
++}
++
++impl HookCalls {
++    pub(super) fn of(process: String) -> Self {
++        Self {
++            process,
++            any: AtomicBool::new(false),
++        }
++    }
++
++    /// `process`: what the hook had in [`HOOK_TURN_ENV`]. A late call from the process before doesn't count for this one.
++    pub(super) fn note(&self, process: Option<&str>) {
++        if process.is_none_or(|process| process == self.process) {
++            self.any.store(true, Ordering::SeqCst);
++        }
++    }
++
++    pub(super) fn any(&self) -> bool {
++        self.any.load(Ordering::SeqCst)
++    }
++}
++
++/// The last step of agy's conversation that earlier turns have shown. agy goes on counting from there when it resumes one.
++pub(super) type LastStep = Option<(String, u64)>;
++
++/// Follows the tools of one agy process.
++#[derive(Default)]
++pub(super) struct ToolSteps {
++    earlier: LastStep,
++    last: LastStep,
++    /// Each with its name for the user, and whether it changes something.
++    begun: BTreeMap<u64, (String, bool)>,
++    unknown_noted: bool,
++}
++
++impl ToolSteps {
++    pub(super) fn after(earlier: LastStep) -> Self {
++        Self {
++            last: earlier.clone(),
++            earlier,
++            ..Self::default()
++        }
++    }
++
++    pub(super) fn last(&self) -> LastStep {
++        self.last.clone()
++    }
++
++    /// The tool that has run with this step, if it's one that changes something. `own`: agy's conversation, as its first line named it.
++    pub(super) fn has_run(&mut self, step: &AgyStepUpdate, own: Option<&str>) -> Option<String> {
++        // Whether the tools of a sub-agent call the hook isn't known, so they prove nothing.
++        let conversation = own.unwrap_or_default();
++        if !step.conversation_id.is_empty() && step.conversation_id != conversation {
++            return None;
++        }
++        if let Some((earlier, last)) = &self.earlier
++            && earlier == conversation
++            && step.step_index <= *last
++        {
++            return None;
++        }
++        match &mut self.last {
++            Some((known, last)) if known == conversation => *last = step.step_index.max(*last),
++            last => *last = Some((conversation.to_owned(), step.step_index)),
++        }
++        if step.step_type != AgyStepType::Tool {
++            return None;
++        }
++        let info = step.tool_info.as_ref();
++        let name = info.map(|info| info.name.as_str()).filter(|name| !name.is_empty());
++        let name = name.or(step.tool_name.as_deref()).unwrap_or_default();
++        match step.state {
++            AgyState::Active => {
++                if let Entry::Vacant(new) = self.begun.entry(step.step_index) {
++                    let parameters = info.and_then(|info| info.parameters.as_ref());
++                    new.insert((Translator::display_tool_name(name, parameters), changes_something(name)));
++                }
++                None
++            }
++            // An old step that is only shown again has no beginning here.
++            AgyState::Done if info.is_none_or(|info| info.error.is_none()) => {
++                let (shown, changes) = self.begun.remove(&step.step_index)?;
++                // The last line may leave the name out.
++                (changes || changes_something(name)).then(|| if shown.is_empty() { name.to_owned() } else { shown })
++            }
++            _ => None,
++        }
++    }
++
++    /// For the log: a tool this host doesn't know as a changing one, finished without a call. Once per process.
++    pub(super) fn first_unknown(&mut self, step: &AgyStepUpdate) -> Option<String> {
++        let name = step
++            .tool_name
++            .as_deref()
++            .or(step.tool_info.as_ref().map(|i| i.name.as_str()))?;
++        let new = step.step_type == AgyStepType::Tool && step.state == AgyState::Done && !changes_something(name);
++        (new && !std::mem::replace(&mut self.unknown_noted, true)).then(|| super::gate::shown_tool(name))
++    }
++}
++
++/// The chats whose agy ran a tool without asking, each with the tool. A chat's agent is built anew now and then, so it isn't kept there.
++/// Nothing takes a chat out again but the end of the process: full auto only doesn't look here, so whoever goes back to a mode that asks,
++/// as a scheduled job does after its run, is refused before another tool has run.
++static CHATS: Mutex<BTreeMap<String, Unasked>> = Mutex::new(BTreeMap::new());
++
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub struct Unasked {
++    pub tool: String,
++    pub then: Then,
++}
++
++/// What became of the agy that didn't ask.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum Then {
++    /// It ran in full auto, where nobody has to be asked.
++    WentOn,
++    Stopped,
++    /// It should have been stopped, and the system refused.
++    StillRuns,
++}
++
++fn chats() -> std::sync::MutexGuard<'static, BTreeMap<String, Unasked>> {
++    CHATS.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
++}
++
++/// Whether it wasn't known yet. The first tool in full auto is kept, and one that had to be stopped counts more.
++pub(super) fn remember(chat: &str, unasked: Unasked) -> bool {
++    let mut chats = chats();
++    let new = !chats.contains_key(chat);
++    if new || unasked.then != Then::WentOn {
++        chats.insert(chat.to_owned(), unasked);
++    }
++    new
++}
++
++pub(super) fn known(chat: &str) -> Option<Unasked> {
++    chats().get(chat).cloned()
++}
++
++#[cfg(test)]
++mod tests {
++    use super::super::wire::{AgyEvent, parse_line};
++    use super::*;
++
++    fn step(json: serde_json::Value) -> AgyStepUpdate {
++        let line = serde_json::json!({"event": "step_update", "step_update": json}).to_string();
++        match parse_line(&line) {
++            Some(AgyEvent::StepUpdate(step)) => step,
++            other => panic!("{other:?}"),
++        }
++    }
++
++    fn tool(index: u64, state: &str, name: &str) -> AgyStepUpdate {
++        step(serde_json::json!({
++            "conversation_id": "own", "step_index": index, "state": state, "step_type": "tool",
++            "tool_name": name, "tool_info": {"name": name},
++        }))
++    }
++
++    fn runs(steps: &mut ToolSteps, index: u64, name: &str) -> Option<String> {
++        assert_eq!(steps.has_run(&tool(index, "ACTIVE", name), Some("own")), None);
++        steps.has_run(&tool(index, "DONE", name), Some("own"))
++    }
++
++    #[test]
++    fn only_a_finished_tool_that_changes_something_counts() {
++        let mut steps = ToolSteps::default();
++        for (index, name) in CHANGING_TOOLS
++            .into_iter()
++            .chain(["mcp_github_create_issue"])
++            .enumerate()
++        {
++            assert_eq!(runs(&mut steps, index as u64, name).as_deref(), Some(name));
++        }
++        for (index, name) in ["read_file", "search_web", "ask_question", "", "new_tool"]
++            .into_iter()
++            .enumerate()
++        {
++            assert_eq!(runs(&mut steps, 100 + index as u64, name), None, "{name}");
++        }
++        steps.has_run(&tool(200, "ACTIVE", "run_command"), Some("own"));
++        assert_eq!(steps.has_run(&tool(200, "ERROR", "run_command"), Some("own")), None);
++        let failed = step(serde_json::json!({
++            "step_index": 200, "state": "DONE", "step_type": "tool",
++            "tool_info": {"name": "run_command", "error": {"message": "denied"}},
++        }));
++        assert_eq!(steps.has_run(&failed, Some("own")), None);
++        let dispatch = serde_json::json!({"step_index": 201, "state": "DONE", "step_type": "subagent"});
++        assert_eq!(steps.has_run(&step(dispatch), Some("own")), None);
++    }
++
++    #[test]
++    fn an_mcp_call_is_named_by_its_server_and_tool() {
++        let mut steps = ToolSteps::default();
++        let begins = step(serde_json::json!({
++            "step_index": 1, "state": "ACTIVE", "step_type": "tool",
++            "tool_info": {"name": "call_mcp_tool", "parameters": {"ServerName": "files", "ToolName": "delete"}},
++        }));
++        steps.has_run(&begins, Some("own"));
++        let ran = steps.has_run(&tool(1, "DONE", "call_mcp_tool"), Some("own"));
++        assert_eq!(ran.as_deref(), Some("files/delete"));
++    }
++
++    #[test]
++    fn a_tool_counts_by_its_name_in_either_line() {
++        for (first, last) in [("run_command", ""), ("", "run_command")] {
++            let mut steps = ToolSteps::default();
++            steps.has_run(&tool(1, "ACTIVE", first), Some("own"));
++            let ran = steps.has_run(&tool(1, "DONE", last), Some("own"));
++            assert_eq!(ran.as_deref(), Some("run_command"), "{first:?} {last:?}");
++        }
++    }
++
++    #[test]
++    fn steps_of_earlier_turns_and_of_sub_agents_dont_count() {
++        let mut first = ToolSteps::default();
++        runs(&mut first, 7, "run_command");
++        let mut second = ToolSteps::after(first.last());
++        assert_eq!(runs(&mut second, 7, "run_command"), None, "shown again");
++        assert_eq!(
++            second.has_run(&tool(8, "DONE", "run_command"), Some("own")),
++            None,
++            "never began here"
++        );
++        assert_eq!(
++            second.has_run(&tool(9, "ACTIVE", "run_command"), Some("sub-agent's host")),
++            None
++        );
++        assert_eq!(
++            second.has_run(&tool(9, "DONE", "run_command"), Some("sub-agent's host")),
++            None
++        );
++        assert!(runs(&mut second, 9, "run_command").is_some());
++        assert_eq!(second.last(), Some(("own".to_owned(), 9)));
++
++        // A new conversation counts from the beginning.
++        let mut other = ToolSteps::after(Some(("before".to_owned(), 50)));
++        assert!(runs(&mut other, 1, "run_command").is_some());
++    }
++
++    #[test]
++    fn a_call_counts_only_for_its_own_process() {
++        let calls = HookCalls::of("2".into());
++        calls.note(Some("1"));
++        assert!(!calls.any(), "a late one");
++        calls.note(Some("2"));
++        assert!(calls.any());
++        let calls = HookCalls::of("2".into());
++        calls.note(None);
++        assert!(calls.any(), "another version's hook");
++    }
++
++    #[test]
++    fn an_unknown_tool_is_noted_once() {
++        let mut steps = ToolSteps::default();
++        assert_eq!(steps.first_unknown(&tool(1, "DONE", "run_command")), None);
++        assert_eq!(
++            steps.first_unknown(&tool(2, "DONE", "new\ntool")).as_deref(),
++            Some("\"new tool\"")
++        );
++        assert_eq!(steps.first_unknown(&tool(3, "DONE", "other")), None);
++    }
++}
+diff --git a/crates/aionui-session/src/backend/mod.rs b/crates/aionui-session/src/backend/mod.rs
+index b7df974459909faf3f04acf5d8e7d9c345b25856..e227748382131468d7140c7c8ec56b2a9239686a 100644
+--- a/crates/aionui-session/src/backend/mod.rs
++++ b/crates/aionui-session/src/backend/mod.rs
+@@ -34,7 +34,7 @@ pub use antigravity::{
+     AntigravityConnection, AntigravitySessionBackend, PermissionHookError, antigravity_capabilities,
+     ensure_permission_hook, hooks_in_home, refusal_for_agents,
+ };
+-pub use antigravity::{AGY_HOOK_TIMEOUT, PERMISSION_ANSWER_DEADLINE};
++pub use antigravity::{AGY_HOOK_TIMEOUT, HOOK_TURN_ENV, PERMISSION_ANSWER_DEADLINE};
+ pub use claude_conn::{ClaudeConnection, ClaudeSessionBackend};
+ pub use claude_hosted::{HostedMember, start_env as claude_start_env};
+ pub use claude_timers::PendingTimers;
+@@ -162,6 +162,9 @@ pub trait SessionBackend: Send + Sync {
+     async fn request_external_permission(&self, _tool_name: String, _input: serde_json::Value) -> PermissionDecision {
+         PermissionDecision::Denied
+     }
++
++    /// AionDX core-0061: the hook has called, before anybody answers it. `process` is what it had in `HOOK_TURN_ENV`.
++    fn external_permission_called(&self, _process: Option<&str>) {}
+ }
+ 
+ /// Connection-level factory (§C1): holds the transport singleton and mints many
+diff --git a/crates/aionui-session/src/lib.rs b/crates/aionui-session/src/lib.rs
+index 27c5e8459e353ffc5bf0812c19975444fdb465c5..b766abf8bfe75e4cab15e9c8d1230c40a690c7e8 100644
+--- a/crates/aionui-session/src/lib.rs
++++ b/crates/aionui-session/src/lib.rs
+@@ -52,7 +52,7 @@ pub use adapter::{AgentIo, ManagedProcessIo, is_valid_claude_permission_mode};
+ // 007 §C1 seam: the live Command/SessionSpec/etc. DUP-10 removed the legacy
+ // `command`/`session` modules that forced the `BackendCommand`/`BackendSessionSpec`
+ // aliases, so these are now exported under their plain names.
+-pub use backend::{AGY_HOOK_TIMEOUT, PERMISSION_ANSWER_DEADLINE};
++pub use backend::{AGY_HOOK_TIMEOUT, HOOK_TURN_ENV, PERMISSION_ANSWER_DEADLINE};
+ pub use backend::{
+     AcpConnection, AcpSessionBackend, Admission, AntigravityConnection, AntigravitySessionBackend,
+     BackendCapabilityDescriptor, BackendConnection, BackendError, CancelTarget, ClaudeConnection, ClaudeSessionBackend,

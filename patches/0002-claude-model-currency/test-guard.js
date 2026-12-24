@@ -8,10 +8,11 @@ const os = require('os');
 const path = require('path');
 const { spawnSync } = require('child_process');
 const { DatabaseSync } = require('node:sqlite');
+const { leftBehind } = require('../../tools/starter-killed.js');
 let pass = 0, fail = 0;
 const check = (name, ok, detail) => { if (ok) pass++; else fail++; console.log((ok ? 'PASS  ' : 'FAIL  ') + name + (ok || detail === undefined ? '' : '   [' + String(detail).slice(0, 500) + ']')); };
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'aiondx-guard-test-'));
-try {
+(async () => { try {
   const cat = path.join(root, 'router');
   fs.mkdirSync(cat);
   for (const f of ['claude-account-router.js', 'claude-stream-proxy.js']) fs.copyFileSync(path.join(__dirname, f), path.join(cat, f));
@@ -91,6 +92,14 @@ try {
     check('a yolo chat gets no extra folder (it reads the link itself)', o.guard === null && o.dirs.indexOf(mirror) < 0, JSON.stringify(o));
     fs.writeFileSync(path.join(data, 'aiondx-projects.json'), JSON.stringify({ version: 1, skillRoots: [], projects: {}, bindings: {}, accountDocs: { personal: 'off' } }));
   }
+  {
+    const guard = path.join(cat, 'aiondx-guard.exe');
+    const r = spawnSync(guard, [claude, '-e', 'process.exit(7)'], { windowsHide: true, timeout: 30000 });
+    check('the exit code of the program comes through the guard', r.status === 7, r.status);
+    const js = "require('fs').writeFileSync(require('path').join(process.env.STARTED_DIR, process.pid + '-' + Date.now()), ''); setTimeout(() => {}, 30000)";
+    const k = await leftBehind(guard, [claude, '-e', js], { env: process.env, dir: root, name: 'claude.exe', direct: [claude, ['-e', js]] });
+    check('the guard ended at ' + k.kills + ' moments of its start: nothing it started is left', k.left === 0 && k.early > 0 && k.late > 0, JSON.stringify(k));
+  }
   fs.rmSync(path.join(cat, 'aiondx-guard.exe'));
   o = run(['--permission-mode', 'default']);
   check('no helper beside the launcher: the chat starts as before', o.guard === null && o.mode === 'default', JSON.stringify(o));
@@ -100,4 +109,4 @@ try {
   try { fs.rmSync(root, { recursive: true, force: true }); } catch (e) { /* in use */ }
   console.log(`\n${pass}/${pass + fail} passed`);
   process.exit(fail ? 1 : 0);
-}
+} })();

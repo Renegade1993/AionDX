@@ -1,0 +1,474 @@
+diff --git a/crates/aionui-app/tests/human_only_mode_option_e2e.rs b/crates/aionui-app/tests/human_only_mode_option_e2e.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..1862ee0545687a81520d04fbeaed7fa5e36a55a7
+--- /dev/null
++++ b/crates/aionui-app/tests/human_only_mode_option_e2e.rs
+@@ -0,0 +1,299 @@
++//! AionDX core-0028, security review P1-0214 H1: an agent's runtime token can't change a chat's permission mode by
++//! percent-encoding the option id. The route gate and the handlers judge the same decoded id Axum's `Path` hands the
++//! mutation, so `mod%65` is `mode`. Model and effort changes stay open to agents (`aiondx member set`).
++//!
++//! Runs in aionpro identity mode, the mode AionDX starts aioncore in (patch 0003), where a runtime token is its own
++//! auth channel.
++
++use std::sync::{Arc, Mutex};
++
++use axum::body::{Body, to_bytes};
++use axum::http::{Request, StatusCode};
++use serde_json::{Value, json};
++use tower::ServiceExt;
++
++use aionui_ai_agent::{
++    AgentInstance, IAgentTask, IMockAgent, RuntimeTokenScope, TEAM_RUNTIME_TOKEN_SESSION_GENERATION,
++    WorkerTaskManagerImpl,
++};
++
++/// Every `(option id, value)` the agent was asked to set.
++type Writes = Arc<Mutex<Vec<(String, String)>>>;
++
++struct RecordingAgent {
++    conversation_id: String,
++    writes: Writes,
++}
++
++fn option(id: &str, value: &str) -> aionui_api_types::AcpConfigOptionDto {
++    aionui_api_types::AcpConfigOptionDto {
++        id: id.to_owned(),
++        name: Some(id.to_owned()),
++        label: None,
++        description: None,
++        category: Some(id.to_owned()),
++        option_type: "select".to_owned(),
++        current_value: Some(value.to_owned()),
++        options: vec![aionui_api_types::AcpConfigSelectOptionDto {
++            value: value.to_owned(),
++            name: Some(value.to_owned()),
++            label: Some(value.to_owned()),
++            description: None,
++        }],
++    }
++}
++
++#[async_trait::async_trait]
++impl IAgentTask for RecordingAgent {
++    fn agent_type(&self) -> aionui_common::AgentType {
++        aionui_common::AgentType::Acp
++    }
++    fn conversation_id(&self) -> &str {
++        &self.conversation_id
++    }
++    fn workspace(&self) -> &str {
++        "/tmp/test"
++    }
++    fn status(&self) -> Option<aionui_common::ConversationStatus> {
++        None
++    }
++    fn last_activity_at(&self) -> aionui_common::TimestampMs {
++        aionui_common::now_ms()
++    }
++    fn subscribe(&self) -> tokio::sync::broadcast::Receiver<aionui_ai_agent::AgentStreamEvent> {
++        let (tx, _) = tokio::sync::broadcast::channel(1);
++        tx.subscribe()
++    }
++    async fn send_message(
++        &self,
++        _data: aionui_ai_agent::types::SendMessageData,
++    ) -> Result<(), aionui_ai_agent::AgentSendError> {
++        Ok(())
++    }
++    async fn cancel(&self) -> Result<(), aionui_ai_agent::AgentError> {
++        Ok(())
++    }
++    fn kill(&self, _reason: Option<aionui_common::AgentKillReason>) -> Result<(), aionui_ai_agent::AgentError> {
++        Ok(())
++    }
++}
++
++#[async_trait::async_trait]
++impl IMockAgent for RecordingAgent {
++    async fn get_config_options(
++        &self,
++    ) -> Result<aionui_api_types::GetConfigOptionsResponse, aionui_ai_agent::AgentError> {
++        Ok(aionui_api_types::GetConfigOptionsResponse {
++            config_options: vec![option("mode", "default"), option("model", "mock-model")],
++        })
++    }
++
++    async fn set_config_option(
++        &self,
++        option_id: &str,
++        value: &str,
++    ) -> Result<aionui_api_types::SetConfigOptionResponse, aionui_ai_agent::AgentError> {
++        self.writes.lock().unwrap().push((option_id.to_owned(), value.to_owned()));
++        Ok(aionui_api_types::SetConfigOptionResponse {
++            confirmation: aionui_api_types::ConfigOptionConfirmation::Observed,
++            config_options: Some(vec![option(option_id, value)]),
++        })
++    }
++}
++
++async fn body_json(resp: axum::response::Response) -> Value {
++    let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
++    serde_json::from_slice(&body).unwrap_or(Value::Null)
++}
++
++struct Agent {
++    token: String,
++    user_id: String,
++    conversation_id: String,
++}
++
++impl Agent {
++    fn call(&self, method: &str, path: &str, body: Value) -> Request<Body> {
++        Request::builder()
++            .method(method)
++            .uri(path)
++            .header("content-type", "application/json")
++            .header("x-aionui-runtime-token", &self.token)
++            .header("x-aionui-user-id", &self.user_id)
++            .header("x-aionui-conversation-id", &self.conversation_id)
++            .body(Body::from(serde_json::to_vec(&body).unwrap()))
++            .unwrap()
++    }
++}
++
++/// An aionpro app whose agents record option writes, a provisioned user, a conversation of theirs with a live runtime,
++/// and an agent holding that conversation's runtime token.
++async fn setup() -> (axum::Router, Writes, Agent) {
++    let writes: Writes = Arc::default();
++    let w = writes.clone();
++    let factory: Arc<
++        dyn Fn(
++                aionui_ai_agent::types::BuildTaskOptions,
++            ) -> futures_util::future::BoxFuture<'static, Result<AgentInstance, aionui_ai_agent::AgentError>>
++            + Send
++            + Sync,
++    > = Arc::new(move |opts| {
++        let writes = w.clone();
++        Box::pin(async move {
++            Ok(AgentInstance::Mock(Arc::new(RecordingAgent {
++                conversation_id: opts.conversation_id().to_owned(),
++                writes,
++            })))
++        })
++    });
++    let wtm: Arc<dyn aionui_ai_agent::IWorkerTaskManager> = Arc::new(WorkerTaskManagerImpl::new(factory));
++    let db = aionui_db::init_database_memory().await.unwrap();
++    let config = aionui_app::AppConfig {
++        identity_mode: aionui_app::IdentityMode::AionPro,
++        bootstrap_secret: Some("bootstrap-secret".to_string()),
++        ..Default::default()
++    };
++    let services = aionui_app::AppServices::from_config(db, &config)
++        .await
++        .unwrap()
++        .with_worker_task_manager(wtm);
++    let app = aionui_app::create_router(&services).await.expect("build router");
++
++    let resp = app
++        .clone()
++        .oneshot(
++            Request::builder()
++                .method("PUT")
++                .uri("/api/auth/internal/external-users/mode-gate-user")
++                .header("content-type", "application/json")
++                .header("x-aioncore-bootstrap-secret", "bootstrap-secret")
++                .body(Body::from(r#"{"user_type":"aionpro","username":"Mode Gate"}"#))
++                .unwrap(),
++        )
++        .await
++        .unwrap();
++    assert_eq!(resp.status(), StatusCode::OK);
++    let user_id = body_json(resp).await["data"]["user_id"].as_str().unwrap().to_owned();
++
++    // the conversation is the agent's own: it creates it and brings its runtime up with its token
++    let issue = |conversation_id: &str| {
++        services.runtime_token_service.issue(
++            user_id.as_str(),
++            conversation_id,
++            TEAM_RUNTIME_TOKEN_SESSION_GENERATION,
++            [RuntimeTokenScope::ConversationHelper],
++        )
++    };
++    let bootstrap = Agent {
++        token: issue("bootstrap").token,
++        user_id: user_id.clone(),
++        conversation_id: "bootstrap".into(),
++    };
++    let resp = app
++        .clone()
++        .oneshot(bootstrap.call(
++            "POST",
++            "/api/conversations",
++            json!({ "type": "acp", "name": "Mode gate", "extra": {} }),
++        ))
++        .await
++        .unwrap();
++    assert_eq!(resp.status(), StatusCode::CREATED);
++    let conversation_id = body_json(resp).await["data"]["id"].as_str().unwrap().to_owned();
++    let agent = Agent {
++        token: issue(&conversation_id).token,
++        user_id,
++        conversation_id: conversation_id.clone(),
++    };
++    let resp = app
++        .clone()
++        .oneshot(agent.call(
++            "POST",
++            &format!("/api/conversations/{conversation_id}/runtime/ensure"),
++            Value::Null,
++        ))
++        .await
++        .unwrap();
++    assert_eq!(resp.status(), StatusCode::OK);
++    (app, writes, agent)
++}
++
++#[tokio::test]
++async fn an_encoded_mode_option_id_is_refused_and_the_mode_is_not_written() {
++    let (app, writes, agent) = setup().await;
++    let id = agent.conversation_id.clone();
++    for enc in ["mode", "mod%65", "%6Dode", "%6d%6f%64%65", "MOD%45", "session%5Fmode", "%20mode"] {
++        let resp = app
++            .clone()
++            .oneshot(agent.call(
++                "PUT",
++                &format!("/api/conversations/{id}/config-options/{enc}"),
++                json!({ "value": "bypassPermissions" }),
++            ))
++            .await
++            .unwrap();
++        assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{enc}");
++        assert_eq!(body_json(resp).await["code"], "HUMAN_ONLY_ROUTE", "{enc}");
++    }
++    assert!(
++        writes.lock().unwrap().is_empty(),
++        "no mode write reached the agent: {:?}",
++        writes.lock().unwrap()
++    );
++
++    // model and effort stay open to the agent, encoded or not
++    for (opt, value) in [("model", "mock-model-2"), ("mod%65l", "mock-model-3"), ("reasoning_effort", "high")] {
++        let resp = app
++            .clone()
++            .oneshot(agent.call(
++                "PUT",
++                &format!("/api/conversations/{id}/config-options/{opt}"),
++                json!({ "value": value }),
++            ))
++            .await
++            .unwrap();
++        assert_eq!(resp.status(), StatusCode::OK, "{opt}: {}", body_json(resp).await);
++    }
++    let got = writes.lock().unwrap().clone();
++    assert_eq!(
++        got,
++        vec![
++            ("model".to_owned(), "mock-model-2".to_owned()),
++            ("model".to_owned(), "mock-model-3".to_owned()),
++            ("reasoning_effort".to_owned(), "high".to_owned()),
++        ]
++    );
++    assert!(got.iter().all(|(o, _)| !aionui_auth::human_only::is_mode_option(o)));
++}
++
++#[tokio::test]
++async fn the_team_route_refuses_an_encoded_mode_option_id_before_anything_else() {
++    let (app, writes, agent) = setup().await;
++    let id = agent.conversation_id.clone();
++    for enc in ["mode", "mod%65", "%73ession_mode"] {
++        let resp = app
++            .clone()
++            .oneshot(agent.call(
++                "PUT",
++                &format!("/api/teams/t-none/conversations/{id}/config-options/{enc}"),
++                json!({ "value": "bypassPermissions" }),
++            ))
++            .await
++            .unwrap();
++        assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{enc}");
++        assert_eq!(body_json(resp).await["code"], "HUMAN_ONLY_ROUTE", "{enc}");
++    }
++    // a model change isn't refused for being an agent's: it gets as far as the team lookup
++    let resp = app
++        .clone()
++        .oneshot(agent.call(
++            "PUT",
++            &format!("/api/teams/t-none/conversations/{id}/config-options/model"),
++            json!({ "value": "mock-model-2" }),
++        ))
++        .await
++        .unwrap();
++    assert_ne!(resp.status(), StatusCode::FORBIDDEN);
++    assert_ne!(body_json(resp).await["code"], "HUMAN_ONLY_ROUTE");
++    assert!(writes.lock().unwrap().is_empty());
++}
+diff --git a/crates/aionui-auth/src/human_only.rs b/crates/aionui-auth/src/human_only.rs
+index a25d57be0cde0439a31fdddbf6bff169f28b1c54..d37d82f172b3246d2e37866b6b699f1cd4feb848 100644
+--- a/crates/aionui-auth/src/human_only.rs
++++ b/crates/aionui-auth/src/human_only.rs
+@@ -29,10 +29,46 @@ pub const PROTECTED_CLIENT_KEYS: &[&str] = &["aiondx.voice.config"];
+ /// by the id `mode`. An ACP agent that calls its mode option something else isn't covered by this list.
+ const MODE_OPTION_IDS: &[&str] = &["mode", "session_mode"];
+ 
+-fn is_mode_option(option_id: &str) -> bool {
++/// Whether a session-option id sets the permission mode. Pass the id as the handler consumes it (Axum `Path` has
++/// already percent-decoded it); surrounding whitespace is ignored, and case too.
++pub fn is_mode_option(option_id: &str) -> bool {
++    let option_id = option_id.trim();
+     MODE_OPTION_IDS.iter().any(|m| m.eq_ignore_ascii_case(option_id))
+ }
+ 
++/// Percent-decodes one path segment the way Axum's `Path` extractor does, so the route gate compares what the handler
++/// will consume: `/config-options/mod%65` must be refused like `/config-options/mode` (security review P1-0214 H1).
++/// Invalid UTF-8 is decoded lossily; that can only widen what is refused.
++pub fn decode_segment(seg: &str) -> std::borrow::Cow<'_, str> {
++    if !seg.contains('%') {
++        return std::borrow::Cow::Borrowed(seg);
++    }
++    let bytes = seg.as_bytes();
++    let mut out = Vec::with_capacity(bytes.len());
++    let mut i = 0;
++    while i < bytes.len() {
++        let hex = |b: u8| (b as char).to_digit(16);
++        if bytes[i] == b'%'
++            && i + 2 < bytes.len()
++            && let (Some(h), Some(l)) = (hex(bytes[i + 1]), hex(bytes[i + 2]))
++        {
++            out.push((h * 16 + l) as u8);
++            i += 3;
++        } else {
++            out.push(bytes[i]);
++            i += 1;
++        }
++    }
++    std::borrow::Cow::Owned(String::from_utf8_lossy(&out).into_owned())
++}
++
++/// The handler-side check (security review P1-0214 H1): a runtime-token call may not set a permission-mode option,
++/// judged on the decoded, typed option id the mutation consumes. The route gate in the middleware refuses the same
++/// calls earlier; this keeps the rule true whatever path normalisation happens in between.
++pub fn refuses_mode_option(channel: Option<&crate::AuthChannel>, option_id: &str) -> bool {
++    matches!(channel, Some(crate::AuthChannel::RuntimeToken { .. })) && is_mode_option(option_id)
++}
++
+ /// Settings fields only a human may change.
+ const HUMAN_ONLY_SETTINGS: &[&str] = &["cross_session_message_enabled"];
+ 
+@@ -40,7 +76,9 @@ const HUMAN_ONLY_SETTINGS: &[&str] = &["cross_session_message_enabled"];
+ /// for the routes `needs_body` names.
+ pub fn refusal(method: &Method, path: &str, body: Option<&Value>) -> Option<&'static str> {
+     let path = path.split('?').next().unwrap_or_default();
+-    let segs: Vec<&str> = path.trim_matches('/').split('/').collect();
++    // decoded like Axum's `Path`, so the gate sees what the handlers consume (security review P1-0214 H1)
++    let decoded: Vec<std::borrow::Cow<'_, str>> = path.trim_matches('/').split('/').map(decode_segment).collect();
++    let segs: Vec<&str> = decoded.iter().map(|s| s.as_ref()).collect();
+     match (method, segs.as_slice()) {
+         // answering a permission card or a question
+         (&Method::POST, ["api", "conversations", _, "confirmations", _, "confirm"]) => {
+@@ -194,10 +232,37 @@ mod tests {
+             );
+         }
+         assert!(refused(Method::POST, "/api/teams/t1/session-mode", None));
++        // security review P1-0214 H1: an encoded id is the same id to the handler
++        for enc in ["mod%65", "%6Dode", "%6d%6F%64%65", "session%5Fmode", "%20mode%20", "MOD%45"] {
++            assert!(refused(Method::PUT, &format!("/api/conversations/c1/config-options/{enc}"), None), "{enc}");
++            assert!(
++                refused(Method::PUT, &format!("/api/teams/t1/conversations/c1/config-options/{enc}"), None),
++                "{enc}"
++            );
++        }
++        assert!(refused(Method::POST, "/api/conversations/c%31/runtime/hold", None));
++        assert!(refused(Method::POST, "/api/teams/t1/%64issolve", None));
++        assert!(!refused(Method::PUT, "/api/conversations/c1/config-options/mod%65l", None), "model");
+         // reading the cards stays open
+         assert!(!refused(Method::GET, "/api/conversations/c1/confirmations", None));
+     }
+ 
++    #[test]
++    fn segments_decode_like_axum_path_and_the_handler_check_matches() {
++        assert_eq!(decode_segment("mod%65"), "mode");
++        assert_eq!(decode_segment("plain"), "plain");
++        assert_eq!(decode_segment("bad%zz%4"), "bad%zz%4");
++        assert_eq!(decode_segment("%E2%9C%93"), "\u{2713}");
++        let agent = crate::AuthChannel::RuntimeToken {
++            conversation_id: "c1".into(),
++        };
++        assert!(refuses_mode_option(Some(&agent), "mode"));
++        assert!(refuses_mode_option(Some(&agent), " Session_Mode "));
++        assert!(!refuses_mode_option(Some(&agent), "model"));
++        assert!(!refuses_mode_option(Some(&crate::AuthChannel::Session), "mode"));
++        assert!(!refuses_mode_option(None, "mode"));
++    }
++
+     #[test]
+     fn a_conversation_patch_is_refused_only_for_mode_keys() {
+         let path = "/api/conversations/c1";
+diff --git a/crates/aionui-conversation/src/routes_aux.rs b/crates/aionui-conversation/src/routes_aux.rs
+index ec5d646d9f242eeff1c89545b2cbfe03d11495e8..66940a6b8b219fc2bfa533c649ad162417f2f230 100644
+--- a/crates/aionui-conversation/src/routes_aux.rs
++++ b/crates/aionui-conversation/src/routes_aux.rs
+@@ -5,7 +5,7 @@ use aionui_api_types::{
+     ApiResponse, SetConfigOptionRequest, SetConfigOptionResponse, SideQuestionRequest, SideQuestionResponse,
+     SlashCommandItem, WorkspaceBrowseQuery, WorkspaceEntry,
+ };
+-use aionui_auth::CurrentUser;
++use aionui_auth::{AuthChannel, CurrentUser};
+ use aionui_common::ApiError;
+ use axum::Router;
+ use axum::extract::rejection::JsonRejection;
+@@ -32,9 +32,20 @@ pub fn conversation_ops_routes(state: ConversationRouterState) -> Router {
+ async fn set_config_option(
+     State(state): State<ConversationRouterState>,
+     Extension(user): Extension<CurrentUser>,
++    channel: Option<Extension<AuthChannel>>,
+     Path((id, option_id)): Path<(String, String)>,
+     body: Result<Json<SetConfigOptionRequest>, JsonRejection>,
+ ) -> Result<Json<ApiResponse<SetConfigOptionResponse>>, ApiError> {
++    // AionDX core-0028 (security review P1-0214 H1): judged on the decoded option id this mutation consumes
++    if aionui_auth::human_only::refuses_mode_option(channel.as_deref(), &option_id) {
++        tracing::warn!(conversation_id = %id, "refused an agent's permission-mode change");
++        return Err(ApiError::coded(
++            axum::http::StatusCode::FORBIDDEN,
++            "HUMAN_ONLY_ROUTE",
++            "Only the user can do this (changing a chat's permission mode); an agent's runtime token can't.",
++            None,
++        ));
++    }
+     let Json(req) = body.map_err(ApiError::from)?;
+     Ok(Json(ApiResponse::ok(
+         state
+diff --git a/crates/aionui-team/src/routes.rs b/crates/aionui-team/src/routes.rs
+index f7966b6458fc5d2b99aabbd6673e6866e2999795..c4f04ffc711ea25cec6de77e52cb831f7dd46bad 100644
+--- a/crates/aionui-team/src/routes.rs
++++ b/crates/aionui-team/src/routes.rs
+@@ -18,7 +18,7 @@ use aionui_api_types::{
+     TeamContextResetResponse, TeamInterruptAgentResponse, TeamListResponse, TeamMailboxMessageResponse, TeamResponse,
+     TeamRunAckResponse, TeamRunStateResponse, TeamTaskResponse,
+ };
+-use aionui_auth::CurrentUser;
++use aionui_auth::{AuthChannel, CurrentUser};
+ use aionui_common::ApiError;
+ use aionui_db::{ActivityCursor, DbError, PageDirection};
+ 
+@@ -701,9 +701,20 @@ async fn get_conversation_config_options(
+ async fn set_conversation_config_option(
+     State(state): State<TeamRouterState>,
+     Extension(user): Extension<CurrentUser>,
++    channel: Option<Extension<AuthChannel>>,
+     Path((id, conversation_id, option_id)): Path<(String, String, String)>,
+     body: Result<Json<SetConfigOptionRequest>, JsonRejection>,
+ ) -> Result<Json<ApiResponse<SetConfigOptionResponse>>, ApiError> {
++    // AionDX core-0028 (security review P1-0214 H1): judged on the decoded option id this mutation consumes
++    if aionui_auth::human_only::refuses_mode_option(channel.as_deref(), &option_id) {
++        tracing::warn!(team_id = %id, conversation_id = %conversation_id, "refused an agent's permission-mode change");
++        return Err(ApiError::coded(
++            StatusCode::FORBIDDEN,
++            "HUMAN_ONLY_ROUTE",
++            "Only the user can do this (changing a chat's permission mode); an agent's runtime token can't.",
++            None,
++        ));
++    }
+     let Json(req) = body.map_err(ApiError::from)?;
+     Ok(Json(ApiResponse::ok(
+         state

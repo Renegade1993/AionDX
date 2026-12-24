@@ -9,8 +9,9 @@
 // WHAT IT DOES. Finds Codex's own program (codex.exe on PATH, else the one npm unpacks beside codex.cmd) and starts it with its own
 // command line exactly as received, line breaks included, through CreateProcessW (stdin, stdout and stderr inherited; no window). If
 // the chat (AIONUI_CONVERSATION_ID) is on a ChatGPT account AionDX added, CODEX_HOME is set to that account's folder, read from
-// <AionDX data>\aiondx-codex-accounts.json (aiondx-codex-accounts.js writes it). Codex runs in a job that ends it when this launcher
-// ends, so it never outlives the chat's process. Any trouble with the accounts file: Codex starts on the PC's own sign-in, as before.
+// <AionDX data>\aiondx-codex-accounts.json (aiondx-codex-accounts.js writes it). This launcher joins a job of its own before it
+// starts Codex, and Windows ends everything in that job with the launcher: at whatever moment it's ended,
+// no Codex stays behind. Any trouble with the accounts file: Codex starts on the PC's own sign-in, as before.
 // With no codex.exe at all it runs codex.cmd through cmd.exe, as AionCore did.
 //
 // Build: csc /target:exe /platform:x64 /r:System.Web.Extensions.dll (tools\build-release.ps1). Tests: test-codex-launcher.js.
@@ -72,6 +73,7 @@ static class CodexLauncher
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern IntPtr CreateJobObjectW(IntPtr a, string name);
     [DllImport("kernel32.dll")] static extern bool SetInformationJobObject(IntPtr job, int cls, ref JOBOBJECT_EXTENDED_LIMIT_INFORMATION info, int size);
     [DllImport("kernel32.dll")] static extern bool AssignProcessToJobObject(IntPtr job, IntPtr proc);
+    [DllImport("kernel32.dll")] static extern IntPtr GetCurrentProcess();
 
     static int Main()
     {
@@ -207,8 +209,24 @@ static class CodexLauncher
         catch (Exception) { }
     }
 
+    /** A job that Windows ends, with all in it, when its last handle closes (this launcher holds the only one). Zero if there is none. */
+    static IntPtr NewJob()
+    {
+        IntPtr job = CreateJobObjectW(IntPtr.Zero, null);
+        if (job == IntPtr.Zero) return job;
+        var info = new JOBOBJECT_EXTENDED_LIMIT_INFORMATION();
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        if (SetInformationJobObject(job, JobObjectExtendedLimitInformation, ref info, Marshal.SizeOf(typeof(JOBOBJECT_EXTENDED_LIMIT_INFORMATION)))) return job;
+        CloseHandle(job);
+        return IntPtr.Zero;
+    }
+
     static int Run(string exe, string cmd)
     {
+        // This launcher joins the job first, so Codex is in it from its first moment. (Started suspended and put into the job afterwards, a
+        // Codex whose launcher was ended in between stayed behind, frozen, and held the pipes it had inherited.)
+        IntPtr job = NewJob();
+        bool joined = job != IntPtr.Zero && AssignProcessToJobObject(job, GetCurrentProcess());
         STARTUPINFO si = new STARTUPINFO();
         si.cb = Marshal.SizeOf(typeof(STARTUPINFO));
         si.dwFlags = STARTF_USESTDHANDLES;
@@ -219,23 +237,18 @@ static class CodexLauncher
         {
             if (h != IntPtr.Zero && h != new IntPtr(-1)) SetHandleInformation(h, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
         }
-        uint flags = (GetConsoleWindow() == IntPtr.Zero ? CREATE_NO_WINDOW : 0) | CREATE_SUSPENDED;
+        uint flags = (GetConsoleWindow() == IntPtr.Zero ? CREATE_NO_WINDOW : 0) | (joined ? 0 : CREATE_SUSPENDED);
         PROCESS_INFORMATION pi;
         if (!CreateProcessW(exe, new StringBuilder(cmd, cmd.Length + 1), IntPtr.Zero, IntPtr.Zero, true, flags, IntPtr.Zero, null, ref si, out pi))
         {
             Console.Error.WriteLine("aiondx-codex.exe (AionDX): could not start " + exe + " (Windows error " + Marshal.GetLastWin32Error() + ")");
             return 1;
         }
-        // Codex ends when this launcher ends (the job is closed with this process), so it never outlives the chat's process.
-        IntPtr job = CreateJobObjectW(IntPtr.Zero, null);
-        if (job != IntPtr.Zero)
+        if (!joined)   // Windows didn't let this launcher join: Codex alone goes into the job, before it runs
         {
-            var info = new JOBOBJECT_EXTENDED_LIMIT_INFORMATION();
-            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-            if (!SetInformationJobObject(job, JobObjectExtendedLimitInformation, ref info, Marshal.SizeOf(typeof(JOBOBJECT_EXTENDED_LIMIT_INFORMATION)))
-                || !AssignProcessToJobObject(job, pi.hProcess)) { CloseHandle(job); job = IntPtr.Zero; }
+            if (job != IntPtr.Zero) AssignProcessToJobObject(job, pi.hProcess);
+            ResumeThread(pi.hThread);
         }
-        ResumeThread(pi.hThread);
         CloseHandle(pi.hThread);
         WaitForSingleObject(pi.hProcess, INFINITE);
         uint code;

@@ -92,7 +92,7 @@ Actions:
 - Shows `rule`.
 - When absent: a button **"Allow phones through Windows Firewall (Private networks only)"**. It runs `plan` through
   the app's existing `elevate.exe` path (a UAC prompt).
-- Never run it automatically. Running it on the dev PC needs Nathan's approval (the lead's gate). Build and click-test
+- Never run it automatically. Running it on the dev PC needs the owner's approval (the lead's gate). Build and click-test
   the button against a stubbed runner.
 
 ## Out of scope

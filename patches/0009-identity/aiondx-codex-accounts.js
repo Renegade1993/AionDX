@@ -87,12 +87,20 @@ function create(opts) {
     const a = (rec || load()).accounts[id];
     return a && a.home ? a.home : null;
   };
+  const end = (r) => { r.ending = true; if (o.endTree) o.endTree(r.child); else { try { r.child.kill(); } catch { /* gone */ } } };   // aiondx-accounts.js: with all it started
+  const ended = async () => { for (let i = 0; i < 40 && run && run.code === null && run.ending; i++) await new Promise((res) => setTimeout(res, 250)); };
   let run = null;   // { child, out, code, name, how, started }
+  // a start waits until the cancelled one is gone. Cancel while it waits, or a newer start, ends it before it has started anything.
+  let asked = 0;
+  const STOPPED = { ok: false, canceled: true, error: 'Cancelled.' };
 
   async function start(req) {
     const name = String(req.name || '');
     if (!NAME_RE.test(name)) return { ok: false, error: 'Give the account a short name: letters, digits and dashes (for example chatgpt2).' };
     const how = HOWS[req.how] ? req.how : 'browser';
+    const mine = ++asked;
+    await ended();
+    if (mine !== asked) return STOPPED;
     if (run && run.code === null) return { ok: false, error: 'A sign-in is already going; finish it or cancel it first.' };
     const exe = findCodex();
     if (!exe) return { ok: false, error: 'Codex is not installed on this PC.', install: true };
@@ -109,7 +117,7 @@ function create(opts) {
     child.on('error', (e) => { r.out += String(e && e.message || e); r.code = -1; });
     child.on('exit', (c) => { r.code = c === null ? -1 : c; clearTimeout(r.timer); });
     if (how === 'apikey') { try { child.stdin.write(key + '\n'); child.stdin.end(); } catch { /* exit says */ } }
-    r.timer = setTimeout(() => { try { child.kill(); } catch { /* gone */ } }, 900000);
+    r.timer = setTimeout(() => end(r), 900000);
     for (let i = 0; i < 60 && r.code === null && !linkIn(plain(r.out)); i++) await new Promise((res) => setTimeout(res, 250));
     const text = plain(r.out);
     return { ok: r.code === null || r.code === 0, url: linkIn(text), how, folder: dir, text: text.slice(-600), error: r.code > 0 ? (text.trim().split('\n').pop() || 'Codex stopped') : undefined };
@@ -117,7 +125,10 @@ function create(opts) {
 
   /** Installs Codex the way OpenAI's README says (npm install -g @openai/codex), hidden; poll() follows it like a sign-in. npm comes
    *  with Node.js; without it the answer says so. */
-  function installCodex() {
+  async function installCodex() {
+    const mine = ++asked;
+    await ended();
+    if (mine !== asked) return STOPPED;
     if (run && run.code === null) return { ok: false, error: 'A sign-in or install is already going; finish it or cancel it first.' };
     const r = { child: null, out: '', code: null, name: '', how: 'install', started: Date.now() };
     const shell = env0.ComSpec || 'cmd.exe';
@@ -140,7 +151,7 @@ function create(opts) {
       }
       if (r.code !== 0 && /not recognized|ENOENT|cannot find/i.test(r.out)) r.out += '\nnpm was not found. It comes with Node.js (nodejs.org); install that, then try again.';
     });
-    r.timer = setTimeout(() => { try { child.kill(); } catch { /* gone */ } }, 600000);
+    r.timer = setTimeout(() => end(r), 600000);
     return { ok: true, how: 'install' };
   }
 
@@ -155,7 +166,8 @@ function create(opts) {
   }
 
   function cancel() {
-    if (run && run.code === null) { try { run.child.kill(); } catch { /* gone */ } }
+    asked++;
+    if (run && run.code === null && !run.ending) end(run);
     return { ok: true };
   }
 

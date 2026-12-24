@@ -17,8 +17,23 @@
  * AIONDX_MENU_TEST_FILE (tests): the template's labels are written to that file, one JSON line per right-click, and no menu is shown.
  */
 const fs = require('fs');
+const path = require('path');
+
+const { serverOf, serverOfPath } = require('./aiondx-window-guard');
 
 const SUGGESTIONS = 5;
+
+/** What "Open in photo viewer" opens. Any other file, SVG included (its program is the browser, which runs what is in it), is only shown in its
+ *  folder: the page says where a picture is, and a broken one can name a program. */
+const PICTURE = /\.(?:png|jpe?g|jfif|gif|webp|bmp|avif|ico|tiff?|heic)$/i;
+/** Opens a picture file, or shows any other file in its folder. Returns the file, or '' when there is none. */
+function openOrShow(shell, file) {
+  if (!file || !fs.existsSync(file)) return '';
+  // a second colon would name a stream inside another file
+  if (PICTURE.test(file) && file.lastIndexOf(':') < 3 && fs.statSync(file).isFile()) shell.openPath(file);
+  else shell.showItemInFolder(file);
+  return file;
+}
 
 /** The labels and actions for one right-click. deps: { wc, clipboard, shell, imagePath, openExternal, undo }; undo is the page's answer for
  *  the focused box ({ own, canUndo, canRedo }): own means the message box, whose Undo and Redo are the page's own history. */
@@ -48,9 +63,11 @@ function buildTemplate(params, deps) {
 
   if (params.mediaType === 'image') {
     out.push({ label: 'Copy image', click: () => { try { wc.copyImageAt(params.x, params.y); } catch (e) { /* the picture went */ } } });
-    const where = deps.imagePath || '';
+    // A picture that couldn't be shown and is said to be on another PC is not looked for there.
+    const said = path.normalize(String(deps.imagePath || '')), server = serverOfPath(said);
+    const where = server ? (params.hasImageContents ? said : '') : /^[a-z]:\\/i.test(said) ? said : '';
     // the system's own picture viewer (November 19th, 2026): its file, or a copy written for it when the picture has no file of its own
-    const viewable = !!where || /^(data:image\/|file:|https?:)/i.test(String(params.srcURL || ''));
+    const viewable = !!where || (/^(data:image\/|file:|https?:)/i.test(String(params.srcURL || '')) && !serverOf(params.srcURL));
     out.push({
       label: viewable ? 'Open in photo viewer' : 'Open in photo viewer (no picture to open)',
       enabled: viewable && typeof deps.openPicture === 'function',
@@ -113,11 +130,11 @@ function askUndo(wc, ms) {
   });
 }
 
-/** A picture in the system's own viewer: its file when it has one, else a copy written to %TEMP%\AionDX-pictures (a data URL), a file:
+/** A picture in the system's own viewer (see PICTURE): its file when it has one, else a copy written to %TEMP%\AionDX-pictures (a data URL), a file:
  *  URL's file, or the web address in the browser. Returns what was opened. */
 function openPicture(shell, filePath, src) {
-  const path = require('path'), os = require('os'), crypto = require('crypto');
-  if (filePath && fs.existsSync(filePath)) { shell.openPath(filePath); return filePath; }
+  const os = require('os'), crypto = require('crypto');
+  if (openOrShow(shell, filePath)) return filePath;
   src = String(src || '');
   const m = /^data:image\/(png|jpeg|jpg|gif|webp|bmp|svg\+xml);base64,(.+)$/i.exec(src);
   if (m) {
@@ -127,10 +144,9 @@ function openPicture(shell, filePath, src) {
     fs.mkdirSync(dir, { recursive: true });
     const f = path.join(dir, 'picture-' + crypto.createHash('sha1').update(buf).digest('hex').slice(0, 12) + '.' + ext);
     if (!fs.existsSync(f)) fs.writeFileSync(f, buf);
-    shell.openPath(f);
-    return f;
+    return openOrShow(shell, f);
   }
-  if (/^file:/i.test(src)) { try { const f = require('url').fileURLToPath(src); shell.openPath(f); return f; } catch (e) { return ''; } }
+  if (/^file:/i.test(src)) { try { return serverOf(src) ? '' : openOrShow(shell, require('url').fileURLToPath(src)); } catch (e) { return ''; } }
   if (/^https?:/i.test(src)) { shell.openExternal(src); return src; }
   return '';
 }

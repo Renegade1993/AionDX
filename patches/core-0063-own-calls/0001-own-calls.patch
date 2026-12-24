@@ -1,0 +1,1118 @@
+diff --git a/crates/aionui-app/src/commands/cmd_antigravity_hook.rs b/crates/aionui-app/src/commands/cmd_antigravity_hook.rs
+index 5298d31adfabbae0176439029870eca304d38959..cb63c1a16f506cd95f20b7f5bd7e9d4d1f10e516 100644
+--- a/crates/aionui-app/src/commands/cmd_antigravity_hook.rs
++++ b/crates/aionui-app/src/commands/cmd_antigravity_hook.rs
+@@ -15,6 +15,8 @@ use std::time::Duration;
+ use aionui_api_types::{AntigravityHookConfig, AntigravityHookInput, AntigravityHookOutput};
+ use tokio::io::{AsyncReadExt, AsyncWriteExt};
+ 
++use crate::commands::core_client::core_client_builder;
++
+ /// agy's own headless timeout is `--print-timeout` (default 5m). Stay well
+ /// under it so a wedged bridge surfaces as a denial rather than a stalled turn.
+ const CALLBACK_TIMEOUT: Duration = Duration::from_secs(240);
+@@ -58,7 +60,7 @@ async fn decide() -> AntigravityHookOutput {
+         "{}/internal/antigravity-hook/{conversation_id}",
+         base_url.trim_end_matches('/')
+     );
+-    let client = match reqwest::Client::builder().timeout(CALLBACK_TIMEOUT).build() {
++    let client = match core_client_builder().timeout(CALLBACK_TIMEOUT).build() {
+         Ok(c) => c,
+         Err(e) => return AntigravityHookOutput::deny(format!("aionui hook could not build its client: {e}")),
+     };
+diff --git a/crates/aionui-app/src/commands/cmd_config.rs b/crates/aionui-app/src/commands/cmd_config.rs
+index e09ad943baaae7ca599709e5a98b3beab19d39b3..391334a5bdf3666f8695b47e244516e0d115a03d 100644
+--- a/crates/aionui-app/src/commands/cmd_config.rs
++++ b/crates/aionui-app/src/commands/cmd_config.rs
+@@ -17,6 +17,7 @@ use crate::cli::{
+     ConfigSkillsCommand, ConfigSkillsExternalPathsCommand, ConfigSkillsMarketCommand,
+ };
+ use crate::commands::config_capabilities;
++use crate::commands::core_client::core_client;
+ 
+ const ENV_BASE_URL: &str = "AIONUI_BASE_URL";
+ const ENV_CONVERSATION_ID: &str = "AIONUI_CONVERSATION_ID";
+@@ -35,7 +36,7 @@ pub async fn run_config(args: ConfigArgs) -> ExitCode {
+ }
+ 
+ async fn run(args: ConfigArgs) -> Result<(), ConfigError> {
+-    let client = reqwest::Client::new();
++    let client = core_client();
+     match args.command {
+         ConfigCommand::Capabilities => print_envelope(config_capabilities::data(), meta(None), "config capabilities"),
+         ConfigCommand::Context => run_context(&client).await,
+@@ -1832,7 +1833,7 @@ mod tests {
+ 
+     #[tokio::test]
+     async fn top_level_user_id_is_always_bound_to_config_env() {
+-        let client = reqwest::Client::new();
++        let client = core_client();
+         let env = ConfigEnv {
+             base_url: "http://127.0.0.1".into(),
+             conversation_id: "conv-current".into(),
+diff --git a/crates/aionui-app/src/commands/cmd_conversation.rs b/crates/aionui-app/src/commands/cmd_conversation.rs
+index eb4b4a717eddf08aa41e2f45e68ea61dd55434e6..d094e925dd9de148da17da5807e28b58a85b00d0 100644
+--- a/crates/aionui-app/src/commands/cmd_conversation.rs
++++ b/crates/aionui-app/src/commands/cmd_conversation.rs
+@@ -16,6 +16,7 @@ use serde_json::{Value, json};
+ 
+ use crate::cli::{ConversationArgs, ConversationCommand};
+ use crate::commands::conversation_capabilities;
++use crate::commands::core_client::core_client;
+ 
+ const ENV_BASE_URL: &str = "AIONUI_BASE_URL";
+ const ENV_USER_ID: &str = "AIONUI_USER_ID";
+@@ -51,7 +52,7 @@ async fn create() -> Result<(), ExitCode> {
+         "{}/api/runtime/conversations/create",
+         env.base_url.trim_end_matches('/')
+     );
+-    let response = reqwest::Client::new()
++    let response = core_client()
+         .post(url)
+         .headers(env.headers(command)?)
+         .json(&body)
+diff --git a/crates/aionui-app/src/commands/cmd_diagnose.rs b/crates/aionui-app/src/commands/cmd_diagnose.rs
+index e68102098c1c395b84fbdabbb7ee1869d11c9e7a..2ba2bfdea25912a1235ea4ce99bd36a035d064bf 100644
+--- a/crates/aionui-app/src/commands/cmd_diagnose.rs
++++ b/crates/aionui-app/src/commands/cmd_diagnose.rs
+@@ -12,6 +12,7 @@ use crate::cli::{
+     DiagnoseHttpArgs, DiagnoseHttpCommand, DiagnoseLogsArgs, DiagnoseLogsCommand, DiagnoseMcpArgs,
+     DiagnoseProvidersArgs, DiagnoseSummaryCommand, DiagnoseTeamsArgs,
+ };
++use crate::commands::core_client::core_client;
+ use crate::commands::diagnose_capabilities;
+ 
+ const ENV_BASE_URL: &str = "AIONUI_BASE_URL";
+@@ -34,7 +35,7 @@ pub async fn run_diagnose(args: DiagnoseArgs) -> ExitCode {
+ }
+ 
+ async fn run(args: DiagnoseArgs) -> Result<(), DiagnoseError> {
+-    let client = reqwest::Client::new();
++    let client = core_client();
+     match args.command {
+         DiagnoseCommand::Capabilities => print_envelope(
+             diagnose_capabilities::data(),
+diff --git a/crates/aionui-app/src/commands/cmd_member_stdio.rs b/crates/aionui-app/src/commands/cmd_member_stdio.rs
+index 769330fbd34d89dbd86380011b5e5aaf5348744c..104845bfcf42a95ecc2bab7b63b6c61361ab76bc 100644
+--- a/crates/aionui-app/src/commands/cmd_member_stdio.rs
++++ b/crates/aionui-app/src/commands/cmd_member_stdio.rs
+@@ -17,6 +17,7 @@ use rmcp::service::{RequestContext, ServiceExt};
+ use rmcp::{ErrorData, RoleServer, transport};
+ use serde_json::Value;
+ 
++use crate::commands::core_client::core_client;
+ use crate::commands::error::{CliBoundaryCode, CliBoundaryError, missing_env};
+ 
+ pub async fn run_member_stdio() -> ExitCode {
+@@ -56,7 +57,7 @@ pub(crate) async fn post_call(
+     access: &MemberToolsAccess,
+     request: &TeamToolRuntimeCallRequest,
+ ) -> Result<reqwest::Response, reqwest::Error> {
+-    reqwest::Client::new()
++    core_client()
+         .post(&access.url)
+         .header(MEMBER_TOOLS_TOKEN_HEADER, &access.token)
+         .json(request)
+diff --git a/crates/aionui-app/src/commands/cmd_session.rs b/crates/aionui-app/src/commands/cmd_session.rs
+index 6e1cf0eb83d9718fdaf327967cbe08ff51b1fa6e..baa01f5c40ee65615099e49c83c1ea4250f2f320 100644
+--- a/crates/aionui-app/src/commands/cmd_session.rs
++++ b/crates/aionui-app/src/commands/cmd_session.rs
+@@ -13,6 +13,7 @@ use aionui_api_types::{SessionCliEnvelope, SessionToolErrorCode, SessionToolErro
+ use serde_json::{Value, json};
+ 
+ use crate::cli::{SessionArgs, SessionCommand};
++use crate::commands::core_client::core_client;
+ use crate::commands::session_capabilities;
+ 
+ const ENV_BASE_URL: &str = "AIONUI_BASE_URL";
+@@ -51,7 +52,7 @@ async fn list() -> Result<(), ExitCode> {
+         "{}/api/runtime/session-messages/targets{query}",
+         env.base_url.trim_end_matches('/')
+     );
+-    let response = reqwest::Client::new()
++    let response = core_client()
+         .get(url)
+         .headers(env.headers(command)?)
+         .send()
+@@ -68,7 +69,7 @@ async fn send_message() -> Result<(), ExitCode> {
+         "{}/api/runtime/session-messages/send",
+         env.base_url.trim_end_matches('/')
+     );
+-    let response = reqwest::Client::new()
++    let response = core_client()
+         .post(url)
+         .headers(env.headers(command)?)
+         .json(&body)
+diff --git a/crates/aionui-app/src/commands/cmd_skills.rs b/crates/aionui-app/src/commands/cmd_skills.rs
+index db8ecd1da32340e2b83f4d3f98ab07c736825bcb..54177c128d79cea3d08e80e4e7bffe6b35d2f531 100644
+--- a/crates/aionui-app/src/commands/cmd_skills.rs
++++ b/crates/aionui-app/src/commands/cmd_skills.rs
+@@ -14,6 +14,7 @@ use aionui_api_types::{SkillRuntimeEnvelope, SkillRuntimeErrorCode, SkillRuntime
+ use serde_json::{Value, json};
+ 
+ use crate::cli::{SkillsArgs, SkillsCommand};
++use crate::commands::core_client::core_client;
+ use crate::commands::skills_capabilities;
+ 
+ const ENV_BASE_URL: &str = "AIONUI_BASE_URL";
+@@ -93,7 +94,7 @@ fn split_skill_path(command: &str, path: &str) -> Result<(String, String), ExitC
+ }
+ 
+ async fn get(command: &str, env: &RuntimeEnv, url: String) -> Result<(), ExitCode> {
+-    let response = reqwest::Client::new()
++    let response = core_client()
+         .get(url)
+         .headers(env.headers(command)?)
+         .send()
+diff --git a/crates/aionui-app/src/commands/cmd_team.rs b/crates/aionui-app/src/commands/cmd_team.rs
+index 2625e8b146bbff1efa8037c9c5308c89732e4424..d849f7aaa173192f9e7eec396f56900ab4abbf42 100644
+--- a/crates/aionui-app/src/commands/cmd_team.rs
++++ b/crates/aionui-app/src/commands/cmd_team.rs
+@@ -9,6 +9,7 @@ use aionui_api_types::{
+ use serde_json::{Value, json};
+ 
+ use crate::cli::{TeamArgs, TeamCommand, TeamTaskCommand};
++use crate::commands::core_client::core_client;
+ use crate::commands::team_capabilities;
+ 
+ const ENV_BASE_URL: &str = "AIONUI_BASE_URL";
+@@ -36,7 +37,7 @@ async fn run_team_inner(args: TeamArgs) -> Result<(), ExitCode> {
+         TeamCommand::Context => {
+             let env = runtime_env("team context")?;
+             let url = format!("{}/api/runtime/team-tools/context", env.base_url.trim_end_matches('/'));
+-            let response = reqwest::Client::new()
++            let response = core_client()
+                 .get(url)
+                 .headers(env.headers())
+                 .send()
+@@ -90,7 +91,7 @@ async fn call_tool(path: Vec<&'static str>) -> Result<(), ExitCode> {
+         CallEnv::Member(access) => super::cmd_member_stdio::post_call(&access, &request).await,
+         CallEnv::Helper(env) => {
+             let url = format!("{}/api/runtime/team-tools/call", env.base_url.trim_end_matches('/'));
+-            let post = reqwest::Client::new().post(url).headers(env.headers());
++            let post = core_client().post(url).headers(env.headers());
+             post.json(&request).send().await
+         }
+     };
+diff --git a/crates/aionui-app/src/commands/core_client.rs b/crates/aionui-app/src/commands/core_client.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..8de6cc510da05abac7b25e9b4bcfde76dd34e0ba
+--- /dev/null
++++ b/crates/aionui-app/src/commands/core_client.rs
+@@ -0,0 +1,45 @@
++//! AionDX core-0063: the HTTP client of the helper commands.
++//!
++//! They call only the core on this PC, with the agent's runtime token. These calls must stay on this PC, so the client never uses a proxy.
++//! reqwest makes no exception for `127.0.0.1` by itself.
++//! What goes to the internet isn't for this client and keeps the user's proxy.
++
++/// For a call to the core on this PC.
++pub(crate) fn core_client() -> reqwest::Client {
++    // the same as in `Client::new()`: it fails only when TLS can't be set up at all
++    core_client_builder().build().expect("the HTTP client can be built")
++}
++
++/// The same, for a command that needs more settings, such as a time limit.
++pub(crate) fn core_client_builder() -> reqwest::ClientBuilder {
++    reqwest::Client::builder().no_proxy()
++}
++
++#[cfg(test)]
++mod tests {
++    /// A command that is added later can't bring a client of its own, which would go through the proxy again.
++    #[test]
++    fn no_command_makes_a_client_of_its_own() {
++        let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/commands");
++        let mut read = 0;
++        for entry in std::fs::read_dir(folder).unwrap() {
++            let path = entry.unwrap().path();
++            if path.file_name().unwrap() == "core_client.rs" {
++                continue;
++            }
++            let text = std::fs::read_to_string(&path).unwrap();
++            for own in [
++                "Client::new(",
++                "Client::builder(",
++                "Client::default(",
++                "ClientBuilder::",
++                "reqwest::get(",
++                "reqwest::blocking",
++            ] {
++                assert!(!text.contains(own), "{} has {own}: use core_client()", path.display());
++            }
++            read += 1;
++        }
++        assert!(read > 20, "only {read} files were read");
++    }
++}
+diff --git a/crates/aionui-app/src/commands/mod.rs b/crates/aionui-app/src/commands/mod.rs
+index 40a6b121fa637a1c5b956b5e8c3a44f135abe472..0f68a6a7ec257608e702bf1a7a6b28da7a1e0d2e 100644
+--- a/crates/aionui-app/src/commands/mod.rs
++++ b/crates/aionui-app/src/commands/mod.rs
+@@ -20,6 +20,7 @@ pub(crate) mod cmd_team_stdio;
+ pub(crate) mod cmd_user;
+ pub(crate) mod config_capabilities;
+ pub(crate) mod conversation_capabilities;
++pub(crate) mod core_client;
+ pub(crate) mod diagnose_capabilities;
+ pub(crate) mod error;
+ pub(crate) mod session_capabilities;
+diff --git a/crates/aionui-app/src/main.rs b/crates/aionui-app/src/main.rs
+index d4da4a71635088887bd1d5ebb0831d2af54e693e..0f531318abcd2617490acdcbae1440aa35df824c 100644
+--- a/crates/aionui-app/src/main.rs
++++ b/crates/aionui-app/src/main.rs
+@@ -52,6 +52,12 @@ fn run_main() -> Result<ExitCode, MainError> {
+         aionui_runtime::init(&cli.data_dir);
+     }
+ 
++    // AionDX core-0063: only the server. A helper command has a client without any proxy (`core_client.rs`).
++    if cli.command.is_none() {
++        // SAFETY: no other thread exists yet.
++        unsafe { aionui_runtime::reach_this_pc_past_proxy() };
++    }
++
+     // SAFETY: called before any worker thread exists (including the tokio
+     // runtime constructed below). Rust 2024 requires `unsafe` for
+     // `std::env::set_var` invoked inside `enhance_process_path`.
+diff --git a/crates/aionui-app/tests/core_client_e2e.rs b/crates/aionui-app/tests/core_client_e2e.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..4b89add72d6c84a156e17223e77bbcc7b5bd5f63
+--- /dev/null
++++ b/crates/aionui-app/tests/core_client_e2e.rs
+@@ -0,0 +1,211 @@
++//! AionDX core-0063: the helper commands reach the core on this PC directly, whatever proxy is set. The real binary runs with every proxy
++//! variable pointing to a stand-in, which has to hear nothing.
++
++use std::process::Stdio;
++use std::sync::atomic::{AtomicUsize, Ordering};
++use std::sync::{Arc, Mutex};
++use std::time::Duration;
++
++use axum::Json;
++use axum::extract::Request;
++use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
++use tokio::net::TcpListener;
++use tokio::process::Command;
++
++const TOKEN: &str = "made-up-token-4711";
++const PROXY_VARIABLES: &[&str] = &[
++    "HTTP_PROXY",
++    "http_proxy",
++    "HTTPS_PROXY",
++    "https_proxy",
++    "ALL_PROXY",
++    "all_proxy",
++];
++
++struct Fixture {
++    core: String,
++    /// The paths of the calls that came to the core with the token.
++    heard: Arc<Mutex<Vec<String>>>,
++    proxy: String,
++    proxied: Arc<AtomicUsize>,
++}
++
++impl Fixture {
++    async fn new() -> Self {
++        let heard = Arc::new(Mutex::new(Vec::new()));
++        let calls = heard.clone();
++        let app = axum::Router::new().fallback(move |request: Request| {
++            let calls = calls.clone();
++            async move {
++                if request.headers().values().any(|value| value == TOKEN) {
++                    calls.lock().unwrap().push(request.uri().path().to_owned());
++                }
++                Json(serde_json::json!({ "success": true, "data": {} }))
++            }
++        });
++        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
++        let core = format!("http://{}", listener.local_addr().unwrap());
++        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
++
++        let proxied = Arc::new(AtomicUsize::new(0));
++        let count = proxied.clone();
++        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
++        let proxy = format!("http://{}", listener.local_addr().unwrap());
++        tokio::spawn(async move {
++            loop {
++                let (mut stream, _) = listener.accept().await.unwrap();
++                count.fetch_add(1, Ordering::SeqCst);
++                tokio::spawn(async move {
++                    let _ = stream.read(&mut [0; 4096]).await;
++                    let _ = stream
++                        .write_all(b"HTTP/1.1 502 Bad Gateway\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
++                        .await;
++                });
++            }
++        });
++        Self {
++            core,
++            heard,
++            proxy,
++            proxied,
++        }
++    }
++
++    fn command(&self, args: &[&str]) -> Command {
++        let mut command = Command::new(env!("CARGO_BIN_EXE_aioncore"));
++        // an agent that runs this test has some of its own
++        for (name, _) in std::env::vars().filter(|(name, _)| name.starts_with("AIONUI_")) {
++            command.env_remove(name);
++        }
++        command
++            .args(args)
++            .env("AIONUI_BASE_URL", &self.core)
++            .env("AIONUI_USER_ID", "system_default_user")
++            .env("AIONUI_CONVERSATION_ID", "conv-1")
++            .env("AIONUI_RUNTIME_TOKEN", TOKEN)
++            .env_remove("NO_PROXY")
++            .env_remove("no_proxy")
++            // with it reqwest leaves HTTP_PROXY out, and the test would show nothing
++            .env_remove("REQUEST_METHOD")
++            .stdin(Stdio::piped())
++            .stdout(Stdio::piped())
++            .stderr(Stdio::piped())
++            .kill_on_drop(true);
++        for name in PROXY_VARIABLES {
++            command.env(name, &self.proxy);
++        }
++        command
++    }
++
++    /// Runs the command to its end and gives the paths the core heard.
++    async fn run(&self, mut command: Command, input: &str) -> Vec<String> {
++        let mut child = command.spawn().unwrap();
++        // a command that takes no input may be gone already
++        let _ = child.stdin.take().unwrap().write_all(input.as_bytes()).await;
++        let output = tokio::time::timeout(Duration::from_secs(60), child.wait_with_output())
++            .await
++            .expect("the command ends")
++            .unwrap();
++        let heard = std::mem::take(&mut *self.heard.lock().unwrap());
++        assert!(
++            !heard.is_empty(),
++            "nothing reached the core, {} came to the proxy\n{}\n{}",
++            self.proxied(),
++            String::from_utf8_lossy(&output.stdout),
++            String::from_utf8_lossy(&output.stderr)
++        );
++        heard
++    }
++
++    /// As the agent of a member of another PC's team has it.
++    fn member(&self, args: &[&str]) -> Command {
++        let mut command = self.command(args);
++        command
++            .env("AIONUI_MEMBER_TOOLS_URL", format!("{}/member-tools", self.core))
++            .env("AIONUI_MEMBER_TOOLS_TOKEN", TOKEN);
++        command
++    }
++
++    fn proxied(&self) -> usize {
++        self.proxied.load(Ordering::SeqCst)
++    }
++}
++
++#[tokio::test]
++async fn the_helper_commands_go_past_a_proxy() {
++    let fx = Fixture::new().await;
++    for (line, input, path) in [
++        ("team context", "", "/api/runtime/team-tools/context"),
++        ("team members", "{}", "/api/runtime/team-tools/call"),
++        ("session list", "{}", "/api/runtime/session-messages/targets"),
++        (
++            "session send-message",
++            r#"{"to":"conv-2","message":"hi"}"#,
++            "/api/runtime/session-messages/send",
++        ),
++        (
++            "conversation create",
++            r#"{"name":"new"}"#,
++            "/api/runtime/conversations/create",
++        ),
++        ("skills list", "", "/api/runtime/skills"),
++        ("skills show", r#"{"name":"one"}"#, "/api/runtime/skills/one"),
++        ("skills cat", r#"{"path":"one/a.md"}"#, "/api/runtime/skills/one/file"),
++        ("config context", "", "/api/conversations/conv-1"),
++        ("config assistants list", "", "/api/assistants"),
++        ("config settings patch", r#"{"language":"en-US"}"#, "/api/settings"),
++        ("diagnose providers summary", "", "/api/providers"),
++    ] {
++        let args: Vec<_> = line.split(' ').collect();
++        let heard = fx.run(fx.command(&args), input).await;
++        assert_eq!(heard[0], path, "{line}");
++        assert_eq!(fx.proxied(), 0, "{line} went to the proxy");
++    }
++}
++
++#[tokio::test]
++async fn a_member_of_another_pcs_team_goes_past_a_proxy() {
++    let fx = Fixture::new().await;
++    assert_eq!(fx.run(fx.member(&["team", "members"]), "{}").await, ["/member-tools"]);
++    assert_eq!(fx.proxied(), 0);
++}
++
++#[tokio::test]
++async fn the_mcp_server_of_such_a_member_goes_past_a_proxy() {
++    let fx = Fixture::new().await;
++    let mut child = fx.member(&["mcp-member-stdio"]).spawn().unwrap();
++    let mut input = child.stdin.take().unwrap();
++    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
++    for message in [
++        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}"#,
++        r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
++        r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"team_task_list","arguments":{}}}"#,
++    ] {
++        input.write_all(format!("{message}\n").as_bytes()).await.unwrap();
++    }
++    let answered = async {
++        while let Some(line) = lines.next_line().await.unwrap() {
++            let message: serde_json::Value = serde_json::from_str(&line).unwrap();
++            if message["id"] == 2 {
++                return;
++            }
++        }
++        panic!("the server ended without an answer");
++    };
++    tokio::time::timeout(Duration::from_secs(60), answered).await.unwrap();
++    let heard = fx.heard.lock().unwrap().clone();
++    assert_eq!(heard, ["/member-tools"], "{} came to the proxy", fx.proxied());
++    assert_eq!(fx.proxied(), 0);
++}
++
++#[tokio::test]
++async fn the_antigravity_hook_goes_past_a_proxy() {
++    let fx = Fixture::new().await;
++    let mut command = fx.command(&["antigravity-hook"]);
++    command
++        .env("AIONUI_ANTIGRAVITY_HOOK_BASE_URL", &fx.core)
++        .env("AIONUI_ANTIGRAVITY_HOOK_TOKEN", TOKEN)
++        .env("AIONUI_ANTIGRAVITY_HOOK_CONVERSATION_ID", "conv-1");
++    assert_eq!(fx.run(command, "{}").await, ["/internal/antigravity-hook/conv-1"]);
++    assert_eq!(fx.proxied(), 0);
++}
+diff --git a/crates/aionui-app/tests/this_pc_past_proxy_e2e.rs b/crates/aionui-app/tests/this_pc_past_proxy_e2e.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..fab4b0a67b016ea2f67bd573e8ea3070a8f4875c
+--- /dev/null
++++ b/crates/aionui-app/tests/this_pc_past_proxy_e2e.rs
+@@ -0,0 +1,310 @@
++//! AionDX core-0063: with a proxy set, the core reaches an MCP server on this PC directly, so that its stored key goes to nobody else.
++//! What is on the internet still goes through the user's proxy, also after a redirect from this PC.
++//!
++//! Runs the real `aioncore` in local mode with every proxy variable pointing to a stand-in. The outside names end in `.invalid`, which
++//! no name server knows: only a proxy can be asked for them.
++
++use std::process::Stdio;
++use std::sync::{Arc, Mutex};
++use std::time::Duration;
++
++use axum::Json;
++use axum::extract::State;
++use axum::http::{HeaderMap, StatusCode};
++use axum::response::{IntoResponse, Redirect, Response};
++use axum::routing::{get, post};
++use serde_json::{Value, json};
++use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
++use tokio::net::TcpListener;
++use tokio::process::{Child, Command};
++use tokio::time::timeout;
++
++const KEY: &str = "made-up-key-4711";
++const OUTSIDE: &str = "http://mcp.outside.invalid/mcp";
++const MODELS_OUTSIDE: &str = "http://models.outside.invalid/models";
++
++/// The first line of each request that came to it.
++type Lines = Arc<Mutex<Vec<String>>>;
++
++const PROXY_VARIABLES: [&str; 6] = [
++    "HTTP_PROXY",
++    "http_proxy",
++    "HTTPS_PROXY",
++    "https_proxy",
++    "ALL_PROXY",
++    "all_proxy",
++];
++
++async fn stand_in() -> (String, Lines) {
++    let lines = Lines::default();
++    let heard = lines.clone();
++    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
++    let address = format!("http://{}", listener.local_addr().unwrap());
++    tokio::spawn(async move {
++        loop {
++            let (mut stream, _) = listener.accept().await.unwrap();
++            let heard = heard.clone();
++            tokio::spawn(async move {
++                let mut start = [0; 4096];
++                let read = stream.read(&mut start).await.unwrap_or_default();
++                let start = String::from_utf8_lossy(&start[..read]);
++                heard
++                    .lock()
++                    .unwrap()
++                    .push(start.lines().next().unwrap_or_default().to_owned());
++                let _ = stream
++                    .write_all(b"HTTP/1.1 502 Bad Gateway\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
++                    .await;
++            });
++        }
++    });
++    (address, lines)
++}
++
++/// An MCP server on this PC. It counts the calls that brought the key. Below `/here` it has a list of models as well.
++async fn mcp_server() -> (u16, Arc<Mutex<usize>>) {
++    async fn answer(State(keys): State<Arc<Mutex<usize>>>, headers: HeaderMap, Json(message): Json<Value>) -> Response {
++        if headers.get("x-made-up").is_some_and(|value| value == KEY) {
++            *keys.lock().unwrap() += 1;
++        }
++        let result = match message["method"].as_str() {
++            Some("initialize") => json!({ "protocolVersion": "2025-06-18", "capabilities": {},
++                "serverInfo": { "name": "made-up", "version": "1" } }),
++            Some("tools/list") => json!({ "tools": [{ "name": "echo", "inputSchema": { "type": "object" } }] }),
++            _ => return StatusCode::ACCEPTED.into_response(),
++        };
++        Json(json!({ "jsonrpc": "2.0", "id": message["id"], "result": result })).into_response()
++    }
++    let keys = Arc::new(Mutex::new(0));
++    let app = axum::Router::new()
++        .route("/mcp", post(answer))
++        .route("/away", post(|| async { Redirect::temporary(OUTSIDE) }))
++        .route(
++            "/here/models",
++            get(|| async { Json(json!({ "data": [{ "id": "model-on-this-pc" }] })) }),
++        )
++        .route("/away/models", get(|| async { Redirect::temporary(MODELS_OUTSIDE) }))
++        .with_state(keys.clone());
++    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
++    let port = listener.local_addr().unwrap().port();
++    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
++    (port, keys)
++}
++
++struct Core {
++    _process: Child,
++    _dir: tempfile::TempDir,
++    base: String,
++    http: reqwest::Client,
++}
++
++impl Core {
++    async fn start(proxy: &str, no_proxy: Option<&str>) -> Self {
++        let mut variables: Vec<_> = PROXY_VARIABLES.map(|name| (name, proxy)).to_vec();
++        variables.extend(no_proxy.map(|list| ("NO_PROXY", list)));
++        Self::start_with(&variables).await
++    }
++
++    /// With these proxy variables and no other ones.
++    async fn start_with(variables: &[(&str, &str)]) -> Self {
++        let dir = tempfile::tempdir().unwrap();
++        let mut command = Command::new(env!("CARGO_BIN_EXE_aioncore"));
++        for (name, _) in std::env::vars().filter(|(name, _)| name.starts_with("AIONUI_")) {
++            command.env_remove(name);
++        }
++        for name in PROXY_VARIABLES {
++            command.env_remove(name);
++        }
++        command
++            .args(["--host", "127.0.0.1", "--port", "0", "--local"])
++            .args(["--managed-resources-mode", "bundled"])
++            .arg("--data-dir")
++            .arg(dir.path().join("data"))
++            .arg("--log-dir")
++            .arg(dir.path().join("logs"))
++            .env_remove("NO_PROXY")
++            .env_remove("no_proxy")
++            .env_remove("REQUEST_METHOD")
++            .stdin(Stdio::null())
++            .stdout(Stdio::piped())
++            .stderr(Stdio::null())
++            .kill_on_drop(true);
++        command.envs(variables.iter().copied());
++        for name in ["HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA"] {
++            command.env(name, dir.path());
++        }
++        let mut process = command.spawn().unwrap();
++        let mut lines = BufReader::new(process.stdout.take().unwrap()).lines();
++        let started = async {
++            let mut port = 0;
++            while let Some(line) = lines.next_line().await.unwrap() {
++                if let Some(listening) = line.strip_prefix("AIONCORE_LISTENING ") {
++                    port = serde_json::from_str::<Value>(listening).unwrap()["port"]
++                        .as_u64()
++                        .unwrap();
++                } else if line == "AIONCORE_READY" {
++                    return port;
++                }
++            }
++            panic!("the server ended before it was ready");
++        };
++        let port = timeout(Duration::from_secs(120), started)
++            .await
++            .expect("the server starts");
++        // its later output has to go somewhere
++        tokio::spawn(async move { while let Ok(Some(_)) = lines.next_line().await {} });
++        Self {
++            _process: process,
++            _dir: dir,
++            base: format!("http://127.0.0.1:{port}"),
++            http: reqwest::Client::builder().no_proxy().build().unwrap(),
++        }
++    }
++
++    async fn post(&self, path: &str, body: Value) -> (StatusCode, Value) {
++        let request = self.http.post(format!("{}{path}", self.base)).json(&body);
++        let response = timeout(Duration::from_secs(90), request.send()).await.unwrap().unwrap();
++        (response.status(), response.json().await.unwrap_or_default())
++    }
++
++    async fn test_connection(&self, url: &str) -> (StatusCode, Value) {
++        let transport = json!({ "type": "http", "url": url, "headers": { "X-Made-Up": KEY } });
++        self.post(
++            "/api/mcp/test-connection",
++            json!({ "name": "probe", "transport": transport }),
++        )
++        .await
++    }
++
++    async fn save(&self, name: &str, url: &str) {
++        let transport = json!({ "type": "http", "url": url, "headers": { "X-Made-Up": KEY } });
++        let (status, answer) = self
++            .post("/api/mcp/servers", json!({ "name": name, "transport": transport }))
++            .await;
++        assert!(status.is_success(), "{status} {answer}");
++    }
++
++    async fn call(&self, name: &str) -> (StatusCode, Value) {
++        self.post("/api/mcp/call", json!({ "server": name })).await
++    }
++}
++
++fn take(lines: &Lines) -> Vec<String> {
++    std::mem::take(&mut *lines.lock().unwrap())
++}
++
++#[tokio::test]
++async fn a_saved_server_on_this_pc_is_reached_past_the_proxy() {
++    let (proxy, lines) = stand_in().await;
++    let (port, keys) = mcp_server().await;
++    let core = Core::start(&proxy, None).await;
++    take(&lines); // what the core asks the internet for when it starts
++    for host in ["127.0.0.1", "127.0.0.2", "localhost"] {
++        // 127.0.0.2 is this PC as well, but the made-up server listens on 127.0.0.1 only
++        let there = host != "127.0.0.2";
++        let url = format!("http://{host}:{port}/mcp");
++        let (_, tested) = core.test_connection(&url).await;
++        core.save(host, &url).await;
++        let (_, called) = core.call(host).await;
++        if there {
++            assert_eq!(tested["data"]["success"], true, "{host}: {tested}");
++            assert_eq!(called["data"]["tools"][0]["name"], "echo", "{host}: {called}");
++            assert!(std::mem::take(&mut *keys.lock().unwrap()) >= 4, "both brought the key");
++        }
++        let proxied = take(&lines);
++        assert!(!proxied.iter().any(|line| line.contains(host)), "{host}: {proxied:?}");
++    }
++}
++
++#[tokio::test]
++async fn a_server_on_the_internet_still_goes_through_the_proxy() {
++    let (proxy, lines) = stand_in().await;
++    let (port, _keys) = mcp_server().await;
++    // what the user has in NO_PROXY goes on to count
++    let core = Core::start(&proxy, Some("kept.invalid")).await;
++    let outside = |lines: &Lines| take(lines).iter().any(|line| line.contains(OUTSIDE));
++
++    core.test_connection(OUTSIDE).await;
++    assert!(outside(&lines), "the connection test uses the proxy");
++    core.save("outside", OUTSIDE).await;
++    core.call("outside").await;
++    assert!(outside(&lines), "the call uses the proxy");
++
++    // the call of a tool doesn't follow a redirect to another host at all
++    core.save("away", &format!("http://127.0.0.1:{port}/away")).await;
++    let (status, answer) = core.call("away").await;
++    assert_eq!(
++        (status, &answer["code"]),
++        (StatusCode::BAD_GATEWAY, &json!("MCP_HTTP_ERROR")),
++        "{answer}"
++    );
++    assert!(!outside(&lines), "nothing went there");
++
++    core.test_connection("http://kept.invalid/mcp").await;
++    let proxied = take(&lines);
++    assert!(!proxied.iter().any(|line| line.contains("kept.invalid")), "{proxied:?}");
++}
++
++/// The list of models is asked for with a client that follows redirects: each address counts on its own.
++#[tokio::test]
++async fn a_redirect_from_this_pc_to_the_internet_goes_through_the_proxy() {
++    let (proxy, lines) = stand_in().await;
++    let (port, _keys) = mcp_server().await;
++    let core = Core::start(&proxy, None).await;
++    let models = async |folder: &str| {
++        let base = format!("http://127.0.0.1:{port}/{folder}");
++        let body = json!({ "platform": "custom", "base_url": base, "api_key": KEY });
++        take(&lines);
++        let (_, answer) = core.post("/api/providers/fetch-models", body).await;
++        let proxied = take(&lines);
++        let own_port = port.to_string();
++        assert!(
++            !proxied.iter().any(|line| line.contains(&own_port)),
++            "{folder}: {proxied:?}"
++        );
++        (answer, proxied)
++    };
++    let (answer, _) = models("here").await;
++    assert_eq!(answer["data"]["models"][0], "model-on-this-pc", "{answer}");
++    let (answer, proxied) = models("away").await;
++    assert!(
++        proxied.iter().any(|line| line.contains(MODELS_OUTSIDE)),
++        "{answer} {proxied:?}"
++    );
++}
++
++/// Each variable alone, in capitals and not, with an empty list, and `*`, which means no proxy at all.
++#[tokio::test]
++async fn it_does_not_matter_how_the_proxy_is_set() {
++    let (proxy, lines) = stand_in().await;
++    let (port, keys) = mcp_server().await;
++    let proxy = proxy.as_str();
++    for (variables, uses_proxy) in [
++        (&[("HTTP_PROXY", proxy), ("NO_PROXY", "")][..], true),
++        (&[("ALL_PROXY", proxy)][..], true),
++        (&[("http_proxy", proxy), ("no_proxy", "kept.invalid")][..], true),
++        (&[("HTTP_PROXY", proxy), ("NO_PROXY", "*")][..], false),
++    ] {
++        let core = Core::start_with(variables).await;
++        let mut heard = take(&lines);
++        for host in ["127.0.0.1", "localhost"] {
++            let (_, tested) = core.test_connection(&format!("http://{host}:{port}/mcp")).await;
++            assert_eq!(tested["data"]["success"], true, "{variables:?} {host}: {tested}");
++            assert!(std::mem::take(&mut *keys.lock().unwrap()) > 0, "it brought the key");
++        }
++        let proxied = take(&lines);
++        assert!(
++            !proxied.iter().any(|line| line.contains(&port.to_string())),
++            "{variables:?}: {proxied:?}"
++        );
++        core.test_connection(OUTSIDE).await;
++        let outside = take(&lines);
++        assert_eq!(
++            outside.iter().any(|line| line.contains(OUTSIDE)),
++            uses_proxy,
++            "{variables:?}"
++        );
++        heard.extend(proxied.into_iter().chain(outside));
++        assert!(uses_proxy || heard.is_empty(), "{variables:?}: {heard:?}");
++    }
++}
+diff --git a/crates/aionui-office/src/proxy.rs b/crates/aionui-office/src/proxy.rs
+index 261f26aa5f390deb7fd1bde185a7b1349bfc6789..60958e859f21d57407ccd441ef404f9e10e11d79 100644
+--- a/crates/aionui-office/src/proxy.rs
++++ b/crates/aionui-office/src/proxy.rs
+@@ -48,6 +48,8 @@ pub struct ProxyResponse {
+ impl ProxyService {
+     pub fn new(watch_manager: Arc<OfficecliWatchManager>) -> Self {
+         let client = reqwest::Client::builder()
++            // AionDX core-0063: it calls only `127.0.0.1` and carries the shown document. The user's proxy has no part in that.
++            .no_proxy()
+             .timeout(PROXY_TIMEOUT)
+             .redirect(reqwest::redirect::Policy::none())
+             .build()
+diff --git a/crates/aionui-office/tests/proxy_integration.rs b/crates/aionui-office/tests/proxy_integration.rs
+index cc175e34927ec221ded7fa07cfd10c493ca002b2..1c4df3f6b320176fa98ee48851e82fdbbb8e2f90 100644
+--- a/crates/aionui-office/tests/proxy_integration.rs
++++ b/crates/aionui-office/tests/proxy_integration.rs
+@@ -494,3 +494,39 @@ async fn proxy_forwards_404_status() {
+ 
+     assert_eq!(result.status, 404);
+ }
++
++/// AionDX core-0063. The proxy variables count for a whole process, so this test runs itself once more with them set.
++#[tokio::test]
++async fn the_preview_goes_past_the_users_proxy() {
++    const SECOND_RUN: &str = "PREVIEW_TEST_SECOND_RUN";
++    if std::env::var_os(SECOND_RUN).is_some() {
++        let page = build_http_response(200, &[("Content-Type", "text/plain")], "the shown document");
++        let (proxy, port, _dir) = setup_proxy(DocType::Word, &page).await;
++        let answer = proxy.forward(port, "/", DocType::Word, &[]).await.unwrap();
++        assert_eq!(answer.status, 200);
++        assert_eq!(answer.body, b"the shown document");
++        return;
++    }
++    let stand_in = TcpListener::bind("127.0.0.1:0").await.unwrap();
++    let address = format!("http://{}", stand_in.local_addr().unwrap());
++    let mut again = tokio::process::Command::new(std::env::current_exe().unwrap());
++    again
++        .args(["--exact", "the_preview_goes_past_the_users_proxy"])
++        .env(SECOND_RUN, "1")
++        .env_remove("NO_PROXY")
++        .env_remove("no_proxy")
++        .env_remove("REQUEST_METHOD")
++        .kill_on_drop(true);
++    for name in ["HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"] {
++        again.env(name, &address);
++    }
++    tokio::select! {
++        biased;
++        _ = stand_in.accept() => panic!("the document went to the proxy"),
++        output = again.output() => {
++            let output = output.unwrap();
++            let said = String::from_utf8_lossy(&output.stdout);
++            assert!(output.status.success() && said.contains("1 passed"), "{said}");
++        }
++    }
++}
+diff --git a/crates/aionui-runtime/src/lib.rs b/crates/aionui-runtime/src/lib.rs
+index 571d6aa217dddb5bd5ce12ac34f81a6aaf7fafc0..884499d1047ace172ff53d0d4b291ec2c4f5b1dd 100644
+--- a/crates/aionui-runtime/src/lib.rs
++++ b/crates/aionui-runtime/src/lib.rs
+@@ -15,6 +15,7 @@ pub mod node_runtime;
+ mod registry_npx_lock;
+ mod resolver;
+ mod shell_env;
++mod this_pc_proxy;
+ 
+ pub use agent_env::agent_process_env;
+ pub use cache::init;
+@@ -31,6 +32,7 @@ pub use node_runtime::{
+ pub use registry_npx_lock::{RegistryNpxLockError, pin_registry_npx_args, should_skip_registry_npx_version_probe};
+ pub use resolver::{resolve_command_in, resolve_command_path};
+ pub use shell_env::{ShellProbeReport, ShellProbeStatus, enhance_process_path, login_shell_probe_report};
++pub use this_pc_proxy::reach_this_pc_past_proxy;
+ mod spawn;
+ pub use spawn::{Builder, kill_process_tree};
+ 
+diff --git a/crates/aionui-runtime/src/this_pc_proxy.rs b/crates/aionui-runtime/src/this_pc_proxy.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..d2538dbbc691f8e1638f7e7fdf19083c7c94777c
+--- /dev/null
++++ b/crates/aionui-runtime/src/this_pc_proxy.rs
+@@ -0,0 +1,226 @@
++//! AionDX core-0063: with a proxy in the environment, what runs on this PC is still reached directly.
++//!
++//! reqwest makes no exception for this PC, and what is sent to a server here isn't for the user's proxy. So the core's own `NO_PROXY`
++//! names this PC. That holds for every client in the core, Aion CLI's engine included, and for each address of a redirect. The programs
++//! the core starts inherit it, unless the login shell or an agent's own settings give them other proxy variables.
++//!
++//! The helper commands and the Office preview call nothing but this PC and use no proxy at all.
++
++const PROXY_VARIABLES: [&str; 6] = [
++    "HTTP_PROXY",
++    "http_proxy",
++    "HTTPS_PROXY",
++    "https_proxy",
++    "ALL_PROXY",
++    "all_proxy",
++];
++
++/// `127.0.0.1` is in the range too, but many programs don't understand a range. `0.0.0.0` is what a server on macOS or Linux often
++/// prints as its address, and it leads to this PC there.
++const THIS_PC: [&str; 5] = ["localhost", "127.0.0.1", "127.0.0.0/8", "::1", "0.0.0.0"];
++
++/// Adds this PC to `NO_PROXY`. Without a proxy variable the environment stays as it is.
++///
++/// # Safety
++///
++/// Must be called **before** any other thread exists, like [`crate::enhance_process_path`].
++pub unsafe fn reach_this_pc_past_proxy() {
++    for (name, value) in changes(|name| std::env::var(name).ok()) {
++        match value {
++            // SAFETY: the caller guarantees that this is the only thread.
++            Some(value) => unsafe { std::env::set_var(name, value) },
++            // SAFETY: as above.
++            None => unsafe { std::env::remove_var(name) },
++        }
++    }
++}
++
++/// What each variable becomes, `None` for one that goes.
++fn changes(variable: impl Fn(&str) -> Option<String>) -> Vec<(&'static str, Option<String>)> {
++    let is_set = |name: &str| variable(name).is_some_and(|value| !value.trim().is_empty());
++    if !PROXY_VARIABLES.into_iter().any(is_set) {
++        return Vec::new();
++    }
++    let list = |name: &str, other: &str| variable(name).or_else(|| variable(other)).unwrap_or_default();
++    // reqwest reads the first of the two that is there, also when it's empty; other programs may prefer the second
++    let first = list("NO_PROXY", "no_proxy");
++    let second = list("no_proxy", "NO_PROXY");
++    // The user wants no proxy at all. reqwest takes that for names only, so `127.0.0.1` would still go to the proxy. Longer lists are no
++    // way out: for many programs `*` counts only alone.
++    if names_everything(&first) {
++        return PROXY_VARIABLES.map(|name| (name, None)).to_vec();
++    }
++    vec![
++        ("NO_PROXY", Some(with_this_pc(&first))),
++        ("no_proxy", Some(with_this_pc(&second))),
++    ]
++}
++
++fn names_everything(list: &str) -> bool {
++    list.split(',').any(|entry| entry.trim() == "*")
++}
++
++fn with_this_pc(list: &str) -> String {
++    if names_everything(list) {
++        return list.to_owned();
++    }
++    let entries: Vec<_> = list
++        .split(',')
++        .map(str::trim)
++        .filter(|entry| !entry.is_empty())
++        .collect();
++    let missing = THIS_PC
++        .into_iter()
++        .filter(|own| !entries.iter().any(|entry| entry.eq_ignore_ascii_case(own)));
++    entries.iter().copied().chain(missing).collect::<Vec<_>>().join(",")
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    const SECOND_RUN: &str = "THIS_PC_PROXY_TEST_SECOND_RUN";
++
++    const PROXY: (&str, &str) = ("ALL_PROXY", "http://proxy.example:8080");
++
++    fn changed(variables: &[(&str, &str)]) -> Vec<(&'static str, Option<String>)> {
++        changes(|name| {
++            let found = variables.iter().find(|(known, _)| *known == name)?;
++            Some(found.1.to_owned())
++        })
++    }
++
++    fn lists(first: &str, second: &str) -> Vec<(&'static str, Option<String>)> {
++        vec![("NO_PROXY", Some(first.into())), ("no_proxy", Some(second.into()))]
++    }
++
++    #[test]
++    fn without_a_proxy_nothing_changes() {
++        for variables in [
++            &[][..],
++            &[("NO_PROXY", "intranet.example")],
++            &[("NO_PROXY", "*")],
++            &[("HTTP_PROXY", ""), ("ALL_PROXY", " ")],
++        ] {
++            assert!(changed(variables).is_empty(), "{variables:?}");
++        }
++    }
++
++    #[test]
++    fn each_proxy_variable_counts() {
++        let own = "localhost,127.0.0.1,127.0.0.0/8,::1,0.0.0.0";
++        for name in PROXY_VARIABLES {
++            assert_eq!(changed(&[(name, PROXY.1)]), lists(own, own), "{name}");
++        }
++    }
++
++    #[test]
++    fn the_users_list_survives_and_comes_first() {
++        for (users, expected) in [
++            (
++                "intranet.example, .corp.example,",
++                "intranet.example,.corp.example,localhost,127.0.0.1,127.0.0.0/8,::1,0.0.0.0",
++            ),
++            ("::1,LocalHost", "::1,LocalHost,127.0.0.1,127.0.0.0/8,0.0.0.0"),
++            ("", "localhost,127.0.0.1,127.0.0.0/8,::1,0.0.0.0"),
++        ] {
++            for name in ["NO_PROXY", "no_proxy"] {
++                assert_eq!(
++                    changed(&[PROXY, (name, users)]),
++                    lists(expected, expected),
++                    "{name}={users}"
++                );
++            }
++        }
++    }
++
++    /// Two variables on macOS and Linux, one on Windows.
++    #[test]
++    fn two_different_lists_both_survive() {
++        let own = "localhost,127.0.0.1,127.0.0.0/8,::1,0.0.0.0";
++        assert_eq!(
++            changed(&[PROXY, ("NO_PROXY", "a.example"), ("no_proxy", "b.example")]),
++            lists(&format!("a.example,{own}"), &format!("b.example,{own}"))
++        );
++        assert_eq!(changed(&[PROXY, ("NO_PROXY", ""), ("no_proxy", "*")]), lists(own, "*"));
++    }
++
++    #[test]
++    fn who_wants_no_proxy_at_all_gets_none() {
++        let none = PROXY_VARIABLES.map(|name| (name, None));
++        for users in ["*", " * ", "intranet.example,*"] {
++            for name in ["NO_PROXY", "no_proxy"] {
++                assert_eq!(changed(&[PROXY, (name, users)]), none, "{name}={users}");
++            }
++        }
++    }
++
++    /// The environment belongs to the whole process, so this test runs itself again for each case.
++    #[test]
++    fn the_processs_own_environment_is_changed_only_with_a_proxy() {
++        let variables = || {
++            let mut all: Vec<_> = std::env::vars_os().collect();
++            all.sort();
++            all
++        };
++        if let Ok(expected) = std::env::var(SECOND_RUN) {
++            let before = variables();
++            // SAFETY: this process runs this one test, and nothing else in it uses the environment meanwhile.
++            unsafe { reach_this_pc_past_proxy() };
++            if expected.is_empty() {
++                assert_eq!(variables(), before);
++            } else {
++                assert_eq!(std::env::var("NO_PROXY").unwrap(), expected);
++                let kept = std::env::var("HTTP_PROXY").is_ok();
++                assert_eq!(kept, expected != "*");
++                assert_eq!(std::env::var("no_proxy").is_ok(), kept || cfg!(windows));
++            }
++            return;
++        }
++        let proxy = Some("http://127.0.0.1:9");
++        for (proxy, users, expected) in [
++            (None, "kept.example", ""),
++            (
++                proxy,
++                "kept.example",
++                "kept.example,localhost,127.0.0.1,127.0.0.0/8,::1,0.0.0.0",
++            ),
++            (proxy, "*", "*"),
++        ] {
++            let mut again = std::process::Command::new(std::env::current_exe().unwrap());
++            again.args([
++                "--exact",
++                "this_pc_proxy::tests::the_processs_own_environment_is_changed_only_with_a_proxy",
++            ]);
++            for name in PROXY_VARIABLES.into_iter().chain(["no_proxy"]) {
++                again.env_remove(name);
++            }
++            again.env("NO_PROXY", users).env(SECOND_RUN, expected);
++            again.envs(proxy.map(|proxy| ("HTTP_PROXY", proxy)));
++            let output = again.output().unwrap();
++            let said = String::from_utf8_lossy(&output.stdout);
++            assert!(output.status.success() && said.contains("1 passed"), "{said}");
++        }
++    }
++
++    /// With reqwest's `system-proxy`, Windows' own exceptions count only while `NO_PROXY` is empty, so the list above would replace
++    /// them. hyper-util needs these two packages for that, and the lock file names them as soon as any package switches it on.
++    #[test]
++    fn the_systems_own_proxy_setting_stays_off() {
++        let lock = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.lock");
++        let lock = std::fs::read_to_string(lock).unwrap().replace("\r\n", "\n");
++        let hyper_util: Vec<_> = lock
++            .split("[[package]]")
++            .filter(|package| package.contains("\nname = \"hyper-util\"\n"))
++            .collect();
++        assert!(!hyper_util.is_empty());
++        for package in hyper_util {
++            for reader in ["windows-registry", "system-configuration"] {
++                assert!(
++                    !package.contains(reader),
++                    "`system-proxy` is on: see the comment of this test"
++                );
++            }
++        }
++    }
++}

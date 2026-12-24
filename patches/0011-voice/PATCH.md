@@ -831,3 +831,9 @@ Checked on the merged branch (2026-11-12, nothing built): `test-voice.js` 59, `t
 `dev-smoke-test-handsfree.js` 67, `tools/test-core-contract.js` 42, and `tools/check-page-script.js` (with the acorn scope scan)
 on `aiondx-voice-ui.js`. `tools/test-live-session.js` (speech language and barge-in in the built app, 8851f9f) waits for the
 0.27.0 stage.
+
+## The buttons' and badge's endless animations run in steps (next update)
+
+The pulse of the microphone, speaker and hands-free badge and the turning arrow draw a few pictures a second instead of one per screen refresh. The badge's dot
+runs for as long as hands-free listens, and a smooth endless animation keeps the window busy all that time. Why, and the check:
+0001's PATCH.md, "An open team page keeps the PC busy".

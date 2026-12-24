@@ -24,7 +24,7 @@ index ec788e1c..aeefe89a 100644
  aionui-db.workspace = true
 diff --git a/crates/aionui-auth/src/human_only.rs b/crates/aionui-auth/src/human_only.rs
 new file mode 100644
-index 00000000..a25d57be
+index 00000000..3057cf42
 --- /dev/null
 +++ b/crates/aionui-auth/src/human_only.rs
 @@ -0,0 +1,329 @@
@@ -48,7 +48,7 @@ index 00000000..a25d57be
 +/// read as "bypass permissions" (core `session_agent.rs` `current_mode_id`, the `session_mode` runtime context).
 +const MODE_KEYS: &[&str] = &["session_mode", "current_mode_id"];
 +
-+/// Client-settings keys an agent may neither read nor write (D-4, Nathan 2026-11-15). `aiondx.voice.config` holds the
++/// Client-settings keys an agent may neither read nor write (D-4, 2026-11-15). `aiondx.voice.config` holds the
 +/// ElevenLabs API key the voice feature uses (patch 0011 `aiondx-voice.js`; the renderer reads it through the session).
 +/// An agent that could read it would have the key; one that could write it could swap in its own and receive the audio.
 +pub const PROTECTED_CLIENT_KEYS: &[&str] = &["aiondx.voice.config"];

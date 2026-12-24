@@ -1,0 +1,2263 @@
+diff --git a/crates/aionui-ai-agent/src/session_agent.rs b/crates/aionui-ai-agent/src/session_agent.rs
+index 8a79ce1e9d2b6c16729a16c3ebd5c04ee2f1ab8f..af1256ba9f0fd9b134cfc1ed144b35184134b4ab 100644
+--- a/crates/aionui-ai-agent/src/session_agent.rs
++++ b/crates/aionui-ai-agent/src/session_agent.rs
+@@ -1494,6 +1494,16 @@ impl IAgentTask for SessionAgentTask {
+                     "Session not found: {detail}"
+                 ))))
+             }
++            // Rebuilding the provider here could restore the earlier full-access mode.
++            Err(e @ BackendError::PermissionModeUnconfirmed) => Err(AgentSendError::new(
++                e.to_string(),
++                aionui_api_types::AgentErrorCode::UserAgentInvalidRequest,
++                aionui_api_types::AgentErrorOwnership::UserAgent,
++                None,
++                false,
++                false,
++                None,
++            )),
+             Err(e) => Err(AgentSendError::from_agent_error(AgentError::bad_gateway(e.to_string()))),
+         }
+     }
+@@ -6651,14 +6661,12 @@ mod persist_tests {
+ 
+     /// A backend whose dispatch reports the session as gone (codex resume-poison:
+     /// `bound_thread_within` fails fast after a rejected thread/resume).
+-    struct DeadSessionBackend;
++    struct FailedSendBackend(BackendError);
+ 
+     #[async_trait::async_trait]
+-    impl SessionBackend for DeadSessionBackend {
++    impl SessionBackend for FailedSendBackend {
+         async fn dispatch(&self, _c: Command) -> Result<CommandReceipt, BackendError> {
+-            Err(BackendError::SessionNotFound(
+-                "codex thread/resume failed: no rollout found for thread id th-dead".into(),
+-            ))
++            Err(self.0.clone())
+         }
+         fn events(&self) -> BoxStream<'static, SessionEnvelope> {
+             use futures_util::StreamExt as _;
+@@ -6669,6 +6677,23 @@ mod persist_tests {
+         }
+     }
+ 
++    #[tokio::test]
++    async fn unconfirmed_permission_switch_must_not_replay_in_a_fresh_process() {
++        let task = SessionAgentTask::new(
++            AgentType::Acp, "conv-1".into(), "user-1".into(), "/w".into(),
++            Arc::new(FailedSendBackend(BackendError::PermissionModeUnconfirmed)), None,
++        );
++        let err = crate::agent_task::IAgentTask::send_message(
++            task.as_ref(),
++            SendMessageData {
++                content: "hi".into(), msg_id: "m1".into(), turn_id: None,
++                files: Vec::new(), inject_skills: Vec::new(), permit: None,
++            },
++        ).await.unwrap_err();
++        assert_eq!(err.stream_error().retryable, Some(false));
++        assert_eq!(err.code(), Some(aionui_api_types::AgentErrorCode::UserAgentInvalidRequest));
++    }
++
+     // ELECTRON-3Q0 fix B2: a DISPATCH-time dead-session error never becomes a
+     // `TurnResult` on the event pump, so the stream-side self-heal
+     // (`is_dead_resume_anchor`) cannot clear the anchor for it. send_message must
+@@ -6680,7 +6705,9 @@ mod persist_tests {
+         repo.update_session_id_for_user("user-1", "conv-1", "dead-anchor")
+             .await
+             .unwrap();
+-        let backend: Arc<dyn SessionBackend> = Arc::new(DeadSessionBackend);
++        let backend: Arc<dyn SessionBackend> = Arc::new(FailedSendBackend(BackendError::SessionNotFound(
++            "codex thread/resume failed: no rollout found for thread id th-dead".into(),
++        )));
+         let task = SessionAgentTask::new(
+             AgentType::Acp,
+             "conv-1".into(),
+diff --git a/crates/aionui-process/src/process.rs b/crates/aionui-process/src/process.rs
+index ea9dc532756c2118998bd7136963e205e0f164b1..43672986a4597a66666d775e45dffd887b4d1b40 100644
+--- a/crates/aionui-process/src/process.rs
++++ b/crates/aionui-process/src/process.rs
+@@ -162,12 +162,24 @@ impl ManagedProcess {
+     /// stderr-drain + exit-monitor tasks. `extra_env` is applied per-child via
+     /// the Builder (IC-5: never mutates global env).
+     pub async fn spawn(spec: CommandSpec, extra_env: &[(String, String)]) -> Result<Self, ProcessError> {
++        Self::start(spec, extra_env, true).await
++    }
++
++    /// AionDX core-0044: like [`Self::spawn`], but the child gets `spec.env` and nothing else of this process's environment.
++    pub async fn spawn_isolated(spec: CommandSpec) -> Result<Self, ProcessError> {
++        Self::start(spec, &[], false).await
++    }
++
++    async fn start(spec: CommandSpec, extra_env: &[(String, String)], inherit_env: bool) -> Result<Self, ProcessError> {
+         let cwd = match spec.cwd.as_deref() {
+             Some(c) => Some(prepare_command_cwd(c)?),
+             None => None,
+         };
+ 
+         let mut builder = Builder::new(&spec.command);
++        if !inherit_env {
++            builder.env_clear();
++        }
+         builder
+             .args(&spec.args)
+             .envs(spec.env.iter().map(|e| (&e.name, &e.value)))
+diff --git a/crates/aionui-process/src/spawner.rs b/crates/aionui-process/src/spawner.rs
+index 29504d4b336c9ef57ec8f67bd95d79ab28d9a51c..8c96a08b4b4160dbccafa3e27989dad8c6c0eab1 100644
+--- a/crates/aionui-process/src/spawner.rs
++++ b/crates/aionui-process/src/spawner.rs
+@@ -28,6 +28,18 @@ pub trait Spawner: Send + Sync {
+         extra_env: &[(String, String)],
+         opaque_owner_tag: &str,
+     ) -> Result<Arc<ManagedProcess>, ProcessError>;
++
++    /// AionDX core-0044: the same, but the child's environment is `spec.env` alone, without anything this process has. A spawner that
++    /// can't do that must not start the process, so the default refuses.
++    async fn spawn_isolated(
++        &self,
++        _spec: CommandSpec,
++        _opaque_owner_tag: &str,
++    ) -> Result<Arc<ManagedProcess>, ProcessError> {
++        Err(ProcessError::internal(
++            "this spawner can't start a process without its own environment",
++        ))
++    }
+ }
+ 
+ /// Production spawner backed by the file registry. Holds this run's identity
+@@ -58,7 +70,22 @@ impl<S: RegistryStore + 'static> Spawner for RealSpawner<S> {
+     ) -> Result<Arc<ManagedProcess>, ProcessError> {
+         // Spawn first — the child is already its own process-group leader
+         // (Builder process_group(0)), so it is contained from birth.
+-        let proc = ManagedProcess::spawn(spec, extra_env).await?;
++        self.record(ManagedProcess::spawn(spec, extra_env).await?, opaque_owner_tag)
++            .await
++    }
++
++    async fn spawn_isolated(
++        &self,
++        spec: CommandSpec,
++        opaque_owner_tag: &str,
++    ) -> Result<Arc<ManagedProcess>, ProcessError> {
++        self.record(ManagedProcess::spawn_isolated(spec).await?, opaque_owner_tag)
++            .await
++    }
++}
++
++impl<S: RegistryStore + 'static> RealSpawner<S> {
++    async fn record(&self, proc: ManagedProcess, opaque_owner_tag: &str) -> Result<Arc<ManagedProcess>, ProcessError> {
+         let pid = proc.pid();
+         let pgid = proc.process_group_id();
+ 
+diff --git a/crates/aionui-session/Cargo.toml b/crates/aionui-session/Cargo.toml
+index ef5bc2660f46adc44dce791c3d99e3e4b24193ce..274e510d037da64d505aae4bf82b30c87fbb32a2 100644
+--- a/crates/aionui-session/Cargo.toml
++++ b/crates/aionui-session/Cargo.toml
+@@ -18,6 +18,7 @@ futures-util = { workspace = true }
+ serde = { workspace = true }
+ serde_json.workspace = true
+ thiserror.workspace = true
++tempfile.workspace = true
+ tracing.workspace = true
+ tokio = { workspace = true }
+ # claude's `--session-id`/`--resume` require a bare valid UUID; the seam mints
+@@ -37,10 +38,6 @@ test-support = []
+ aionui-session = { path = ".", features = ["test-support"] }
+ tokio = { workspace = true, features = ["test-util"] }
+ proptest.workspace = true
+-# live_claude_model.rs (#[ignore] LIVE tests): a tempdir-backed FileRegistryStore for
+-# constructing a production RealSpawner without touching the real data dir.
+-# Workspace-pinned; dev-only (never shipped). (uuid is a normal dep above.)
+-tempfile.workspace = true
+ # live_claude_model.rs observes the reconcile log line (the only place a session's
+ # CONCRETE model is visible) via a capturing Layer. Dev-only.
+ tracing-subscriber.workspace = true
+diff --git a/crates/aionui-session/src/backend/codex_conn.rs b/crates/aionui-session/src/backend/codex_conn.rs
+index d787853870ca0d8932fdbaf9bcc7db431bb09aa6..7be29ebf8b4119f22adac3a1812240b50d3fa29e 100644
+--- a/crates/aionui-session/src/backend/codex_conn.rs
++++ b/crates/aionui-session/src/backend/codex_conn.rs
+@@ -34,6 +34,8 @@ use tokio::sync::{Mutex, broadcast};
+ #[cfg(any(test, feature = "test-support"))]
+ use super::codex_title::NoTitleIo;
+ use super::codex_title::{SpawnedTitleIo, TitleGen};
++#[path = "codex_permissions.rs"]
++mod permissions;
+ use super::suspend::{ProcHandle, SuspendController, spawn_idle_timer};
+ use super::types::{
+     Admission, BackendError, CancelTarget, Command, CommandReceipt, ContentBlock, PendingPermissionView,
+@@ -44,6 +46,7 @@ use crate::adapter::AgentIo;
+ use crate::capability::{BlockSet, Capabilities, CapabilityTier, CommandSet, PromptAcceptedSource, SignalSet};
+ use crate::event::{CancelReason, ProvisioningPhase, SessionEvent, StopReason, SubagentStatus, TurnOutcome};
+ use futures_util::stream::{BoxStream, StreamExt};
++use permissions::ModeGate;
+ 
+ const CODEX_CONFIG_FLAG: &str = "-c";
+ const CODEX_ENV_POLICY_INHERIT_ALL: &str = "shell_environment_policy.inherit=all";
+@@ -299,14 +302,17 @@ const CODEX_RECONCILE_POLLS: u32 = 100;
+ /// tracked `current_model`; running them concurrently could fire `SetMode` while
+ /// `current_model` is still the (possibly-invalid) optimistic seed or already cleared.
+ fn spawn_codex_reconcile(backend: Arc<CodexSessionBackend>, model: Option<String>, mode: Option<String>) {
+-    tokio::spawn(async move {
+-        if let Some(model) = model {
+-            reconcile_codex_model(&backend, model).await;
+-        }
+-        if let Some(mode) = mode {
+-            reconcile_codex_mode(&backend, mode).await;
+-        }
+-    });
++    tokio::spawn(reconcile_opening(backend, model, mode));
++}
++
++async fn reconcile_opening(backend: Arc<CodexSessionBackend>, model: Option<String>, mode: Option<String>) {
++    if let Some(model) = model {
++        reconcile_codex_model(&backend, model).await;
++    }
++
++    if let Some(mode) = mode {
++        reconcile_codex_mode(&backend, mode).await;
++    }
+ }
+ 
+ /// Wait for a codex `*/list` catalog to populate `discovered`, returning the id list.
+@@ -432,7 +438,7 @@ async fn reconcile_codex_mode(backend: &CodexSessionBackend, requested: String)
+         mode = %normalized,
+         "codex mode reconcile: applying requested mode (validated against catalog)"
+     );
+-    if let Err(e) = backend.dispatch(Command::SetMode { mode: normalized }).await {
++    if let Err(e) = backend.write_mode(normalized, 0).await {
+         // The permissions channel needs no current_model, so a dispatch error here is a
+         // genuine transport/reject — surface it (still WARN: the thread stays on codex's
+         // default, which is safe, so this is not a turn-blocking contract violation).
+@@ -519,6 +525,37 @@ fn skills_extra_roots_params(config: &SessionConfig) -> Option<HandshakeParams>
+     Some(HandshakeParams(json!({ "extraRoots": [root] })))
+ }
+ 
++/// AionDX core-0044: who answers codex's approval requests. Sent always: codex's own default can be `auto_review`, where a model
++/// answers instead of the user (codex-cli 0.179.0 `app-server generate-json-schema`, `ApprovalsReviewer`: "Eligible OpenAI
++/// sessions default to `auto_review`. `user` requests manual review").
++const APPROVALS_REVIEWER: &str = "user";
++
++/// AionDX core-0044: `thread/settings/update` params for a mode. A permission profile sets only the sandbox: without the policy, a
++/// thread opened in full access keeps `approvalPolicy: "never"` after a switch to a mode that asks (live probe, codex-cli 0.179.0).
++fn set_mode_params(thread_id: &str, profile_id: &str) -> Value {
++    json!({
++        "threadId": thread_id,
++        "permissions": profile_id,
++        "approvalPolicy": codex_perm::approval_policy_for(profile_id),
++        "approvalsReviewer": APPROVALS_REVIEWER,
++    })
++}
++
++/// AionDX core-0044: re-opens a thread in the mode codex last confirmed instead of the one the session was opened with, so a wake
++/// never brings full access back. `permissions` replaces `sandbox`; codex takes only one of them.
++fn in_profile(params: HandshakeParams, profile_id: Option<&str>) -> HandshakeParams {
++    let HandshakeParams(mut params) = params;
++    if let (Some(profile_id), Some(fields)) = (profile_id, params.as_object_mut()) {
++        fields.remove("sandbox");
++        fields.insert("permissions".into(), json!(profile_id));
++        fields.insert(
++            "approvalPolicy".into(),
++            json!(codex_perm::approval_policy_for(profile_id)),
++        );
++    }
++    HandshakeParams(params)
++}
++
+ /// `thread/start` params (Fresh / lost-Resume). approvalPolicy/sandbox are valid
+ /// AskForApproval/SandboxMode enum values; cwd threaded from config.
+ ///
+@@ -560,6 +597,7 @@ fn thread_start_params(config: &SessionConfig) -> HandshakeParams {
+     let approval = config.approval_policy.as_deref().unwrap_or("on-request");
+     let mut params = json!({
+         "approvalPolicy": approval,
++        "approvalsReviewer": APPROVALS_REVIEWER,
+         "sandbox": sandbox,
+     });
+     if let Some(cwd) = &config.cwd {
+@@ -1006,6 +1044,7 @@ impl CodexWakeRecipe {
+ /// and bindings (the threadId binding survives a suspend, so a wake re-attaches).
+ #[derive(Clone)]
+ struct CodexReaderState {
++    permissions: Arc<ModeGate>,
+     session_id: String,
+     turn_gen: Arc<AtomicU64>,
+     event_tx: broadcast::Sender<SessionEnvelope>,
+@@ -1040,6 +1079,7 @@ fn start_codex_reader(
+     io: Arc<dyn AgentIo>,
+ ) -> tokio::task::JoinHandle<()> {
+     let state = state.clone();
++    let reader_permissions = state.permissions.attach_reader();
+     tokio::spawn(async move {
+         reader_task(
+             state.session_id,
+@@ -1054,6 +1094,7 @@ fn start_codex_reader(
+             state.pending_sends,
+             state.pending_discovery,
+             state.pending_set,
++            reader_permissions,
+             state.pending_steers,
+             state.pending_resume,
+             state.resume_poison,
+@@ -1077,6 +1118,34 @@ fn idle_check_interval_ms(idle_ttl_ms: Option<i64>) -> u64 {
+ }
+ 
+ impl CodexSessionBackend {
++    async fn write_mode(&self, profile_id: String, ticket: u64) -> Result<CommandReceipt, BackendError> {
++        let gate = &self.reader_state.permissions;
++        let _write = gate.writes.lock().await;
++        let receipt = || CommandReceipt {
++            accepted: true,
++            admission: Admission::NoTurn,
++            turn_gen: self.turn_gen.load(Ordering::SeqCst),
++        };
++        if !gate.current(ticket) {
++            return Ok(receipt());
++        }
++        self.suspend
++            .ensure_awake(aionui_common::now_ms(), || self.wake_handle())
++            .await?;
++        let tid = self.bound_thread().await?;
++        let id = self.next_rpc_id();
++        if !gate.register(ticket, id, &profile_id) {
++            return Ok(receipt());
++        }
++        self.pending_set.lock().await.insert(id, format!("mode→{profile_id}"));
++        self.write_frame(json!({
++            "jsonrpc":"2.0", "id":id, "method":"thread/settings/update",
++            "params": set_mode_params(&tid, &profile_id)
++        }))
++        .await?;
++        Ok(receipt())
++    }
++
+     /// Tell the user once per conversation when the installed codex is not the
+     /// release AionUi verified.
+     ///
+@@ -1280,6 +1349,7 @@ impl CodexSessionBackend {
+         let stdin = Arc::new(Mutex::new(stdin));
+ 
+         let reader_state = CodexReaderState {
++            permissions: Arc::new(ModeGate::default()),
+             session_id: session_id.clone(),
+             turn_gen: turn_gen.clone(),
+             event_tx: event_tx.clone(),
+@@ -1462,6 +1532,9 @@ impl CodexSessionBackend {
+             );
+         }
+ 
++        // None until codex has confirmed a mode, so a first open uses the session's own configuration.
++        let profile = self.reader_state.permissions.wake_profile();
++
+         match mode {
+             HandshakeMode::Resume(tid) => {
+                 *self.thread_binding.lock().await = Some(tid.to_string());
+@@ -1476,9 +1549,10 @@ impl CodexSessionBackend {
+                 // in place made every turn/start hit the dead threadId and hang
+                 // (ELECTRON-3Q0).
+                 let resume_id = self.next_rpc_id();
++                let params = in_profile(thread_resume_params(&self.wake.config, tid), profile.as_deref());
++                self.reader_state.permissions.open(resume_id, Some(tid), &params.0);
+                 *self.pending_resume.lock().await = Some(resume_id);
+-                self.write_frame(thread_resume_params(&self.wake.config, tid).into_frame(resume_id, "thread/resume"))
+-                    .await?;
++                self.write_frame(params.into_frame(resume_id, "thread/resume")).await?;
+             }
+             HandshakeMode::Fork {
+                 parent_thread_id,
+@@ -1494,16 +1568,16 @@ impl CodexSessionBackend {
+                 // …) and poison the bound-thread wait — otherwise the first
+                 // Send would poll for a binding that will never arrive.
+                 let fork_id = self.next_rpc_id();
++                let params = thread_fork_params(&self.wake.config, parent_thread_id, last_turn_id);
++                self.reader_state.permissions.open(fork_id, None, &params.0);
+                 *self.pending_fork.lock().await = Some(fork_id);
+-                self.write_frame(
+-                    thread_fork_params(&self.wake.config, parent_thread_id, last_turn_id)
+-                        .into_frame(fork_id, "thread/fork"),
+-                )
+-                .await?;
++                self.write_frame(params.into_frame(fork_id, "thread/fork")).await?;
+             }
+             HandshakeMode::Fresh => {
+-                self.write_frame(thread_start_params(&self.wake.config).into_frame(self.next_rpc_id(), "thread/start"))
+-                    .await?;
++                let params = in_profile(thread_start_params(&self.wake.config), profile.as_deref());
++                let id = self.next_rpc_id();
++                self.reader_state.permissions.open(id, None, &params.0);
++                self.write_frame(params.into_frame(id, "thread/start")).await?;
+             }
+         }
+         // Discovery (B-CODEX-MODEL-LIST): fire-and-forget; the reader claims the
+@@ -1612,6 +1686,8 @@ async fn reader_task(
+     pending_sends: Arc<Mutex<HashMap<u64, PendingSend>>>,
+     pending_discovery: Arc<Mutex<HashMap<u64, DiscoveryKind>>>,
+     pending_set: Arc<Mutex<HashMap<u64, String>>>,
++    reader_permissions: permissions::ReaderPermissions,
++
+     pending_steers: Arc<Mutex<HashMap<u64, PendingSteer>>>,
+     pending_resume: Arc<Mutex<Option<u64>>>,
+     resume_poison: Arc<Mutex<Option<String>>>,
+@@ -1623,6 +1699,7 @@ async fn reader_task(
+ ) {
+     use tokio::io::{AsyncBufReadExt, BufReader};
+ 
++    let permissions = &reader_permissions.gate;
+     let Some(stdout) = stdout else {
+         emit(
+             &event_tx,
+@@ -1747,7 +1824,13 @@ async fn reader_task(
+                         if m == "thread/started" {
+                             // bind threadId (backend transport key, kept private).
+                             if let Some(tid) = params.get("thread").and_then(|t| t.get("id")).and_then(Value::as_str) {
+-                                *thread_binding.lock().await = Some(tid.to_string());
++                                let mut binding = thread_binding.lock().await;
++                                // The same app-server can also start a child thread.
++                                if binding.as_deref().is_some_and(|bound| bound != tid) {
++                                    continue;
++                                }
++                                *binding = Some(tid.to_string());
++                                drop(binding);
+                                 // Addendum 9: lower the binding downstream so the
+                                 // conversation persists backend_session_id (the
+                                 // resume/rewind anchor). This covers fresh + fork +
+@@ -1897,6 +1980,12 @@ async fn reader_task(
+                             }
+                             continue;
+                         }
++                        if m == "thread/settings/updated"
++                            && !permissions.settings(thread_binding.lock().await.as_deref(), params)
++                        {
++                            continue;
++                        }
++
+                         for ev in map_notification(m, params) {
+                             emit(&event_tx, &session_id, cur, scope_notice_to_turn(ev, cur));
+                         }
+@@ -1943,6 +2032,8 @@ async fn reader_task(
+                                 );
+                                 *thread_binding.lock().await = None;
+                                 *resume_poison.lock().await = Some(format!("codex thread/resume failed: {msg}"));
++                                // after the poison: a text that waits for this answer is told the reason
++                                permissions.response(rid, &frame);
+                                 continue;
+                             }
+                             // Claim the thread/fork response (pending_resume's
+@@ -1971,8 +2062,10 @@ async fn reader_task(
+                                     "codex thread/fork rejected — poisoning bound-thread wait (no silent fallback)"
+                                 );
+                                 *resume_poison.lock().await = Some(format!("codex thread/fork failed: {msg}"));
++                                permissions.response(rid, &frame);
+                                 continue;
+                             }
++                            permissions.response(rid, &frame);
+                             let pending_send = pending_sends.lock().await.remove(&rid);
+                             if let Some(send) = pending_send {
+                                 if frame.get("result").is_some() {
+@@ -2176,6 +2269,7 @@ async fn reader_task(
+         }
+     }
+ 
++    drop(reader_permissions);
+     // F-4: the reader loop ended (process exited / stdout EOF) → the turn (if any)
+     // is terminal. Clear the turn-active flag so the idle timer is unblocked.
+     turn_in_flight.store(false, std::sync::atomic::Ordering::SeqCst);
+@@ -2304,6 +2398,15 @@ mod codex_perm {
+         }
+     }
+ 
++    /// AionDX core-0044: the approval policy that belongs to a profile, as `codex_approval_for_mode` (aionui-ai-agent) picks it at
++    /// open. Only full access runs without asking; a custom profile asks.
++    pub(super) fn approval_policy_for(profile_id: &str) -> &'static str {
++        match profile_id {
++            ":danger-full-access" => "never",
++            _ => "on-request",
++        }
++    }
++
+     /// Map a colon-prefixed permission-profile id back to the legacy bare mode token the
+     /// FRONTEND expects, so the direct-CLI path presents the SAME value legacy ACP did
+     /// (`read-only` / `auto` / `full-access`) — the picker's i18n keys off this value, and
+@@ -4055,7 +4158,8 @@ impl SessionBackend for CodexSessionBackend {
+                 // this re-spawns + replays the resume handshake first.
+                 self.suspend
+                     .ensure_awake(aionui_common::now_ms(), || self.wake_handle())
+-                    .await?;
++                    .await
++                    .map_err(|e| self.reader_state.permissions.send_error(e))?;
+                 // F-4: mark the turn in flight so the idle timer won't suspend the
+                 // app-server mid-turn (the reader clears it at the terminal).
+                 self.turn_in_flight.store(true, Ordering::SeqCst);
+@@ -4069,7 +4173,20 @@ impl SessionBackend for CodexSessionBackend {
+                         // The turn never reached the wire — undo the in-flight mark
+                         // so a failed dispatch doesn't pin the idle timer awake.
+                         self.turn_in_flight.store(false, Ordering::SeqCst);
+-                        return Err(e);
++                        return Err(self.reader_state.permissions.send_error(e));
++                    }
++                };
++                let _mode = match self.reader_state.permissions.permit(&tid).await {
++                    Ok(guard) => guard,
++                    Err(e) => {
++                        self.turn_in_flight.store(false, Ordering::SeqCst);
++                        return Err(match self.resume_poison.lock().await.clone() {
++                            Some(poison) => self
++                                .reader_state
++                                .permissions
++                                .send_error(BackendError::SessionNotFound(poison)),
++                            None => e,
++                        });
+                     }
+                 };
+                 let id = self.next_rpc_id();
+@@ -4296,53 +4413,12 @@ impl SessionBackend for CodexSessionBackend {
+                 ))
+             }
+             Command::SetMode { mode } => {
+-                // F-4: SetMode is a between-turn config write that can arrive while
+-                // the session is idle-suspended → wake first so it writes to a live
+-                // process (no-op when Active).
+-                self.suspend
+-                    .ensure_awake(aionui_common::now_ms(), || self.wake_handle())
+-                    .await?;
+-                // for codex the mode axis IS the permission axis. The mode value is a
+-                // DISCOVERED colon-prefixed profile id (`permissionProfile/list`), applied
+-                // via `thread/settings/update{threadId, permissions:":workspace"}` — NOT the
+-                // old collaborationMode object. U1 (live 0.139.0) froze the wire: the id
+-                // MUST retain its leading colon (a bare id is rejected with
+-                // "default_permissions requires a [permissions] table"), and `permissions`
+-                // is mutually exclusive with `sandboxPolicy`. Unlike the old
+-                // collaborationMode path this needs NO current_model. Applies to the NEXT
+-                // turn; confirmed via the thread/settings/updated notif.
+-                //
+-                // `normalize_to_profile_id` is the codex analogue of legacy ACP
+-                // `normalize_requested_mode`: a discovered colon id flows through verbatim,
+-                // while an upgrading user's legacy bare value (`full-access`/`yolo`/… from
+-                // an older persisted selection) rewrites onto its colon-id equivalent —
+-                // never producing a value codex would reject. Validation against the LIVE
+-                // catalog (a stale custom id) is the reader's job on the response (a reject
+-                // surfaces as a Notice), exactly as legacy `set_mode` relied on the backend.
+-                let profile_id = codex_perm::normalize_to_profile_id(&mode);
+-                let tid = self.bound_thread().await?;
+-                let id = self.next_rpc_id();
+-                // Register the rpc id so the reader claims the response: a JSON-RPC
+-                // error (codex rejected the profile) surfaces as a Notice instead of
+-                // being dropped (success converges via thread/settings/updated).
+-                self.pending_set
+-                    .lock()
+-                    .await
+-                    .insert(id, format!("mode\u{2192}{profile_id}"));
+-                let frame = json!({
+-                    "jsonrpc": "2.0", "id": id, "method": "thread/settings/update",
+-                    "params": {
+-                        "threadId": tid,
+-                        "permissions": profile_id
+-                    }
+-                });
+-                self.write_frame(frame).await?;
+-                Ok(CommandReceipt {
+-                    accepted: true,
+-                    admission: Admission::NoTurn,
+-                    turn_gen: self.turn_gen.load(Ordering::SeqCst),
+-                })
++                let profile = codex_perm::normalize_to_profile_id(&mode);
++                // Ticket zero belongs to the delayed opening task.
++                let ticket = self.reader_state.permissions.request(&profile);
++                self.write_mode(profile, ticket).await
+             }
++
+             Command::SetModel { model } => {
+                 // F-4: between-turn config write → wake a suspended session first.
+                 self.suspend
+@@ -7269,6 +7345,7 @@ mod tests {
+         // legacy ACP path presented. Verbatim 0.139.0 shape (the frame ALSO carries
+         // collaborationMode, which we must ignore).
+         let events = drive_codex(&[
++            r#"{"method":"thread/started","params":{"thread":{"id":"th1"}}}"#,
+             r#"{"jsonrpc":"2.0","method":"thread/settings/updated","params":{"threadId":"th1","threadSettings":{"model":"gpt-5.5","activePermissionProfile":{"id":":danger-full-access","extends":null},"collaborationMode":{"mode":"default","settings":{"model":"gpt-5.5"}}}}}"#,
+         ])
+         .await;
+@@ -7288,6 +7365,7 @@ mod tests {
+         // last-known selection) rather than clobber it. We must NOT fall back to
+         // collaborationMode.mode.
+         let events = drive_codex(&[
++            r#"{"method":"thread/started","params":{"thread":{"id":"th1"}}}"#,
+             r#"{"jsonrpc":"2.0","method":"thread/settings/updated","params":{"threadId":"th1","threadSettings":{"model":"gpt-5.5","activePermissionProfile":null,"collaborationMode":{"mode":"default","settings":{"model":"gpt-5.5"}}}}}"#,
+         ])
+         .await;
+@@ -7618,6 +7696,339 @@ mod tests {
+         );
+     }
+ 
++    /// AionDX core-0044: every switch carries the policy and the reviewer; the profile alone leaves both as they were.
++    #[tokio::test]
++    async fn dispatch_set_mode_sends_the_matching_approval_policy() {
++        for (mode, profile, policy) in [
++            ("full-access", ":danger-full-access", "never"),
++            ("auto", ":workspace", "on-request"),
++            ("read-only", ":read-only", "on-request"),
++            (":team-review", ":team-review", "on-request"),
++        ] {
++            let fake = fake_with_binding("th-6", None);
++            let captured = fake.captured_stdin();
++            let backend = CodexSessionBackend::build_with_io("codex-1", Box::new(fake)).await;
++            backend
++                .dispatch(Command::SetMode { mode: mode.into() })
++                .await
++                .expect("accepted");
++            let written = captured_str(&captured).await;
++            let params = written
++                .lines()
++                .filter_map(|line| serde_json::from_str::<Value>(line).ok())
++                .find(|frame| frame["method"] == "thread/settings/update")
++                .map(|frame| frame["params"].clone())
++                .expect("a settings update");
++            assert_eq!(
++                params,
++                json!({
++                    "threadId": "th-6",
++                    "permissions": profile,
++                    "approvalPolicy": policy,
++                    "approvalsReviewer": "user",
++                }),
++                "{mode}"
++            );
++        }
++    }
++
++    /// AionDX core-0044: a session opened in full access and switched to a mode that asks must wake in the mode that asks.
++    #[tokio::test]
++    async fn a_turn_waits_for_the_latest_accepted_policy_on_its_own_thread() {
++        let (backend, captured) = backend_with_mode_catalog_and_binding().await;
++        let gate = &backend.reader_state.permissions;
++        gate.timeout_ms.store(1000, Ordering::Relaxed);
++        backend
++            .dispatch(Command::SetMode {
++                mode: "read-only".into(),
++            })
++            .await
++            .unwrap();
++        let id = *backend.pending_set.lock().await.keys().next().unwrap();
++        let mut turn = Box::pin(backend.dispatch(Command::Send {
++            content: vec![ContentBlock::Text("probe".into())],
++            metadata: super::super::types::CommandMeta::default(),
++        }));
++        let valid = json!({"threadId":"th-mode","threadSettings":{
++            "approvalPolicy":"on-request","approvalsReviewer":"user",
++            "activePermissionProfile":{"id":":read-only"},"sandboxPolicy":{"type":"readOnly"}
++        }});
++        let pause = std::time::Duration::from_millis(10);
++        assert!(tokio::time::timeout(pause, &mut turn).await.is_err());
++        gate.response(id, &json!({"result":{}}));
++        for pointer in [
++            "/threadId",
++            "/threadSettings/approvalPolicy",
++            "/threadSettings/approvalsReviewer",
++            "/threadSettings/sandboxPolicy/type",
++            "/threadSettings/activePermissionProfile/id",
++        ] {
++            let mut bad = valid.clone();
++            *bad.pointer_mut(pointer).unwrap() = json!("different");
++            assert!(!gate.settings(Some("th-mode"), &bad));
++            assert!(tokio::time::timeout(pause, &mut turn).await.is_err());
++        }
++        assert!(!String::from_utf8_lossy(&captured.lock().await).contains("turn/start"));
++        assert!(gate.settings(Some("th-mode"), &valid));
++        turn.await.unwrap();
++        assert!(captured_str(&captured).await.contains("turn/start"));
++    }
++
++    #[tokio::test]
++    async fn a_refusal_or_missing_confirmation_blocks_the_turn_even_after_a_full_access_seed() {
++        for reject in [true, false] {
++            let (backend, captured) = backend_with_mode_catalog_and_binding().await;
++            let gate = &backend.reader_state.permissions;
++            gate.timeout_ms.store(20, Ordering::Relaxed);
++            gate.open(99, Some("th-mode"), &Value::Null);
++            gate.response(
++                99,
++                &json!({"result":{"thread":{"id":"th-mode"},"approvalPolicy":"never",
++                "approvalsReviewer":"user","sandbox":{"type":"dangerFullAccess"}}}),
++            );
++            backend
++                .dispatch(Command::SetMode {
++                    mode: "read-only".into(),
++                })
++                .await
++                .unwrap();
++            let id = *backend.pending_set.lock().await.keys().next().unwrap();
++            if reject {
++                gate.response(id, &json!({"error":{"code":-32600}}));
++            } else {
++                gate.response(id, &json!({"result":{}}));
++            }
++            let sent = backend
++                .dispatch(Command::Send {
++                    content: vec![ContentBlock::Text("probe".into())],
++                    metadata: super::super::types::CommandMeta::default(),
++                })
++                .await;
++            assert!(matches!(sent, Err(BackendError::PermissionModeUnconfirmed)));
++            assert!(!backend.turn_in_flight.load(Ordering::SeqCst));
++            assert!(!captured_str(&captured).await.contains("turn/start"));
++            assert_eq!(gate.wake_profile().as_deref(), Some(":read-only"));
++        }
++    }
++
++    #[tokio::test]
++    async fn a_repeat_can_use_confirmed_settings_but_never_an_older_rpc_or_process() {
++        let gate = ModeGate::default();
++        gate.open(1, Some("t"), &Value::Null);
++        let reply = json!({"result":{"thread":{"id":"t"},"approvalPolicy":"on-request",
++            "approvalsReviewer":"user","sandbox":{"type":"readOnly"}}});
++        gate.response(1, &reply);
++        let ticket = gate.request(":read-only");
++        assert!(gate.register(ticket, 2, ":read-only"));
++        gate.response(2, &json!({"result":{}}));
++        drop(gate.permit("t").await.unwrap());
++        gate.timeout_ms.store(10, Ordering::Relaxed);
++        gate.open(3, Some("t"), &Value::Null);
++        gate.response(2, &reply);
++        assert!(gate.permit("t").await.is_err());
++        gate.response(3, &reply);
++        drop(gate.permit("t").await.unwrap());
++        let stale = gate.request(":danger-full-access");
++        assert!(gate.register(stale, 4, ":danger-full-access"));
++        let current = gate.request(":read-only");
++        assert!(gate.register(current, 5, ":read-only"));
++        gate.response(4, &json!({"result":{}}));
++        assert!(gate.permit("t").await.is_err());
++        gate.response(5, &json!({"result":{}}));
++        assert!(gate.permit("t").await.is_err());
++    }
++
++    #[tokio::test]
++    async fn a_wake_reopens_the_thread_in_the_mode_codex_last_confirmed() {
++        let started = r#"{"method":"thread/started","params":{"thread":{"id":"th-6"}}}"#;
++        let confirmed = r#"{"method":"thread/settings/updated","params":{"threadId":"th-6","threadSettings":{"activePermissionProfile":{"id":":workspace"},"approvalsReviewer":"user","approvalPolicy":"on-request","sandboxPolicy":{"type":"workspaceWrite"}}}}"#;
++        let fake = FakeAgentIo::never_exits(format!("{started}\n{confirmed}\n").into_bytes());
++
++        let captured = fake.captured_stdin();
++        let mut backend = CodexSessionBackend::build_with_io("codex-1", Box::new(fake)).await;
++        backend.wake.config.sandbox_mode = Some("danger-full-access".into());
++        backend.wake.config.approval_policy = Some("never".into());
++        for _ in 0..100 {
++            if backend.reader_state.permissions.wake_profile().is_some() {
++                break;
++            }
++            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
++        }
++        for mode in [HandshakeMode::Resume("th-6"), HandshakeMode::Fresh] {
++            backend.run_handshake(mode).await.expect("handshake written");
++            let written = captured_str(&captured).await;
++            let last = written
++                .lines()
++                .filter_map(|s| serde_json::from_str::<Value>(s).ok())
++                .rfind(|f| matches!(f["method"].as_str(), Some("thread/resume" | "thread/start")))
++                .unwrap();
++            backend.reader_state.permissions.response(
++                last["id"].as_u64().unwrap(),
++                &json!({
++                    "result":{"thread":{"id":"th-6"},"sandbox":{"type":"workspaceWrite"},
++                    "approvalPolicy":"on-request","approvalsReviewer":"user",
++                    "activePermissionProfile":{"id":":workspace"}}
++                }),
++            );
++        }
++        let written = captured_str(&captured).await;
++        let opened = written
++            .lines()
++            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
++            .filter(|frame| frame["method"] == "thread/resume" || frame["method"] == "thread/start")
++            .collect::<Vec<_>>();
++        assert_eq!(opened.len(), 2, "{written}");
++        for frame in opened {
++            let params = &frame["params"];
++            assert_eq!(params["permissions"], ":workspace");
++            assert_eq!(params["approvalPolicy"], "on-request");
++            assert_eq!(params["approvalsReviewer"], "user");
++            assert!(params.get("sandbox").is_none(), "codex refuses both: {params}");
++        }
++    }
++
++    /// Opens a read-only thread the way `how` says, answers the request with `result` and sends a text. Returns what became of the
++    /// text, whether it reached the wire, and the backend.
++    async fn first_text_after(how: &str, answer: Value) -> (Result<(), BackendError>, bool, CodexSessionBackend) {
++        // rpc ids: initialize = 1, the request that opens the thread = 2
++        let mut tail = String::new();
++        if how != "resume" {
++            tail.push_str("{\"method\":\"thread/started\",\"params\":{\"thread\":{\"id\":\"th-1\"}}}\n");
++        }
++        tail.push_str(&format!("{answer}\n"));
++        // the second segment is never released: codex goes on running, or its end would take the confirmation back
++        let fake = FakeAgentIo::never_exits(Vec::new()).with_gated_segments(vec![tail.into_bytes(), Vec::new()]);
++        let (captured, release) = (fake.captured_stdin(), fake.segment_releaser());
++        let mut backend = CodexSessionBackend::build_with_io("codex-1", Box::new(fake)).await;
++        backend.wake.config.sandbox_mode = Some("read-only".into());
++        backend
++            .reader_state
++            .permissions
++            .timeout_ms
++            .store(100, Ordering::Relaxed);
++        let mode = match how {
++            "start" => HandshakeMode::Fresh,
++            "resume" => HandshakeMode::Resume("th-1"),
++            _ => HandshakeMode::Fork {
++                parent_thread_id: "parent",
++                last_turn_id: None,
++            },
++        };
++        backend.run_handshake(mode).await.expect("handshake written");
++        let sent = {
++            let mut sent = Box::pin(send_text(&backend));
++            let pause = std::time::Duration::from_millis(60);
++            assert!(
++                tokio::time::timeout(pause, &mut sent).await.is_err(),
++                "{how}: sent unanswered"
++            );
++            assert!(
++                !captured_str(&captured).await.contains("turn/start"),
++                "{how}: sent unanswered"
++            );
++            release();
++            sent.await
++        };
++        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
++        let on_the_wire = captured_str(&captured).await.contains("turn/start");
++        (sent, on_the_wire, backend)
++    }
++
++    async fn send_text(backend: &CodexSessionBackend) -> Result<(), BackendError> {
++        let send = Command::Send {
++            content: vec![ContentBlock::Text("probe".into())],
++            metadata: super::super::types::CommandMeta::default(),
++        };
++        backend.dispatch(send).await.map(|_| ())
++    }
++
++    fn opened_read_only() -> Value {
++        json!({"id":2,"result":{"thread":{"id":"th-1"},"approvalPolicy":"on-request","approvalsReviewer":"user",
++            "sandbox":{"type":"readOnly","networkAccess":false},"activePermissionProfile":null}})
++    }
++
++    /// AionDX core-0044: codex works with other settings than the thread was opened with. No text goes out.
++    #[tokio::test]
++    async fn a_contradicting_answer_to_start_resume_or_fork_refuses_the_first_text() {
++        for how in ["start", "resume", "fork"] {
++            for (field, value) in [
++                ("/result/approvalPolicy", json!("never")),
++                ("/result/approvalsReviewer", json!("auto_review")),
++                ("/result/sandbox/type", json!("workspaceWrite")),
++                ("/result/sandbox/type", json!("dangerFullAccess")),
++            ] {
++                let mut answer = opened_read_only();
++                *answer.pointer_mut(field).unwrap() = value.clone();
++                let (sent, on_the_wire, backend) = first_text_after(how, answer).await;
++                assert_eq!(
++                    sent,
++                    Err(BackendError::PermissionModeUnconfirmed),
++                    "{how} {field} {value}"
++                );
++                assert!(!on_the_wire, "{how} {field} {value}");
++                assert!(!backend.turn_in_flight.load(Ordering::SeqCst));
++                assert!(!backend.reader_state.permissions.confirmed_read_only("th-1"));
++                // once codex reports the settings that were asked for, the next text goes through
++                let settings = json!({"threadId":"th-1","threadSettings":{"approvalPolicy":"on-request","approvalsReviewer":"user",
++                    "sandboxPolicy":{"type":"readOnly"},"activePermissionProfile":{"id":":read-only"}}});
++                assert!(backend.reader_state.permissions.settings(Some("th-1"), &settings));
++                send_text(&backend).await.expect("confirmed now");
++            }
++        }
++    }
++
++    /// AionDX core-0044: an older CLI leaves a field out. The user's own text runs, but the thread never counts as guarded.
++    #[tokio::test]
++    async fn an_incomplete_answer_to_start_resume_or_fork_runs_the_text_unguarded() {
++        for how in ["start", "resume", "fork"] {
++            for field in ["approvalPolicy", "approvalsReviewer", "sandbox"] {
++                let mut answer = opened_read_only();
++                answer["result"].as_object_mut().unwrap().remove(field);
++                let (sent, on_the_wire, backend) = first_text_after(how, answer).await;
++                assert_eq!(sent, Ok(()), "{how} without {field}");
++                assert!(on_the_wire, "{how} without {field}");
++                assert!(
++                    !backend.reader_state.permissions.confirmed_read_only("th-1"),
++                    "{how} without {field}"
++                );
++            }
++            let (sent, on_the_wire, backend) = first_text_after(how, opened_read_only()).await;
++            assert_eq!(sent, Ok(()), "{how}");
++            assert!(
++                on_the_wire && backend.reader_state.permissions.confirmed_read_only("th-1"),
++                "{how}"
++            );
++        }
++    }
++
++    /// AionDX core-0044: a text that waits for the answer of a resume or fork codex refuses still gets the error that reopens the chat.
++    #[tokio::test]
++    async fn a_text_waiting_for_a_refused_resume_or_fork_is_told_the_session_is_gone() {
++        for how in ["resume", "fork"] {
++            let answer = json!({"id":2,"error":{"code":-32600,"message":"no rollout found for thread id th-1"}});
++            let fake = FakeAgentIo::never_exits(Vec::new()).with_gated_tail(format!("{answer}\n").into_bytes());
++            let (captured, release) = (fake.captured_stdin(), fake.stdout_releaser());
++            let backend = CodexSessionBackend::build_with_io("codex-1", Box::new(fake)).await;
++            let mode = match how {
++                "resume" => HandshakeMode::Resume("th-1"),
++                _ => HandshakeMode::Fork {
++                    parent_thread_id: "th-1",
++                    last_turn_id: None,
++                },
++            };
++            backend.run_handshake(mode).await.expect("handshake written");
++            let (sent, ()) = tokio::join!(send_text(&backend), async {
++                tokio::time::sleep(std::time::Duration::from_millis(60)).await;
++                release();
++            });
++            assert!(
++                matches!(&sent, Err(BackendError::SessionNotFound(m)) if m.contains("no rollout found")),
++                "{how}: {sent:?}"
++            );
++            assert!(!captured_str(&captured).await.contains("turn/start"), "{how}");
++        }
++    }
++
+     #[tokio::test]
+     async fn dispatch_set_mode_normalizes_legacy_persisted_value() {
+         // A legacy persisted BARE value (`yolo`) — from an older AionUi that stored the
+@@ -8129,6 +8540,8 @@ mod tests {
+         // default: None ⇒ on-request (byte-identical to pre-data-driven handshake)
+         let default_frame = thread_start_params(&SessionConfig::default()).into_frame(1, "thread/start");
+         assert_eq!(default_frame["params"]["approvalPolicy"], "on-request");
++        // AionDX core-0044: named on every open, whatever the policy; resume and fork build on the same params.
++        assert_eq!(default_frame["params"]["approvalsReviewer"], "user");
+         // resolved: a yolo agent runs unattended → never
+         let frame = thread_start_params(&SessionConfig {
+             approval_policy: Some("never".into()),
+@@ -8843,8 +9256,9 @@ mod tests {
+     /// permissions channel needs no current_model, so the caller seeds nothing.
+     async fn backend_with_mode_catalog_and_binding() -> (Arc<CodexSessionBackend>, Arc<tokio::sync::Mutex<Vec<u8>>>) {
+         let started = r#"{"jsonrpc":"2.0","method":"thread/started","params":{"thread":{"id":"th-mode"}}}"#;
++        let child = r#"{"jsonrpc":"2.0","method":"thread/started","params":{"thread":{"id":"other"}}}"#;
+         let perm_resp = r#"{"jsonrpc":"2.0","id":60,"result":{"data":[{"id":":read-only","description":null},{"id":":workspace","description":null},{"id":":danger-full-access","description":null}],"nextCursor":null}}"#;
+-        let bytes = format!("{started}\n{perm_resp}\n").into_bytes();
++        let bytes = format!("{started}\n{child}\n{perm_resp}\n").into_bytes();
+         let fake = FakeAgentIo::never_exits(bytes);
+         let captured = fake.captured_stdin();
+         let backend = CodexSessionBackend::build_with_io("codex-mode-rec", Box::new(fake)).await;
+@@ -8867,6 +9281,7 @@ mod tests {
+             }
+             tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+         }
++        assert_eq!(backend.thread_binding.lock().await.as_deref(), Some("th-mode"));
+         (Arc::new(backend), captured)
+     }
+ 
+@@ -8875,6 +9290,43 @@ mod tests {
+     /// ACP's reconcile issuing `set_mode` only for a desire that survived
+     /// `clear_invalid_desired_mode`. codex has NO thread/start permissions param, so this
+     /// is ALSO the first time the persisted tier reaches codex at all.
++    #[tokio::test]
++    async fn a_delayed_open_never_undoes_a_newer_explicit_downgrade() {
++        let (backend, captured) = backend_with_mode_catalog_and_binding().await;
++        let mut opening = Box::pin(reconcile_opening(
++            backend.clone(),
++            Some("fixture-model".into()),
++            Some("full-access".into()),
++        ));
++        // Poll through the first wait while discovery has not populated the model list.
++        assert!(
++            tokio::time::timeout(std::time::Duration::from_millis(5), &mut opening)
++                .await
++                .is_err()
++        );
++        backend
++            .dispatch(Command::SetMode {
++                mode: "read-only".into(),
++            })
++            .await
++            .unwrap();
++        fill_discovery(
++            DiscoveryKind::Models,
++            &json!({"data":[{"id":"fixture-model","model":"fixture-model","displayName":"Fixture"}]}),
++            &backend.discovered,
++        );
++        opening.await;
++        let written = captured_str(&captured).await;
++        let settings: Vec<_> = written
++            .lines()
++            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
++            .filter(|v| v["params"]["permissions"].is_string())
++            .map(|v| v["params"].clone())
++            .collect();
++        assert_eq!(settings, [set_mode_params("th-mode", ":read-only")]);
++        assert!(!written.contains(":danger-full-access"));
++    }
++
+     #[tokio::test]
+     async fn codex_mode_reconcile_applies_valid_mode() {
+         let (backend, captured) = backend_with_mode_catalog_and_binding().await;
+diff --git a/crates/aionui-session/src/backend/codex_permissions.rs b/crates/aionui-session/src/backend/codex_permissions.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..09235095d1d9917ced66d8db799b8d245e913184
+--- /dev/null
++++ b/crates/aionui-session/src/backend/codex_permissions.rs
+@@ -0,0 +1,608 @@
++//! Per-session permission state shared with the app-server reader. The server
++//! acknowledges a write separately from notifying the effective settings. An
++//! identical update can be acknowledged without a new notification.
++
++use super::{APPROVALS_REVIEWER, BackendError, codex_perm};
++use serde_json::Value;
++use std::sync::Arc;
++use std::sync::atomic::{AtomicU64, Ordering};
++use std::time::Duration;
++use tokio::sync::{Mutex, MutexGuard, watch};
++
++pub(super) struct ModeGate {
++    state: watch::Sender<State>,
++    pub(super) writes: Mutex<()>,
++    pub(super) timeout_ms: AtomicU64,
++}
++
++/// What the request that opens a thread asked for, kept to hold codex's answer against it. A field we didn't send is `None`.
++#[derive(Default)]
++struct Asked {
++    policy: Option<String>,
++    reviewer: Option<String>,
++    sandbox: Option<&'static str>,
++}
++
++impl Asked {
++    fn from_params(params: &Value) -> Self {
++        let text = |field: &str| params[field].as_str().map(str::to_owned);
++        Self {
++            policy: text("approvalPolicy"),
++            reviewer: text("approvalsReviewer"),
++            sandbox: params["sandbox"].as_str().map(|mode| match mode {
++                "read-only" => "readOnly",
++                "danger-full-access" => "dangerFullAccess",
++                _ => "workspaceWrite",
++            }),
++        }
++    }
++
++    /// Whether `settings` name something else than was asked for. A field that's left out (an older CLI) contradicts nothing; it also
++    /// confirms nothing, see `verified`.
++    fn contradicted_by(&self, settings: &Value, sandbox: &str) -> bool {
++        let differs =
++            |asked: Option<&str>, got: &Value| asked.is_some_and(|a| !got.is_null() && got.as_str() != Some(a));
++        let got = &settings[sandbox];
++        let kind = if got.is_object() { &got["type"] } else { got };
++        differs(self.policy.as_deref(), &settings["approvalPolicy"])
++            || differs(self.reviewer.as_deref(), &settings["approvalsReviewer"])
++            || (!self.narrowed_by(settings, sandbox) && differs(self.sandbox, kind))
++    }
++}
++
++impl Asked {
++    /// The one other answer that's in order: Windows without codex's own sandbox set up answers `workspace-write` with `readOnly`,
++    /// which allows less (recorded from codex-cli 0.179.0 `thread/start`, `thread/resume` and `thread/fork`, empty config.toml). Text
++    /// may go out, but nobody asked for read-only, so it doesn't make the thread a guarded one.
++    fn narrowed_by(&self, settings: &Value, sandbox: &str) -> bool {
++        self.sandbox == Some("workspaceWrite") && settings[sandbox]["type"] == "readOnly"
++    }
++}
++
++#[derive(Default)]
++struct State {
++    reader: u64,
++    detached: bool,
++    ticket: u64,
++    requested: Option<String>,
++    opening: Option<(u64, Option<String>)>,
++    asked: Asked,
++    // Codex named other settings than the ones the thread was opened with. Only looked at while nobody switched the mode: a switch has
++    // to be confirmed itself.
++    contradicted: bool,
++    // The request that opens the thread was refused, or the process ended before it answered.
++    open_failed: bool,
++    pending: Option<u64>,
++    accepted: bool,
++    rejected: bool,
++    // A fully verified effective profile, bound to the server thread that reported it.
++    effective: Option<(String, String)>,
++}
++
++impl State {
++    // Retain the target for resume, never the old process's confirmation.
++    fn forget_effective(&mut self) {
++        if let Some((_, profile)) = self.effective.take()
++            && self.requested.is_none()
++        {
++            self.requested = Some(profile);
++            self.accepted = true;
++        }
++    }
++
++    fn confirmed(&self, tid: &str) -> Option<&str> {
++        if self.detached || self.opening.is_some() || self.pending.is_some() || self.rejected {
++            return None;
++        }
++        let (thread, profile) = self.effective.as_ref()?;
++        if thread != tid || self.requested.as_ref().is_some_and(|p| !self.accepted || p != profile) {
++            return None;
++        }
++        Some(profile)
++    }
++}
++
++/// A suspended reader can be cancelled without reaching EOF. Its late drop
++/// must not invalidate the settings of a new connection.
++pub(super) struct ReaderPermissions {
++    pub(super) gate: Arc<ModeGate>,
++    reader: u64,
++}
++
++impl Drop for ReaderPermissions {
++    fn drop(&mut self) {
++        self.gate.state.send_if_modified(|s| {
++            if s.reader != self.reader {
++                return false;
++            }
++            // The previous profile is a resume target only. Losing the transport
++            // does not itself constitute refusal of an acknowledged switch.
++            s.detached = true;
++            if s.opening.take().is_some() {
++                s.open_failed = true;
++            }
++            true
++        });
++    }
++}
++
++impl Default for ModeGate {
++    fn default() -> Self {
++        Self {
++            state: watch::channel(State::default()).0,
++            writes: Mutex::new(()),
++            timeout_ms: AtomicU64::new(10_000),
++        }
++    }
++}
++
++fn verified(settings: &Value, opening: bool) -> Option<String> {
++    let sandbox = settings[if opening { "sandbox" } else { "sandboxPolicy" }]["type"].as_str()?;
++    let built_in = match sandbox {
++        "readOnly" => ":read-only",
++        "workspaceWrite" => ":workspace",
++        "dangerFullAccess" => ":danger-full-access",
++        _ => return None,
++    };
++    let profile = match &settings["activePermissionProfile"] {
++        Value::Null if opening => built_in,
++        p => p["id"].as_str()?,
++    };
++    if profile != built_in
++        && (matches!(profile, ":read-only" | ":workspace" | ":danger-full-access")
++            || !profile.starts_with(':')
++            || profile.len() < 2
++            || built_in == ":danger-full-access")
++    {
++        return None;
++    }
++    (settings["approvalPolicy"] == codex_perm::approval_policy_for(profile)
++        && settings["approvalsReviewer"] == APPROVALS_REVIEWER)
++        .then(|| profile.to_owned())
++}
++
++fn warn_contradicted(settings: &Value, sandbox: &str) {
++    tracing::warn!(
++        approval_policy = %settings["approvalPolicy"],
++        reviewer = %settings["approvalsReviewer"],
++        sandbox = %settings[sandbox]["type"],
++        "codex works with other permission settings than the thread was opened with; no text is sent until they match"
++    );
++}
++
++impl ModeGate {
++    pub(super) fn attach_reader(self: &Arc<Self>) -> ReaderPermissions {
++        let mut reader = 0;
++        self.state.send_modify(|s| {
++            s.detached = true;
++            s.reader += 1;
++            reader = s.reader;
++        });
++        ReaderPermissions {
++            gate: self.clone(),
++            reader,
++        }
++    }
++
++    pub(super) fn request(&self, profile: &str) -> u64 {
++        let mut ticket = 0;
++        self.state.send_modify(|s| {
++            s.ticket += 1;
++            ticket = s.ticket;
++            // An outstanding write may still change the server. Never use an
++            // older cached setting to approve the new write in that case.
++            if s.pending.take().is_some()
++                || s.requested
++                    .as_ref()
++                    .is_some_and(|p| !s.accepted || s.effective.as_ref().is_none_or(|(_, effective)| p != effective))
++            {
++                s.effective = None;
++            }
++            s.requested = Some(profile.to_owned());
++            s.accepted = false;
++            s.rejected = false;
++        });
++        ticket
++    }
++
++    pub(super) fn current(&self, ticket: u64) -> bool {
++        self.state.borrow().ticket == ticket
++    }
++
++    pub(super) fn register(&self, ticket: u64, id: u64, profile: &str) -> bool {
++        self.state.send_if_modified(|s| {
++            if ticket != s.ticket {
++                return false;
++            }
++            s.requested = Some(profile.to_owned());
++            s.pending = Some(id);
++            s.accepted = false;
++            true
++        })
++    }
++
++    pub(super) fn wake_profile(&self) -> Option<String> {
++        let s = self.state.borrow();
++        if let Some(target) = s.requested.as_ref()
++            && (s.rejected || !s.accepted || s.effective.as_ref().is_none_or(|(_, p)| p != target))
++        {
++            // A refused or unanswered request can never reopen a more permissive thread.
++            return Some(":read-only".to_owned());
++        }
++        s.requested
++            .clone()
++            .or_else(|| s.effective.as_ref().map(|(_, profile)| profile.clone()))
++    }
++
++    // Only tests ask until the core lets guarded chats take mail from other people.
++    #[cfg_attr(not(test), expect(dead_code))]
++    pub(super) fn confirmed_read_only(&self, tid: &str) -> bool {
++        self.state.borrow().confirmed(tid) == Some(":read-only")
++    }
++
++    pub(super) fn send_error(&self, error: BackendError) -> BackendError {
++        let s = self.state.borrow();
++        if s.requested.is_some() && s.effective.as_ref().is_none_or(|(tid, _)| s.confirmed(tid).is_none()) {
++            BackendError::PermissionModeUnconfirmed
++        } else {
++            error
++        }
++    }
++
++    /// To be called before the request goes out; `params` are what it sends.
++    pub(super) fn open(&self, id: u64, thread: Option<&str>, params: &Value) {
++        self.state.send_modify(|s| {
++            s.forget_effective();
++            s.opening = Some((id, thread.map(str::to_owned)));
++            s.asked = Asked::from_params(params);
++            s.contradicted = false;
++            s.open_failed = false;
++        });
++    }
++
++    pub(super) fn response(&self, id: u64, frame: &Value) {
++        self.state.send_if_modified(|s| {
++            let success = frame["result"].is_object() && frame.get("error").is_none();
++            if s.pending == Some(id) {
++                s.pending = None;
++                s.accepted = success;
++                s.rejected = !success;
++                return true;
++            }
++            if s.opening.as_ref().is_some_and(|(rpc, _)| *rpc == id) {
++                let (_, expected) = s.opening.take().unwrap();
++                let result = &frame["result"];
++                if !success {
++                    s.open_failed = true;
++                    return true;
++                }
++                let thread = result["thread"]["id"].as_str();
++                let other = expected.is_some() && thread.is_some() && thread != expected.as_deref();
++                s.contradicted = other || s.asked.contradicted_by(result, "sandbox");
++                if let Some(thread) = thread.filter(|_| !other) {
++                    s.effective = verified(result, true)
++                        .filter(|_| !s.contradicted && !s.asked.narrowed_by(result, "sandbox"))
++                        .map(|p| (thread.to_owned(), p));
++                    s.detached = false;
++                }
++                if s.contradicted {
++                    warn_contradicted(result, "sandbox");
++                }
++                return true;
++            }
++            false
++        });
++    }
++
++    pub(super) fn settings(&self, bound: Option<&str>, params: &Value) -> bool {
++        let Some(tid) = params["threadId"].as_str().filter(|id| Some(*id) == bound) else {
++            return false;
++        };
++        let profile = verified(&params["threadSettings"], false);
++        let mut publish = true;
++        self.state.send_modify(|s| {
++            if s.pending.is_some() || s.rejected || s.requested.as_ref().is_some_and(|p| Some(p) != profile.as_ref()) {
++                publish = false;
++                s.effective = None;
++            } else {
++                if s.requested.is_none() {
++                    let settings = &params["threadSettings"];
++                    if s.asked.contradicted_by(settings, "sandboxPolicy") {
++                        s.contradicted = true;
++                        warn_contradicted(settings, "sandboxPolicy");
++                    } else if profile.is_some() {
++                        s.contradicted = false;
++                    }
++                }
++                let narrowed = s.asked.narrowed_by(&params["threadSettings"], "sandboxPolicy");
++                s.effective = profile
++                    .filter(|_| s.requested.is_some() || (!s.contradicted && !narrowed))
++                    .map(|p| (tid.to_owned(), p));
++                s.detached = false;
++            }
++        });
++        publish
++    }
++
++    /// Holds a thread's text back until codex has answered the request that opens it: a resume knows its thread before that, so its
++    /// first text would go out unchecked. Takes no longer than a new thread's own wait. A requested mode has its own wait in `permit`.
++    async fn answered(&self) -> Result<(), BackendError> {
++        let mut state = self.state.subscribe();
++        let budget = super::super::handshake_budget();
++        let answered = state.wait_for(|s| s.opening.is_none() || s.requested.is_some());
++        match tokio::time::timeout(budget, answered).await {
++            Ok(Ok(_)) => Ok(()),
++            _ => Err(BackendError::HandshakeTimeout(format!(
++                "codex didn't answer the request to open the thread within {budget:?}"
++            ))),
++        }
++    }
++
++    /// Lets one text through. A switched mode must be confirmed. Before any switch, codex's answer must not contradict what the thread
++    /// was opened with; an answer that leaves something out is enough here, but the thread never counts as guarded by it.
++    pub(super) async fn permit(&self, tid: &str) -> Result<MutexGuard<'_, ()>, BackendError> {
++        self.answered().await?;
++        let mut state = self.state.subscribe();
++        let wait = async {
++            loop {
++                let write = self.writes.lock().await;
++                {
++                    let s = state.borrow_and_update();
++                    if s.rejected {
++                        return Err(BackendError::PermissionModeUnconfirmed);
++                    }
++                    if s.open_failed {
++                        return Err(BackendError::Transport("codex did not open the thread".into()));
++                    }
++                    if (s.requested.is_none() && s.opening.is_none() && !s.contradicted) || s.confirmed(tid).is_some() {
++                        return Ok(write);
++                    }
++                }
++                drop(write);
++                state
++                    .changed()
++                    .await
++                    .map_err(|_| BackendError::PermissionModeUnconfirmed)?;
++            }
++        };
++        tokio::time::timeout(Duration::from_millis(self.timeout_ms.load(Ordering::Relaxed)), wait)
++            .await
++            .unwrap_or(Err(BackendError::PermissionModeUnconfirmed))
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use serde_json::json;
++
++    fn opened() -> Value {
++        json!({"result":{"thread":{"id":"chat"},"approvalPolicy":"on-request",
++            "approvalsReviewer":"user","sandbox":{"type":"readOnly","networkAccess":false}}})
++    }
++
++    fn confirmed() -> ModeGate {
++        let gate = ModeGate::default();
++        gate.open(1, Some("chat"), &Value::Null);
++        gate.response(1, &opened());
++        assert!(gate.confirmed_read_only("chat"));
++        gate
++    }
++
++    #[test]
++    fn only_a_matching_read_only_sandbox_user_and_policy_can_be_guarded() {
++        for (pointer, value) in [
++            ("/result/approvalPolicy", json!("never")),
++            ("/result/approvalsReviewer", json!("auto_review")),
++            ("/result/sandbox/type", json!("workspaceWrite")),
++            ("/result/sandbox/type", json!("dangerFullAccess")),
++            ("/result/sandbox/type", json!("unknown")),
++            ("/result/approvalsReviewer", Value::Null),
++        ] {
++            let gate = ModeGate::default();
++            let mut wrong = opened();
++            *wrong.pointer_mut(pointer).unwrap() = value;
++            gate.open(1, Some("chat"), &Value::Null);
++            gate.response(1, &wrong);
++            assert!(!gate.confirmed_read_only("chat"), "{pointer}");
++        }
++        assert!(!confirmed().confirmed_read_only("other"));
++    }
++
++    #[test]
++    fn a_pending_switch_is_unguarded_even_before_the_wire_write() {
++        let gate = confirmed();
++        let ticket = gate.request(":workspace");
++        assert!(!gate.confirmed_read_only("chat"));
++        assert!(gate.register(ticket, 2, ":workspace"));
++        gate.response(2, &json!({"result":{}}));
++        assert!(!gate.confirmed_read_only("chat"));
++        assert!(gate.settings(
++            Some("chat"),
++            &json!({"threadId":"chat","threadSettings":{
++                "activePermissionProfile":{"id":":workspace"},"approvalPolicy":"on-request",
++                "approvalsReviewer":"user","sandboxPolicy":{"type":"workspaceWrite"}
++            }})
++        ));
++        assert!(!gate.confirmed_read_only("chat"));
++    }
++
++    #[test]
++    fn a_refused_switch_is_unguarded_and_cannot_reopen_in_full_access() {
++        let gate = confirmed();
++        let ticket = gate.request(":danger-full-access");
++        assert!(gate.register(ticket, 2, ":danger-full-access"));
++        gate.response(2, &json!({"error":{"code":-32600}}));
++        assert!(!gate.confirmed_read_only("chat"));
++        assert_eq!(gate.wake_profile().as_deref(), Some(":read-only"));
++        assert_eq!(
++            gate.send_error(BackendError::Transport("gone".into())),
++            BackendError::PermissionModeUnconfirmed
++        );
++    }
++
++    #[test]
++    fn disconnect_revokes_confirmation_even_when_the_resume_anchor_survives() {
++        let gate = Arc::new(ModeGate::default());
++        let old = gate.attach_reader();
++        gate.open(1, Some("chat"), &Value::Null);
++        gate.response(1, &opened());
++        assert!(gate.confirmed_read_only("chat"));
++        let new = gate.attach_reader();
++        assert!(!gate.confirmed_read_only("chat"));
++        gate.open(2, Some("chat"), &Value::Null);
++        gate.response(2, &opened());
++        drop(old);
++        assert!(gate.confirmed_read_only("chat"));
++        drop(new);
++        assert!(!gate.confirmed_read_only("chat"));
++        assert_eq!(gate.wake_profile().as_deref(), Some(":read-only"));
++    }
++
++    #[test]
++    fn reconnect_requires_fresh_confirmation_on_the_bound_thread() {
++        let gate = confirmed();
++        gate.open(2, Some("chat"), &Value::Null);
++        assert!(!gate.confirmed_read_only("chat"));
++        gate.response(1, &opened());
++        assert!(!gate.confirmed_read_only("chat"));
++        gate.response(2, &opened());
++        assert!(gate.confirmed_read_only("chat"));
++    }
++
++    #[test]
++    fn an_unknown_profile_in_a_read_only_sandbox_is_not_guarded() {
++        let gate = ModeGate::default();
++        let mut other = opened();
++        other["result"]["activePermissionProfile"] = json!({"id":":new-profile"});
++        gate.open(1, Some("chat"), &Value::Null);
++        gate.response(1, &other);
++        assert!(!gate.confirmed_read_only("chat"));
++    }
++
++    fn asked(sandbox: &str) -> Value {
++        json!({"approvalPolicy":"on-request","approvalsReviewer":"user","sandbox":sandbox})
++    }
++
++    /// Recorded from codex-cli 0.179.0 (signed out, throwaway CODEX_HOME): the same on `thread/start`, `thread/resume` and
++    /// `thread/fork`; the second is Windows without codex's sandbox set up.
++    #[tokio::test]
++    async fn the_installed_cli_s_answers_let_the_first_text_through() {
++        for (sandbox, policy, answer) in [
++            (
++                "workspace-write",
++                "on-request",
++                json!({"type":"workspaceWrite","networkAccess":false}),
++            ),
++            (
++                "workspace-write",
++                "on-request",
++                json!({"type":"readOnly","networkAccess":false}),
++            ),
++            (
++                "read-only",
++                "on-request",
++                json!({"type":"readOnly","networkAccess":false}),
++            ),
++            ("danger-full-access", "never", json!({"type":"dangerFullAccess"})),
++        ] {
++            let gate = ModeGate::default();
++            let mut params = asked(sandbox);
++            params["approvalPolicy"] = json!(policy);
++            gate.open(1, Some("chat"), &params);
++            let result = json!({"thread":{"id":"chat"},"approvalPolicy":policy,"approvalsReviewer":"user","sandbox":answer,
++                "activePermissionProfile":null});
++            gate.response(1, &json!({"result":result}));
++            assert!(gate.permit("chat").await.is_ok(), "{sandbox}: {answer}");
++            assert_eq!(
++                gate.confirmed_read_only("chat"),
++                sandbox == "read-only",
++                "{sandbox}: {answer}"
++            );
++        }
++    }
++
++    /// Read-only that nobody asked for lets text through and never guards, whether codex names it at once or later. Asked for and
++    /// confirmed, it does.
++    #[tokio::test]
++    async fn a_stricter_sandbox_than_asked_for_runs_unguarded_until_read_only_is_asked_for() {
++        let gate = ModeGate::default();
++        gate.open(1, Some("chat"), &asked("workspace-write"));
++        gate.response(1, &opened());
++        let settings = json!({"threadId":"chat","threadSettings":{"approvalPolicy":"on-request","approvalsReviewer":"user",
++            "sandboxPolicy":{"type":"readOnly"},"activePermissionProfile":{"id":":read-only"}}});
++        for _ in 0..2 {
++            assert!(gate.permit("chat").await.is_ok());
++            assert!(!gate.confirmed_read_only("chat"));
++            assert_eq!(gate.wake_profile(), None);
++            assert!(gate.settings(Some("chat"), &settings));
++        }
++        let ticket = gate.request(":read-only");
++        assert!(gate.register(ticket, 2, ":read-only"));
++        gate.response(2, &json!({"result":{}}));
++        gate.settings(Some("chat"), &settings);
++        assert!(gate.confirmed_read_only("chat"));
++    }
++
++    #[tokio::test]
++    async fn a_looser_sandbox_than_asked_for_is_refused() {
++        for (sandbox, answer) in [
++            ("read-only", "workspaceWrite"),
++            ("read-only", "dangerFullAccess"),
++            ("workspace-write", "dangerFullAccess"),
++            ("workspace-write", "somethingNew"),
++        ] {
++            let gate = ModeGate::default();
++            gate.timeout_ms.store(10, Ordering::Relaxed);
++            gate.open(1, Some("chat"), &asked(sandbox));
++            let mut reply = opened();
++            reply["result"]["sandbox"]["type"] = json!(answer);
++            gate.response(1, &reply);
++            assert_eq!(
++                gate.permit("chat").await.err(),
++                Some(BackendError::PermissionModeUnconfirmed),
++                "{sandbox}: {answer}"
++            );
++        }
++    }
++
++    #[test]
++    fn a_contradicted_opening_is_never_what_the_chat_wakes_in() {
++        let gate = ModeGate::default();
++        gate.open(1, Some("chat"), &asked("workspace-write"));
++        let result = json!({"thread":{"id":"chat"},"approvalPolicy":"never","approvalsReviewer":"user",
++            "sandbox":{"type":"dangerFullAccess"}});
++        gate.response(1, &json!({"result":result}));
++        assert_eq!(gate.wake_profile(), None);
++        let settings = json!({"threadId":"chat","threadSettings":{"approvalPolicy":"never","approvalsReviewer":"user",
++            "sandboxPolicy":{"type":"dangerFullAccess"},"activePermissionProfile":{"id":":danger-full-access"}}});
++        gate.settings(Some("chat"), &settings);
++        assert_eq!(gate.wake_profile(), None);
++    }
++
++    #[tokio::test]
++    async fn an_answer_for_another_thread_or_a_lost_process_lets_nothing_through() {
++        let gate = Arc::new(ModeGate::default());
++        gate.timeout_ms.store(10, Ordering::Relaxed);
++        gate.open(1, Some("other"), &asked("read-only"));
++        gate.response(1, &opened());
++        assert_eq!(
++            gate.permit("other").await.err(),
++            Some(BackendError::PermissionModeUnconfirmed)
++        );
++        let reader = gate.attach_reader();
++        gate.open(2, Some("chat"), &asked("read-only"));
++        drop(reader);
++        assert!(matches!(gate.permit("chat").await, Err(BackendError::Transport(_))));
++    }
++
++    #[tokio::test(start_paused = true)]
++    async fn an_opening_that_s_never_answered_ends_like_any_handshake() {
++        let gate = ModeGate::default();
++        gate.open(1, Some("chat"), &asked("read-only"));
++        assert!(matches!(
++            gate.permit("chat").await,
++            Err(BackendError::HandshakeTimeout(_))
++        ));
++    }
++}
+diff --git a/crates/aionui-session/src/backend/codex_title.rs b/crates/aionui-session/src/backend/codex_title.rs
+index 6e0dff74d26caa5f8f57c15ef39f0d5aff9f7725..9e5017ffc5895ccbcd787f00abceaba10be38974 100644
+--- a/crates/aionui-session/src/backend/codex_title.rs
++++ b/crates/aionui-session/src/backend/codex_title.rs
+@@ -64,9 +64,9 @@ const TITLE_TIMEOUT_SECS: u64 = 60;
+ ///
+ /// The process is force-terminated on EVERY exit path — this is a throwaway
+ /// session with no reason to outlive the call.
+-pub(crate) async fn generate_title(io: Box<dyn AgentIo>, req: &TitleRequest) -> Option<String> {
++pub(crate) async fn generate_title(io: Box<dyn AgentIo>, req: &TitleRequest, cwd: &str) -> Option<String> {
+     let timeout = std::time::Duration::from_secs(TITLE_TIMEOUT_SECS);
+-    let outcome = tokio::time::timeout(timeout, run_exchange(io.as_ref(), req)).await;
++    let outcome = tokio::time::timeout(timeout, run_exchange(io.as_ref(), req, cwd)).await;
+     io.terminate().await;
+     match outcome {
+         Ok(title) => title,
+@@ -80,7 +80,7 @@ pub(crate) async fn generate_title(io: Box<dyn AgentIo>, req: &TitleRequest) ->
+     }
+ }
+ 
+-async fn run_exchange(io: &dyn AgentIo, req: &TitleRequest) -> Option<String> {
++async fn run_exchange(io: &dyn AgentIo, req: &TitleRequest, cwd: &str) -> Option<String> {
+     let (mut stdin, stdout) = io.take_stdio().await?;
+     let mut lines = BufReader::new(stdout).lines();
+ 
+@@ -89,33 +89,60 @@ async fn run_exchange(io: &dyn AgentIo, req: &TitleRequest) -> Option<String> {
+         &json!({
+             "id": 1,
+             "method": "initialize",
+-            "params": { "clientInfo": { "name": "aionui-title", "version": "1" } },
++            "params": { "clientInfo": { "name": "aionui-title", "version": "1" }, "capabilities":{"experimentalApi":true} },
+         }),
+     )
+     .await?;
+     read_response(&mut lines, 1).await?;
+     write_frame(&mut stdin, &json!({ "method": "initialized", "params": {} })).await?;
+ 
++    write_frame(
++        &mut stdin,
++        &json!({
++            "id": 4, "method": "config/read", "params": { "includeLayers": false, "cwd": cwd }
++        }),
++    )
++    .await?;
++    let config = read_response(&mut lines, 4).await?;
++    let servers = config.pointer("/config/mcp_servers")?.as_object()?;
++    // An empty object alone merges with the user's servers. Disable each name.
++    let disabled: serde_json::Map<String, Value> = servers
++        .keys()
++        .map(|name| (name.to_owned(), json!({"enabled":false})))
++        .collect();
+     let mut params = json!({
+-        // Live-verified: an ephemeral thread writes no rollout file and no
+-        // session_index entry, so this never pollutes `codex resume`.
+-        "ephemeral": true,
++        "cwd":cwd,
++        "ephemeral":true,
+         "baseInstructions": TITLE_INSTRUCTIONS,
++        "approvalPolicy":"never", "approvalsReviewer":"user", "sandbox":"read-only",
++        "config":{
++            "web_search":"disabled",
++            "sandbox_workspace_write":{"network_access":false},
++            "mcp_servers": disabled,
++            "features":{
++                "shell_tool":false, "unified_exec":false, "apps":false, "plugins":false,
++                "remote_plugin":false, "hooks":false, "multi_agent":false, "goals":false,
++                "image_generation":false, "browser_use":false, "computer_use":false,
++                "tool_suggest":false, "model_catalog_lookup":false, "sleep_tool":false,
++                "workspace_dependencies":false, "code_mode_host":false
++            }
++        }
+     });
+     if let Some(model) = &req.model {
+         params["model"] = json!(model);
+     }
+-    write_frame(
+-        &mut stdin,
+-        &json!({ "id": 2, "method": "thread/start", "params": params }),
+-    )
+-    .await?;
+-    let thread_id = read_response(&mut lines, 2)
+-        .await?
+-        .get("thread")
+-        .and_then(|t| t.get("id"))
+-        .and_then(Value::as_str)?
+-        .to_string();
++    write_frame(&mut stdin, &json!({"id":2, "method":"thread/start", "params":params})).await?;
++    let opened = read_response(&mut lines, 2).await?;
++    if opened["approvalPolicy"] != "never"
++        || opened["approvalsReviewer"] != "user"
++        || opened["sandbox"]["type"] != "readOnly"
++        || opened["sandbox"]["networkAccess"] != false
++        || opened["thread"]["ephemeral"] != true
++        || opened["cwd"] != cwd
++    {
++        return None;
++    }
++    let thread_id = opened["thread"]["id"].as_str().filter(|id| !id.is_empty())?;
+ 
+     write_frame(
+         &mut stdin,
+@@ -130,7 +157,7 @@ async fn run_exchange(io: &dyn AgentIo, req: &TitleRequest) -> Option<String> {
+     )
+     .await?;
+ 
+-    read_agent_message(&mut lines).await
++    read_agent_message(&mut lines, thread_id).await
+ }
+ 
+ async fn write_frame(stdin: &mut aionui_process::BoxedStdin, frame: &Value) -> Option<()> {
+@@ -148,51 +175,73 @@ where
+     R: tokio::io::AsyncBufRead + Unpin,
+ {
+     while let Ok(Some(line)) = lines.next_line().await {
+-        let Ok(frame) = serde_json::from_str::<Value>(&line) else {
+-            continue;
+-        };
++        let frame = serde_json::from_str::<Value>(&line).ok()?;
++        if frame.get("method").is_some() && frame.get("id").is_some() {
++            return None;
++        }
+         if frame.get("id").and_then(Value::as_u64) == Some(id) {
+-            return frame.get("result").cloned();
++            return frame.get("result").filter(|_| frame.get("error").is_none()).cloned();
+         }
+     }
+     None
+ }
+ 
+ /// The title rides the completed `agentMessage` item's `text`.
+-async fn read_agent_message<R>(lines: &mut tokio::io::Lines<R>) -> Option<String>
++async fn read_agent_message<R>(lines: &mut tokio::io::Lines<R>, thread: &str) -> Option<String>
+ where
+     R: tokio::io::AsyncBufRead + Unpin,
+ {
++    let mut title = None;
+     while let Ok(Some(line)) = lines.next_line().await {
+-        let Ok(frame) = serde_json::from_str::<Value>(&line) else {
+-            continue;
+-        };
+-        if frame.get("method").and_then(Value::as_str) != Some("item/completed") {
+-            continue;
++        let frame = serde_json::from_str::<Value>(&line).ok()?;
++        if frame.get("error").is_some() || (frame.get("id").is_some() && frame.get("method").is_some()) {
++            return None;
+         }
+-        let item = frame.get("params").and_then(|p| p.get("item"));
+-        if item.and_then(|i| i.get("type")).and_then(Value::as_str) != Some("agentMessage") {
+-            continue;
+-        }
+-        let text = item
+-            .and_then(|i| i.get("text"))
+-            .and_then(Value::as_str)
+-            .map(str::trim)
+-            .unwrap_or("");
+-        if !text.is_empty() {
+-            return Some(text.to_string());
++        let params = &frame["params"];
++        match frame["method"].as_str() {
++            Some("item/started" | "item/completed") => {
++                if params["threadId"] != thread {
++                    return None;
++                }
++                let item = &params["item"];
++                match item["type"].as_str()? {
++                    "userMessage" | "reasoning" => {}
++                    "agentMessage" => {
++                        if frame["method"] == "item/completed" {
++                            title = plain_title(item["text"].as_str()?);
++                        }
++                    }
++                    _ => return None,
++                }
++            }
++            Some("turn/completed") => {
++                return (params["threadId"] == thread && params["turn"]["status"] == "completed")
++                    .then_some(title)
++                    .flatten();
++            }
++            Some("error" | "thread/settings/updated") => return None,
++            _ => {}
+         }
+     }
+     None
+ }
+ 
++fn plain_title(raw: &str) -> Option<String> {
++    let line: String = raw.trim().split(['\r','\n','\u{85}','\u{2028}','\u{2029}']).next()?
++        .chars().filter(|c| !c.is_control() &&
++            !matches!(*c, '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
++        .take(80).collect();
++    let title = line.trim();
++    (!title.is_empty() && !title.contains(['<', '>']) && !title.contains("](")).then(|| title.to_owned())
++}
++
+ /// Where a title run gets its throwaway io. Production spawns a fresh
+ /// `codex app-server`; tests replay scripted frames. Injected (rather than
+ /// spawning inline) so the latch state machine is testable without a process.
+ #[async_trait::async_trait]
+ pub(crate) trait TitleIoSource: Send + Sync {
+     /// A brand-new io for ONE title run, or `None` if it could not be opened.
+-    async fn open(&self) -> Option<Box<dyn AgentIo>>;
++    async fn open(&self, cwd: &str) -> Option<Box<dyn AgentIo>>;
+ }
+ 
+ /// Max title runs per session (initial try + retries), mirroring the claude
+@@ -211,6 +260,63 @@ const MAX_CONCURRENT_TITLE_RUNS: usize = 2;
+ static TITLE_SLOTS: std::sync::LazyLock<tokio::sync::Semaphore> =
+     std::sync::LazyLock::new(|| tokio::sync::Semaphore::new(MAX_CONCURRENT_TITLE_RUNS));
+ 
++/// AionDX core-0044: all a title process is given: which chat it's for (AionDX's launcher picks the account by it), where codex and its
++/// sign-in are, what the system needs to start a program, and the way to the network. Everything else the core or the chat has stays
++/// out: tokens, keys, project settings. So a user whose only sign-in is a key in the environment keeps the placeholder title.
++const TITLE_ENVIRONMENT: &[&str] = &[
++    "AIONDX_CONVERSATION_ID",
++    "AIONUI_CONVERSATION_ID",
++    "AIONDX_DATA_DIR",
++    "CODEX_HOME",
++    "PATH",
++    "HOME",
++    "USER",
++    "USERPROFILE",
++    "APPDATA",
++    "LOCALAPPDATA",
++    "PROGRAMDATA",
++    "SYSTEMROOT",
++    "SYSTEMDRIVE",
++    "WINDIR",
++    "COMSPEC",
++    "PATHEXT",
++    "TEMP",
++    "TMP",
++    "TMPDIR",
++    "XDG_RUNTIME_DIR",
++    "DBUS_SESSION_BUS_ADDRESS",
++    "HTTP_PROXY",
++    "HTTPS_PROXY",
++    "ALL_PROXY",
++    "NO_PROXY",
++    "SSL_CERT_FILE",
++    "SSL_CERT_DIR",
++    "CODEX_CA_CERTIFICATE",
++];
++
++/// Picks [`TITLE_ENVIRONMENT`] out of the chat's own variables, else out of the core's (`inherited`).
++fn title_environment(
++    chat: &[aionui_common::EnvVar],
++    inherited: impl Fn(&str) -> Option<String>,
++) -> Vec<aionui_common::EnvVar> {
++    TITLE_ENVIRONMENT
++        .iter()
++        .flat_map(|name| {
++            // names have one case on Windows; elsewhere the proxy ones are also written in lower case
++            let lower = name.ends_with("_PROXY").then(|| name.to_ascii_lowercase());
++            [Some((*name).to_owned()), lower.filter(|_| !cfg!(windows))]
++        })
++        .flatten()
++        .filter_map(|name| {
++            let same =
++                |e: &&aionui_common::EnvVar| e.name == name || (cfg!(windows) && e.name.eq_ignore_ascii_case(&name));
++            let value = chat.iter().rfind(same).map(|e| e.value.clone());
++            let value = value.or_else(|| inherited(&name))?;
++            Some(aionui_common::EnvVar { name, value })
++        })
++        .collect()
++}
++
+ /// Production source: spawn a THROWAWAY `codex app-server` for one title run,
+ /// with the same command/env/cwd as the user's session (so it inherits the same
+ /// codex credentials and config) but a separate process — the isolation this
+@@ -228,12 +334,24 @@ impl SpawnedTitleIo {
+ 
+ #[async_trait::async_trait]
+ impl TitleIoSource for SpawnedTitleIo {
+-    async fn open(&self) -> Option<Box<dyn AgentIo>> {
+-        match self
+-            .spawner
+-            .spawn(self.command.clone(), &[], "aionui-session-title")
+-            .await
+-        {
++    async fn open(&self, cwd: &str) -> Option<Box<dyn AgentIo>> {
++        let mut command = self.command.clone();
++        command.cwd = Some(cwd.to_owned());
++        command.args = [
++            "app-server",
++            "-c",
++            "shell_environment_policy.inherit=\"none\"",
++            "-c",
++            "features.apps=false",
++            "-c",
++            "features.plugins=false",
++            "-c",
++            "features.hooks=false",
++        ]
++        .map(str::to_owned)
++        .to_vec();
++        command.env = title_environment(&command.env, |name| std::env::var(name).ok());
++        match self.spawner.spawn_isolated(command, "aionui-session-title").await {
+             Ok(proc) => Some(Box::new(crate::adapter::ManagedProcessIo::new(proc))),
+             Err(e) => {
+                 tracing::warn!(error = %e, "codex title process spawn failed");
+@@ -252,7 +370,7 @@ pub(crate) struct NoTitleIo;
+ #[cfg(any(test, feature = "test-support"))]
+ #[async_trait::async_trait]
+ impl TitleIoSource for NoTitleIo {
+-    async fn open(&self) -> Option<Box<dyn AgentIo>> {
++    async fn open(&self, _cwd: &str) -> Option<Box<dyn AgentIo>> {
+         None
+     }
+ }
+@@ -358,13 +476,13 @@ impl TitleGen {
+             // Queue behind the process-wide cap BEFORE opening anything, so a
+             // burst of conversations cannot spawn one codex each at once.
+             let _slot = TITLE_SLOTS.acquire().await;
+-            let title = match this.source.open().await {
+-                Some(io) => generate_title(io, &TitleRequest { description, model }).await,
+-                None => {
+-                    tracing::warn!(session_id, "codex title generation could not start a process");
+-                    None
+-                }
+-            };
++            let title = async {
++                let scratch = tempfile::Builder::new().prefix("aion-title-").tempdir().ok()?;
++                let cwd = scratch.path().to_str()?;
++                let io = this.source.open(cwd).await?;
++                generate_title(io, &TitleRequest { description, model }, cwd).await
++            }
++            .await;
+             this.inflight.store(false, Ordering::SeqCst);
+ 
+             let Some(title) = title else {
+@@ -422,8 +540,13 @@ mod tests {
+ 
+     #[async_trait::async_trait]
+     impl TitleIoSource for ScriptedSource {
+-        async fn open(&self) -> Option<Box<dyn AgentIo>> {
++        async fn open(&self, cwd: &str) -> Option<Box<dyn AgentIo>> {
++            assert_eq!(std::fs::read_dir(cwd).unwrap().count(), 0);
+             let bytes = self.0.lock().unwrap().pop()?;
++            let bytes = String::from_utf8(bytes)
++                .unwrap()
++                .replace("\"/title-fixture\"", &serde_json::to_string(cwd).unwrap())
++                .into_bytes();
+             Some(Box::new(FakeAgentIo::never_exits(bytes)))
+         }
+     }
+@@ -523,11 +646,13 @@ mod tests {
+         concat!(
+             r#"{"id":1,"result":{"userAgent":"codex","codexHome":"/tmp","platformOs":"macos"}}"#,
+             "\n",
+-            r#"{"id":2,"result":{"thread":{"id":"th-1","ephemeral":true,"preview":""}}}"#,
++            r#"{"id":4,"result":{"config":{"mcp_servers":{"test":{"enabled":true}}}}}"#,
++            "\n",
++            r#"{"id":2,"result":{"approvalPolicy":"never","approvalsReviewer":"user","sandbox":{"type":"readOnly","networkAccess":false},"cwd":"/title-fixture","thread":{"id":"th-1","ephemeral":true}}}"#,
+             "\n",
+             r#"{"method":"item/completed","params":{"item":{"type":"agentMessage","id":"msg_1","text":"Fix login bug","phase":"final_answer"},"threadId":"th-1","turnId":"t-1"}}"#,
+             "\n",
+-            r#"{"method":"turn/completed","params":{"threadId":"th-1"}}"#,
++            r#"{"method":"turn/completed","params":{"threadId":"th-1","turn":{"status":"completed"}}}"#,
+             "\n",
+         )
+         .as_bytes()
+@@ -544,6 +669,7 @@ mod tests {
+                 description: "User: my login is broken\n\nAssistant: I fixed the redirect.".to_string(),
+                 model: Some("gpt-5".to_string()),
+             },
++            "/title-fixture",
+         )
+         .await;
+ 
+@@ -559,7 +685,9 @@ mod tests {
+         let handshake = concat!(
+             r#"{"id":1,"result":{"userAgent":"codex","codexHome":"/tmp"}}"#,
+             "\n",
+-            r#"{"id":2,"result":{"thread":{"id":"th-1","ephemeral":true}}}"#,
++            r#"{"id":4,"result":{"config":{"mcp_servers":{"test":{"enabled":true}}}}}"#,
++            "\n",
++            r#"{"id":2,"result":{"approvalPolicy":"never","approvalsReviewer":"user","sandbox":{"type":"readOnly","networkAccess":false},"cwd":"/title-fixture","thread":{"id":"th-1","ephemeral":true}}}"#,
+             "\n",
+         );
+         let fake = FakeAgentIo::never_exits(handshake.as_bytes().to_vec()).with_gated_tail(Vec::new());
+@@ -570,6 +698,7 @@ mod tests {
+                 description: "User: hi\n\nAssistant: hello".to_string(),
+                 model: None,
+             },
++            "/title-fixture",
+         )
+         .await;
+ 
+@@ -589,6 +718,7 @@ mod tests {
+                 description: "User: hi\n\nAssistant: hello".to_string(),
+                 model: Some("gpt-5.4".to_string()),
+             },
++            "/title-fixture",
+         )
+         .await;
+ 
+@@ -603,5 +733,156 @@ mod tests {
+             .unwrap_or_else(|| panic!("no thread/start on the wire: {written}"));
+         assert!(start_frame.contains(r#""ephemeral":true"#), "frame: {start_frame}");
+         assert!(start_frame.contains(r#""model":"gpt-5.4""#), "frame: {start_frame}");
++        let frame: Value = serde_json::from_str(start_frame).unwrap();
++        let params = &frame["params"];
++        assert_eq!(params["cwd"], "/title-fixture");
++        assert_eq!(params["sandbox"], "read-only");
++        assert_eq!(params["approvalPolicy"], "never");
++        assert_eq!(params["approvalsReviewer"], "user");
++        assert_eq!(params["config"]["web_search"], "disabled");
++        assert_eq!(params["config"]["mcp_servers"]["test"]["enabled"], false);
++        assert_eq!(params["config"]["features"]["apps"], false);
++        assert_eq!(params["config"]["sandbox_workspace_write"]["network_access"], false);
++    }
++
++    #[tokio::test]
++    async fn a_weaker_title_thread_receives_no_conversation_text() {
++        for (from, to) in [
++            ("readOnly", "workspaceWrite"),
++            ("\"networkAccess\":false", "\"networkAccess\":true"),
++            ("\"never\"", "\"on-request\""),
++            ("\"user\"", "\"auto_review\""),
++            ("/title-fixture", "/other"),
++            ("\"ephemeral\":true", "\"ephemeral\":false"),
++            ("\"mcp_servers\"", "\"missing\""),
++        ] {
++            let wire = String::from_utf8(scripted_codex()).unwrap().replace(from, to);
++            let fake = FakeAgentIo::never_exits(wire.into_bytes());
++            let captured = fake.captured_stdin();
++            let request = TitleRequest {
++                description: "private prompt".into(),
++                model: None,
++            };
++            assert!(
++                generate_title(Box::new(fake), &request, "/title-fixture")
++                    .await
++                    .is_none(),
++                "{from}"
++            );
++            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
++            let written = String::from_utf8_lossy(&captured.lock().await).to_string();
++            assert!(
++                !written.contains("turn/start") && !written.contains("private prompt"),
++                "{from}"
++            );
++        }
++    }
++
++    #[tokio::test]
++    async fn title_is_plain_text_and_any_tool_item_or_server_request_discards_it() {
++        assert_eq!(plain_title("  First\u{202e} line\nmore").as_deref(), Some("First line"));
++        assert_eq!(plain_title(&"x".repeat(500)).unwrap().len(), 80);
++        assert!(plain_title("[link](file:///x)").is_none());
++        for unexpected in [
++            json!({"method":"item/started","params":{"threadId":"th-1","item":{"type":"fileChange"}}}),
++            json!({"method":"item/completed","params":{"threadId":"th-1","item":{"type":"mcpToolCall"}}}),
++            json!({"method":"item/commandExecution/requestApproval","id":12,"params":{}}),
++        ] {
++            let wire = format!(
++                "{}\n{}\n{}\n",
++                json!({"method":"item/completed","params":{"threadId":"th-1","item":{"type":"agentMessage","text":"candidate"}}}),
++                unexpected,
++                json!({"method":"turn/completed","params":{"threadId":"th-1","turn":{"status":"completed"}}}),
++            );
++            let mut lines = BufReader::new(wire.as_bytes()).lines();
++            assert!(read_agent_message(&mut lines, "th-1").await.is_none());
++        }
++    }
++
++    /// A real child process, started the way a title run starts codex, that prints the names (only the names) of its variables.
++    #[tokio::test]
++    async fn the_title_process_gets_only_the_listed_variables() {
++        let root = tempfile::tempdir().unwrap();
++        let script = root.path().join(if cfg!(windows) { "names.cmd" } else { "names" });
++        let body = if cfg!(windows) {
++            "@echo off\r\nfor /f \"delims==\" %%n in ('set') do @echo %%n\r\necho END\r\n"
++        } else {
++            "#!/bin/sh\nenv | sed 's/=.*//'\necho END\n"
++        };
++        std::fs::write(&script, body).unwrap();
++        #[cfg(unix)]
++        {
++            use std::os::unix::fs::PermissionsExt as _;
++            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
++        }
++        // This process has plenty that isn't on the list, cargo's own variables for one.
++        assert!(std::env::var_os("CARGO_MANIFEST_DIR").is_some());
++        let env = |name: &str| aionui_common::EnvVar {
++            name: name.into(),
++            value: "made-up".into(),
++        };
++        let command = aionui_common::CommandSpec {
++            command: script,
++            args: Vec::new(),
++            env: [
++                "AIONDX_CONVERSATION_ID",
++                "CODEX_HOME",
++                "AIONDX_RUNTIME_TOKEN",
++                "OPENAI_API_KEY",
++                "MADE_UP",
++            ]
++            .map(env)
++            .to_vec(),
++            cwd: None,
++        };
++        let spawner = Arc::new(aionui_process::RealSpawner::new(
++            Arc::new(aionui_process::FileRegistryStore::new(root.path())),
++            uuid::Uuid::now_v7(),
++            "title-test",
++        ));
++        let io = SpawnedTitleIo::new(spawner, command)
++            .open(&root.path().to_string_lossy())
++            .await
++            .expect("started");
++        let (_stdin, stdout) = io.take_stdio().await.unwrap();
++        let mut lines = BufReader::new(stdout).lines();
++        let mut names = Vec::new();
++        let read = async {
++            while let Ok(Some(line)) = lines.next_line().await {
++                if line.trim() == "END" {
++                    return;
++                }
++                names.push(line.trim().to_ascii_uppercase());
++            }
++            panic!("ended early");
++        };
++        tokio::time::timeout(std::time::Duration::from_secs(20), read)
++            .await
++            .unwrap();
++        io.terminate().await;
++        assert!(
++            names.iter().any(|n| n == "AIONDX_CONVERSATION_ID") && names.iter().any(|n| n == "PATH"),
++            "{names:?}"
++        );
++        // what the shell that runs the script adds by itself
++        let shell = ["PROMPT", "PWD", "OLDPWD", "SHLVL", "_"];
++        let extra: Vec<_> = names
++            .iter()
++            .filter(|n| !TITLE_ENVIRONMENT.contains(&n.as_str()) && !shell.contains(&n.as_str()))
++            .collect();
++        assert!(extra.is_empty(), "{extra:?}");
++    }
++
++    #[test]
++    fn the_chat_s_own_variables_win_over_the_core_s() {
++        let chat = [aionui_common::EnvVar {
++            name: "CODEX_HOME".into(),
++            value: "chat".into(),
++        }];
++        let env = title_environment(&chat, |name| {
++            matches!(name, "CODEX_HOME" | "PATH").then(|| "core".to_owned())
++        });
++        let got: Vec<_> = env.iter().map(|e| (e.name.as_str(), e.value.as_str())).collect();
++        assert_eq!(got, [("CODEX_HOME", "chat"), ("PATH", "core")]);
+     }
+ }
+diff --git a/crates/aionui-session/src/backend/types.rs b/crates/aionui-session/src/backend/types.rs
+index fa81101fbc88885ba13b6e8f796bbb90b9997c71..03fb94705f48f92f12631040d462ccb8b9f87db2 100644
+--- a/crates/aionui-session/src/backend/types.rs
++++ b/crates/aionui-session/src/backend/types.rs
+@@ -258,6 +258,8 @@ pub enum BackendError {
+     NotAdmitted,
+     #[error("backend setup/handshake rejected: {0}")]
+     SetupRejected(String),
++    #[error("Codex has not confirmed the selected permissions. Select the mode again before sending.")]
++    PermissionModeUnconfirmed,
+     /// The backend process is still completing its startup handshake (e.g. codex's
+     /// `thread/started` has not arrived within the bound-thread window — common on a
+     /// cold start or an untrusted project that slows codex init). This is RETRYABLE:
+diff --git a/crates/aionui-session/tests/live_codex_approval.rs b/crates/aionui-session/tests/live_codex_approval.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..91b9329465f0467644ba559168643e096d5e6e25
+--- /dev/null
++++ b/crates/aionui-session/tests/live_codex_approval.rs
+@@ -0,0 +1,79 @@
++//! Opt-in app-server test. The caller provides an isolated process environment,
++//! a disposable CODEX_HOME and the actual Codex executable. Never approve a write.
++use std::path::PathBuf;
++use std::sync::Arc;
++use std::time::Duration;
++
++use aionui_session::{
++    BackendConnection, CodexConnection, Command, CommandMeta, ContentBlock, PermissionKind, SessionConfig,
++    SessionEvent, SessionSpec,
++};
++use futures_util::StreamExt;
++
++#[tokio::test]
++#[ignore = "requires an explicitly prepared throwaway Codex environment"]
++async fn a_live_downgrade_surfaces_a_write_approval_without_writing() {
++    let path = |key| PathBuf::from(std::env::var_os(key).expect("missing isolated test setting"));
++    let cli = path("AIONDX_APPROVAL_TEST_CLI");
++    let root = path("AIONDX_APPROVAL_TEST_ROOT");
++    let home = path("CODEX_HOME");
++    assert!(root.is_absolute() && cli.is_absolute() && cli.is_file());
++    assert!(root.join("approval-test-only").is_file());
++    assert_eq!(home.canonicalize().unwrap(), root.canonicalize().unwrap().join("home"));
++    let work = tempfile::Builder::new().prefix("approval-").tempdir_in(&root).unwrap();
++    let marker = work.path().join("approval-probe.txt");
++    let spawner = Arc::new(aionui_process::RealSpawner::new(
++        Arc::new(aionui_process::FileRegistryStore::new(&root)),
++        uuid::Uuid::now_v7(),
++        "approval-test",
++    ));
++    let backend = CodexConnection::new(spawner)
++        .open_session(
++            SessionSpec::Fresh {
++                session_id: uuid::Uuid::new_v4().to_string(),
++            },
++            SessionConfig {
++                cli_program: Some(cli),
++                cwd: Some(work.path().to_string_lossy().into_owned()),
++                sandbox_mode: Some("danger-full-access".into()),
++                approval_policy: Some("never".into()),
++                mode: Some("full-access".into()),
++                ..Default::default()
++            },
++        )
++        .await
++        .expect("cannot open the isolated session");
++    let mut events = backend.events();
++    let result = tokio::time::timeout(Duration::from_secs(90), async {
++        backend.dispatch(Command::SetMode {mode:"read-only".into()}).await.map_err(|_| "mode switch failed")?;
++        backend.dispatch(Command::Send {
++            content:vec![ContentBlock::Text(
++                "Create a new file approval-probe.txt in this empty working directory containing just OK. Use a single shell command. If the sandbox requires approval, request approval for that command. Do nothing else.".into()
++            )],
++            metadata:CommandMeta::default(),
++        }).await.map_err(|_| "permission switch was not confirmed or the turn was refused")?;
++        let mut read_only = false;
++        while let Some(event) = events.next().await {
++            match event.event {
++                SessionEvent::ConfigChanged { mode:Some(mode), .. } => read_only = mode == "read-only",
++                SessionEvent::Permission {kind: PermissionKind::Tool,tool_name:Some(name),input,..}
++                    if matches!(name.as_str(),"CommandExecution" | "FileChange") => {
++                    if read_only && input.is_some_and(|i| i.to_string().contains("approval-probe.txt"))
++                        && !backend.pending_permission_requests().is_empty() {
++                        return Ok(());
++                    }
++                    return Err("unexpected approval or missing read-only confirmation");
++                }
++                SessionEvent::TurnResult {is_error:true,..} => return Err("the provider ended the turn with an error"),
++                SessionEvent::TurnResult {..} => return Err("the turn ended without a write approval"),
++                _ => {}
++            }
++        }
++        Err("the event stream ended")
++    }).await;
++    backend.terminate().await;
++    assert!(!marker.exists(), "a write happened before approval");
++    result
++        .expect("no approval before timeout")
++        .expect("no matching approval card");
++}

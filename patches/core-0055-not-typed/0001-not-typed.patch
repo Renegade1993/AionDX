@@ -1,0 +1,1484 @@
+diff --git a/crates/aionui-ai-agent/src/manager/acp/agent.rs b/crates/aionui-ai-agent/src/manager/acp/agent.rs
+index 8cf56378d8d1f451617c97fc4aad7fe772ffd867..bb17a55bfbf1ed540fdb571dfc1408ca85f9ad89 100644
+--- a/crates/aionui-ai-agent/src/manager/acp/agent.rs
++++ b/crates/aionui-ai-agent/src/manager/acp/agent.rs
+@@ -1936,6 +1936,7 @@ mod tests {
+             turn_id: Some("turn-acp-final".into()),
+             files: Vec::new(),
+             inject_skills: Vec::new(),
++            not_typed: false,
+             permit: None,
+         };
+         let resolved_context = serde_json::json!({
+diff --git a/crates/aionui-ai-agent/src/manager/acp/agent_session_flow.rs b/crates/aionui-ai-agent/src/manager/acp/agent_session_flow.rs
+index 71be1ec03d1131e2237a2e21fbaf4605e7d70b37..3d394f9131d10f6e7a21ebb4045ab3255053958e 100644
+--- a/crates/aionui-ai-agent/src/manager/acp/agent_session_flow.rs
++++ b/crates/aionui-ai-agent/src/manager/acp/agent_session_flow.rs
+@@ -1569,6 +1569,7 @@ mod tests {
+             turn_id: None,
+             files: vec![img],
+             inject_skills: vec![],
++            not_typed: false,
+             permit: None,
+         };
+         let blocks = super::build_prompt_blocks(&data, crate::types::PromptMediaCaps::default()).await;
+@@ -1600,6 +1601,7 @@ mod tests {
+             turn_id: None,
+             files: vec![img.clone(), pdf.clone()],
+             inject_skills: vec![],
++            not_typed: false,
+             permit: None,
+         };
+         let caps = crate::types::PromptMediaCaps {
+@@ -1653,6 +1655,7 @@ mod tests {
+             turn_id: None,
+             files: vec![img.clone()],
+             inject_skills: vec![],
++            not_typed: false,
+             permit: None,
+         };
+         let caps = crate::types::PromptMediaCaps {
+@@ -1686,6 +1689,7 @@ mod tests {
+             turn_id: None,
+             files: vec![img_path.clone()],
+             inject_skills: vec![],
++            not_typed: false,
+             permit: None,
+         };
+         let caps = crate::types::PromptMediaCaps {
+diff --git a/crates/aionui-ai-agent/src/manager/aionrs/agent_mode_test.rs b/crates/aionui-ai-agent/src/manager/aionrs/agent_mode_test.rs
+index fa9f774ad46c69e18830e674b75dad0d52bc86c9..e5164a8d6e5977021402ee2e1d9d5fb3c3c75393 100644
+--- a/crates/aionui-ai-agent/src/manager/aionrs/agent_mode_test.rs
++++ b/crates/aionui-ai-agent/src/manager/aionrs/agent_mode_test.rs
+@@ -171,6 +171,7 @@ impl Chat {
+             turn_id: None,
+             files: Vec::new(),
+             inject_skills: Vec::new(),
++            not_typed: false,
+             permit: None,
+         };
+         tokio::spawn(async move { agent.send_message(data).await })
+diff --git a/crates/aionui-ai-agent/src/manager/aionrs/agent_test.rs b/crates/aionui-ai-agent/src/manager/aionrs/agent_test.rs
+index 26dcaeec0d1b437bd59bba533db0fd5566d24d0a..15f39b13b8482276e3902d9e47fa082b350762c6 100644
+--- a/crates/aionui-ai-agent/src/manager/aionrs/agent_test.rs
++++ b/crates/aionui-ai-agent/src/manager/aionrs/agent_test.rs
+@@ -168,6 +168,7 @@ fn aionrs_final_input_dump_value_contains_raw_split_input_and_context() {
+         turn_id: Some("turn-aionrs-final".to_owned()),
+         files: Vec::new(),
+         inject_skills: Vec::new(),
++        not_typed: false,
+         permit: None,
+     };
+ 
+@@ -451,6 +452,7 @@ async fn aionrs_agent_never_runs_a_text_withdrawn_before_the_engine_got_it() {
+                 turn_id: None,
+                 files: Vec::new(),
+                 inject_skills: Vec::new(),
++                not_typed: false,
+                 permit: Some(permit),
+             };
+             async move { agent.send_message(data).await }
+@@ -547,6 +549,7 @@ async fn a_switch_to_yolo_never_gets_between_the_last_check_and_the_run() {
+                 turn_id: None,
+                 files: Vec::new(),
+                 inject_skills: Vec::new(),
++                not_typed: false,
+                 permit: Some(permit.clone()),
+             };
+             let agent = agent.clone();
+diff --git a/crates/aionui-ai-agent/src/session_agent.rs b/crates/aionui-ai-agent/src/session_agent.rs
+index b926cb80ab9fbecb7a9a937c1b5d5a9e4ccbbfea..7d77575f68bbb7897ae3ac10f623feeb42c81311 100644
+--- a/crates/aionui-ai-agent/src/session_agent.rs
++++ b/crates/aionui-ai-agent/src/session_agent.rs
+@@ -768,6 +768,7 @@ impl SessionAgentTask {
+         let cmd = Command::Steer {
+             content,
+             client_msg_id: Some(data.msg_id),
++            not_typed: data.not_typed,
+         };
+         self.backend
+             .dispatch(cmd)
+@@ -1480,6 +1481,7 @@ impl IAgentTask for SessionAgentTask {
+                 cwd: None,
+                 extra_args: Vec::new(),
+                 client_msg_id: Some(data.msg_id),
++                not_typed: data.not_typed,
+                 permit: data.permit.clone(),
+             },
+         };
+@@ -7074,6 +7076,7 @@ mod persist_tests {
+                 turn_id: None,
+                 files: Vec::new(),
+                 inject_skills: Vec::new(),
++                not_typed: false,
+                 permit: None,
+             },
+         )
+@@ -7117,6 +7120,7 @@ mod persist_tests {
+                 turn_id: None,
+                 files: Vec::new(),
+                 inject_skills: Vec::new(),
++                not_typed: false,
+                 permit: None,
+             },
+         )
+@@ -7548,6 +7552,54 @@ mod pump_tests {
+         }
+     }
+ 
++    /// AionDX core-0055: at the start of a turn and in the middle of one.
++    #[tokio::test]
++    async fn the_backend_hears_whether_the_text_was_typed() {
++        let backend = Arc::new(RecordingBackend {
++            commands: std::sync::Mutex::new(Vec::new()),
++            blocks: aionui_session::BlockSet {
++                text: true,
++                ..Default::default()
++            },
++        });
++        let task = SessionAgentTask::new(
++            AgentType::Acp,
++            "conv-1".into(),
++            "user-1".into(),
++            "/w".into(),
++            backend.clone() as Arc<dyn SessionBackend>,
++            None,
++        );
++        for not_typed in [true, false] {
++            let data = SendMessageData {
++                content: "/deploy".into(),
++                msg_id: "m-1".into(),
++                turn_id: None,
++                files: Vec::new(),
++                inject_skills: Vec::new(),
++                not_typed,
++                permit: None,
++            };
++            crate::agent_task::IAgentTask::send_message(task.as_ref(), data.clone())
++                .await
++                .unwrap();
++            task.deliver_midturn(data).await.unwrap();
++        }
++        let commands = backend.commands.lock().unwrap();
++        let said: Vec<_> = commands
++            .iter()
++            .filter_map(|c| match c {
++                Command::Send { metadata, .. } => Some(("send", metadata.not_typed)),
++                Command::Steer { not_typed, .. } => Some(("steer", *not_typed)),
++                _ => None,
++            })
++            .collect();
++        assert_eq!(
++            said,
++            [("send", true), ("steer", true), ("send", false), ("steer", false)]
++        );
++    }
++
+     // Image-capable backend: an image attachment leaves the [[AION_FILES]]
+     // text and rides as a native Image block PAIRED with a link to the same
+     // file; non-media files keep the path-text + resource-link form.
+@@ -7589,6 +7641,7 @@ mod pump_tests {
+                 turn_id: None,
+                 files: vec![img.clone(), pdf.clone()],
+                 inject_skills: Vec::new(),
++                not_typed: false,
+                 permit: None,
+             },
+         )
+@@ -7662,6 +7715,7 @@ mod pump_tests {
+                 turn_id: None,
+                 files: vec![img.clone()],
+                 inject_skills: Vec::new(),
++                not_typed: false,
+                 permit: None,
+             },
+         )
+@@ -7727,6 +7781,7 @@ mod pump_tests {
+                 turn_id: None,
+                 files: vec![img.clone()],
+                 inject_skills: Vec::new(),
++                not_typed: false,
+                 permit: None,
+             },
+         )
+@@ -8542,6 +8597,7 @@ mod pump_tests {
+                 turn_id: None,
+                 files: Vec::new(),
+                 inject_skills: Vec::new(),
++                not_typed: false,
+                 permit: None,
+             },
+         )
+@@ -8596,6 +8652,7 @@ mod pump_tests {
+                 turn_id: None,
+                 files: Vec::new(),
+                 inject_skills: Vec::new(),
++                not_typed: false,
+                 permit: None,
+             },
+         )
+@@ -8676,6 +8733,7 @@ mod pump_tests {
+                 turn_id: None,
+                 files: Vec::new(),
+                 inject_skills: Vec::new(),
++                not_typed: false,
+                 permit: None,
+             },
+         )
+@@ -11293,6 +11351,7 @@ mod force_kill_tests {
+                 turn_id: None,
+                 files: Vec::new(),
+                 inject_skills: Vec::new(),
++                not_typed: false,
+                 permit: None,
+             },
+         )
+@@ -11784,6 +11843,7 @@ mod catalog_writeback_tests {
+                 turn_id: None,
+                 files: Vec::new(),
+                 inject_skills: Vec::new(),
++                not_typed: false,
+                 permit,
+             };
+             let sent = task.send_message(data).await;
+diff --git a/crates/aionui-ai-agent/src/task_manager/tests/really_ends.rs b/crates/aionui-ai-agent/src/task_manager/tests/really_ends.rs
+index 73b0762263e921d3645513f37774470babd2fa6e..115c293759ccfa8ce06108718bb84c2a2bdfbc71 100644
+--- a/crates/aionui-ai-agent/src/task_manager/tests/really_ends.rs
++++ b/crates/aionui-ai-agent/src/task_manager/tests/really_ends.rs
+@@ -181,6 +181,7 @@ async fn a_chat_that_is_put_away_ends_in_the_middle_of_a_turn_and_with_a_timer()
+                 turn_id: None,
+                 files: Vec::new(),
+                 inject_skills: Vec::new(),
++                not_typed: false,
+                 permit: None,
+             };
+             working.as_task().send_message(message).await.unwrap();
+diff --git a/crates/aionui-ai-agent/src/types.rs b/crates/aionui-ai-agent/src/types.rs
+index e5118672508bb796f4e1d56770b348cf22c855ff..117768d4086321807b74743ac0816e63abd7c790 100644
+--- a/crates/aionui-ai-agent/src/types.rs
++++ b/crates/aionui-ai-agent/src/types.rs
+@@ -28,6 +28,9 @@ pub struct SendMessageData {
+     /// Skills to inject into this message turn.
+     #[serde(default)]
+     pub inject_skills: Vec<String>,
++    /// AionDX core-0055: none of it was typed by this PC's user, so a word in it is no command of theirs.
++    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
++    pub not_typed: bool,
+     /// AionDX core-0042: asked right before the text is handed to the agent. None for a text that needs no leave.
+     #[serde(skip)]
+     pub permit: Option<SendPermit>,
+@@ -372,6 +375,7 @@ mod tests {
+             turn_id: Some("turn-001".into()),
+             files: vec!["/tmp/a.txt".into()],
+             inject_skills: vec!["review".into()],
++            not_typed: false,
+             permit: None,
+         };
+         let json = serde_json::to_value(&data).unwrap();
+diff --git a/crates/aionui-ai-agent/tests/antigravity_gate_integration.rs b/crates/aionui-ai-agent/tests/antigravity_gate_integration.rs
+index 5b4074d7a1fd8f31f498fd2b9f75dbdb5e5ad9c8..238a695ff01e1f8902af8ead95efe0531b6b253e 100644
+--- a/crates/aionui-ai-agent/tests/antigravity_gate_integration.rs
++++ b/crates/aionui-ai-agent/tests/antigravity_gate_integration.rs
+@@ -175,6 +175,7 @@ async fn send(agent: &AgentInstance) -> Result<(), aionui_ai_agent::protocol::se
+         turn_id: None,
+         files: vec![],
+         inject_skills: vec![],
++        not_typed: false,
+         permit: None,
+     };
+     agent.send_message(data).await
+diff --git a/crates/aionui-app/src/router/team_conversation_adapters.rs b/crates/aionui-app/src/router/team_conversation_adapters.rs
+index 2d16e982b4bd5f715367629b0360d3b9a536a15e..7890b6d4fcea6482875af852767b5abbf022bd98 100644
+--- a/crates/aionui-app/src/router/team_conversation_adapters.rs
++++ b/crates/aionui-app/src/router/team_conversation_adapters.rs
+@@ -157,6 +157,7 @@ impl AgentTurnExecutionPort for TeamConversationAdapters {
+                         required_runtime_mode: None,
+                         persist_user_message: false,
+                         user_message_hidden: false,
++                        not_typed: request.not_typed,
+                         on_started: on_started.clone(),
+                     },
+                     request.admission.clone(),
+@@ -275,10 +276,11 @@ impl AgentTurnCancellationPort for TeamConversationAdapters {
+         content: &str,
+         files: Vec<String>,
+         record_message: bool,
++        not_typed: bool,
+     ) -> Result<AgentTurnSteerOutcome, AgentTurnExecutionError> {
+         match self
+             .conversation_service
+-            .steer_active_turn(user_id, conversation_id, content, files, record_message, &self.task_manager)
++            .steer_active_turn(user_id, conversation_id, content, files, record_message, not_typed, &self.task_manager)
+             .await
+             .map_err(map_conversation_turn_error)?
+         {
+diff --git a/crates/aionui-app/tests/federation_members_e2e.rs b/crates/aionui-app/tests/federation_members_e2e.rs
+index e7a8eee236112fb55959767eee1644e5f22eea96..3aba1a187460770733ad9f10ac04979850299a8e 100644
+--- a/crates/aionui-app/tests/federation_members_e2e.rs
++++ b/crates/aionui-app/tests/federation_members_e2e.rs
+@@ -74,8 +74,8 @@ fn a_team_has_a_member_on_another_pc_until_its_owner_ends_it() {
+         .block_on(scenario());
+ }
+ 
+-/// What the agents of a PC were given: the chat and the text.
+-type Given = Arc<Mutex<Vec<(String, String)>>>;
++/// What the agents of a PC were given: the chat, the text, and whether it was said that nobody here typed it.
++type Given = Arc<Mutex<Vec<(String, String, bool)>>>;
+ /// The token each agent of another PC's team was started with, by its chat. The other agents have none of these.
+ type MemberTokens = Arc<Mutex<HashMap<String, String>>>;
+ 
+@@ -107,7 +107,8 @@ impl IAgentTask for StandIn {
+     }
+     async fn send_message(&self, data: SendMessageData) -> Result<(), AgentSendError> {
+         let goes_on = data.content.contains(LONG_WORK);
+-        self.given.lock().unwrap().push((self.chat.clone(), data.content));
++        let given = (self.chat.clone(), data.content, data.not_typed);
++        self.given.lock().unwrap().push(given);
+         if goes_on {
+             return std::future::pending().await;
+         }
+@@ -346,12 +347,15 @@ impl Pc {
+         assert_eq!(body["success"], true, "{to}: {body}");
+     }
+ 
++    /// Text of the other PC's team, which is always marked as such.
+     async fn was_given(&self, chat: &str, text: &str) {
+-        until(text, || async {
++        let not_typed = until(text, || async {
+             let given = self.given.lock().unwrap();
+-            given.iter().any(|(c, t)| c == chat && t.contains(text)).then_some(())
++            let it = given.iter().find(|(c, t, _)| c == chat && t.contains(text));
++            it.map(|(.., not_typed)| *not_typed)
+         })
+         .await;
++        assert!(not_typed, "{text}");
+     }
+ 
+     /// The assistant of these tests, on an agent there is on every PC.
+@@ -673,7 +677,7 @@ async fn scenario() {
+             .lock()
+             .unwrap()
+             .iter()
+-            .any(|(_, t)| t.contains("around the seat"))
++            .any(|(_, t, _)| t.contains("around the seat"))
+     );
+ 
+     // and the member, the only one in its team, is no lead that could write to other PCs by itself
+@@ -774,7 +778,7 @@ async fn scenario() {
+             .lock()
+             .unwrap()
+             .iter()
+-            .any(|(_, text)| text.contains("now the lexer"))
++            .any(|(_, text, _)| text.contains("now the lexer"))
+     };
+     assert!(!told(&b));
+     let at_home = a.member(&alpha, seat).await.to_string();
+diff --git a/crates/aionui-conversation/src/service.rs b/crates/aionui-conversation/src/service.rs
+index 04a99294ef905a85820559182b0fe8bd2c14c762..2e76b27a8b149ba35135ec827a3cbf0b45abff92 100644
+--- a/crates/aionui-conversation/src/service.rs
++++ b/crates/aionui-conversation/src/service.rs
+@@ -172,6 +172,11 @@ pub(crate) struct AssistantSnapshot {
+     created_at: i64,
+ }
+ 
++/// AionDX core-0055: a message from another of the user's chats. The team side tells them by the same mark (`sender_label`).
++pub(crate) fn is_relayed(content: &str) -> bool {
++    content.starts_with(aionui_common::constants::AIONUI_SESSION_MESSAGE_MARKER)
++}
++
+ fn deserialize_string_or_null<'de, D>(deserializer: D) -> Result<String, D::Error>
+ where
+     D: serde::Deserializer<'de>,
+@@ -386,6 +391,8 @@ pub struct ConversationAgentTurnRequest {
+     pub required_runtime_mode: Option<String>,
+     pub persist_user_message: bool,
+     pub user_message_hidden: bool,
++    /// AionDX core-0055: see `SendMessageData::not_typed`.
++    pub not_typed: bool,
+     pub on_started: Option<ConversationAgentTurnStartedCallback>,
+ }
+ 
+@@ -4407,6 +4414,7 @@ impl ConversationService {
+         agent: AgentInstance,
+         active_turn_id: String,
+         inject_skills: Vec<String>,
++        not_typed: bool,
+     ) -> Result<MidturnOutcome, ConversationError> {
+         let user_msg_id = Self::mint_msg_id();
+         let persisted = self
+@@ -4453,6 +4461,7 @@ impl ConversationService {
+             turn_id: Some(active_turn_id.clone()),
+             files: resolved.files.clone(),
+             inject_skills,
++            not_typed: not_typed || is_relayed(&resolved.content),
+             permit: None,
+         };
+         match agent.deliver_midturn(data).await {
+@@ -4539,7 +4548,7 @@ impl ConversationService {
+         task_manager: &Arc<dyn IWorkerTaskManager>,
+     ) -> Result<RespondNow, ConversationError> {
+         if let SteerActiveTurn::Delivered { turn_id } = self
+-            .steer_active_turn(user_id, conversation_id, content, Vec::new(), true, task_manager)
++            .steer_active_turn(user_id, conversation_id, content, Vec::new(), true, false, task_manager)
+             .await?
+         {
+             return Ok(RespondNow::Delivered { turn_id });
+@@ -4617,6 +4626,7 @@ impl ConversationService {
+         content: &str,
+         files: Vec<String>,
+         record_message: bool,
++        not_typed: bool,
+         task_manager: &Arc<dyn IWorkerTaskManager>,
+     ) -> Result<SteerActiveTurn, ConversationError> {
+         // AionDX core-0027: a message may be files alone, with no words.
+@@ -4666,6 +4676,7 @@ impl ConversationService {
+                     agent,
+                     active_turn_id.clone(),
+                     Vec::new(),
++                    not_typed,
+                 )
+                 .await?
+             {
+@@ -4686,6 +4697,7 @@ impl ConversationService {
+             turn_id: Some(active_turn_id.clone()),
+             files,
+             inject_skills: Vec::new(),
++            not_typed: not_typed || is_relayed(content),
+             permit: None,
+         };
+         match agent.deliver_midturn(data).await {
+@@ -4862,6 +4874,7 @@ impl ConversationService {
+                         agent,
+                         active_turn_id,
+                         req.inject_skills.clone(),
++                        false,
+                     )
+                     .await?
+                 {
+@@ -4989,6 +5002,7 @@ impl ConversationService {
+                 content: resolved.content,
+                 files: resolved.files,
+                 inject_skills: req.inject_skills,
++                not_typed: false, // a message from another chat is told by its first line
+                 required_runtime_mode: None,
+                 build_options: build_opts,
+                 stored_workspace,
+@@ -5141,6 +5155,7 @@ impl ConversationService {
+                 content: request.content,
+                 files: request.files,
+                 inject_skills: request.inject_skills,
++                not_typed: request.not_typed,
+                 required_runtime_mode: request.required_runtime_mode,
+                 build_options: build_opts,
+                 stored_workspace,
+diff --git a/crates/aionui-conversation/src/service_test.rs b/crates/aionui-conversation/src/service_test.rs
+index 0a7d5450df2e986eea44e7d022727731bbf4a756..fa0347c5ea35a71d0331412178ed1f55f77833d6 100644
+--- a/crates/aionui-conversation/src/service_test.rs
++++ b/crates/aionui-conversation/src/service_test.rs
+@@ -4102,6 +4102,8 @@ struct ScriptedAgent {
+     scripts: Mutex<VecDeque<Vec<AgentStreamEvent>>>,
+     sent_contents: Mutex<Vec<String>>,
+     send_error: Option<AgentSendError>,
++    /// AionDX core-0055: what each send said about its text.
++    not_typed: Mutex<Vec<bool>>,
+     /// core-0042: when set, a send waits here before it hands the text over.
+     preparing: Option<(Notify, Notify)>,
+     workspace: String,
+@@ -4131,6 +4133,7 @@ impl ScriptedAgent {
+             event_tx,
+             scripts: Mutex::new(VecDeque::from(scripts)),
+             sent_contents: Mutex::new(vec![]),
++            not_typed: Mutex::default(),
+             send_error: None,
+             preparing: None,
+             workspace: "/tmp/test".to_owned(),
+@@ -4197,6 +4200,7 @@ impl IAgentTask for ScriptedAgent {
+             let _ = self.event_tx.send(AgentStreamEvent::Finish(FinishEventData::default()));
+             return Ok(());
+         }
++        self.not_typed.lock().unwrap().push(data.not_typed);
+         self.sent_contents.lock().unwrap().push(data.content);
+         let script = self
+             .scripts
+@@ -4481,6 +4485,7 @@ async fn steer_active_turn_records_and_delivers_a_new_message() {
+             "look at the build first",
+             Vec::new(),
+             true,
++            false,
+             &task_mgr_dyn,
+         )
+         .await
+@@ -4543,6 +4548,7 @@ async fn steer_active_turn_for_a_queued_message_writes_nothing_to_the_chat() {
+             "check the logs first",
+             Vec::new(),
+             false,
++            false,
+             &task_mgr_dyn,
+         )
+         .await
+@@ -4559,6 +4565,105 @@ async fn steer_active_turn_for_a_queued_message_writes_nothing_to_the_chat() {
+     );
+ }
+ 
++/// AionDX core-0055: a message from another of the user's chats is recognised by its first line, whichever way it comes.
++#[tokio::test]
++async fn a_text_nobody_typed_is_marked_in_a_running_turn_and_in_a_new_one() {
++    let relayed = format!(
++        "{}\nfrom: Helper\n\n/deploy",
++        aionui_common::constants::AIONUI_SESSION_MESSAGE_MARKER
++    );
++    let (svc, _broadcaster, _repo, _d) = make_service();
++    let conv = svc.create("user_1", make_create_req()).await.unwrap();
++    let _claim = svc
++        .runtime_state()
++        .try_claim_turn(&conv.id, "turn_active")
++        .expect("claim the active turn");
++    let agent = Arc::new(MidturnMockAgent::new(&conv.id));
++    let task_mgr = Arc::new(MockTaskManager::new());
++    task_mgr.insert_agent(&conv.id, AgentInstance::Mock(agent.clone()));
++    let task_mgr: Arc<dyn IWorkerTaskManager> = task_mgr;
++    let texts = [
++        ("/deploy", false, false),
++        ("/deploy", true, true),
++        (relayed.as_str(), false, true),
++    ];
++    for record in [true, false] {
++        for (text, not_typed, _) in texts {
++            svc.steer_active_turn("user_1", &conv.id, text, Vec::new(), record, not_typed, &task_mgr)
++                .await
++                .unwrap();
++        }
++    }
++    for text in ["/deploy", &relayed] {
++        let mut sent = make_send_req();
++        sent.content = text.to_owned();
++        svc.send_message("user_1", &conv.id, sent, &task_mgr).await.unwrap();
++    }
++    let mut sent = make_send_req();
++    sent.content = relayed.clone();
++    svc.send_message_of_agent("user_1", &conv.id, sent, &task_mgr, None)
++        .await
++        .unwrap();
++    let marks: Vec<bool> = agent.delivered.lock().unwrap().iter().map(|d| d.not_typed).collect();
++    assert_eq!(marks, [false, true, true, false, true, true, false, true, true]);
++
++    for (text, not_typed, marked) in texts {
++        let agent = Arc::new(ScriptedAgent::new("placeholder", vec![]));
++        let tasks = Arc::new(RebuildingScriptedTaskManager::new(vec![AgentInstance::Mock(
++            agent.clone(),
++        )]));
++        let svc = ConversationService::new(
++            std::env::temp_dir(),
++            Arc::new(MockBroadcaster::new()),
++            Arc::new(FixedSkillResolver { names: vec![] }),
++            tasks,
++            Arc::new(MockRepo::new()),
++            Arc::new(StubAgentMetadataRepo),
++            Arc::new(StubAcpSessionRepo::default()),
++        );
++        let conv = svc.create("user_1", make_create_req()).await.unwrap();
++        let mut turn = turn_in(&conv.id, None);
++        (turn.content, turn.not_typed) = (text.to_owned(), not_typed);
++        svc.run_agent_turn(turn).await.unwrap();
++        assert_eq!(*agent.not_typed.lock().unwrap(), [marked], "{text}");
++    }
++}
++
++/// AionDX core-0055: the same when another chat's agent starts the turn with its own token (core-0049, core-0061).
++#[tokio::test]
++async fn a_turn_that_another_chats_agent_starts_is_marked() {
++    let agent = Arc::new(ScriptedAgent::new("placeholder", vec![]));
++    let tasks: Arc<dyn IWorkerTaskManager> = Arc::new(RebuildingScriptedTaskManager::new(vec![AgentInstance::Mock(
++        agent.clone(),
++    )]));
++    let svc = ConversationService::new(
++        std::env::temp_dir(),
++        Arc::new(MockBroadcaster::new()),
++        Arc::new(FixedSkillResolver { names: vec![] }),
++        tasks.clone(),
++        Arc::new(MockRepo::new()),
++        Arc::new(StubAgentMetadataRepo),
++        Arc::new(StubAcpSessionRepo::default()),
++    );
++    let conv = svc.create("user_1", make_create_req()).await.unwrap();
++    let mut sent = make_send_req();
++    sent.content = format!(
++        "{}\nfrom: Helper\n\n/deploy",
++        aionui_common::constants::AIONUI_SESSION_MESSAGE_MARKER
++    );
++    svc.send_message_of_agent("user_1", &conv.id, sent, &tasks, None)
++        .await
++        .unwrap();
++    tokio::time::timeout(Duration::from_secs(10), async {
++        while agent.not_typed.lock().unwrap().is_empty() {
++            tokio::time::sleep(Duration::from_millis(10)).await;
++        }
++    })
++    .await
++    .expect("the agent gets the text");
++    assert_eq!(*agent.not_typed.lock().unwrap(), [true]);
++}
++
+ /// AionDX core-0016: a refusal follow-up to a solo chat whose agent can't take a message mid-turn is held while
+ /// the turn runs, and sent as soon as it ends (QA AP6). An idle chat gets it straight away.
+ #[tokio::test]
+@@ -4628,7 +4733,7 @@ async fn steer_active_turn_reports_what_is_not_available_and_changes_nothing() {
+ 
+     // No running turn.
+     let none = svc
+-        .steer_active_turn("user_1", &conv.id, "hello", Vec::new(), true, &task_mgr_dyn)
++        .steer_active_turn("user_1", &conv.id, "hello", Vec::new(), true, false, &task_mgr_dyn)
+         .await
+         .unwrap();
+     assert_eq!(
+@@ -4657,7 +4762,7 @@ async fn steer_active_turn_reports_what_is_not_available_and_changes_nothing() {
+         options: vec![],
+     });
+     let card = svc
+-        .steer_active_turn("user_1", &conv.id, "hello", Vec::new(), true, &task_mgr_dyn)
++        .steer_active_turn("user_1", &conv.id, "hello", Vec::new(), true, false, &task_mgr_dyn)
+         .await
+         .unwrap();
+     assert!(matches!(card, crate::SteerActiveTurn::NotAvailable { .. }));
+@@ -4876,6 +4981,7 @@ async fn run_agent_turn_injects_conversation_runtime_context() {
+             required_runtime_mode: None,
+             persist_user_message: true,
+             user_message_hidden: true,
++            not_typed: false,
+             on_started: None,
+         })
+         .await
+@@ -5668,6 +5774,7 @@ async fn run_agent_turn_applies_required_runtime_mode_after_stream_subscription(
+             required_runtime_mode: Some("yolo".to_owned()),
+             persist_user_message: true,
+             user_message_hidden: true,
++            not_typed: false,
+             on_started: None,
+         })
+         .await
+@@ -6637,6 +6744,7 @@ async fn run_agent_turn_returns_error_message_when_agent_build_fails() {
+             required_runtime_mode: None,
+             persist_user_message: true,
+             user_message_hidden: true,
++            not_typed: false,
+             on_started: None,
+         })
+         .await
+@@ -10689,6 +10797,7 @@ async fn cron_required_runtime_mode_wins_over_resolved_permission_seed() {
+             required_runtime_mode: Some("default".to_owned()),
+             persist_user_message: true,
+             user_message_hidden: true,
++            not_typed: false,
+             on_started: None,
+         })
+         .await
+@@ -11630,6 +11739,7 @@ fn turn_in(conversation_id: &str, mode: Option<&str>) -> ConversationAgentTurnRe
+         required_runtime_mode: mode.map(str::to_owned),
+         persist_user_message: true,
+         user_message_hidden: true,
++        not_typed: false,
+         on_started: None,
+     }
+ }
+diff --git a/crates/aionui-conversation/src/service_test/job_run_mode_test.rs b/crates/aionui-conversation/src/service_test/job_run_mode_test.rs
+index 343bbf51ef0d5fe213ad36a2bd35602ea83ad07f..5e0aef4bde9f343a83ce6e40b9fd8a1187689759 100644
+--- a/crates/aionui-conversation/src/service_test/job_run_mode_test.rs
++++ b/crates/aionui-conversation/src/service_test/job_run_mode_test.rs
+@@ -225,6 +225,7 @@ fn request(chat: &str, mode: Option<&str>) -> ConversationAgentTurnRequest {
+         required_runtime_mode: mode.map(str::to_owned),
+         persist_user_message: false,
+         user_message_hidden: true,
++        not_typed: false,
+         on_started: None,
+     }
+ }
+diff --git a/crates/aionui-conversation/src/service_test/refused_agent_test.rs b/crates/aionui-conversation/src/service_test/refused_agent_test.rs
+index efe28087c49620786823ab1998380d16799491b6..6d0f1a9054d8b03ecd3255deca01be876ae56e8d 100644
+--- a/crates/aionui-conversation/src/service_test/refused_agent_test.rs
++++ b/crates/aionui-conversation/src/service_test/refused_agent_test.rs
+@@ -113,6 +113,7 @@ async fn a_turn_somebody_waits_for_fails_with_the_reason() {
+                     content: "the task".into(),
+                     files: Vec::new(),
+                     inject_skills: Vec::new(),
++                    not_typed: false,
+                     required_runtime_mode: None,
+                     persist_user_message: false,
+                     user_message_hidden: false,
+diff --git a/crates/aionui-conversation/src/service_test/send_admission_test.rs b/crates/aionui-conversation/src/service_test/send_admission_test.rs
+index fb921cc49d86ba5ab9008da633757094b4ed24e4..35df1e635eedb02d2ff7c463a762a7aa8d77130e 100644
+--- a/crates/aionui-conversation/src/service_test/send_admission_test.rs
++++ b/crates/aionui-conversation/src/service_test/send_admission_test.rs
+@@ -78,6 +78,7 @@ fn turn(conversation_id: &str) -> ConversationAgentTurnRequest {
+         required_runtime_mode: None,
+         persist_user_message: false,
+         user_message_hidden: true,
++        not_typed: false,
+         on_started: None,
+     }
+ }
+@@ -337,6 +338,38 @@ async fn a_follow_up_asks_again_and_ends_the_turn_when_refused() {
+     }
+ }
+ 
++/// AionDX core-0055: the follow-up says the same about its text as the turn it belongs to.
++#[tokio::test]
++async fn a_follow_up_is_marked_as_its_turn_is() {
++    for not_typed in [true, false] {
++        let agent = Arc::new(ScriptedAgent::new(
++            "placeholder",
++            vec![vec![
++                AgentStreamEvent::Text(TextEventData {
++                    content: "[LOAD_SKILL: cron]".into(),
++                }),
++                AgentStreamEvent::Finish(FinishEventData::default()),
++            ]],
++        ));
++        let svc = ConversationService::new(
++            std::env::temp_dir(),
++            Arc::new(MockBroadcaster::new()),
++            Arc::new(CronSkill),
++            Arc::new(RebuildingScriptedTaskManager::new(vec![AgentInstance::Mock(
++                agent.clone(),
++            )])),
++            Arc::new(MockRepo::new()),
++            Arc::new(StubAgentMetadataRepo),
++            Arc::new(StubAcpSessionRepo::default()),
++        );
++        let conv = svc.create("user_1", make_create_req()).await.unwrap();
++        let mut turn = turn(&conv.id);
++        turn.not_typed = not_typed;
++        svc.run_agent_turn(turn).await.unwrap();
++        assert_eq!(*agent.not_typed.lock().unwrap(), [not_typed; 2]);
++    }
++}
++
+ /// A local turn waits to take the conversation over and does so at the first moment it can, around the time the withdrawn turn's agent
+ /// is to be stopped. Whenever that is, its own agent is left alone.
+ #[tokio::test(start_paused = true)]
+diff --git a/crates/aionui-conversation/src/service_test/stopped_agent_test.rs b/crates/aionui-conversation/src/service_test/stopped_agent_test.rs
+index 3eb47cfffe70ff69611de2db233b2d85ad0bf5e4..8fc9c7270d6503a1e83a990ded34a1e67c16d4eb 100644
+--- a/crates/aionui-conversation/src/service_test/stopped_agent_test.rs
++++ b/crates/aionui-conversation/src/service_test/stopped_agent_test.rs
+@@ -221,6 +221,7 @@ async fn any_other_text_ends_quietly() {
+                 required_runtime_mode: None,
+                 persist_user_message: false,
+                 user_message_hidden: true,
++                not_typed: false,
+                 on_started: None,
+             };
+             let leave = (why == Why::NeedsLeave).then(|| Arc::new(Always) as Arc<dyn SendAdmission>);
+@@ -291,6 +292,7 @@ async fn a_turn_that_is_cancelled_before_it_has_an_agent_says_its_text_was_not_s
+         required_runtime_mode: None,
+         persist_user_message: false,
+         user_message_hidden: true,
++        not_typed: false,
+         on_started: None,
+     };
+     let running = tokio::spawn({
+diff --git a/crates/aionui-conversation/src/turn_orchestrator.rs b/crates/aionui-conversation/src/turn_orchestrator.rs
+index c7d49159548c9069ca9d44580823582b42ad86c0..60c940c2b236a73aabc0d730e3e50ce29cf7a25f 100644
+--- a/crates/aionui-conversation/src/turn_orchestrator.rs
++++ b/crates/aionui-conversation/src/turn_orchestrator.rs
+@@ -46,6 +46,8 @@ pub(crate) struct TurnStartInput {
+     /// Attachment absolute paths, already resolved.
+     pub files: Vec<String>,
+     pub inject_skills: Vec<String>,
++    /// AionDX core-0055: see `SendMessageData::not_typed`.
++    pub not_typed: bool,
+     pub required_runtime_mode: Option<String>,
+     pub build_options: BuildTaskOptions,
+     pub stored_workspace: String,
+@@ -298,6 +300,7 @@ impl ConversationTurnOrchestrator {
+             });
+         }
+ 
++        let not_typed = input.send.not_typed;
+         let mut pending_send = Some((input.send, input.msg_id));
+         let mut continuation_count = input.continuation_count;
+         let continuation_policy = TurnContinuationPolicy::new(MAX_SYSTEM_RESPONSE_CONTINUATIONS_PER_TURN);
+@@ -601,6 +604,7 @@ impl ConversationTurnOrchestrator {
+                             turn_id: Some(input.turn_id.clone()),
+                             files: vec![],
+                             inject_skills: vec![],
++                            not_typed, // the follow-up belongs to the same turn
+                             permit: None,
+                         },
+                         next_turn_msg_id,
+@@ -655,12 +659,14 @@ impl ConversationTurnOrchestrator {
+         let its_skills = input.build_options.context.skills.clone();
+         let allowed_skill_names = self.service.skills_by_tag(&input.user_id, &conv_id, its_skills).await;
+         let first_turn_msg_id = ConversationService::mint_msg_id();
++        let not_typed = input.not_typed || crate::service::is_relayed(&input.content);
+         let initial_send = SendMessageData {
+             content: input.content,
+             msg_id: first_turn_msg_id.clone(),
+             turn_id: Some(turn_id.clone()),
+             files: input.files,
+             inject_skills: input.inject_skills,
++            not_typed,
+             permit: None,
+         };
+         let mut replayed = false;
+diff --git a/crates/aionui-conversation/tests/stream_relay_tool_call.rs b/crates/aionui-conversation/tests/stream_relay_tool_call.rs
+index 8059a07e77714434ebff0fc83b9ea83b2f579308..8091708ae54c78388893acdf513f050b0dd8bffd 100644
+--- a/crates/aionui-conversation/tests/stream_relay_tool_call.rs
++++ b/crates/aionui-conversation/tests/stream_relay_tool_call.rs
+@@ -393,6 +393,7 @@ async fn run_agent_turn_with_empty_call_id_tool_call_is_not_persisted() {
+             required_runtime_mode: None,
+             persist_user_message: false,
+             user_message_hidden: false,
++            not_typed: false,
+             on_started: None,
+         })
+         .await
+diff --git a/crates/aionui-cron/src/executor.rs b/crates/aionui-cron/src/executor.rs
+index 7b8657a9451f04381119590119161b2f7a9de80a..88900d4875b6cd4e33952659d2f93ef2e2c036b1 100644
+--- a/crates/aionui-cron/src/executor.rs
++++ b/crates/aionui-cron/src/executor.rs
+@@ -814,6 +814,8 @@ impl JobExecutor {
+             required_runtime_mode: cron_job_runtime_mode(job).map(ToOwned::to_owned),
+             persist_user_message: true,
+             user_message_hidden: true,
++            // AionDX core-0055: the user didn't type what an agent wrote into its own job.
++            not_typed: job.created_by == CreatedBy::Agent,
+             on_started,
+         };
+ 
+@@ -1709,6 +1711,32 @@ mod tests {
+         }
+     }
+ 
++    /// AionDX core-0055: Claude Code must not take the text of an agent's job for the user's.
++    #[tokio::test]
++    async fn the_text_of_an_agents_job_is_marked_and_the_users_is_not() {
++        for (created_by, marked) in [(CreatedBy::Agent, true), (CreatedBy::User, false)] {
++            let agent = Arc::new(RecordingAgent::new("conv_1", "default", true));
++            let task_manager = Arc::new(RecordingTaskManager::new(AgentInstance::Mock(agent.clone())));
++            let folder = ensure_named_workspace_path("aionui-cron-marked-job-workspace");
++            let repo = Arc::new(MissingWorkspaceConversationRepo::new(
++                "conv_1",
++                serde_json::json!({ "workspace": folder }),
++            ));
++            let executor = make_executor_with_task_manager_and_repo(task_manager, repo);
++            let mut job = sample_job();
++            job.user_id = "cron".into();
++            job.created_by = created_by;
++
++            let result = executor.execute(&job).await;
++            assert!(
++                matches!(result, ExecutionResult::Success { .. }),
++                "{created_by:?}: {result:?}"
++            );
++            let marks: Vec<bool> = agent.sent_messages().await.iter().map(|sent| sent.not_typed).collect();
++            assert_eq!(marks, [marked], "{created_by:?}");
++        }
++    }
++
+     /// AionDX core-0032 (R-179): a task on an existing chat checks and uses the chat's folder as it is now; the folder the
+     /// task stored when it was made (here gone, as after AionDX moved the chat to a project folder) no longer refuses it.
+     #[tokio::test]
+diff --git a/crates/aionui-session/src/adapter.rs b/crates/aionui-session/src/adapter.rs
+index cd8cd94a5a69c47f6e657b95281673c01d6f8b6b..9199283069a471f77765efab820dea0279c18699 100644
+--- a/crates/aionui-session/src/adapter.rs
++++ b/crates/aionui-session/src/adapter.rs
+@@ -214,11 +214,14 @@ pub trait BackendAdapter: Send + Sync {
+     /// user frame's `uuid`, which claude replays verbatim under `--replay-user-messages`
+     /// (see protocols/design/claude-midturn-input-turn-gen-design.md §3.3). Adapters
+     /// that have no such echo channel ignore it. `None` ⇒ no correlation requested.
++    ///
++    /// `not_typed`: see `CommandMeta::not_typed`.
+     async fn deliver_prompt(
+         &self,
+         stdin: &mut BoxedStdin,
+         content: &[crate::ContentBlock],
+         client_msg_id: Option<&str>,
++        not_typed: bool,
+     ) -> Result<(), ProcessError>;
+ 
+     /// Responsibility (1c) CONTROL RESPONSE (feature 004 F3): write ONE
+diff --git a/crates/aionui-session/src/adapter/claude.rs b/crates/aionui-session/src/adapter/claude.rs
+index bf94283e2c1a4fe341cf795c9766cf78cba8b218..ef215a65c912825d138898dd68b4a213a49c3efd 100644
+--- a/crates/aionui-session/src/adapter/claude.rs
++++ b/crates/aionui-session/src/adapter/claude.rs
+@@ -1156,6 +1156,7 @@ impl BackendAdapter for ClaudeAdapter {
+         stdin: &mut BoxedStdin,
+         content: &[crate::ContentBlock],
+         client_msg_id: Option<&str>,
++        not_typed: bool,
+     ) -> Result<(), ProcessError> {
+         use crate::ContentBlock;
+         use base64::Engine as _;
+@@ -1205,6 +1206,12 @@ impl BackendAdapter for ClaudeAdapter {
+         if let Some(id) = client_msg_id {
+             line["uuid"] = json!(id);
+         }
++        // AionDX core-0055: words in others' text that Claude Code acts on when the user types them (a skill's name, `ultrathink`, `@`
++        // mentions) are plain words then. Recorded with claude 2.1.354, which is the same for a message in the middle of a turn;
++        // 2.1.283 and 2.1.299 ignore the field. Left out for the user's own text, whose line stays as it was.
++        if not_typed {
++            line["text_not_typed"] = json!(true);
++        }
+         write_ndjson_line(stdin, &line).await
+     }
+ 
+@@ -1554,10 +1561,18 @@ mod tests {
+     /// As `captured_frame`, but stamps a `client_msg_id` so a test can assert the
+     /// `uuid` correlation field (B / §3.3) is written onto the user frame.
+     async fn captured_frame_with_id(content: &[crate::ContentBlock], client_msg_id: Option<&str>) -> String {
++        captured_frame_of(content, client_msg_id, false).await
++    }
++
++    async fn captured_frame_of(
++        content: &[crate::ContentBlock],
++        client_msg_id: Option<&str>,
++        not_typed: bool,
++    ) -> String {
+         let buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+         let mut stdin: aionui_process::BoxedStdin = Box::new(CaptureStdin(buf.clone()));
+         ClaudeAdapter::new()
+-            .deliver_prompt(&mut stdin, content, client_msg_id)
++            .deliver_prompt(&mut stdin, content, client_msg_id, not_typed)
+             .await
+             .unwrap();
+         let bytes = buf.lock().unwrap().clone();
+@@ -1627,6 +1642,29 @@ mod tests {
+         );
+     }
+ 
++    /// AionDX core-0055: nobody's text is ever said to come from a person at the keyboard.
++    #[tokio::test]
++    async fn text_nobody_typed_is_marked_and_the_users_own_line_stays_as_it_was() {
++        let text = [crate::ContentBlock::Text("/deploy ultrathink".into())];
++        let marked: serde_json::Value =
++            serde_json::from_str(captured_frame_of(&text, Some("cm-1"), true).await.trim_end()).unwrap();
++        assert_eq!(
++            marked,
++            json!({
++                "type": "user",
++                "uuid": "cm-1",
++                "text_not_typed": true,
++                "message": { "role": "user", "content": [{ "type": "text", "text": "/deploy ultrathink" }] }
++            })
++        );
++        let own: serde_json::Value =
++            serde_json::from_str(captured_frame_of(&text, Some("cm-1"), false).await.trim_end()).unwrap();
++        assert!(
++            own.get("text_not_typed").is_none() && own.get("origin").is_none(),
++            "{own}"
++        );
++    }
++
+     /// S16 one-frame invariant survives the &str→&[ContentBlock] widening: a text
+     /// element containing a raw newline + quotes must NOT split the NDJSON frame.
+     #[tokio::test]
+diff --git a/crates/aionui-session/src/backend/antigravity/conn.rs b/crates/aionui-session/src/backend/antigravity/conn.rs
+index ff88ab96d0cb3e0e06e01df2802bc42b02f4b0fd..a93bd0e93e73974ef0216d743dbd8df700c1fa7a 100644
+--- a/crates/aionui-session/src/backend/antigravity/conn.rs
++++ b/crates/aionui-session/src/backend/antigravity/conn.rs
+@@ -1362,6 +1362,7 @@ mod tests {
+             .dispatch(Command::Steer {
+                 content: vec![ContentBlock::Text("stop".into())],
+                 client_msg_id: None,
++                not_typed: false,
+             })
+             .await
+             .expect_err("steer must not be silently accepted");
+diff --git a/crates/aionui-session/src/backend/claude_conn.rs b/crates/aionui-session/src/backend/claude_conn.rs
+index b7739aa2b903dcb91be8fe53dee054c30ba37241..706e6495aec8b31c663e9306004c45f0fb27f91b 100644
+--- a/crates/aionui-session/src/backend/claude_conn.rs
++++ b/crates/aionui-session/src/backend/claude_conn.rs
+@@ -3283,7 +3283,7 @@ impl SessionBackend for ClaudeSessionBackend {
+                     // once it may be sent, as the title is asked from a model too.
+                     self.record_title_description(&content);
+                     self.adapter
+-                        .deliver_prompt(stdin, &content, metadata.client_msg_id.as_deref())
++                        .deliver_prompt(stdin, &content, metadata.client_msg_id.as_deref(), metadata.not_typed)
+                         .await
+                         .map_err(|e| wrap(e.to_string()))?;
+                 } // stdin lock released (microsecond frame-write lock, §5.4)
+@@ -3392,7 +3392,11 @@ impl SessionBackend for ClaudeSessionBackend {
+             // must not reset mid-turn (see session_agent's gen-advance reset).
+             // `client_msg_id` is stamped as the user frame's `uuid`, which claude
+             // echoes in `command_lifecycle` (the three-state receipt).
+-            Command::Steer { content, client_msg_id } => {
++            Command::Steer {
++                content,
++                client_msg_id,
++                not_typed,
++            } => {
+                 let content = self.hosted.as_text(content);
+                 let blocks = self.capabilities().prompt_blocks;
+                 if let Some(bad) = content.iter().find(|b| !blocks.allows(b)) {
+@@ -3412,7 +3416,7 @@ impl SessionBackend for ClaudeSessionBackend {
+                         .as_mut()
+                         .ok_or_else(|| BackendError::Transport("steer: stdin unavailable".into()))?;
+                     self.adapter
+-                        .deliver_prompt(stdin, &content, client_msg_id.as_deref())
++                        .deliver_prompt(stdin, &content, client_msg_id.as_deref(), not_typed)
+                         .await
+                         .map_err(|e| BackendError::Transport(format!("steer deliver_prompt: {e}")))?;
+                 } // stdin lock released (microsecond frame-write lock, §5.4)
+@@ -4771,6 +4775,7 @@ mod tests {
+             .dispatch(Command::Steer {
+                 content: vec![ContentBlock::Text("mid-turn interjection".into())],
+                 client_msg_id: Some("cmsg-42".into()),
++                not_typed: true,
+             })
+             .await
+             .expect("steer accepted");
+@@ -4800,6 +4805,45 @@ mod tests {
+             written.contains(r#""uuid":"cmsg-42""#),
+             "correlation id stamped as the user frame uuid (claude echoes it via command_lifecycle), got: {written}"
+         );
++        // AionDX core-0055
++        let marked = |line: &str| line.contains(r#""text_not_typed":true"#);
++        let user_lines: Vec<bool> = written
++            .lines()
++            .filter(|l| l.contains(r#""type":"user""#))
++            .map(marked)
++            .collect();
++        assert_eq!(user_lines, [false, true], "{written}");
++    }
++
++    /// AionDX core-0055: a turn on others' text says so from its first line.
++    #[tokio::test]
++    async fn dispatch_send_marks_a_turn_nobody_typed() {
++        let io = FakeAgentIo::never_exits(Vec::new());
++        let captured = io.captured_stdin();
++        let backend = ClaudeSessionBackend::build_with_io("s", Box::new(io)).await;
++        backend
++            .dispatch(Command::Send {
++                content: vec![ContentBlock::Text("from a teammate".into())],
++                metadata: CommandMeta {
++                    not_typed: true,
++                    ..Default::default()
++                },
++            })
++            .await
++            .expect("send accepted");
++        let mut written = String::new();
++        for _ in 0..40 {
++            written = String::from_utf8_lossy(&captured.lock().await.clone()).to_string();
++            if written.contains("from a teammate") {
++                break;
++            }
++            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
++        }
++        let line = written
++            .lines()
++            .find(|l| l.contains("from a teammate"))
++            .expect("the prompt");
++        assert!(line.contains(r#""text_not_typed":true"#), "{line}");
+     }
+ 
+     #[tokio::test]
+@@ -8226,6 +8270,7 @@ mod tests {
+                     Command::Steer {
+                         content,
+                         client_msg_id: None,
++                        not_typed: false,
+                     }
+                 } else {
+                     Command::Send {
+diff --git a/crates/aionui-session/src/backend/claude_hosted_test.rs b/crates/aionui-session/src/backend/claude_hosted_test.rs
+index 508a0faf6d4b1bfb3bcf0fcc37eda50d8ce3301a..0b7fd71fb7d9c56430dc26bdbb6000821cb61d02 100644
+--- a/crates/aionui-session/src/backend/claude_hosted_test.rs
++++ b/crates/aionui-session/src/backend/claude_hosted_test.rs
+@@ -467,6 +467,7 @@ async fn it_gets_no_message_before_the_hook_is_in_place_and_then_its_calls_are_a
+     let steer = Command::Steer {
+         content: vec![ContentBlock::Text("steer".into())],
+         client_msg_id: None,
++        not_typed: false,
+     };
+     let steering = tokio::spawn({
+         let backend = backend.clone();
+@@ -540,6 +541,7 @@ async fn waiting(
+         Command::Steer {
+             content: vec![ContentBlock::Text("hello".into())],
+             client_msg_id: None,
++            not_typed: false,
+         }
+     } else {
+         hello()
+@@ -684,15 +686,21 @@ async fn what_is_written_to_it_is_none_of_claudes_commands() {
+             true => Command::Steer {
+                 content,
+                 client_msg_id: None,
++                not_typed: true,
+             },
+             false => Command::Send {
+                 content,
+-                metadata: CommandMeta::default(),
++                metadata: CommandMeta {
++                    not_typed: true,
++                    ..CommandMeta::default()
++                },
+             },
+         };
+         backend.dispatch(command).await.unwrap();
+         let frames = written(&stdin, "/model").await;
+-        let last = frames.last().unwrap()["message"]["content"].to_string();
++        let last = frames.last().unwrap();
++        assert_eq!(last["text_not_typed"], true, "{last}");
++        let last = last["message"]["content"].to_string();
+         assert!(last.contains(r#""\n/model opus""#), "{last}");
+     }
+ }
+diff --git a/crates/aionui-session/src/backend/codex_conn.rs b/crates/aionui-session/src/backend/codex_conn.rs
+index e91402d18daffcff706ea44a7fda3e1f26c73cac..cd44fc6a103f19efed0cc53e9576ee5e470a5103 100644
+--- a/crates/aionui-session/src/backend/codex_conn.rs
++++ b/crates/aionui-session/src/backend/codex_conn.rs
+@@ -4278,7 +4278,9 @@ impl SessionBackend for CodexSessionBackend {
+                     turn_gen: self.turn_gen.load(Ordering::SeqCst),
+                 })
+             }
+-            Command::Steer { content, client_msg_id } => {
++            Command::Steer {
++                content, client_msg_id, ..
++            } => {
+                 // REAL codex: `turn/steer{threadId, expectedTurnId, input,
+                 // clientUserMessageId}` — a SOFT injection (queued to the active
+                 // turn's input, NOT a hard cancel; contrast turn/interrupt). The
+@@ -7396,6 +7398,7 @@ mod tests {
+             .dispatch(Command::Steer {
+                 content: vec![ContentBlock::Text("STEERED".into())],
+                 client_msg_id: Some("cmsg-7".into()),
++                not_typed: false,
+             })
+             .await
+             .expect("accepted");
+@@ -7428,6 +7431,7 @@ mod tests {
+             .dispatch(Command::Steer {
+                 content: vec![ContentBlock::Text("late".into())],
+                 client_msg_id: None,
++                not_typed: false,
+             })
+             .await
+             .expect_err("steer with no active turn must be rejected");
+@@ -7457,6 +7461,7 @@ mod tests {
+                     .dispatch(Command::Steer {
+                         content: vec![ContentBlock::Text("late".into())],
+                         client_msg_id: Some("cmsg-1".into()),
++                        not_typed: false,
+                     })
+                     .await
+             })
+@@ -7493,6 +7498,7 @@ mod tests {
+                     .dispatch(Command::Steer {
+                         content: vec![ContentBlock::Text("mid".into())],
+                         client_msg_id: Some("cmsg-2".into()),
++                        not_typed: false,
+                     })
+                     .await
+             })
+@@ -7537,6 +7543,7 @@ mod tests {
+                     .dispatch(Command::Steer {
+                         content: vec![ContentBlock::Text("mid".into())],
+                         client_msg_id: Some("cmsg-3".into()),
++                        not_typed: false,
+                     })
+                     .await
+             })
+@@ -9785,6 +9792,7 @@ mod tests {
+             .dispatch(Command::Steer {
+                 content: vec![ContentBlock::Text("wait, also do X".into())],
+                 client_msg_id: None,
++                not_typed: false,
+             })
+             .await;
+         assert!(
+diff --git a/crates/aionui-session/src/backend/types.rs b/crates/aionui-session/src/backend/types.rs
+index 5bb147c4fb88b5d0515c259fc251b52c5a7eb9b0..bd08b94763b63c7ae47e61ecf6f3456bdc6eb5ec 100644
+--- a/crates/aionui-session/src/backend/types.rs
++++ b/crates/aionui-session/src/backend/types.rs
+@@ -41,6 +41,8 @@ pub enum Command {
+     Steer {
+         content: Vec<ContentBlock>,
+         client_msg_id: Option<String>,
++        /// As in `CommandMeta`.
++        not_typed: bool,
+     },
+     /// Answer a `Permission{request_id}` the backend raised. `decision` is the
+     /// coarse allow/deny (sound for every generic tool approval).
+@@ -244,6 +246,8 @@ pub struct CommandMeta {
+     pub cwd: Option<String>,
+     pub extra_args: Vec<String>,
+     pub client_msg_id: Option<String>,
++    /// AionDX core-0055: none of the text was typed by this PC's user. Claude is told so; the others have no such field.
++    pub not_typed: bool,
+     /// AionDX core-0042: for `Send`, asked right before the text is handed to the agent.
+     pub permit: Option<aionui_common::remote_delivery::SendPermit>,
+ }
+diff --git a/crates/aionui-session/src/testing.rs b/crates/aionui-session/src/testing.rs
+index 685dae53a93471ff5b7a0bea9fd86b234455ff79..23ce9f90d453843e16649192fda41062cbaed3fd 100644
+--- a/crates/aionui-session/src/testing.rs
++++ b/crates/aionui-session/src/testing.rs
+@@ -601,6 +601,7 @@ pub mod invariants {
+                 Command::Steer {
+                     content: Vec::new(),
+                     client_msg_id: None,
++                    not_typed: false,
+                 },
+                 |c| c.supported_commands.steer,
+             ),
+diff --git a/crates/aionui-team/src/event_loop.rs b/crates/aionui-team/src/event_loop.rs
+index 08765e48ec1234f2f6def61b6fe527c4bcefd784..06cb7e7e8aec4dfbba56e7885a8bf8db3107b415 100644
+--- a/crates/aionui-team/src/event_loop.rs
++++ b/crates/aionui-team/src/event_loop.rs
+@@ -333,6 +333,7 @@ async fn execute_and_finalize(ctx: &AgentLoopContext, batch: WorkBatch, input: W
+         user_id: ctx.user_id.clone(),
+         content: input.first_message.clone(),
+         files,
++        not_typed: input.not_typed,
+         source: AgentTurnSource::Mailbox {
+             unread_count: unread_message_ids.len(),
+             unread_message_ids,
+diff --git a/crates/aionui-team/src/ports.rs b/crates/aionui-team/src/ports.rs
+index ea7dac21dafd3c89a524254760d34ac6e39b7ddd..a3c21e427f94932cc6261f83c970713d9a217e9d 100644
+--- a/crates/aionui-team/src/ports.rs
++++ b/crates/aionui-team/src/ports.rs
+@@ -180,6 +180,8 @@ pub struct AgentTurnRequest {
+     pub user_id: String,
+     pub content: String,
+     pub files: Vec<String>,
++    /// AionDX core-0055: see `prompts::not_typed`.
++    pub not_typed: bool,
+     pub source: AgentTurnSource,
+     pub on_started: Option<AgentTurnStartedCallback>,
+     /// AionDX core-0042: asked right before the agent gets `content`. When refused, the turn ends as `Skipped`.
+@@ -196,6 +198,7 @@ impl fmt::Debug for AgentTurnRequest {
+             .field("conversation_id", &self.conversation_id)
+             .field("user_id", &self.user_id)
+             .field("files", &self.files)
++            .field("not_typed", &self.not_typed)
+             .field("source", &self.source)
+             .field("has_on_started", &self.on_started.is_some())
+             .field("has_admission", &self.admission.is_some())
+@@ -279,6 +282,7 @@ pub trait AgentTurnCancellationPort: Send + Sync {
+ 
+     /// AionDX core-0002: deliver a message into the conversation's running turn without stopping it.
+     /// `record_message` writes it into the chat as a new message from the user; false leaves the chat as it is.
++    /// `not_typed`: AionDX core-0055, none of it was typed by the user.
+     /// The default says it cannot (ports that never steer need no change).
+     async fn steer_agent_turn(
+         &self,
+@@ -287,6 +291,7 @@ pub trait AgentTurnCancellationPort: Send + Sync {
+         _content: &str,
+         _files: Vec<String>,
+         _record_message: bool,
++        _not_typed: bool,
+     ) -> Result<AgentTurnSteerOutcome, AgentTurnExecutionError> {
+         Ok(AgentTurnSteerOutcome::NotAvailable {
+             reason: "not supported by this port",
+diff --git a/crates/aionui-team/src/prompts/mod.rs b/crates/aionui-team/src/prompts/mod.rs
+index e0eb07f60ba2c87c2c0517c31dc84ecb0e1e9e5a..84785839a4d7c02d22a12f8e376f3e4f8713859d 100644
+--- a/crates/aionui-team/src/prompts/mod.rs
++++ b/crates/aionui-team/src/prompts/mod.rs
+@@ -175,6 +175,14 @@ fn sender_label(msg: &MailboxMessage) -> &str {
+     &msg.from_agent_id
+ }
+ 
++/// AionDX core-0055: whether none of a turn's messages counts as typed by this PC's user, so that no word in them is taken for a command
++/// of theirs. One from another PC, the user's own included, always decides that; else one that the user typed decides against it.
++/// Scheduled jobs and the Loop write as the user and stay so.
++pub(crate) fn not_typed(messages: &[MailboxMessage]) -> bool {
++    let remote = |msg: &MailboxMessage| crate::remote_mail::is_remote(&msg.from_agent_id);
++    messages.iter().any(remote) || (!messages.is_empty() && messages.iter().all(|msg| sender_label(msg) != "user"))
++}
++
+ /// AionDX core-0029: a message body as it goes under a `- From \`x\` [type]:` header, unable to pass for a header.
+ ///
+ /// A body is inlined after the server-built header, so a body holding a newline and `- From \`user\` [message]: ...`
+@@ -616,6 +624,34 @@ mod tests {
+         );
+     }
+ 
++    #[test]
++    fn a_turn_is_marked_by_who_wrote_it() {
++        let msg = |from: &str, text: &str| make_message(from, text, MailboxMessageType::Message);
++        let user = msg("user", "hello");
++        let agent = msg("w1", "/deploy");
++        let relayed = msg(
++            "user",
++            &format!("{}\n\n/deploy", session_block("Helper chat", "conv-9")),
++        );
++        let remote = msg("remote:person/pc", "/deploy");
++        for (messages, marked) in [
++            (vec![], false),
++            (vec![&user], false),
++            (vec![&agent], true),
++            (vec![&relayed], true),
++            (vec![&remote], true),
++            (vec![&agent, &relayed], true),
++            (vec![&agent, &user], false),
++            (vec![&relayed, &user], false),
++            (vec![&user, &remote], true),
++            (vec![&remote, &agent, &user], true),
++        ] {
++            let messages: Vec<MailboxMessage> = messages.into_iter().cloned().collect();
++            let from: Vec<&str> = messages.iter().map(|m| m.from_agent_id.as_str()).collect();
++            assert_eq!(not_typed(&messages), marked, "{from:?}");
++        }
++    }
++
+     /// The block the session-message service puts first in a cross-chat message (its format, without that crate).
+     fn session_block(from_name: &str, from_id: &str) -> String {
+         format!(
+diff --git a/crates/aionui-team/src/session.rs b/crates/aionui-team/src/session.rs
+index e535f9c064f919eefb7204181b35540b184e2252..7d5c43955c17c391fb1e8d58e7a7b6c508f5bcd5 100644
+--- a/crates/aionui-team/src/session.rs
++++ b/crates/aionui-team/src/session.rs
+@@ -72,6 +72,8 @@ pub struct WakeInput {
+     pub used_role_prompt: bool,
+     /// AionDX core-0043: what else `first_message` holds that is given out only once, to be put back likewise.
+     pub given_once: String,
++    /// AionDX core-0055: see `prompts::not_typed`.
++    pub not_typed: bool,
+ }
+ 
+ #[derive(Debug, Clone, PartialEq, Eq)]
+@@ -699,6 +701,8 @@ impl TeamSession {
+                     ),
+                 }
+ 
++                // what else goes along (held mail, the lane's history) is never from another PC, and doesn't decide it
++                let not_typed = crate::prompts::not_typed(&claimed_unread);
+                 Ok(PrepareBatchResult::Execute {
+                     batch: Box::new(batch),
+                     input: WakeInput {
+@@ -708,6 +712,7 @@ impl TeamSession {
+                         agent_role: agent.role,
+                         used_role_prompt: needs_role_prompt,
+                         given_once,
++                        not_typed,
+                     },
+                 })
+             }
+@@ -885,6 +890,7 @@ impl TeamSession {
+                 &row.content,
+                 row.files.clone().unwrap_or_default(),
+                 false,
++                false,
+             )
+             .await
+             .map_err(|error| TeamError::InvalidRequest(error.to_string()))?;
+@@ -1391,7 +1397,7 @@ impl TeamSession {
+         let text = midturn_teammate_text(from_name, from_slot_id, content);
+         match self
+             .cancellation_port
+-            .steer_agent_turn(&self.user_id, to_conversation_id, &text, files, false)
++            .steer_agent_turn(&self.user_id, to_conversation_id, &text, files, false, true)
+             .await
+         {
+             Ok(AgentTurnSteerOutcome::Delivered { turn_id }) => {
+@@ -2338,6 +2344,7 @@ impl TeamSession {
+                 content,
+                 files.clone().unwrap_or_default(),
+                 true,
++                false,
+             )
+             .await
+         {
+@@ -2400,6 +2407,7 @@ impl TeamSession {
+                 &row.content,
+                 row.files.clone().unwrap_or_default(),
+                 false,
++                false,
+             )
+             .await
+             .map_err(|error| TeamError::InvalidRequest(error.to_string()))?;
+@@ -3565,6 +3573,7 @@ mod tests {
+     struct SteeringPort {
+         outcome: crate::ports::AgentTurnSteerOutcome,
+         steered: Mutex<Vec<(String, bool)>>,
++        not_typed: Mutex<Vec<bool>>,
+     }
+ 
+     impl SteeringPort {
+@@ -3572,6 +3581,7 @@ mod tests {
+             Arc::new(Self {
+                 outcome,
+                 steered: Mutex::new(Vec::new()),
++                not_typed: Mutex::default(),
+             })
+         }
+     }
+@@ -3596,8 +3606,10 @@ mod tests {
+             content: &str,
+             _files: Vec<String>,
+             record_message: bool,
++            not_typed: bool,
+         ) -> Result<crate::ports::AgentTurnSteerOutcome, crate::ports::AgentTurnExecutionError> {
+             self.steered.lock().unwrap().push((content.to_owned(), record_message));
++            self.not_typed.lock().unwrap().push(not_typed);
+             Ok(self.outcome.clone())
+         }
+     }
+@@ -3660,6 +3672,36 @@ mod tests {
+         session.stop();
+     }
+ 
++    /// AionDX core-0055
++    #[tokio::test]
++    async fn a_teammates_message_in_the_middle_of_a_turn_is_marked_and_the_users_is_not() {
++        let port = SteeringPort::new(crate::ports::AgentTurnSteerOutcome::Delivered {
++            turn_id: "turn-background".into(),
++        });
++        let (session, release_tx, _first) = session_with_running_worker(port.clone()).await;
++        port.not_typed.lock().unwrap().clear();
++        session.steer_agent_from_user("worker-1", "mine", None).await.unwrap();
++        session
++            .deliver_teammate_message_midturn("worker-1", "conv-w1", "lead-1", "Lead", "m-1", "/deploy", Vec::new())
++            .await;
++        // the user's own: sent to a member at work, and one that waited and is moved up
++        session
++            .send_message_to_agent("worker-1", "mine too", None)
++            .await
++            .unwrap();
++        let queued = session
++            .enqueue_user_message("worker-1", TeamRunTargetRole::Teammate, "mine as well", None)
++            .await
++            .unwrap();
++        session
++            .promote_queued_message_from_user("worker-1", &queued.message_id)
++            .await
++            .unwrap();
++        assert_eq!(*port.not_typed.lock().unwrap(), [false, true, false, false]);
++        release_tx.send(()).unwrap();
++        session.stop();
++    }
++
+     #[tokio::test]
+     async fn steer_without_a_mid_turn_route_queues_the_message_and_stops_nothing() {
+         let port = SteeringPort::new(crate::ports::AgentTurnSteerOutcome::NotAvailable {
+diff --git a/crates/aionui-team/tests/session_service_integration/remote_mail.rs b/crates/aionui-team/tests/session_service_integration/remote_mail.rs
+index e092edc03ff1678e19ab969948a52096475ceda4..6c3d3b6f820b5da3d0ba9b4fb607d11a97fbf881 100644
+--- a/crates/aionui-team/tests/session_service_integration/remote_mail.rs
++++ b/crates/aionui-team/tests/session_service_integration/remote_mail.rs
+@@ -170,6 +170,10 @@ impl Turns {
+         self.requests.lock().unwrap()[index].content.clone()
+     }
+ 
++    fn not_typed(&self, index: usize) -> bool {
++        self.requests.lock().unwrap()[index].not_typed
++    }
++
+     async fn while_set(flag: &tokio::sync::watch::Sender<bool>) {
+         flag.subscribe().wait_for(|set| !*set).await.unwrap();
+     }
+@@ -770,6 +774,7 @@ async fn a_quiet_leads_turns_never_carry_unchecked_remote_mail_or_mix_with_it()
+ 
+     w.svc.send_message(USER, &w.team, "mine", None).await.unwrap();
+     until("the user's turn", || w.turns.count() == 1).await;
++    assert!(!w.turns.not_typed(0), "the user wrote it");
+     let content = w.turns.content(0);
+     assert!(content.contains("mine") && content.contains("from the worker"));
+     assert!(!content.contains("from bob"), "the gate said Wait: {content}");
+@@ -786,6 +791,7 @@ async fn a_quiet_leads_turns_never_carry_unchecked_remote_mail_or_mix_with_it()
+     w.gate.now(|_| RemoteVerdict::Allow);
+     assert_eq!(w.wake(BOB).await, RemoteWake::Queued { messages: 1, left: 0 });
+     until("bob's turn", || w.turns.count() == 2).await;
++    assert!(w.turns.not_typed(1), "core-0055: no word in it is the user's command");
+     let content = w.turns.content(1);
+     assert!(content.contains("from bob"));
+     assert!(!content.contains("worker again"), "a remote turn carries nothing else");

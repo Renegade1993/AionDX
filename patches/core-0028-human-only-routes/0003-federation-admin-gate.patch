@@ -1,0 +1,36 @@
+diff --git a/crates/aionui-auth/src/human_only.rs b/crates/aionui-auth/src/human_only.rs
+index d37d82f172b3246d2e37866b6b699f1cd4feb848..fd266e9278a64c8839d2224d43a27044bc6b8725 100644
+--- a/crates/aionui-auth/src/human_only.rs
++++ b/crates/aionui-auth/src/human_only.rs
+@@ -138,6 +138,9 @@ pub fn refusal(method: &Method, path: &str, body: Option<&Value>) -> Option<&'st
+         (&Method::POST, ["api", "channel", "pairings", "approve" | "reject"]) => Some("deciding a bot pairing"),
+         (&Method::POST, ["api", "channel", "users", "revoke"]) => Some("revoking a bot user"),
+         (&Method::POST, ["api", "channel", "plugins", "enable" | "disable"]) => Some("switching a bot on or off"),
++        // federation with other PCs (core-0041): pairing, grants, blocks, the recovery words. Every method and every route
++        // under it, also ones added later; its own router refuses an agent's token too (`admin_guard`).
++        (_, ["api", "federation", "admin", ..]) => Some("changing federation"),
+         // what an extension may do
+         (&Method::POST, ["api", "extensions", "permissions" | "risk-level"]) => {
+             Some("granting an extension permissions")
+@@ -353,6 +356,21 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn the_federation_admin_namespace_is_human_only_for_every_method() {
++        for m in [Method::GET, Method::POST, Method::PUT, Method::PATCH, Method::DELETE] {
++            for p in [
++                "/api/federation/admin/status",
++                "/api/federation/admin/recovery/export",
++                "/api/federation/%61dmin/peers/x",
++                "/api/federation/admin/a/route/added/later",
++            ] {
++                assert!(refused(m.clone(), p, None), "{m} {p}");
++            }
++            assert!(!refused(m.clone(), "/api/federation/v1/status", None), "the agents' own routes");
++        }
++    }
++
+     #[test]
+     fn agent_tools_keep_their_routes() {
+         // aioncore config (aiondx-config), the loop tool's MCP row, identity themes, usage records, cron, sends

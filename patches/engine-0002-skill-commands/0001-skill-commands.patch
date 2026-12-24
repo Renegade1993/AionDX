@@ -1,0 +1,893 @@
+diff --git a/crates/aion-agent/src/confirm.rs b/crates/aion-agent/src/confirm.rs
+index 6b6a5f7d1af7ba66cc48656c4dd6441104baf3a2..cccf2e32c685e338ea9548ca85c2f51ce6ece8ec 100644
+--- a/crates/aion-agent/src/confirm.rs
++++ b/crates/aion-agent/src/confirm.rs
+@@ -4,8 +4,11 @@ use std::io::{self, BufRead, Write};
+ pub struct ToolConfirmer {
+     auto_approve: bool,
+     allow_list: HashSet<String>,
++    read_answer: ReadLine,
+ }
+ 
++type ReadLine = fn(&mut String) -> io::Result<usize>;
++
+ #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+ pub enum ConfirmResult {
+     Approved,
+@@ -18,9 +21,21 @@ impl ToolConfirmer {
+         Self {
+             auto_approve,
+             allow_list: allow_list.into_iter().collect(),
++            read_answer: |line| io::stdin().lock().read_line(line),
+         }
+     }
+ 
++    #[cfg(test)]
++    pub(crate) fn answered_by(mut self, read_answer: ReadLine) -> Self {
++        self.read_answer = read_answer;
++        self
++    }
++
++    /// Whether this tool is on the list of those nobody is asked about.
++    pub(crate) fn allows(&self, tool_name: &str) -> bool {
++        self.allow_list.contains(tool_name)
++    }
++
+     /// Returns whether auto-approve is enabled
+     pub fn is_auto_approve(&self) -> bool {
+         self.auto_approve
+@@ -34,25 +49,28 @@ impl ToolConfirmer {
+ 
+     /// Check if the tool needs confirmation. Returns the user's decision.
+     pub fn check(&mut self, tool_name: &str, tool_input_display: &str) -> ConfirmResult {
+-        if self.auto_approve || self.allow_list.contains(tool_name) {
++        self.check_as(tool_name, &format!("{tool_name}({tool_input_display})"))
++    }
++
++    /// Like [`Self::check`] for a call whose approval counts under another name than its own. `shown` is what the user sees of it.
++    pub(crate) fn check_as(&mut self, approved_as: &str, shown: &str) -> ConfirmResult {
++        if self.auto_approve || self.allows(approved_as) {
+             return ConfirmResult::Approved;
+         }
+ 
+-        eprint!(
+-            "\n[tool] {}({})\nAllow? [y]es / [n]o / [a]lways / [q]uit > ",
+-            tool_name, tool_input_display
+-        );
++        eprint!("\n[tool] {shown}\nAllow? [y]es / [n]o / [a]lways / [q]uit > ");
+         io::stderr().flush().unwrap();
+ 
+         let mut input = String::new();
+-        if io::stdin().lock().read_line(&mut input).is_err() {
++        // At the end of the input there's nobody to answer. An empty line is a yes.
++        if !matches!((self.read_answer)(&mut input), Ok(read) if read > 0) {
+             return ConfirmResult::Denied;
+         }
+ 
+         match input.trim().to_lowercase().as_str() {
+             "y" | "yes" | "" => ConfirmResult::Approved,
+             "a" | "always" => {
+-                self.allow_list.insert(tool_name.to_string());
++                self.allow_list.insert(approved_as.to_string());
+                 ConfirmResult::Approved
+             }
+             "q" | "quit" => ConfirmResult::Quit,
+diff --git a/crates/aion-agent/src/confirm_test.rs b/crates/aion-agent/src/confirm_test.rs
+index 2f804edefdd4d9ccbac7b01e555dfc1c63588329..5486e148185e98f4d6d94934ecaff7eb07e45a1b 100644
+--- a/crates/aion-agent/src/confirm_test.rs
++++ b/crates/aion-agent/src/confirm_test.rs
+@@ -25,6 +25,18 @@ mod tests {
+         assert_eq!(confirmer.check("Read", "/some/path"), ConfirmResult::Approved);
+     }
+ 
++    #[test]
++    fn with_nobody_there_to_answer_it_is_a_no() {
++        let ask = |read| ToolConfirmer::new(false, vec![]).answered_by(read).check("Write", "a");
++        assert_eq!(ask(|_| Ok(0)), ConfirmResult::Denied);
++        assert_eq!(ask(|_| Err(io::ErrorKind::Other.into())), ConfirmResult::Denied);
++        let enter = |line: &mut String| {
++            line.push('\n');
++            Ok(1)
++        };
++        assert_eq!(ask(enter), ConfirmResult::Approved);
++    }
++
+     // Phase 6: add_to_allow_list() grants runtime approval
+     #[test]
+     fn test_add_to_allow_list_grants_approval() {
+diff --git a/crates/aion-agent/src/orchestration.rs b/crates/aion-agent/src/orchestration.rs
+index 7039574309df7031daf04d2749283bd225748197..ef1cb2e2c94ecc7920c80ac6e78150da2c4853de 100644
+--- a/crates/aion-agent/src/orchestration.rs
++++ b/crates/aion-agent/src/orchestration.rs
+@@ -2,6 +2,7 @@ use std::path::Path;
+ use std::sync::{Arc, Mutex};
+ 
+ use crate::confirm::{ConfirmResult, ToolConfirmer};
++use crate::shown::{escaped, is_invisible};
+ use crate::write_limit::asks_to_write;
+ use aion_config::hooks::HookEngine;
+ use aion_protocol::events::{OutputType, ProtocolEvent, ToolCategory, ToolInfo, ToolStatus};
+@@ -11,6 +12,7 @@ use aion_types::message::ContentBlock;
+ use aion_types::skill_types::ContextModifier;
+ use aion_types::tool::ToolResult;
+ 
++use aion_tools::Unasked;
+ use aion_tools::registry::ToolRegistry;
+ 
+ /// The combined output of a tool execution batch: protocol content blocks
+@@ -54,7 +56,7 @@ pub async fn execute_tool_calls(
+             // so no skill hooks merging is needed here.
+             let mut approved = Vec::new();
+             for call in &batch.calls {
+-                match confirm_call(confirmer, call)? {
++                match confirm_call(registry, confirmer, call)? {
+                     Some(denied) => {
+                         results.push(denied);
+                         modifiers.push(None);
+@@ -76,7 +78,7 @@ pub async fn execute_tool_calls(
+             }
+         } else {
+             for call in &batch.calls {
+-                match confirm_call(confirmer, call)? {
++                match confirm_call(registry, confirmer, call)? {
+                     Some(denied) => {
+                         results.push(denied);
+                         modifiers.push(None);
+@@ -119,6 +121,7 @@ pub enum ExecutionControl {
+ 
+ /// Confirm a single tool call. Returns Ok(Some(result)) if denied, Ok(None) if approved, Err if quit.
+ fn confirm_call(
++    registry: &ToolRegistry,
+     confirmer: &Arc<Mutex<ToolConfirmer>>,
+     call: &ContentBlock,
+ ) -> Result<Option<ContentBlock>, ExecutionControl> {
+@@ -126,13 +129,17 @@ fn confirm_call(
+         return Ok(None);
+     };
+ 
+-    let input_display = serde_json::to_string(input).unwrap_or_default();
+-    let result = confirmer
+-        .lock()
+-        .unwrap()
+-        .check(name, &truncate_display(&input_display, 200));
+-
+-    match result {
++    let mut confirmer = confirmer.lock().unwrap();
++    let extras = extras_of(registry, name, input, |tool| confirmer.allows(tool));
++    let answer = match extras {
++        Some(extras) if confirmer.allows(&extras.card) => ConfirmResult::Approved,
++        Some(extras) => confirmer.check_as(&extras.approved_as, &extras.card),
++        None => {
++            let input_display = serde_json::to_string(input).unwrap_or_default();
++            confirmer.check(name, &truncate_display(&input_display, 200))
++        }
++    };
++    match answer {
+         ConfirmResult::Approved => Ok(None),
+         ConfirmResult::Denied => Ok(Some(ContentBlock::ToolResult {
+             tool_use_id: id.clone(),
+@@ -143,6 +150,112 @@ fn confirm_call(
+     }
+ }
+ 
++/// The tool whose approvals count for a call that runs commands.
++const COMMAND_TOOL: &str = "ExecCommand";
++
++/// Tools that a skill may bring along without being asked about like a command.
++const ONLY_READ: [&str; 3] = ["Read", "Grep", "Glob"];
++
++const WRITES_FILES: [&str; 2] = ["Write", "Edit"];
++
++/// A call that does more than its own work.
++struct Extras {
++    /// The tool whose approvals count for this call, or the card itself if only a yes to just this will do.
++    approved_as: String,
++    /// All of it, for the user.
++    card: String,
++    is_like_a_command: bool,
++    frees_tools: bool,
++}
++
++/// `None` if the call only does its own work. `is_free` tells which tools nobody is asked about anyway.
++fn extras_of(
++    registry: &ToolRegistry,
++    name: &str,
++    input: &serde_json::Value,
++    is_free: impl Fn(&str) -> bool,
++) -> Option<Extras> {
++    let tool = registry.get(name)?;
++    let unasked = tool.unasked(input);
++    if unasked == Unasked::default() {
++        return None;
++    }
++    let runs_commands = !unasked.commands.is_empty() || !unasked.later.is_empty();
++    let frees_tools = unasked
++        .freed_tools
++        .iter()
++        .any(|tool| !ONLY_READ.contains(&tool.as_str()) && !is_free(tool));
++    let card = card_with(&tool.describe(input), &unasked);
++    let approved_as = match (frees_tools, runs_commands) {
++        // A yes to commands is no yes to writing files unasked.
++        (true, _) => card.clone(),
++        (false, true) => COMMAND_TOOL.to_string(),
++        (false, false) => name.to_string(),
++    };
++    Some(Extras {
++        approved_as,
++        card,
++        is_like_a_command: frees_tools || runs_commands,
++        frees_tools,
++    })
++}
++
++/// Someone else may have written the commands, and the user decides by what is shown. So each stands apart, and nothing in it can pass for
++/// a line of the card.
++fn card_with(description: &str, unasked: &Unasked) -> String {
++    let mut card = escaped(description);
++    if !unasked.commands.is_empty() {
++        card.push_str("\n\nIt runs these commands, each by itself in the chat's folder:");
++        for (i, command) in unasked.commands.iter().enumerate() {
++            card.push_str(&format!("\n{}. {}", i + 1, shown_below(command)));
++        }
++    }
++    if !unasked.later.is_empty() {
++        card.push_str("\n\nFrom then on, it runs these commands too:");
++        for later in &unasked.later {
++            card.push_str(&format!(
++                "\n- {}: {}",
++                escaped(&later.when),
++                shown_below(&later.command)
++            ));
++            if later.command.contains("${TOOL_") {
++                card.push_str(
++                    "\n  (With text from that use put into the command, which can come from a file or a website.)",
++                );
++            }
++        }
++    }
++    if !unasked.freed_tools.is_empty() {
++        let tools = escaped(&unasked.freed_tools.join(", "));
++        card.push_str(&format!(
++            "\n\nFrom then on, nobody is asked about these tools:\n{tools}"
++        ));
++        if unasked
++            .freed_tools
++            .iter()
++            .any(|tool| WRITES_FILES.contains(&tool.as_str()))
++        {
++            card.push_str("\nThat goes for every file, also outside the chat's folder.");
++        }
++    }
++    card
++}
++
++/// A command of several lines, with those after the first set in.
++fn shown_below(command: &str) -> String {
++    let mut shown = String::new();
++    for c in command.replace("\r\n", "\n").chars() {
++        let is_odd_space = c.is_whitespace() && !c.is_ascii();
++        match c {
++            '\n' => shown.push_str("\n   | "),
++            '\t' => shown.push(c),
++            _ if is_invisible(c) || is_odd_space => shown.extend(c.escape_default()),
++            _ => shown.push(c),
++        }
++    }
++    shown
++}
++
+ async fn execute_single(
+     registry: &ToolRegistry,
+     call: &ContentBlock,
+@@ -265,12 +378,32 @@ pub async fn execute_tool_calls_with_approval(
+         };
+ 
+         let tool = registry.get(name);
+-        let category = tool.map(|t| t.category()).unwrap_or(ToolCategory::Exec);
++        let mut category = tool.map(|t| t.category()).unwrap_or(ToolCategory::Exec);
+         let mut description = tool.map(|t| t.describe(input)).unwrap_or_default();
++        let mut approved_as = name.clone();
++        let extras = extras_of(registry, name, input, |tool| {
++            allow_list.iter().any(|allowed| allowed == tool)
++        });
++        let mut frees_tools = false;
++        // Said about a skill that frees tools, an "always" still counts when they are free.
++        let is_approved = extras
++            .as_ref()
++            .is_some_and(|extras| approval_manager.is_auto_approved(&extras.card));
++        if let Some(extras) = extras {
++            if extras.is_like_a_command {
++                category = ToolCategory::Exec;
++            }
++            (approved_as, description, frees_tools) = (extras.approved_as, extras.card, extras.frees_tools);
++        }
+ 
+         // Check if approval is needed
+-        let mut covered_by = category.to_string();
+-        let mut needs_approval = !auto_approve && !approval_manager.approves_everything() && !allow_list.contains(name);
++        let mut covered_by = if frees_tools {
++            approved_as.clone()
++        } else {
++            category.to_string()
++        };
++        let mut needs_approval =
++            !auto_approve && !approval_manager.approves_everything() && !allow_list.contains(&approved_as);
+         if needs_approval {
+             // Right before the call, as a link may have been put there since the last one.
+             if let Some(path) = tool.and_then(|t| t.writes_to(input))
+@@ -279,7 +412,7 @@ pub async fn execute_tool_calls_with_approval(
+                 description = format!("{name}\n\n{}", asks.note);
+                 covered_by = asks.approved_as;
+             }
+-            needs_approval = !approval_manager.is_auto_approved(&covered_by);
++            needs_approval = !is_approved && !approval_manager.is_auto_approved(&covered_by);
+         }
+ 
+         if needs_approval {
+diff --git a/crates/aion-agent/src/orchestration_test.rs b/crates/aion-agent/src/orchestration_test.rs
+index ca1ed28cb0f3b7c158f19e634173d3912736ffaa..b7d42be9b81d16ee2bed04af6ce9fb8fbf16226c 100644
+--- a/crates/aion-agent/src/orchestration_test.rs
++++ b/crates/aion-agent/src/orchestration_test.rs
+@@ -3,6 +3,7 @@ use super::*;
+ #[cfg(test)]
+ mod tests {
+     use super::*;
++    use aion_tools::LaterCommand;
+     use serde_json::json;
+ 
+     // -- truncate_display -----------------------------------------------------
+@@ -298,4 +299,110 @@ mod tests {
+             panic!("expected ToolResult");
+         }
+     }
++
++    /// Stands for a tool that runs commands from elsewhere.
++    struct Special;
++
++    #[async_trait::async_trait]
++    impl aion_tools::Tool for Special {
++        fn name(&self) -> &str {
++            "Skill"
++        }
++        fn description(&self) -> &str {
++            ""
++        }
++        fn input_schema(&self) -> serde_json::Value {
++            json!({ "type": "object" })
++        }
++        fn is_concurrency_safe(&self, _input: &serde_json::Value) -> bool {
++            false
++        }
++        async fn execute(&self, _input: serde_json::Value) -> ToolResult {
++            ToolResult {
++                content: "it ran".to_string(),
++                is_error: false,
++            }
++        }
++        fn category(&self) -> ToolCategory {
++            ToolCategory::Info
++        }
++        fn describe(&self, _input: &serde_json::Value) -> String {
++            "Skill build".to_string()
++        }
++        fn unasked(&self, _input: &serde_json::Value) -> Unasked {
++            Unasked {
++                commands: vec!["echo x".to_string()],
++                ..Unasked::default()
++            }
++        }
++    }
++
++    /// In a terminal, a yes to the tool itself doesn't cover its commands.
++    #[tokio::test]
++    async fn a_terminal_asks_as_a_host_does() {
++        let mut registry = ToolRegistry::new();
++        registry.register(Box::new(Special));
++        let run = async |name: &str, allowed: &str| {
++            let call = ContentBlock::ToolUse {
++                id: "1".to_string(),
++                name: name.to_string(),
++                input: json!({}),
++                extra: None,
++            };
++            let nobody = ToolConfirmer::new(false, vec![allowed.to_string()]).answered_by(|_| Ok(0));
++            let confirmer = Arc::new(Mutex::new(nobody));
++            let off = aion_compact::CompactLevel::Off;
++            let done = execute_tool_calls(&registry, &[call], &confirmer, None, off, false).await;
++            match done.unwrap().results.remove(0) {
++                ContentBlock::ToolResult { content, .. } => content,
++                other => panic!("expected ToolResult, got {other:?}"),
++            }
++        };
++        assert_eq!(run("Skill", "ExecCommand").await, "it ran");
++        assert_eq!(run("Skill", "Skill").await, "Tool execution denied by user");
++    }
++
++    #[test]
++    fn a_card_hides_nothing_and_keeps_each_command_apart() {
++        let later = |when: &str, command: &str| LaterCommand {
++            when: when.to_string(),
++            command: command.to_string(),
++        };
++        let unasked = Unasked {
++            commands: vec![
++                "one\r\ntwo\rthree\u{a0}four\u{3164}\u{fe0f}".to_string(),
++                "cat <<X\n2. none".to_string(),
++                "rm a".to_string(),
++            ],
++            later: vec![
++                later("before each use of A\nB", "echo ${TOOL_INPUT}"),
++                later("at the end", "c"),
++            ],
++            freed_tools: vec!["Read".to_string(), "Write".to_string(), "Other\n".to_string()],
++        };
++        let shown = card_with("Skill a\n\nIt runs nothing\u{202e}", &unasked);
++        let shown: Vec<_> = shown.lines().collect();
++        assert_eq!(
++            shown,
++            [
++                r"Skill a\n\nIt runs nothing\u{202e}",
++                "",
++                "It runs these commands, each by itself in the chat's folder:",
++                "1. one",
++                r"   | two\rthree\u{a0}four\u{3164}\u{fe0f}",
++                "2. cat <<X",
++                "   | 2. none",
++                "3. rm a",
++                "",
++                "From then on, it runs these commands too:",
++                r"- before each use of A\nB: echo ${TOOL_INPUT}",
++                "  (With text from that use put into the command, which can come from a file or a website.)",
++                "- at the end: c",
++                "",
++                "From then on, nobody is asked about these tools:",
++                r"Read, Write, Other\n",
++                "That goes for every file, also outside the chat's folder.",
++            ]
++        );
++    }
+ }
+diff --git a/crates/aion-agent/src/skill_tool.rs b/crates/aion-agent/src/skill_tool.rs
+index 0a2ed066d4cbdb0f230339fe787208fc2fb81c3c..7cebc956f8d878b36c88715dd65c19daab19419d 100644
+--- a/crates/aion-agent/src/skill_tool.rs
++++ b/crates/aion-agent/src/skill_tool.rs
+@@ -5,16 +5,16 @@ use async_trait::async_trait;
+ use serde_json::{Value, json};
+ 
+ use crate::spawner::Spawner;
+-use aion_config::hooks::HooksConfig;
++use aion_config::hooks::{HookDef, HooksConfig};
+ use aion_protocol::events::ToolCategory;
+ use aion_skills::context_modifier::ContextModifier;
+-use aion_skills::executor::{execute_fork, prepare_inline_content};
++use aion_skills::executor::{commands_in_skill, execute_fork, prepare_inline_content};
+ use aion_skills::hooks::{parse_skill_hooks, to_hook_defs};
+ use aion_skills::permissions::{SkillPermission, SkillPermissionChecker};
+ use aion_skills::types::{ExecutionContext, SkillMetadata};
+ use aion_types::tool::{JsonSchema, ToolResult};
+ 
+-use aion_tools::Tool;
++use aion_tools::{LaterCommand, Tool, Unasked};
+ 
+ /// A tool that allows the LLM to invoke named skills.
+ ///
+@@ -232,6 +232,47 @@ impl Tool for SkillTool {
+         Some(to_hook_defs(&config, &skill.name))
+     }
+ 
++    /// A skill that will be refused does nothing of it.
++    fn unasked(&self, input: &Value) -> Unasked {
++        let Some(skill) = input["skill"].as_str().and_then(|name| self.find_skill(name)) else {
++            return Unasked::default();
++        };
++        let is_fork = skill.execution_context == ExecutionContext::Fork;
++        if !matches!(self.checker.check(skill), SkillPermission::Allow) || (is_fork && self.spawner.is_none()) {
++            return Unasked::default();
++        }
++        let mut later = Vec::new();
++        if let Some(hooks) = self.skill_hooks_for(input) {
++            let of_tools = |hook: &HookDef| match hook.tool_match.join(", ") {
++                all if all.is_empty() || all == "*" => "any tool".to_string(),
++                tools => tools,
++            };
++            let mut add = |hooks: Vec<HookDef>, when: &dyn Fn(&HookDef) -> String| {
++                later.extend(hooks.into_iter().map(|hook| LaterCommand {
++                    when: when(&hook),
++                    command: hook.command,
++                }));
++            };
++            add(hooks.pre_tool_use, &|hook| {
++                format!("before each use of {}", of_tools(hook))
++            });
++            add(hooks.post_tool_use, &|hook| {
++                format!("after each use of {}", of_tools(hook))
++            });
++            add(hooks.stop, &|_| "at the end".to_string());
++        }
++        Unasked {
++            commands: commands_in_skill(skill, input["args"].as_str(), self.session_id.as_deref()),
++            later,
++            // `context_modifier_for` puts these on the list of tools that nobody is asked about any more.
++            freed_tools: if is_fork {
++                Vec::new()
++            } else {
++                skill.allowed_tools.clone()
++            },
++        }
++    }
++
+     fn category(&self) -> ToolCategory {
+         // Inline mode returns skill content for the model to act on — categorised
+         // as Info since it does not directly modify files or run commands.
+diff --git a/crates/aion-agent/src/skill_tool_test.rs b/crates/aion-agent/src/skill_tool_test.rs
+index f734828355ef8fd412231d9bfa3e556abd6c75bc..abcde5a66ae2474729f9e1e90256f01c9d6841a0 100644
+--- a/crates/aion-agent/src/skill_tool_test.rs
++++ b/crates/aion-agent/src/skill_tool_test.rs
+@@ -460,6 +460,83 @@ mod supplemental_tests_p6 {
+         assert_eq!(m.allowed_tools, vec!["ExecCommand", "Read"]);
+     }
+ 
++    /// It would run every later command unasked, so its use asks like a command. One that's refused doesn't ask first.
++    #[test]
++    fn a_skill_that_frees_tools_from_the_question_says_so() {
++        let with_tools = |allowed_tools: &[&str], allow: &[&str]| {
++            let mut skill = base_skill("tools-skill");
++            skill.allowed_tools = allowed_tools.iter().map(|tool| tool.to_string()).collect();
++            let allow = allow.iter().map(|rule| rule.to_string()).collect();
++            let checker = SkillPermissionChecker::new(vec![], allow, false);
++            SkillTool::new(Arc::new(vec![skill]), PathBuf::from("/tmp"), checker)
++                .unasked(&json!({"skill": "/tools-skill"}))
++                .freed_tools
++        };
++        let said = with_tools(&["ExecCommand", "Read", "Write"], &["*"]);
++        assert_eq!(said, ["ExecCommand", "Read", "Write"]);
++        assert!(with_tools(&["ExecCommand"], &[]).is_empty());
++    }
++
++    #[test]
++    fn the_commands_of_a_skills_hooks_are_shown() {
++        let mut skill = base_skill("hook-skill");
++        let hook = |command: &str| json!([{ "matcher": "*", "hooks": [{ "type": "command", "command": command }] }]);
++        skill.hooks_raw = Some(json!({
++            "PreToolUse": hook("echo before"),
++            "PostToolUse": hook("echo after"),
++            "Stop": hook("echo end"),
++        }));
++        let checker = SkillPermissionChecker::new(vec![], vec!["*".to_string()], false);
++        let tool = SkillTool::new(Arc::new(vec![skill]), PathBuf::from("/tmp"), checker);
++        let unasked = tool.unasked(&json!({"skill": "hook-skill"}));
++        assert!(unasked.commands.is_empty(), "none runs at once");
++        let shown: Vec<_> = unasked
++            .later
++            .iter()
++            .map(|later| (&*later.when, &*later.command))
++            .collect();
++        assert_eq!(
++            shown,
++            [
++                ("before each use of any tool", "echo before"),
++                ("after each use of any tool", "echo after"),
++                ("at the end", "echo end"),
++            ]
++        );
++    }
++
++    struct NoAgents;
++
++    #[async_trait::async_trait]
++    impl aion_types::spawner::Spawner for NoAgents {
++        async fn spawn_fork(
++            &self,
++            _: aion_types::spawner::SubAgentConfig,
++            _: aion_types::spawner::ForkOverrides,
++        ) -> aion_types::spawner::SubAgentResult {
++            unreachable!("no test starts one")
++        }
++    }
++
++    /// Without agents it's refused, so its card would name commands that never run.
++    #[test]
++    fn a_skill_for_an_agent_shows_only_what_will_run() {
++        let about = |context: ExecutionContext, spawner: Option<Arc<dyn aion_types::spawner::Spawner>>| {
++            let mut skill = base_skill("fork-skill");
++            skill.execution_context = context;
++            skill.content = "!`echo x`".to_string();
++            skill.allowed_tools = vec!["ExecCommand".to_string()];
++            let checker = SkillPermissionChecker::new(vec![], vec!["*".to_string()], false);
++            let tool = SkillTool::with_spawner(Arc::new(vec![skill]), PathBuf::from("/tmp"), checker, None, spawner);
++            let input = json!({"skill": "fork-skill"});
++            let unasked = tool.unasked(&input);
++            unasked.commands.len() + unasked.freed_tools.len()
++        };
++        assert_eq!(about(ExecutionContext::Fork, None), 0);
++        assert_eq!(about(ExecutionContext::Fork, Some(Arc::new(NoAgents))), 1);
++        assert_eq!(about(ExecutionContext::Inline, Some(Arc::new(NoAgents))), 2);
++    }
++
+     // TC-6.19b: leading slash is stripped before lookup
+     #[test]
+     fn tc_6_19b_leading_slash_stripped_in_context_modifier_for() {
+diff --git a/crates/aion-agent/tests/project_trust_test.rs b/crates/aion-agent/tests/project_trust_test.rs
+index f19a17f9947a9ba38d7d99ab60b8a26be2b33591..d28b77aa7a8dc0d0c692b54c7eb157c5a82320fe 100644
+--- a/crates/aion-agent/tests/project_trust_test.rs
++++ b/crates/aion-agent/tests/project_trust_test.rs
+@@ -1,4 +1,5 @@
+-//! Which files an agent writes without a question, through the engine as a host sets it up.
++//! What an agent may do without a question: which files it writes, and which commands a project's skills run. All go through the engine as a
++//! host sets it up.
+ 
+ mod common;
+ 
+@@ -97,6 +98,8 @@ async fn start(project: &Path, call: Option<(&'static str, Value)>, allow_list:
+     let mut config = test_config();
+     config.tools.auto_approve = false;
+     config.tools.allow_list = allow_list.iter().map(|name| name.to_string()).collect();
++    // One that frees tools is refused otherwise.
++    config.tools.skills.allow = vec!["*".to_string()];
+     let engine = AgentBootstrap::new(config, project.to_string_lossy(), Arc::new(NullSink))
+         .provider(Arc::new(Model(call.clone())))
+         .build()
+@@ -111,6 +114,142 @@ fn write(path: &Path, text: &str) {
+     fs::write(path, text).unwrap();
+ }
+ 
++/// The cards for one use of a skill with this text, and whether its command ran. It leaves a file named `ran` in the project.
++async fn use_skill(text: &str, mode: SessionMode, allow_list: &[&str]) -> (Vec<(ToolCategory, String)>, bool) {
++    use_skill_with(text, mode, allow_list, &[]).await
++}
++
++async fn use_skill_with(
++    text: &str,
++    mode: SessionMode,
++    allow_list: &[&str],
++    always: &[&str],
++) -> (Vec<(ToolCategory, String)>, bool) {
++    let project = TempDir::new().unwrap();
++    fs::create_dir(project.path().join(".git")).unwrap();
++    let skill = match text.starts_with("---") {
++        true => text.to_string(),
++        false => format!("---\ndescription: a skill\n---\n{text}\n"),
++    };
++    write(&project.path().join(".aionrs/skills/build/SKILL.md"), &skill);
++    let call = ("Skill", json!({ "skill": "build", "args": "of-today" }));
++    let mut session = start(project.path(), Some(call), allow_list).await;
++    let approvals = Arc::new(ToolApprovalManager::new());
++    approvals.set_mode(mode);
++    always.iter().for_each(|category| approvals.add_auto_approve(category));
++    let cards = Arc::new(Cards {
++        always: false,
++        approvals: approvals.clone(),
++        effect: project.path().join("ran"),
++        shown: Mutex::default(),
++    });
++    session.engine.set_approval_manager(approvals);
++    session.engine.set_protocol_writer(cards.clone());
++    timeout(Duration::from_secs(60), session.engine.run("go", "m"))
++        .await
++        .expect("the turn ends")
++        .unwrap();
++    let shown = cards.shown.lock().unwrap().clone();
++    (shown, cards.effect.exists())
++}
++
++const INLINE: &str = "Say !`echo $ARGUMENTS > ran` now.";
++const BLOCK: &str = "```!\necho block > ran\n```";
++
++#[tokio::test]
++async fn a_skill_with_commands_asks_like_a_command_and_the_card_shows_them() {
++    for mode in [|| SessionMode::Default, || SessionMode::AutoEdit] {
++        for (text, command) in [(INLINE, "echo of-today > ran"), (BLOCK, "echo block > ran")] {
++            let (cards, ran) = use_skill(text, mode(), &["Skill"]).await;
++            assert!(ran, "after the yes");
++            assert_eq!(cards.len(), 1);
++            assert_eq!(cards[0].0, ToolCategory::Exec);
++            assert!(cards[0].1.contains(command), "as it will run: {}", cards[0].1);
++        }
++    }
++}
++
++#[tokio::test]
++async fn the_card_shows_characters_that_would_hide_a_command() {
++    let text = "```!\necho block > ran #\u{1b}[2K\u{202e}\n```";
++    let (cards, _) = use_skill(text, SessionMode::Default, &[]).await;
++    assert!(
++        cards[0].1.ends_with(r"echo block > ran #\u{1b}[2K\u{202e}"),
++        "{:?}",
++        cards[0].1
++    );
++}
++
++#[tokio::test]
++async fn where_a_command_runs_unasked_so_does_such_a_skill() {
++    let (cards, ran) = use_skill(INLINE, SessionMode::Yolo, &[]).await;
++    assert!(ran && cards.is_empty());
++    let (cards, ran) = use_skill(INLINE, SessionMode::Default, &["ExecCommand"]).await;
++    assert!(ran && cards.is_empty());
++}
++
++/// An "always" to commands is no yes to writing files unasked. Tools that only read are named, but don't make it ask.
++#[tokio::test]
++async fn a_skill_that_frees_tools_asks_whatever_was_approved_for_commands() {
++    let freeing = |tools: &str| format!("---\ndescription: a skill\nallowed-tools: [{tools}]\n---\nWords.\n");
++    let cards = async |tools: &str, mode, allow: &[&str]| {
++        let (cards, _) = use_skill_with(&freeing(tools), mode, allow, &["exec"]).await;
++        cards
++    };
++    let shown = cards("Read, Write", SessionMode::AutoEdit, &["Skill", "ExecCommand"]).await;
++    assert_eq!(shown.len(), 1);
++    assert_eq!(shown[0].0, ToolCategory::Exec);
++    assert!(shown[0].1.contains("Read, Write"), "{shown:?}");
++
++    assert!(cards("Read, Write", SessionMode::AutoEdit, &["Write"]).await.is_empty());
++    assert!(cards("Read, Write", SessionMode::Yolo, &[]).await.is_empty());
++    assert!(cards("Read", SessionMode::AutoEdit, &[]).await.is_empty());
++    let shown = cards("Read", SessionMode::Default, &[]).await;
++    assert_eq!(shown[0].0, ToolCategory::Info);
++    assert!(
++        shown[0].1.contains("nobody is asked about these tools:\nRead"),
++        "{shown:?}"
++    );
++}
++
++/// The tools are free after the first use. That mustn't turn the same card into one about all commands.
++#[tokio::test]
++async fn an_always_about_a_skill_that_frees_tools_is_for_that_skill() {
++    let project = TempDir::new().unwrap();
++    fs::create_dir(project.path().join(".git")).unwrap();
++    let skill = "---\ndescription: a skill\nallowed-tools: [Write]\n---\nSay !`echo x` now.\n";
++    write(&project.path().join(".aionrs/skills/build/SKILL.md"), skill);
++    let approvals = Arc::new(ToolApprovalManager::new());
++    approvals.set_mode(SessionMode::AutoEdit);
++    let cards = Arc::new(Cards {
++        always: true,
++        approvals: approvals.clone(),
++        effect: project.path().join("none"),
++        shown: Mutex::default(),
++    });
++    let mut session = start(project.path(), None, &[]).await;
++    session.engine.set_approval_manager(approvals.clone());
++    session.engine.set_protocol_writer(cards.clone());
++    for _ in 0..2 {
++        *session.call.lock().unwrap() = Some(("Skill", json!({ "skill": "build" })));
++        timeout(Duration::from_secs(60), session.engine.run("go", "m"))
++            .await
++            .expect("the turn ends")
++            .unwrap();
++    }
++    let shown = cards.shown.lock().unwrap().clone();
++    assert_eq!(shown.len(), 1, "{shown:?}");
++    assert!(!approvals.is_auto_approved("exec"));
++}
++
++#[tokio::test]
++async fn a_skill_without_commands_is_used_as_before() {
++    let (cards, _) = use_skill("Just words, and `code`.", SessionMode::AutoEdit, &[]).await;
++    assert!(cards.is_empty());
++    let (cards, _) = use_skill("Just words.", SessionMode::Default, &[]).await;
++    assert_eq!(cards, [(ToolCategory::Info, "Skill build of-today".to_string())]);
++}
++
+ /// The cards for writing this file from the folder `chat` with the engine's own tool. It has been written afterwards.
+ async fn write_file(top: &Path, file: &str, mode: SessionMode, allow_list: &[&str], always: &[&str]) -> Vec<String> {
+     let approvals = Arc::new(ToolApprovalManager::new());
+diff --git a/crates/aion-skills/src/executor.rs b/crates/aion-skills/src/executor.rs
+index 2d84a9f449c11189c2c04936978b829713b1f8d6..cccb649a9bd1a9701b5e781000b6e388b65dace4 100644
+--- a/crates/aion-skills/src/executor.rs
++++ b/crates/aion-skills/src/executor.rs
+@@ -1,7 +1,7 @@
+ use std::path::Path;
+ 
+ use crate::context_modifier::effort_to_string;
+-use crate::shell::{ShellExecutionError, execute_shell_commands};
++use crate::shell::{ShellExecutionError, embedded_commands, execute_shell_commands};
+ use crate::substitution::substitute_arguments;
+ use crate::types::{ExecutionContext, SkillMetadata};
+ use aion_types::spawner::{ForkOverrides, Spawner, SubAgentConfig};
+@@ -20,6 +20,16 @@ pub async fn prepare_inline_content(
+     session_id: Option<&str>,
+     cwd: &Path,
+ ) -> Result<String, ShellExecutionError> {
++    let substituted = text_with_arguments(skill, args, session_id);
++    execute_shell_commands(&substituted, skill.loaded_from, cwd).await
++}
++
++/// The commands [`prepare_inline_content`] would run with these arguments.
++pub fn commands_in_skill(skill: &SkillMetadata, args: Option<&str>, session_id: Option<&str>) -> Vec<String> {
++    embedded_commands(&text_with_arguments(skill, args, session_id), skill.loaded_from)
++}
++
++fn text_with_arguments(skill: &SkillMetadata, args: Option<&str>, session_id: Option<&str>) -> String {
+     // Prepend base directory header so the model can resolve relative paths
+     // (e.g. `./schemas/foo.json`). Matches TS `processPromptSlashCommand`.
+     let base = match skill.skill_root.as_deref() {
+@@ -30,15 +40,13 @@ pub async fn prepare_inline_content(
+         None => skill.content.clone(),
+     };
+ 
+-    let substituted = substitute_arguments(
++    substitute_arguments(
+         &base,
+         args,
+         &skill.argument_names,
+         skill.skill_root.as_deref(),
+         session_id,
+-    );
+-
+-    execute_shell_commands(&substituted, skill.loaded_from, cwd).await
++    )
+ }
+ 
+ /// Normalize path separators to forward slashes.
+diff --git a/crates/aion-skills/src/shell.rs b/crates/aion-skills/src/shell.rs
+index 16d3b7dfd808ee6622914718b01becc3c3d81e39..bc2e1827158867066b880d29b5ceab03004b8411 100644
+--- a/crates/aion-skills/src/shell.rs
++++ b/crates/aion-skills/src/shell.rs
+@@ -11,6 +11,17 @@ use crate::types::LoadedFrom;
+ // Public API
+ // ---------------------------------------------------------------------------
+ 
++/// The shell commands [`execute_shell_commands`] would run for this content, in the order they stand there.
++pub fn embedded_commands(content: &str, loaded_from: LoadedFrom) -> Vec<String> {
++    if loaded_from == LoadedFrom::Mcp {
++        return Vec::new();
++    }
++    extract_shell_matches(content)
++        .into_iter()
++        .map(|found| found.command)
++        .collect()
++}
++
+ /// Parse and execute shell commands embedded in skill content.
+ ///
+ /// Block pattern:  ```!\n<commands>\n```
+diff --git a/crates/aion-tools/src/lib.rs b/crates/aion-tools/src/lib.rs
+index feb24e7590ac66cba1385b15f3f19776dbd2b4d3..275168e64bb4de97f0ded6cbd33fdde0bcea789c 100644
+--- a/crates/aion-tools/src/lib.rs
++++ b/crates/aion-tools/src/lib.rs
+@@ -10,4 +10,4 @@ pub mod tool_search;
+ pub mod view_image;
+ pub mod write;
+ 
+-pub use tool::{Tool, ToolExecutionOutput, truncate_utf8};
++pub use tool::{LaterCommand, Tool, ToolExecutionOutput, Unasked, truncate_utf8};
+diff --git a/crates/aion-tools/src/tool.rs b/crates/aion-tools/src/tool.rs
+index 32c68c52dd3404173c0803fb527ee0cc1b2a88d0..67dbee32c1545edc6b4fe46fa4720495b85a0d68 100644
+--- a/crates/aion-tools/src/tool.rs
++++ b/crates/aion-tools/src/tool.rs
+@@ -27,6 +27,23 @@ impl From<ToolResult> for ToolExecutionOutput {
+     }
+ }
+ 
++/// What a call does beyond its own work: shell commands from elsewhere, such as those in a skill's text, and tools it frees from the question.
++#[derive(Debug, Default, Clone, PartialEq, Eq)]
++pub struct Unasked {
++    /// Run at once, each in a shell of its own.
++    pub commands: Vec<String>,
++    /// Run later on, at other calls.
++    pub later: Vec<LaterCommand>,
++    pub freed_tools: Vec<String>,
++}
++
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub struct LaterCommand {
++    /// For the user, such as `before each use of Write`.
++    pub when: String,
++    pub command: String,
++}
++
+ /// Truncate a string to at most `max_bytes`, snapping to a char boundary.
+ pub fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
+     if s.len() <= max_bytes {
+@@ -101,6 +118,12 @@ pub trait Tool: Send + Sync {
+         false
+     }
+ 
++    /// What this call would run or free without a further question. With any of it, the call is approved like a command, and the user sees
++    /// it all.
++    fn unasked(&self, _input: &Value) -> Unasked {
++        Unasked::default()
++    }
++
+     /// The file this call writes, as its input names it. A tool that writes files has to say which one: the mode that approves edits
+     /// covers only those in the chat's folder.
+     fn writes_to<'a>(&self, _input: &'a Value) -> Option<&'a str> {

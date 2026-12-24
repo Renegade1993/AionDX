@@ -447,3 +447,36 @@ launcher, router and usage tap in place.
 - `team wake`: what wakes a team lead (core-0036): quiet, idle, per member messages, requests or off.
 - `browser list|tabs|open|read|click|type|screenshot|close`: the browser connector (patch 0026).
 - DX Docs commands ask with the chat's own folder (the lead's in a team), as the panel does.
+
+## December 21st, 2026: federation commands (app 0023)
+
+- `aiondx fed status|peers|send|inbox|reply|outbox|handoff`: messages and handoffs between AionDX installs, through AionCore's agent routes
+  `/api/federation/v1/*` with the chat's runtime token. It lives in one block of `aiondx-loop.cs` marked `AIONDX-0023 fed-cli`, plus the help
+  and dispatch lines. A human-only route (403 `HUMAN_ONLY_ROUTE`) exits 3 and is never retried. Details, exit codes and how to revert:
+  `patches\0023-fed-cli\PATCH.md`.
+- `skill\aiondx-loop\SKILL.md`: a federation trigger early in the description and a short paragraph under "Telling another chat something".
+- A send or reply needs a valid message ID and a known state. Otherwise the command reports an unknown outcome and
+  directs the caller to `aiondx fed outbox` before sending again.
+- `patches\0023-fed-cli\test-fed-cli.js` runs 106 checks against a stand-in for the routes, including replies, incomplete receipts, credential refresh and terminal output.
+
+## December 22nd, 2026: a skill change asks in a chat that was switched to ask first
+
+`SkillsNeedReview` (the "auto" review setting) read the chat's mode from `extra`, which keeps the mode the chat was made with. In a chat made in
+`bypassPermissions` and switched to `default`, an agent's skill change was put in place without the user's review. It now asks for the running
+agent's mode: a team member's `config-options`, a solo chat's `runtime/ensure`. An error, an answer without options, or an agent that wasn't running
+means review, and so does a mode option without a current value. Only for an agent that offers no mode option does `extra` still count, and then both
+of its mode fields have to be there and name a mode that doesn't ask. Tests: `test-loop-tool.js`, 345.
+
+## December 23rd, 2026: version 1.21.0, servers of the Settings > Tools list through AionCore
+
+An agent no longer gets the values that are stored for a server of that list ([core-0049](../core-0049-agent-token-limits/PATCH.md)). So the tool
+doesn't connect to those servers itself any more:
+
+- `mcp tools`, `mcp call`, `mcp_tools` and `mcp_call` ask AionCore, which starts or calls the server with the stored values. The tool sends
+  the server's name, the tool and its arguments, nothing else. Servers of the AionDX MCP file work as before.
+- A server of the list whose settings hold a `${NAME}` works only from the AionDX MCP file now. The tool says so.
+- `mcp list` shows how many arguments a server has, not what they are. The names of variables and headers stay.
+- What AionCore refuses is told in its own words, without the route. A call that takes too long says after how many seconds.
+- Goes only with an AionCore that has core-0049.
+- 1.20.0 is the version of AionDX 0.28.16. This one has its changes, the federation commands above and the two changes after them.
+- Tests: `test-mcp-bridge.js` 88 (seven new). Its stand-in hides the values as AionCore does.

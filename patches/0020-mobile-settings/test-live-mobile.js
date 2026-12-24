@@ -263,7 +263,7 @@ function phone(uri, bport, deviceName) {
     check('an older core without mdnsSetting: the switch falls back to mdns', await waitFor(`document.querySelector('[data-testid="aiondx-mobile-mdns"]').getAttribute('aria-checked') === 'true' && document.querySelector('[data-testid="aiondx-mobile-mdns-note"]').hidden`, 20));
     await app.js(`window.__fakeStatus = null; 0`);
 
-    // ---- the firewall is off on this PC (Nathan's case): plain text, no button ----
+    // ---- the firewall is off on this PC (the owner's case): plain text, no button ----
     await app.js(`window.__fw = { rule: 'absent', plan: window.__fwPlan, firewallEnabled: false }; window.__aionDxMobile.refresh(); 0`);
     check('with Windows Firewall off, the row says no rule is needed and offers no button', await waitFor(`(() => { const s = document.querySelector('[data-testid="aiondx-mobile-firewall-state"]'); return !!s && s.getAttribute('data-rule') === 'firewall-off' && /Windows Firewall is off on this PC .* no rule is needed\\./.test(s.textContent) && !document.querySelector('[data-testid="aiondx-mobile-firewall-allow"]'); })()`, 40),
       await q('[data-testid="aiondx-mobile-firewall"]', 'e.textContent'));

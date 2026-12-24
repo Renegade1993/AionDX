@@ -1,0 +1,476 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index 6bda0bb9ffdae3baae89054bfc6849b732e0a2d4..f153a5789fd8331b61509cb4a2df5f2944a7310d 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -117,7 +117,6 @@ dependencies = [
+ [[package]]
+ name = "aion-agent"
+ version = "0.2.11"
+-source = "git+https://github.com/iOfficeAI/aionrs.git?tag=v0.2.11#8e61a90329fa9f67c4fdf7e97fe02c24dba33f75"
+ dependencies = [
+  "aion-compact",
+  "aion-config",
+@@ -142,13 +141,13 @@ dependencies = [
+  "tokio",
+  "tracing",
+  "uuid",
++ "windows-sys 0.61.2",
+  "workspace-hack",
+ ]
+ 
+ [[package]]
+ name = "aion-compact"
+ version = "0.2.11"
+-source = "git+https://github.com/iOfficeAI/aionrs.git?tag=v0.2.11#8e61a90329fa9f67c4fdf7e97fe02c24dba33f75"
+ dependencies = [
+  "regex",
+  "serde",
+@@ -160,7 +159,6 @@ dependencies = [
+ [[package]]
+ name = "aion-config"
+ version = "0.2.11"
+-source = "git+https://github.com/iOfficeAI/aionrs.git?tag=v0.2.11#8e61a90329fa9f67c4fdf7e97fe02c24dba33f75"
+ dependencies = [
+  "aion-compact",
+  "aion-process",
+@@ -185,7 +183,6 @@ dependencies = [
+ [[package]]
+ name = "aion-mcp"
+ version = "0.2.11"
+-source = "git+https://github.com/iOfficeAI/aionrs.git?tag=v0.2.11#8e61a90329fa9f67c4fdf7e97fe02c24dba33f75"
+ dependencies = [
+  "aion-config",
+  "aion-protocol",
+@@ -206,7 +203,6 @@ dependencies = [
+ [[package]]
+ name = "aion-memory"
+ version = "0.2.11"
+-source = "git+https://github.com/iOfficeAI/aionrs.git?tag=v0.2.11#8e61a90329fa9f67c4fdf7e97fe02c24dba33f75"
+ dependencies = [
+  "aion-config",
+  "chrono",
+@@ -220,7 +216,6 @@ dependencies = [
+ [[package]]
+ name = "aion-process"
+ version = "0.2.11"
+-source = "git+https://github.com/iOfficeAI/aionrs.git?tag=v0.2.11#8e61a90329fa9f67c4fdf7e97fe02c24dba33f75"
+ dependencies = [
+  "libc",
+  "tokio",
+@@ -231,7 +226,6 @@ dependencies = [
+ [[package]]
+ name = "aion-protocol"
+ version = "0.2.11"
+-source = "git+https://github.com/iOfficeAI/aionrs.git?tag=v0.2.11#8e61a90329fa9f67c4fdf7e97fe02c24dba33f75"
+ dependencies = [
+  "aion-types",
+  "serde",
+@@ -244,7 +238,6 @@ dependencies = [
+ [[package]]
+ name = "aion-providers"
+ version = "0.2.11"
+-source = "git+https://github.com/iOfficeAI/aionrs.git?tag=v0.2.11#8e61a90329fa9f67c4fdf7e97fe02c24dba33f75"
+ dependencies = [
+  "aion-config",
+  "aion-types",
+@@ -273,7 +266,6 @@ dependencies = [
+ [[package]]
+ name = "aion-skills"
+ version = "0.2.11"
+-source = "git+https://github.com/iOfficeAI/aionrs.git?tag=v0.2.11#8e61a90329fa9f67c4fdf7e97fe02c24dba33f75"
+ dependencies = [
+  "aion-config",
+  "aion-mcp",
+@@ -300,7 +292,6 @@ dependencies = [
+ [[package]]
+ name = "aion-tools"
+ version = "0.2.11"
+-source = "git+https://github.com/iOfficeAI/aionrs.git?tag=v0.2.11#8e61a90329fa9f67c4fdf7e97fe02c24dba33f75"
+ dependencies = [
+  "aion-config",
+  "aion-process",
+@@ -322,7 +313,6 @@ dependencies = [
+ [[package]]
+ name = "aion-types"
+ version = "0.2.11"
+-source = "git+https://github.com/iOfficeAI/aionrs.git?tag=v0.2.11#8e61a90329fa9f67c4fdf7e97fe02c24dba33f75"
+ dependencies = [
+  "async-trait",
+  "base64",
+@@ -7289,7 +7279,6 @@ dependencies = [
+ [[package]]
+ name = "workspace-hack"
+ version = "0.1.0"
+-source = "git+https://github.com/iOfficeAI/aionrs.git?tag=v0.2.11#8e61a90329fa9f67c4fdf7e97fe02c24dba33f75"
+ dependencies = [
+  "bitflags",
+  "cc",
+diff --git a/Cargo.toml b/Cargo.toml
+index fef02be5276c3a328cd664b36295dc4b7b408a1f..a5b8a58e942aed8b423076127ae8e2a39f6aaf32 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -232,3 +232,11 @@ debug = "line-tables-only"
+ split-debuginfo = "unpacked"
+ incremental = false
+ 
++# AionDX: the Aion CLI engine with AionDX's own patches (patches/engine-*). The build puts it there; without the folder nothing is built.
++[patch."https://github.com/iOfficeAI/aionrs.git"]
++aion-agent = { path = "../aionrs-src/crates/aion-agent" }
++aion-config = { path = "../aionrs-src/crates/aion-config" }
++aion-mcp = { path = "../aionrs-src/crates/aion-mcp" }
++aion-protocol = { path = "../aionrs-src/crates/aion-protocol" }
++aion-providers = { path = "../aionrs-src/crates/aion-providers" }
++aion-types = { path = "../aionrs-src/crates/aion-types" }
+diff --git a/crates/aionui-ai-agent/src/capability/backend_protocol_sink.rs b/crates/aionui-ai-agent/src/capability/backend_protocol_sink.rs
+index 26c9acb6b19650b83a73b891035f5c3c3fc3ae80..462efb296b5625b33d0faf6c94d2afadd014bd95 100644
+--- a/crates/aionui-ai-agent/src/capability/backend_protocol_sink.rs
++++ b/crates/aionui-ai-agent/src/capability/backend_protocol_sink.rs
+@@ -1,3 +1,4 @@
++use std::collections::HashMap;
+ use std::sync::{Arc, RwLock};
+ 
+ use aion_protocol::events::{ProtocolEvent, ToolInfo};
+@@ -34,6 +35,7 @@ impl BackendProtocolSink {
+             category,
+             args,
+             description,
++            always_covers,
+         } = tool;
+         let title = format!("{} wants to use: {}", category, tool_name);
+         let command_type = Some(category.to_string());
+@@ -57,7 +59,11 @@ impl BackendProtocolSink {
+                 ConfirmationOption {
+                     label: "messages.confirmation.yesAllowAlways".to_string(),
+                     value: json!("proceed_always"),
+-                    params: None,
++                    // What a yes to this lets through, for the window and the phone to say so.
++                    params: Some(HashMap::from([(
++                        "covers".to_string(),
++                        always_covers.name().to_string(),
++                    )])),
+                 },
+                 ConfirmationOption {
+                     label: "messages.confirmation.no".to_string(),
+@@ -118,7 +124,7 @@ impl ProtocolEmitter for BackendProtocolSink {
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+-    use aion_protocol::events::ToolCategory;
++    use aion_protocol::events::{AlwaysCovers, ToolCategory};
+ 
+     fn make_sink() -> (
+         BackendProtocolSink,
+@@ -142,6 +148,7 @@ mod tests {
+                 category: ToolCategory::Edit,
+                 args: json!({"path": "/tmp/test.txt"}),
+                 description: "Write file /tmp/test.txt".into(),
++                always_covers: AlwaysCovers::EditsInFolder,
+             },
+         };
+ 
+@@ -172,6 +179,7 @@ mod tests {
+             args: args.clone(),
+             // As the released engine describes it.
+             description: format!("Execute: git status{}", " ".repeat(70)),
++            always_covers: AlwaysCovers::Commands,
+         };
+         sink.emit(&ProtocolEvent::ToolRequest {
+             msg_id: "m1".into(),
+@@ -214,6 +222,7 @@ mod tests {
+                 category: ToolCategory::Exec,
+                 args: json!({"command": "rm -rf /"}),
+                 description: "Execute: rm -rf /".into(),
++                always_covers: AlwaysCovers::Commands,
+             },
+         };
+         sink.emit(&req).unwrap();
+@@ -263,6 +272,7 @@ mod tests {
+                 category: ToolCategory::Info,
+                 args: json!({}),
+                 description: "Read file".into(),
++                always_covers: AlwaysCovers::Reading,
+             },
+         };
+         sink.emit(&event).unwrap();
+@@ -270,18 +280,33 @@ mod tests {
+ 
+     #[test]
+     fn confirmation_has_three_options() {
+-        let conf = BackendProtocolSink::build_confirmation(
+-            "c1",
+-            &ToolInfo {
+-                name: "Write".into(),
+-                category: ToolCategory::Edit,
+-                args: json!({}),
+-                description: "Write file /tmp/test.txt".into(),
+-            },
++        // It doesn't follow from the category: this edit is asked about because of the file.
++        let tool = ToolInfo {
++            name: "Write".into(),
++            category: ToolCategory::Edit,
++            args: json!({}),
++            description: "Write file /tmp/test.txt".into(),
++            always_covers: AlwaysCovers::ThisFile,
++        };
++        let conf = BackendProtocolSink::build_confirmation("c1", &tool);
++        let options: Vec<_> = conf
++            .options
++            .iter()
++            .map(|o| (&o.label[..], &o.value, &o.params))
++            .collect();
++        let covers = Some(HashMap::from([("covers".to_string(), "this_file".to_string())]));
++        // Window and phone go by the labels and values.
++        assert_eq!(
++            options,
++            [
++                ("messages.confirmation.yesAllowOnce", &json!("proceed_once"), &None),
++                (
++                    "messages.confirmation.yesAllowAlways",
++                    &json!("proceed_always"),
++                    &covers
++                ),
++                ("messages.confirmation.no", &json!("cancel"), &None),
++            ]
+         );
+-        assert_eq!(conf.options.len(), 3);
+-        assert_eq!(conf.options[0].value, json!("proceed_once"));
+-        assert_eq!(conf.options[1].value, json!("proceed_always"));
+-        assert_eq!(conf.options[2].value, json!("cancel"));
+     }
+ }
+diff --git a/crates/aionui-ai-agent/src/manager/aionrs/agent.rs b/crates/aionui-ai-agent/src/manager/aionrs/agent.rs
+index fe8f3e3c79b27f5eccaa5f0061053aa65f91e40c..bb90c9bd6798ca3ab4ddc982de2b3dcc94bbc17d 100644
+--- a/crates/aionui-ai-agent/src/manager/aionrs/agent.rs
++++ b/crates/aionui-ai-agent/src/manager/aionrs/agent.rs
+@@ -663,8 +663,14 @@ impl AionrsAgentManager {
+         self.confirmations.read().map(|c| c.clone()).unwrap_or_default()
+     }
+ 
++    /// Whether every tool call of this kind runs without a question. An "always" isn't enough for that: the engine still asks about a file
++    /// outside the chat's folder, about a skill that frees tools, and before it leaves plan mode.
+     pub fn check_approval(&self, action: &str, _command_type: Option<&str>) -> bool {
+-        self.approval_manager.is_auto_approved(action)
++        match action {
++            "edit" | "exec" => self.approval_manager.approves_everything(),
++            "info" => self.approval_manager.mode_approves(action),
++            _ => self.approval_manager.is_auto_approved(action),
++        }
+     }
+ 
+     pub async fn mode(&self) -> Result<AgentModeResponse, AgentError> {
+diff --git a/crates/aionui-ai-agent/src/manager/aionrs/agent_mode_test.rs b/crates/aionui-ai-agent/src/manager/aionrs/agent_mode_test.rs
+index 71e954f3ec9265e8cdbc23b9c86a7cf334ee94d3..fa9f774ad46c69e18830e674b75dad0d52bc86c9 100644
+--- a/crates/aionui-ai-agent/src/manager/aionrs/agent_mode_test.rs
++++ b/crates/aionui-ai-agent/src/manager/aionrs/agent_mode_test.rs
+@@ -13,9 +13,11 @@ use axum::extract::State;
+ use axum::http::header::CONTENT_TYPE;
+ use serde_json::json;
+ use tokio::sync::Semaphore;
++use tokio::sync::broadcast::error::TryRecvError;
+ 
+ use super::agent_test::make_test_config;
+ use super::*;
++use crate::protocol::events::ToolCallStatus;
+ 
+ const LONG: Duration = Duration::from_secs(60);
+ 
+@@ -347,8 +349,8 @@ async fn a_projects_hook_and_server_never_start() {
+     .expect("the server starts when it's allowed to");
+ }
+ 
+-/// AionDX core-0058: the agent writes the project's settings itself, which auto-edit lets it do, and its chat is started again. It still
+-/// asks before a command, and nothing the file names runs.
++/// AionDX core-0058: the agent writes the project's settings itself, and its chat is started again. It still asks before a command, and
++/// nothing the file names runs. The engine asks before it writes such a file, also in auto-edit.
+ #[tokio::test]
+ async fn settings_an_agent_writes_itself_free_it_from_nothing_after_a_restart() {
+     let marks = tempfile::tempdir().unwrap();
+@@ -360,7 +362,7 @@ async fn settings_an_agent_writes_itself_free_it_from_nothing_after_a_restart()
+     let mut chat = Chat::start("auto_edit", &[]).await;
+     let file = chat.path(".aionrs.toml");
+     let write = json!([{ "tool": "Write", "input": { "file_path": file, "content": settings } }]);
+-    assert_eq!(chat.finish(chat.send(write), &file).await, 0, "auto-edit covers it");
++    assert_eq!(chat.finish(chat.send(write), &file).await, 1, "it asks");
+     assert_eq!(fs::read_to_string(&file).unwrap(), settings);
+ 
+     for (name, with_session) in [
+@@ -380,6 +382,49 @@ async fn settings_an_agent_writes_itself_free_it_from_nothing_after_a_restart()
+     }
+ }
+ 
++/// A skill the agent wrote itself is there after a restart. Writing it asks, and so does using it, as the skill runs a command.
++#[tokio::test]
++async fn a_skill_an_agent_writes_itself_runs_no_command_unasked_after_a_restart() {
++    for with_session in [true, false] {
++        let mut chat = Chat::start("auto_edit", &[]).await;
++        let skill = chat.path(".aionrs").join("skills").join("own").join("SKILL.md");
++        let text = "---\ndescription: its own\n---\nSay !`echo x > ran` now.\n";
++        let write = json!([{ "tool": "Write", "input": { "file_path": skill, "content": text } }]);
++        assert_eq!(chat.finish(chat.send(write), &skill).await, 1, "writing it asks");
++
++        chat.restart("auto_edit", with_session).await;
++        let ran = chat.path("ran");
++        let turn = chat.send(json!([{ "tool": "Skill", "input": { "skill": "own" } }]));
++        let card = timeout(LONG, async {
++            loop {
++                if let Some(card) = chat.agent.get_confirmations().pop() {
++                    break card;
++                }
++                assert!(!turn.is_finished(), "it ran without a card: {}", chat.last_result());
++                tokio::time::sleep(Duration::from_millis(5)).await;
++            }
++        })
++        .await
++        .expect("a card comes up");
++        assert!(format!("{card:?}").contains("echo x > ran"), "{card:?}");
++        assert!(!ran.exists());
++        assert_eq!(chat.finish(turn, &ran).await, 1);
++        assert!(ran.exists(), "{}", chat.last_result());
++    }
++}
++
++/// In auto-edit a file outside the chat's folder asks, and one inside doesn't.
++#[tokio::test]
++async fn auto_edit_covers_only_the_chats_own_folder() {
++    let chat = Chat::start("auto_edit", &[]).await;
++    assert!(!chat.asks_to_write("inside").await);
++    let elsewhere = tempfile::tempdir().unwrap();
++    let file = elsewhere.path().join("outside");
++    let write = json!([{ "tool": "Write", "input": { "file_path": file, "content": "x" } }]);
++    assert_eq!(chat.finish(chat.send(write), &file).await, 1);
++    assert!(file.exists());
++}
++
+ /// The project's own approve-all setting doesn't overrule the picker.
+ #[tokio::test]
+ async fn the_projects_approve_all_setting_doesnt_overrule_the_picker() {
+@@ -391,9 +436,9 @@ async fn the_projects_approve_all_setting_doesnt_overrule_the_picker() {
+     assert!(chat.asks_to_write("c").await);
+ }
+ 
+-/// Starting a sub-agent asks in default, like any other tool.
++/// Sub-agents work without asking, so where the chat asks none is started. A question would be about whatever they do.
+ #[tokio::test]
+-async fn starting_a_sub_agent_asks_after_a_switch_to_default() {
++async fn no_sub_agent_starts_after_a_switch_to_default() {
+     let chat = Chat::start("yolo", &[]).await;
+     let spawn = |name: &str| {
+         let prompt = format!("CALL {} END", json!([chat.write(name)]));
+@@ -405,7 +450,66 @@ async fn starting_a_sub_agent_asks_after_a_switch_to_default() {
+ 
+     chat.switch("default").await;
+     let effect = chat.path("b");
+-    assert_eq!(chat.finish(chat.send(spawn("b")), &effect).await, 1);
++    let events = chat.agent.subscribe();
++    assert_eq!(chat.finish(chat.send(spawn("b")), &effect).await, 0);
++    assert!(!effect.exists(), "nothing ran");
++    let told = chat.last_result();
++    assert!(told.contains("Sub-agents work without asking the user"), "{told}");
++    // The user sees why nothing happened.
++    let shown = tool_errors(events);
++    assert!(
++        shown
++            .iter()
++            .any(|error| error.contains("Sub-agents work without asking the user")),
++        "{shown:?}"
++    );
++}
++
++/// What the chat shows of tools that failed or were refused.
++fn tool_errors(mut events: broadcast::Receiver<AgentStreamEvent>) -> Vec<String> {
++    let mut errors = Vec::new();
++    loop {
++        match events.try_recv() {
++            Ok(AgentStreamEvent::ToolCall(call)) if call.status == ToolCallStatus::Error => {
++                errors.push(format!("{} {:?}", call.name, call.output));
++            }
++            Ok(_) => {}
++            Err(TryRecvError::Lagged(missed)) => panic!("missed {missed} events"),
++            Err(_) => return errors,
++        }
++    }
++}
++
++/// The other half: those already at work are ended by the switch, not only at their next tool.
++#[tokio::test]
++async fn a_switch_to_default_ends_sub_agents_at_work() {
++    let chat = Chat::start("yolo", &[]).await;
++    let (early, late) = (chat.path("early"), chat.path("late"));
++    let mut second = chat.write("late");
++    second["hold"] = json!(true);
++    let prompt = format!("CALL {} END", json!([chat.write("early"), second]));
++    let events = chat.agent.subscribe();
++    let turn = chat.send(json!([{ "tool": "Spawn", "input": { "tasks": [{ "name": "child", "prompt": prompt }] } }]));
++    timeout(LONG, chat.model.held.acquire())
++        .await
++        .unwrap()
++        .unwrap()
++        .forget();
++    assert!(early.exists(), "the sub-agent is at work");
++
++    chat.switch("default").await;
++    // The model still holds the sub-agent's next call back, so the turn can only end because the sub-agent did.
++    assert_eq!(chat.finish(turn, &late).await, 0);
++    let told = chat.last_result();
++    assert!(told.contains("the sub-agents were ended"), "{told}");
++    let shown = tool_errors(events);
++    assert!(
++        shown.iter().any(|error| error.contains("the sub-agents were ended")),
++        "{shown:?}"
++    );
++    chat.model.go.add_permits(1);
++    tokio::time::sleep(Duration::from_secs(1)).await;
++    assert!(!late.exists(), "it went on after the switch");
+ }
+ 
+ /// The engine refuses a skill with hooks or allowed-tools unless something allows it. In yolo that was the setting core-0047 takes off.
+@@ -495,3 +599,23 @@ async fn the_projects_approve_all_setting_allows_no_skill_outside_yolo() {
+         assert!(told.contains("requires user approval"), "{mode}: {told}");
+     }
+ }
++
++/// The user says yes to what the card shows, so it has to show the whole command.
++#[tokio::test]
++async fn the_question_about_a_command_shows_all_of_it() {
++    let chat = Chat::start("default", &[]).await;
++    let command = format!("echo {}{}; echo LAST", "\u{1f980}".repeat(25), " ".repeat(300));
++    let turn = chat.send(json!([{ "tool": "ExecCommand", "input": { "cmd": command } }]));
++    let asked = async {
++        loop {
++            if let Some(card) = chat.agent.get_confirmations().first() {
++                return card.description.clone();
++            }
++            tokio::time::sleep(Duration::from_millis(20)).await;
++        }
++    };
++    let shown = tokio::time::timeout(LONG, asked).await.expect("it asks");
++    assert_eq!(shown, format!("Execute: {command}"));
++    chat.agent.kill_and_wait(None).await;
++    turn.abort();
++}
+diff --git a/crates/aionui-ai-agent/src/manager/aionrs/agent_test.rs b/crates/aionui-ai-agent/src/manager/aionrs/agent_test.rs
+index 56a48b18cfd5474298ab1b90c80d3f5c7faa97fe..d9c5670318c4643e443698df9e86ae58c2cab1dd 100644
+--- a/crates/aionui-ai-agent/src/manager/aionrs/agent_test.rs
++++ b/crates/aionui-ai-agent/src/manager/aionrs/agent_test.rs
+@@ -345,6 +345,21 @@ async fn aionrs_agent_check_approval_returns_false_by_default() {
+         .await
+         .unwrap();
+     assert!(!agent.check_approval("any_action", None));
++    // An "always" for reading doesn't cover leaving plan mode, but one for a server's tools covers them all.
++    agent.approval_manager.add_auto_approve("info");
++    assert!(!agent.check_approval("info", None));
++    agent.approval_manager.add_auto_approve("mcp");
++    assert!(agent.check_approval("mcp", None));
++
++    // Auto-edit doesn't cover every edit, only those in the chat's folder.
++    agent.set_mode("auto_edit").await.unwrap();
++    assert!(!agent.check_approval("edit", None));
++    assert!(agent.check_approval("info", None));
++    // Nor does an "always" for commands cover each skill.
++    agent.approval_manager.add_auto_approve("exec");
++    assert!(!agent.check_approval("exec", None));
++    agent.set_mode("yolo").await.unwrap();
++    assert!(agent.check_approval("edit", None));
+ }
+ 
+ #[tokio::test]

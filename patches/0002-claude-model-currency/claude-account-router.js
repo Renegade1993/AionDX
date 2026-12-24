@@ -49,6 +49,66 @@ const os = require('os');
 
 const HERE = __dirname;
 
+/**
+ * A Claude agent that works here for a team on another PC (shared teams). AionCore sets AIONDX_HOSTED_MEMBER to exactly "1" for its start, for
+ * no other, and decides itself what such an agent gets. So the launcher only picks the program and the account: no added folders, pinned
+ * skills or plan hooks, claude.ai's connectors and artifacts stay off, whatever this PC's projects say, and AionCore's arguments go on as
+ * they came. The two switches are set here, before anything can fail, so the plain hand-off has them too.
+ * AionCore names no chat for it (the variable is there and empty). The account is then the config's default one, unless the start's own
+ * variables name a sign-in. Should a chat be named one day, the account is that of the chat's own agent, never one the chat was moved to.
+ */
+const HOSTED = process.env.AIONDX_HOSTED_MEMBER === '1';
+function closeConnectors(env) { env.ENABLE_CLAUDEAI_MCP_SERVERS = 'false'; env.CLAUDE_CODE_DISABLE_ARTIFACT = '1'; }
+if (HOSTED) closeConnectors(process.env);
+/** Whether a start's variables say which sign-in or which provider Claude uses. The default account's key must not go to another address.
+ *  The user's own .claude folder says nothing: that's where Claude looks anyway, and a portable AionDX names it for every start. */
+const SIGN_IN_VARS = ['CLAUDE_CODE_OAUTH_TOKEN', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_API_KEY', 'ANTHROPIC_BASE_URL', 'ANTHROPIC_PROFILE', 'ANTHROPIC_FEDERATION_RULE_ID',
+  'CLAUDE_CODE_USE_BEDROCK', 'CLAUDE_CODE_USE_MANTLE', 'CLAUDE_CODE_USE_VERTEX', 'CLAUDE_CODE_USE_FOUNDRY', 'CLAUDE_CODE_USE_ANTHROPIC_AWS', 'CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD'];
+function namesSignIn(env) {
+  const set = (name) => String(env[name] || '').trim();
+  return SIGN_IN_VARS.some(set) || (set('CLAUDE_CONFIG_DIR') !== '' && !samePath(env.CLAUDE_CONFIG_DIR, path.join(realProfileDir(), '.claude')));
+}
+/** Claude's variables under one spelling: Windows finds a variable in upper or lower case, a plain copy of the environment doesn't. */
+function claudeName(name) { return process.platform === 'win32' && /^(ANTHROPIC|CLAUDE)_/i.test(name) ? name.toUpperCase() : name; }
+function claudeNames(vars) { const out = {}; for (const k of Object.keys(vars)) out[claudeName(k)] = vars[k]; return out; }
+/** An agent's list of variables ([{name, value}]) as an object. */
+function listed(list) {
+  const out = {};
+  for (const e of Array.isArray(list) ? list : []) if (e && e.name) out[claudeName(String(e.name))] = String(e.value == null ? '' : e.value);
+  return out;
+}
+/** Whether these variables send Claude to somebody else than Anthropic: another address, a cloud provider, or an Anthropic profile (its file
+ *  can hold an address). An account's sign-in must not go there. Anthropic's own address is no other one. Nor is an address on this PC, a
+ *  helper program that passes the account's sign-in on, unless the variables bring a key for it: then it is a provider like any other. */
+function otherProvider(vars) {
+  const set = (name) => String(vars[name] == null ? '' : vars[name]).trim();
+  if (SIGN_IN_VARS.some((n) => /^CLAUDE_CODE_USE_/.test(n) && set(n) && !/^(0|false|no|off)$/i.test(set(n)))) return true;
+  if (set('ANTHROPIC_PROFILE') || set('ANTHROPIC_FEDERATION_RULE_ID')) return true;
+  if (!set('ANTHROPIC_BASE_URL')) return false;
+  let u;
+  try { u = new URL(set('ANTHROPIC_BASE_URL')); } catch { return true; }
+  if (u.protocol === 'https:' && u.hostname === 'api.anthropic.com' && !u.port) return false;
+  if (/^https?:$/.test(u.protocol) && /^(localhost|127\.\d+\.\d+\.\d+|\[::1\])$/.test(u.hostname)) return !!(set('ANTHROPIC_AUTH_TOKEN') || set('ANTHROPIC_API_KEY'));
+  return true;
+}
+/** Takes out all that belongs to another provider: addresses, keys, headers, switches, and its model names, which Anthropic doesn't know. */
+function dropProvider(env) {
+  for (const k of Object.keys(env)) {
+    if (SIGN_IN_VARS.indexOf(k) >= 0 || /^(ANTHROPIC_.+|CLAUDE_CODE_SKIP_.+_AUTH|CLAUDE_CODE_SUBAGENT_MODEL(_FORCE)?)$/.test(k)) delete env[k];
+  }
+}
+/** Whether the settings file in this account's folder names another provider while the account's sign-in would come from its token file. (Claude
+ *  Code lets that file's env win over the variables it is started with.) A folder with a sign-in of its own is left as the user set it up. */
+function folderNamesProvider(account, env) {
+  try {
+    if ((account.signIn !== 'token' && hasFullSignIn(account.configDir || path.join(account.home || realProfileDir(), '.claude'))) || !account.tokenFile || !fs.existsSync(account.tokenFile)) return false;
+    // the folder Claude will use: an account without one of its own gets the start's
+    const dir = account.configDir || env.CLAUDE_CONFIG_DIR || path.join(account.home || env.USERPROFILE || env.HOME || realProfileDir(), '.claude');
+    const vars = JSON.parse(fs.readFileSync(path.join(dir, 'settings.json'), 'utf8').replace(/^\uFEFF/, '')).env;
+    return !!vars && typeof vars === 'object' && otherProvider(claudeNames(vars));
+  } catch { return false; }
+}
+
 // node:sqlite is experimental in Node 22 and 24 and says so on stderr, which AionCore logs as the agent's
 // own error output. Only that one warning is dropped (AionDX, 2026-09-26).
 const emitWarning = process.emitWarning;
@@ -175,7 +235,7 @@ function resolveClaudeExe(cfg) {
   const candidates = [NATIVE_CLAUDE_EXE, NPM_CLAUDE_EXE, GLOBAL_NPM_CLAUDE_EXE, NATIVE_CLAUDE_EXE_HOMEDIR].concat(claudeOnPath());
   try {
     const pinned = cfg && typeof cfg.claudeExe === 'string' ? cfg.claudeExe.trim() : '';
-    if (pinned && fs.existsSync(pinned)) return { exe: pinned, why: 'pinned' };
+    const isPinned = !!pinned && fs.existsSync(pinned);
 
     let cache = {};
     try {
@@ -185,7 +245,7 @@ function resolveClaudeExe(cfg) {
 
     let best = null;
     let bestVersion = null;
-    for (const candidate of candidates) {
+    for (const candidate of isPinned ? [pinned] : candidates) {
       const version = versionOf(candidate, cache);
       if (!version) continue;
       if (!bestVersion || isNewer(version, bestVersion)) {
@@ -198,7 +258,8 @@ function resolveClaudeExe(cfg) {
       try { fs.writeFileSync(EXE_CACHE, JSON.stringify(cache, null, 2)); } catch { /* cache is only an optimization */ }
     }
 
-    if (best) return { exe: best, why: bestVersion.raw };
+    if (isPinned) return { exe: pinned, why: 'pinned', version: bestVersion };
+    if (best) return { exe: best, why: bestVersion.raw, version: bestVersion };
   } catch { /* fall through to whatever is on disk */ }
 
   // Nothing reported a version. Use the first candidate that at least exists, so a CLI
@@ -214,6 +275,11 @@ function resolveClaudeExe(cfg) {
 }
 
 let RESOLVED = { exe: NATIVE_CLAUDE_EXE, why: 'fallback' };
+
+/** Claude Code knows CLAUDE_CODE_DISABLE_FILE_MENTIONS, which AionCore sets for every chat, since 2.1.299. A native Claude used only
+ *  through AionDX doesn't update itself, so an older one can stay for months. An unknown version counts as old. */
+const FILE_MENTION_SWITCH = { parts: [2, 1, 299] };
+function knowsFileMentionSwitch() { return !!RESOLVED.version && !isNewer(FILE_MENTION_SWITCH, RESOLVED.version); }
 
 // ---------------------------------------------------------------------------
 // Moving a session between accounts (AionDX, 2026-09-25)
@@ -257,9 +323,10 @@ function carryTranscript(targetDir, dirs) {
     fs.copyFileSync(best.f, dst);
     const side = path.join(path.dirname(best.f), id);   // its subagents and tool-results
     if (fs.existsSync(side)) fs.cpSync(side, path.join(dstDir, id), { recursive: true, force: true });
-    // The chat's own memory folder (Claude keeps one per working folder), only where there is none yet.
+    // The chat's own memory folder (Claude keeps one per working folder), only where there is none yet. A hosted agent has no memory of its
+    // own (AionCore switches it off), so this would only be the user's notes.
     const mem = path.join(path.dirname(best.f), 'memory');
-    if (fs.existsSync(mem) && !fs.existsSync(path.join(dstDir, 'memory'))) fs.cpSync(mem, path.join(dstDir, 'memory'), { recursive: true });
+    if (!HOSTED && fs.existsSync(mem) && !fs.existsSync(path.join(dstDir, 'memory'))) fs.cpSync(mem, path.join(dstDir, 'memory'), { recursive: true });
     routerLog(`carried session ${id} from ${best.dir} to ${targetDir}`);
   } catch (e) {
     routerLog(`could not carry the session transcript: ${e.message}`);
@@ -286,10 +353,13 @@ function findBackendDb(appData) {
 }
 const DEFAULT_DB = findBackendDb(process.env.APPDATA || path.join(realProfileDir(), 'AppData', 'Roaming'));
 
+/** Names that AionCore leaves out when a user adds them to an agent (is_blocked_override_env_key in its registry.rs). */
+const NOT_ADDED = /^(AIONDX_.*|AIONUI_.*|HOME|PATH|USER|SHELL|TERM|CODEX_HOME)$/i; // legacy-name
+
 /** What the database says about this chat: its agent, its user, any per-chat choice, and every Claude
  *  agent's environment. Read-only; any failure leaves the fields empty. */
 function readChat(dbPath, convId) {
-  const out = { agentId: null, userId: null, chosenAgent: null, chosenAccount: null, envs: {}, read: false, found: false };
+  const out = { agentId: null, userId: null, chosenAgent: null, chosenAccount: null, envs: {}, own: {}, read: false, found: false };
   let db = null;
   try {
     const { DatabaseSync } = require('node:sqlite');
@@ -308,9 +378,10 @@ function readChat(dbPath, convId) {
         return r && r.value ? JSON.parse(r.value) : null;
       } catch { return null; }
     };
-    const a = pref('aiondx.agent.conv.' + convId);
+    // a hosted agent stays with the agent it was accepted with, whatever a setting of its chat says
+    const a = HOSTED ? null : pref('aiondx.agent.conv.' + convId);
     if (a) out.chosenAgent = typeof a === 'string' ? a : (a.agent || null);
-    const b = pref('aiondx.account.conv.' + convId);   // the first version's per-chat account (2026-09-25)
+    const b = HOSTED ? null : pref('aiondx.account.conv.' + convId);   // the first version's per-chat account (2026-09-25)
     if (b) out.chosenAccount = typeof b === 'string' ? b : (b.account || null);
     try {
       const rows = db.prepare("SELECT agent_id, env, user_id FROM agent_metadata WHERE backend = 'claude' AND (user_id = ? OR user_id IS NULL)").all(out.userId);
@@ -320,6 +391,16 @@ function readChat(dbPath, convId) {
         if (!out.envs[r.agent_id] || r.user_id) out.envs[r.agent_id] = Array.isArray(e) ? e : [];
       }
     } catch { /* an older database: no per-agent env */ }
+    // what an agent's own chats start with: its variables and, after them, those the user added to it
+    try {
+      const rows = db.prepare("SELECT agent_id, env_override, user_id FROM agent_metadata WHERE backend = 'claude' AND (user_id = ? OR user_id IS NULL)").all(out.userId);
+      for (const r of rows) {
+        let e = [];
+        try { e = JSON.parse(r.env_override || '[]'); } catch { e = []; }
+        if (!out.own[r.agent_id] || r.user_id) out.own[r.agent_id] = (Array.isArray(e) ? e : []).filter((x) => x && x.name && !NOT_ADDED.test(x.name));
+      }
+    } catch { /* an older database: none added */ }
+    for (const id of Object.keys(out.envs)) out.own[id] = out.envs[id].concat(out.own[id] || []);
   } catch { /* database busy or missing */ }
   finally { try { if (db) db.close(); } catch { /* closed */ } }
   return out;
@@ -328,11 +409,11 @@ function readChat(dbPath, convId) {
 /** The chosen agent's environment in place of this chat's agent's: what the chat's agent set and the
  *  chosen one does not is put back (HOME and USERPROFILE to the real profile) or removed. */
 function swapAgentEnv(env, fromList, toList) {
-  const to = new Map((toList || []).filter((e) => e && e.name).map((e) => [String(e.name), String(e.value == null ? '' : e.value)]));
+  const to = new Map(Object.entries(listed(toList)));
   for (const e of fromList || []) {
-    if (!e || !e.name || to.has(String(e.name))) continue;
+    if (!e || !e.name || to.has(claudeName(String(e.name)))) continue;
     if (/^(HOME|USERPROFILE)$/i.test(e.name)) env[e.name] = realProfileDir();
-    else delete env[e.name];
+    else delete env[claudeName(String(e.name))];
   }
   for (const [k, v] of to) env[k] = v;
 }
@@ -437,7 +518,12 @@ function guardSkills(env) {
 }
 
 let LAUNCH_FOR = { dataDir: '', convId: '' };   // the chat this launch is for, so a failed start goes into its launch record
+function convIdOf() { return process.env.AIONDX_CONVERSATION_ID || process.env.AIONUI_CONVERSATION_ID; } // legacy-name
 function handOff(env) {
+  // An older Claude without the proxy, which changes the @ signs for it: no attachments at all, so no file a message names is read.
+  if (convIdOf() && isStreamSession() && !knowsFileMentionSwitch()) {
+    env = Object.assign({}, env || process.env, { CLAUDE_CODE_DISABLE_ATTACHMENTS: '1' });
+  }
   const guard = guardFor(args);
   if (guard) { try { guardSkills(env); } catch (e) { routerLog('guard skills: ' + e.message); } }
   const r = guard ? spawnSync(guard, [RESOLVED.exe].concat(args), { stdio: 'inherit', env: env || process.env, windowsHide: true }) : spawnSync(RESOLVED.exe, args, {
@@ -513,6 +599,7 @@ function planOf(dir) {
 function usageFor(env, cfg, label) {
   const u = usageFor0(env, cfg, label);
   if (u && u.configDir) { const p = planOf(u.configDir); if (p) u.plan = p; }
+  if (u && u.probe && otherProvider(env)) { u.probe = false; delete u.token; delete u.tokenFile; }   // the probe asks Anthropic: not with a provider's key
   return u;
 }
 function usageFor0(env, cfg, label) {
@@ -562,7 +649,7 @@ function proxyOff(env, convId, dbPath, usage, cfg) {
     'x-aiondx-conversation-id': convId,
   } : null;
   proxy.startProxy({
-    exe: RESOLVED.exe, args, env, convId, database: dbPath, usage,
+    exe: RESOLVED.exe, args, env, convId, database: dbPath, usage, knowsFileMentionSwitch: knowsFileMentionSwitch(),
     tap: !(cfg && cfg.usageTap === false), approve: !(cfg && cfg.autoApprove === false),   // each can be switched off in the config
     apiBase: String(process.env.AIONDX_BASE_URL || process.env.AIONUI_BASE_URL || '').replace(/\/+$/, ''), apiHeaders: headers, // legacy-name
     log: (m) => routerLog(`conv=${convId} ${m}`),
@@ -608,6 +695,12 @@ function keepCatalogCurrent(env, cfg) {
  *  No registry: no skill root, nothing bound, everything closed. Any trouble: the launch goes on. */
 function projectSetup(env, dbPath, convId, facts, label) {
   const dataDir = dbPath ? path.dirname(path.dirname(dbPath)) : '';
+  if (HOSTED) {
+    routerLog(`conv=${convId} works for another PC's team: nothing added, docs=off sign-in=${fullSignIn ? 'full' : 'token or none'}`);
+    // no account in the record: the bell would go on offering a reconnect for Claude Docs, which such an agent never gets
+    if (convId && dataDir && isStreamSession()) recordLaunch(dataDir, convId, { hosted: true, project: null, team: facts.teamId || null, docs: false, fullSignIn, signInDir: signInFolder });
+    return;
+  }
   let reg = null;
   try { reg = JSON.parse(fs.readFileSync(path.join(dataDir, 'aiondx-projects.json'), 'utf8')); } catch { /* none yet */ }
   const roots = (reg && Array.isArray(reg.skillRoots) ? reg.skillRoots : []).filter((r) => typeof r === 'string' && r && fs.existsSync(r));
@@ -651,7 +744,7 @@ function projectSetup(env, dbPath, convId, facts, label) {
   const docsMap = reg && reg.accountDocs && typeof reg.accountDocs === 'object' ? reg.accountDocs : null;
   const acctDocs = docsMap ? (accountKey && docsMap[accountKey] !== undefined ? docsMap[accountKey] : docsMap[acct]) : undefined;
   const docs = proj ? !!(proj.docs === 'on' && owns && allowed) : acctDocs === 'on';
-  if (!docs) { env.ENABLE_CLAUDEAI_MCP_SERVERS = 'false'; env.CLAUDE_CODE_DISABLE_ARTIFACT = '1'; }
+  if (!docs) closeConnectors(env);
   else { delete env.ENABLE_CLAUDEAI_MCP_SERVERS; delete env.CLAUDE_CODE_DISABLE_ARTIFACT; }   // an inherited switch (a parent chat with Docs off) must not close it
   // AionCore adds --strict-mcp-config whenever it gives a chat MCP servers (every team chat has the team's), and that flag makes Claude Code
   // ignore every other MCP source, claude.ai's connectors included (measured 2026-11-13: with it, only the injected server; without it, the
@@ -807,16 +900,17 @@ try {
   RESOLVED = resolveClaudeExe(cfg);
 
   // AIONDX_CONVERSATION_ID from AionCore 0.26.0; AIONUI_CONVERSATION_ID before (an agent started by an older core still routes)
-  const convId = process.env.AIONDX_CONVERSATION_ID || process.env.AIONUI_CONVERSATION_ID; // legacy-name
-  if (!convId) handOff(null); // not an AionDX conversation: stock behaviour
+  const convId = convIdOf() || '';
+  const unnamed = HOSTED && !convId;   // a hosted agent, whose chat AionCore doesn't name
+  if (!convId && !unnamed) handOff(null); // not an AionDX conversation: stock behaviour
 
   // the config's database path, unless that file is gone (the data folder moved to AionDX's name): then the one found by name
   const dbPath = (cfg && cfg.database && fs.existsSync(cfg.database)) ? cfg.database : DEFAULT_DB;
-  const facts = readChat(dbPath, convId);
+  const facts = unnamed ? { agentId: null, envs: {}, own: {} } : readChat(dbPath, convId);
   const accounts = (cfg && cfg.accounts) || {};
   CFG_ACCOUNTS = accounts;
   const agentId = facts.agentId;
-  const env = Object.assign({}, process.env);
+  const env = claudeNames(process.env);
   let chosen = facts.chosenAgent && facts.chosenAgent !== agentId ? facts.chosenAgent : null;
   let account = null;
   let label;
@@ -830,11 +924,25 @@ try {
   // folder (no other account's home or config folder in its environment), runs on the config's default account: the default folder's own
   // sign-in had expired and every test chat failed with "OAuth session expired". Only when the database was read and the chat is not in
   // it, so a busy database never moves one of the user's chats to another account.
-  else if (!chosen && cfg && cfg.accounts && !agentId && facts.read && !facts.found && cfg.defaultAccount && accounts[cfg.defaultAccount] &&
-           !process.env.CLAUDE_CONFIG_DIR && samePath(process.env.USERPROFILE || process.env.HOME || '', realProfileDir())) {
+  // A hosted agent whose chat isn't named runs on it too, as a new chat does: without it, it had no sign-in at all on a PC whose default
+  // Claude folder has none.
+  else if (!chosen && cfg && cfg.accounts && !agentId && (unnamed ? !namesSignIn(process.env) : facts.read && !facts.found && !process.env.CLAUDE_CONFIG_DIR) &&
+           cfg.defaultAccount && accounts[cfg.defaultAccount] &&
+           samePath(process.env.USERPROFILE || process.env.HOME || '', realProfileDir())) {
     account = accounts[cfg.defaultAccount];
     accountKey = String(cfg.defaultAccount);
   }
+
+  // An account's sign-in goes to no address that the account doesn't name. The account the user picked for this chat wins, and another
+  // provider's variables go. One tied to this agent wins too, unless the agent's own variables name the provider. The default one, which
+  // nobody picked here, stays out as soon as the start or the settings file of its folder names one: the chat runs as it was started.
+  const provider = otherProvider(env);
+  let apart = false;
+  if (account && !chosen) {
+    apart = agentId && accounts[agentId] ? otherProvider(listed(facts.own[agentId])) : (provider || folderNamesProvider(account, env));
+    if (apart) { account = null; accountKey = ''; routerLog(`conv=${convId} another provider is named: no account from the list`); }
+  }
+  if (account && provider) dropProvider(env);
 
   if (account) {
     // A named account from the config (the developer's machine: token files). HOME picks the credential store; an
@@ -866,7 +974,15 @@ try {
     label = account.label || 'account';
   } else if (chosen) {
     // Any other Claude agent AionUi knows: its own environment in place of this chat's agent's.
-    swapAgentEnv(env, facts.envs[agentId], facts.envs[chosen]);
+    swapAgentEnv(env, facts.own[agentId], facts.own[chosen]);
+    // The start's provider goes, when it came with the chat's agent or the chosen one names a sign-in or a provider: no key and no address
+    // of the one meets those of the other.
+    const its = listed(facts.own[chosen]);
+    const itsHome = its.USERPROFILE || its.HOME;
+    if (provider && (otherProvider(listed(facts.own[agentId])) || namesSignIn(its) || (itsHome && !samePath(itsHome, realProfileDir())))) {
+      dropProvider(env);
+      Object.assign(env, its);
+    }
     if (env.CLAUDE_CONFIG_DIR) env.CLAUDE_SECURESTORAGE_CONFIG_DIR = env.CLAUDE_CONFIG_DIR;
     label = 'agent ' + chosen;
   } else {
@@ -899,9 +1015,14 @@ try {
     }
   } catch { /* logging must never break a launch */ }
 
-  keepCatalogCurrent(env, cfg);
+  if (HOSTED) closeConnectors(env);   // again: an agent's own environment may have been put in since
+  // not when another provider is named: the refresh leaves the start's key out, so the folder's own sign-in would go to the provider
+  if (!unnamed && !apart && !otherProvider(env)) keepCatalogCurrent(env, cfg);
   try { projectSetup(env, dbPath, convId, facts, label); } catch { /* never in the way of a chat */ }
   LAUNCH_FOR = { dataDir: dbPath ? path.dirname(path.dirname(dbPath)) : '', convId };
+  // Without the chat's id there is no proxy (it answers for a chat) and no launch record, and nothing is moved into files: they carry the
+  // chat's id in their name to be written over, and hold the agent's own key.
+  if (unnamed) handOff(env);
   fitCommandLine(LAUNCH_FOR.dataDir, convId);
   if (!(cfg && cfg.streamProxy === false) && isStreamSession()) proxyOff(env, convId, dbPath, usageFor(env, cfg, label), cfg);
   else handOff(env);

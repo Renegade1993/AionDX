@@ -1,0 +1,1494 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index df142c629d464c04b605a8e4b0535dbb6917ce01..5ff9b17c91805f2051979c10112a4bc0458cf67d 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -4313,6 +4313,7 @@ version = "5.3.5"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "2fbaa89d2ddc8473c78a3adf69eea8cffa28c483b8e02a971ef31527cd0fc92c"
+ dependencies = [
++ "dunce",
+  "is-wsl",
+  "libc",
+  "pathdiff",
+diff --git a/Cargo.toml b/Cargo.toml
+index 995bf79b73411e8bc1264802b621b94534e99e74..fef02be5276c3a328cd664b36295dc4b7b408a1f 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -169,7 +169,9 @@ chrono-tz = "0.10"
+ iana-time-zone = "0.1"
+ 
+ # Shell
+-open = "5"
++# AionDX core-0057: with this feature `that_detached` asks Windows itself to open an address. Without it, and with `that`, a
++# command line is started for it.
++open = { version = "5", features = ["shellexecute-on-windows"] }
+ which = "7"
+ # Text-only clipboard. default-features off: `image-data` pulls `image`/`zune-jpeg`
+ # which we don't use and currently fails to build. No `wayland-data-control` either:
+diff --git a/crates/aionui-file/src/path_safety.rs b/crates/aionui-file/src/path_safety.rs
+index 8d9df85be85722bc3b6bfb4357f5a629e375e0bf..e2556689477a2c1a4437653ed8a3eee81a5f7e79 100644
+--- a/crates/aionui-file/src/path_safety.rs
++++ b/crates/aionui-file/src/path_safety.rs
+@@ -14,6 +14,7 @@ use crate::error::FileError;
+ ///   canonicalized.
+ /// - `FileError::PathOutsideSandbox` if it falls outside all allowed roots.
+ pub fn validate_path(path: &str, allowed_roots: &[&Path]) -> Result<PathBuf, FileError> {
++    stay_on_known_shares(path, allowed_roots, "access")?;
+     let canonical = std::fs::canonicalize(path)
+         .map_err(|e| FileError::BadRequest(format!("cannot resolve path '{}': {}", path, e)))?;
+ 
+@@ -61,6 +62,7 @@ pub fn validate_path_with_extra_root(
+ /// Same as [`validate_path`], plus `FileError::BadRequest` if the path has
+ /// no parent or no file-name component.
+ pub fn validate_path_for_write(path: &str, allowed_roots: &[&Path]) -> Result<PathBuf, FileError> {
++    stay_on_known_shares(path, allowed_roots, "write")?;
+     let p = Path::new(path);
+ 
+     let parent = p
+@@ -90,6 +92,74 @@ pub fn validate_path_for_write(path: &str, allowed_roots: &[&Path]) -> Result<Pa
+     Ok(canonical_parent.join(file_name))
+ }
+ 
++/// AionDX core-0057: where a path leads, as far as its text says. A drive letter is this PC, also when the user gave it to a share.
++#[derive(Debug, PartialEq, Eq)]
++enum Place {
++    ThisPc,
++    /// `server\\share` in small letters.
++    Share(String),
++    /// A device, or a name only Windows itself can make sense of.
++    Unknown,
++}
++
++#[cfg(windows)]
++fn place_of(path: &Path) -> Place {
++    // Windows takes either slash, also in `\\?\`.
++    let text = path.to_string_lossy().replace('/', "\\").to_lowercase();
++    // Behind `\\?\`, `..` can lead out of the drive or the share that the text begins with.
++    if text.starts_with(r"\\?\") && text.split('\\').any(|name| name == "..") {
++        return Place::Unknown;
++    }
++    let names = if let Some(rest) = text.strip_prefix(r"\\?\") {
++        if matches!(rest.as_bytes(), [drive, b':', ..] if drive.is_ascii_alphabetic()) {
++            return Place::ThisPc;
++        }
++        match rest.strip_prefix(r"unc\") {
++            Some(names) => names,
++            None => return Place::Unknown,
++        }
++    } else if text.starts_with(r"\\.\") || text.starts_with(r"\??\") {
++        return Place::Unknown;
++    } else if let Some(names) = text.strip_prefix(r"\\") {
++        names
++    } else {
++        return Place::ThisPc;
++    };
++    let mut names = names.split('\\');
++    match (names.next(), names.next()) {
++        (Some(server), Some(share)) if !server.is_empty() && !share.is_empty() => {
++            Place::Share(format!(r"{server}\{share}"))
++        }
++        _ => Place::Unknown,
++    }
++}
++
++#[cfg(not(windows))]
++fn place_of(_path: &Path) -> Place {
++    Place::ThisPc
++}
++
++/// AionDX core-0057: to look at a path on a share is to contact its server. So that's done only if an allowed folder is on the same
++/// share; elsewhere the path would be refused anyway, only later.
++fn stay_on_known_shares(path: &str, allowed_roots: &[&Path], operation: &'static str) -> Result<(), FileError> {
++    let place = place_of(Path::new(path));
++    let known = match &place {
++        Place::ThisPc => true,
++        Place::Unknown => false,
++        Place::Share(_) => allowed_roots.iter().any(|root| {
++            place_of(root) == place || std::fs::canonicalize(root).is_ok_and(|root| place_of(&root) == place)
++        }),
++    };
++    if known {
++        return Ok(());
++    }
++    Err(FileError::PathOutsideSandbox {
++        message: format!("path '{path}' is outside the allowed sandbox"),
++        field: Some("path"),
++        operation: Some(operation),
++    })
++}
++
+ /// Check whether a raw path string contains suspicious traversal patterns.
+ ///
+ /// This is a fast pre-check that catches obvious `..` usage before the
+@@ -158,6 +228,91 @@ mod tests {
+         assert_eq!(strip_verbatim_prefix(""), "");
+     }
+ 
++    /// AionDX core-0057
++    #[cfg(windows)]
++    #[test]
++    fn a_path_says_where_it_leads() {
++        let share = |s: &str| Place::Share(s.to_owned());
++        for (path, place) in [
++            (r"C:\a\b.txt", Place::ThisPc),
++            ("C:/a/b.txt", Place::ThisPc),
++            (r"\\?\C:\a\b.txt", Place::ThisPc),
++            (r"\a\b.txt", Place::ThisPc),
++            (r"a\b.txt", Place::ThisPc),
++            ("", Place::ThisPc),
++            (r"\\Server\Share\a.txt", share(r"server\share")),
++            ("//Server/Share/a.txt", share(r"server\share")),
++            (r"\/server\share/a.txt", share(r"server\share")),
++            (r"\\?\UNC\server\share\a.txt", share(r"server\share")),
++            (r"\\server", Place::Unknown),
++            (r"\\server\", Place::Unknown),
++            (r"\\.\pipe\x", Place::Unknown),
++            (r"\\.\UNC\server\share\a.txt", Place::Unknown),
++            (r"\\?\GLOBALROOT\Device\Mup\server\share", Place::Unknown),
++            (r"\??\UNC\server\share\a.txt", Place::Unknown),
++            ("//?/UNC/Server/Share/a.txt", share(r"server\share")),
++            ("//?/C:/a/b.txt", Place::ThisPc),
++            (r"C:\a\..\b.txt", Place::ThisPc),
++            (r"C:\..\UNC\server\share\a.txt", Place::ThisPc),
++            ("//?/C:/../UNC/server/share/a.txt", Place::Unknown),
++            (r"\\?/C:/../UNC/server/share/a.txt", Place::Unknown),
++            (r"\/?\C:\..\UNC\server\share\a.txt", Place::Unknown),
++            ("//?/C:/x/../../UNC/server/share/a.txt", Place::Unknown),
++            ("//?/C:x/../UNC/server/share/a.txt", Place::Unknown),
++            ("//?/UNC/known/share/../../other/share/a.txt", Place::Unknown),
++            (r"\\known\share\..\a.txt", share(r"known\share")),
++            (r"\\known\share\..\..\other\share\a.txt", share(r"known\share")),
++            (r"\\known\..\share\a.txt", share(r"known\..")),
++            ("///server/share/a.txt", Place::Unknown),
++            (r"\\.\C:\a.txt", Place::Unknown),
++        ] {
++            assert_eq!(place_of(Path::new(path)), place, "{path}");
++        }
++    }
++
++    /// AionDX core-0057: `server.invalid` can't exist, so a look at it takes time and ends in another error.
++    #[cfg(windows)]
++    #[test]
++    fn a_share_without_an_allowed_folder_is_not_looked_at() {
++        let dir = tempfile::tempdir().unwrap();
++        for path in [
++            r"\\server.invalid\share\a.png",
++            "//server.invalid/share/a.png",
++            r"\\?\UNC\server.invalid\share\a.png",
++            "//?/UNC/server.invalid/share/a.png",
++            "///server.invalid/share/a.png",
++            "//?/C:/../UNC/server.invalid/share/a.png",
++            r"\\server.invalid",
++            r"\??\UNC\server.invalid\share\a.png",
++        ] {
++            for result in [
++                validate_path(path, &[dir.path()]),
++                validate_path_for_write(path, &[dir.path()]),
++                validate_path_with_extra_root(path, &[dir.path()], Some(Path::new(r"\\other.invalid\share"))),
++            ] {
++                assert!(
++                    matches!(result, Err(FileError::PathOutsideSandbox { .. })),
++                    "{path}: {result:?}"
++                );
++            }
++        }
++    }
++
++    /// AionDX core-0057: a project on a share keeps working, also when it's named in another way.
++    #[cfg(windows)]
++    #[test]
++    fn a_share_with_an_allowed_folder_is_looked_at() {
++        let root = Path::new(r"\\Server.invalid\Projects\mine");
++        for path in [
++            r"\\server.invalid\projects\mine\a.txt",
++            "//server.invalid/projects/mine/a.txt",
++        ] {
++            assert!(stay_on_known_shares(path, &[root], "access").is_ok(), "{path}");
++        }
++        assert!(stay_on_known_shares(r"\\server.invalid\other\a.txt", &[root], "access").is_err());
++        assert!(stay_on_known_shares(r"\\.\pipe\x", &[Path::new(r"\\.\pipe")], "access").is_err());
++    }
++
+     #[test]
+     fn validate_path_within_sandbox() {
+         let dir = tempfile::tempdir().unwrap();
+diff --git a/crates/aionui-mcp/src/oauth_service.rs b/crates/aionui-mcp/src/oauth_service.rs
+index 629f405185135cfdf96d10309509cd4b4f499c09..a7d06fc7bfc14c1e1a5ec0c7eb9a3a5eaf62cd7a 100644
+--- a/crates/aionui-mcp/src/oauth_service.rs
++++ b/crates/aionui-mcp/src/oauth_service.rs
+@@ -148,9 +148,12 @@ impl McpOAuthService {
+ 
+         // Open browser.
+         debug!(url = %authorize_url, "Opening browser for OAuth authorization");
+-        if let Err(e) = open::that(&authorize_url) {
+-            warn!("Failed to open browser: {e}");
+-        }
++        // AionDX core-0057: on a thread of its own, because Windows may ask the user something first.
++        tokio::task::spawn_blocking(move || {
++            if let Err(e) = open::that_detached(&authorize_url) {
++                warn!("Failed to open browser: {e}");
++            }
++        });
+ 
+         // Wait for callback.
+         let (code, state) = match self.wait_for_callback(user_id, listener).await {
+@@ -278,6 +281,17 @@ impl McpOAuthService {
+ 
+         let auth_url = AuthUrl::new(metadata.authorization_endpoint)
+             .map_err(|e| McpError::OAuth(format!("Invalid auth URL: {e}")))?;
++        // AionDX core-0057: the server chooses this address and the system opens it. With another scheme that can be a program,
++        // and a browser gets it between quotes, which the parser leaves in a host name.
++        if !matches!(auth_url.url().scheme(), "http" | "https") || auth_url.url().as_str().contains('"') {
++            warn!(
++                scheme = auth_url.url().scheme(),
++                "refused a login page that isn't a web address"
++            );
++            return Err(McpError::OAuth(
++                "The server's login page isn't a web address (http or https), so it wasn't opened".into(),
++            ));
++        }
+         let token_url =
+             TokenUrl::new(metadata.token_endpoint).map_err(|e| McpError::OAuth(format!("Invalid token URL: {e}")))?;
+ 
+@@ -1203,6 +1217,60 @@ mod tests {
+         assert!(!query.contains_key("scope"));
+     }
+ 
++    /// Serves OAuth metadata that names `login_page`, and says what a login makes of it.
++    async fn login_with_page(login_page: &str) -> Result<String, McpError> {
++        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
++        let base = format!("http://{}", listener.local_addr().unwrap());
++        let body =
++            serde_json::json!({ "authorization_endpoint": login_page, "token_endpoint": format!("{base}/token") });
++        let body = body.to_string();
++        tokio::spawn(async move {
++            while let Ok((mut stream, _)) = listener.accept().await {
++                let mut buf = vec![0u8; 8192];
++                let n = stream.read(&mut buf).await.unwrap_or(0);
++                let known = buf[..n].starts_with(b"GET /.well-known/oauth-authorization-server ");
++                let (status, body) = if known {
++                    ("200 OK", body.as_str())
++                } else {
++                    ("404 Not Found", "{}")
++                };
++                let response = format!(
++                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
++                    body.len()
++                );
++                let _ = stream.write_all(response.as_bytes()).await;
++            }
++        });
++        let svc = McpOAuthService::new(Arc::new(MockTokenRepo), reqwest::Client::new());
++        svc.prepare_login_flow("user-a", &base).await.map(|(url, _)| url)
++    }
++
++    /// AionDX core-0057
++    #[tokio::test]
++    async fn only_a_web_address_is_opened_as_the_login_page() {
++        for page in [
++            "file:///C:/Windows/System32/calc.exe",
++            "FILE://host/share/x.exe",
++            " file:///C:/x.exe",
++            "ms-settings:about",
++            "some-app://open?https://a.example",
++            "httpx://a.example/login",
++            "javascript:alert(1)",
++            "https://a\"b.example/login",
++        ] {
++            let err = login_with_page(page).await.expect_err(page).to_string();
++            assert!(err.contains("isn't a web address"), "{page}: {err}");
++        }
++        for page in [
++            "https://a.example/login",
++            "http://127.0.0.1:9/login",
++            "HTTPS://a.example/login",
++        ] {
++            let url = login_with_page(page).await.expect(page);
++            assert!(url.starts_with(&page.to_ascii_lowercase()), "{page}: {url}");
++        }
++    }
++
+     #[tokio::test]
+     async fn register_client_reports_a_refusal() {
+         let (url, _server) = serve_once("400 Bad Request", r#"{"error": "invalid_redirect_uri"}"#).await;
+diff --git a/crates/aionui-runtime/src/spawn.rs b/crates/aionui-runtime/src/spawn.rs
+index afa76b8db0809bb9d1053cc324746e49411c083f..077e16ace62e5419a9d658a39df20298dd9e1807 100644
+--- a/crates/aionui-runtime/src/spawn.rs
++++ b/crates/aionui-runtime/src/spawn.rs
+@@ -33,6 +33,9 @@ use crate::ResolvedCommand;
+ use crate::core_env::{NO_FILE_MENTIONS_ENV, never_inherited};
+ use crate::resolver::resolve_command_path;
+ 
++/// Starts `.cmd` and `.bat` files. A caller's own `cmd` is resolved to its full path, so it's never this name.
++const SCRIPT_SHELL: &str = "cmd";
++
+ struct ProgramPlan {
+     program: OsString,
+     args_prefix: Vec<OsString>,
+@@ -210,6 +213,13 @@ impl Builder {
+         self
+     }
+ 
++    /// AionDX core-0057: for a program that belongs to the user from then on. It goes on when its handle is dropped, so also when
++    /// the core ends.
++    pub fn keep_running(&mut self) -> &mut Self {
++        self.inner.kill_on_drop(false);
++        self
++    }
++
+     /// Spawn the process and return the standard `tokio::process::Child`.
+     pub fn spawn(mut self) -> io::Result<Child> {
+         self.last_env();
+@@ -225,6 +235,11 @@ impl Builder {
+     /// AionDX core-0048: set last, so that it's there whatever the caller has cleared or set.
+     fn last_env(&mut self) {
+         self.inner.env(NO_FILE_MENTIONS_ENV, "1");
++        // core-0057: a script takes the programs it names from the PATH, not from the folder it's started in. Only for scripts:
++        // everything the program starts later gets this too.
++        if self.inner.as_std().get_program() == SCRIPT_SHELL {
++            self.inner.env("NoDefaultCurrentDirectoryInExePath", "1");
++        }
+     }
+ }
+ 
+@@ -274,7 +289,7 @@ fn shell_wrap_windows_script(program: &OsStr) -> Option<ProgramPlan> {
+ 
+     if ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat") {
+         return Some(ProgramPlan {
+-            program: "cmd".into(),
++            program: SCRIPT_SHELL.into(),
+             args_prefix: vec!["/d".into(), "/c".into(), program.into()],
+         });
+     }
+@@ -451,6 +466,58 @@ mod tests {
+         assert!(status.success());
+     }
+ 
++    /// AionDX core-0057
++    #[cfg(windows)]
++    #[tokio::test]
++    async fn a_starter_script_takes_its_programs_from_the_path() {
++        let dir = tempfile::tempdir().unwrap();
++        let (project, tools) = (dir.path().join("project"), dir.path().join("tools"));
++        for (folder, says) in [(&project, "from the project"), (&tools, "from the path")] {
++            std::fs::create_dir(folder).unwrap();
++            std::fs::write(folder.join("aiondx-probe.cmd"), format!("@echo {says}\r\n")).unwrap();
++        }
++        let starter = dir.path().join("starter.cmd");
++        std::fs::write(&starter, "@aiondx-probe\r\n").unwrap();
++        let path = std::env::join_paths(
++            std::iter::once(tools).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())),
++        )
++        .unwrap();
++
++        // What the caller sets or clears doesn't matter.
++        for cleared in [false, true] {
++            let mut b = Builder::new(&starter);
++            if cleared {
++                b.env_clear().env("SystemRoot", std::env::var_os("SystemRoot").unwrap());
++            }
++            b.env("PATH", &path)
++                .env_remove("NoDefaultCurrentDirectoryInExePath")
++                .current_dir(&project)
++                .stdout(Stdio::piped());
++            let output = b.output().await.unwrap();
++            assert_eq!(
++                String::from_utf8_lossy(&output.stdout).trim(),
++                "from the path",
++                "{cleared}"
++            );
++        }
++    }
++
++    /// AionDX core-0057: a program that isn't a script, and what it starts, find their programs as before.
++    #[cfg(windows)]
++    #[tokio::test]
++    async fn only_a_starter_script_is_told_to_skip_the_current_folder() {
++        let mut b = Builder::new("cmd");
++        b.args([
++            "/d",
++            "/c",
++            "if defined NoDefaultCurrentDirectoryInExePath (echo told) else (echo as before)",
++        ])
++        .env_remove("NoDefaultCurrentDirectoryInExePath")
++        .stdout(Stdio::piped());
++        let output = b.output().await.unwrap();
++        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "as before");
++    }
++
+     #[test]
+     fn resolved_command_builder_applies_prefix_and_env() {
+         let resolved = ResolvedCommand {
+diff --git a/crates/aionui-session/src/backend/codex_title.rs b/crates/aionui-session/src/backend/codex_title.rs
+index 435cb28fc7feec2fc97f40fdb3334e433bb4b638..f3f62376035878cc2205736ada7c273b891cdcbd 100644
+--- a/crates/aionui-session/src/backend/codex_title.rs
++++ b/crates/aionui-session/src/backend/codex_title.rs
+@@ -866,8 +866,12 @@ mod tests {
+         );
+         // what the shell that runs the script adds by itself
+         let shell = ["PROMPT", "PWD", "OLDPWD", "SHLVL", "_"];
+-        // The runtime's spawn Builder sets this for every agent (always "1"); only claude reads it.
+-        let builder = ["CLAUDE_CODE_DISABLE_FILE_MENTIONS"];
++        // The runtime's spawn Builder sets these (always "1"): the first for every agent, only claude reads it; the second for a
++        // `.cmd` or `.bat` file, as the codex of this test is one on Windows (core-0057).
++        let builder = [
++            "CLAUDE_CODE_DISABLE_FILE_MENTIONS",
++            "NODEFAULTCURRENTDIRECTORYINEXEPATH",
++        ];
+         let extra: Vec<_> = names
+             .iter()
+             .filter(|n| !TITLE_ENVIRONMENT.contains(&n.as_str()))
+diff --git a/crates/aionui-shell/src/error.rs b/crates/aionui-shell/src/error.rs
+index 4aa2214f5ae0fae375e5b2863f6774caa0537461..793626ae7b2a4a31bebcc339dfec9bcde3b1f9a2 100644
+--- a/crates/aionui-shell/src/error.rs
++++ b/crates/aionui-shell/src/error.rs
+@@ -18,6 +18,10 @@ pub enum ShellError {
+     #[error("invalid URL: {0}")]
+     InvalidUrl(String),
+ 
++    /// AionDX core-0057: a command line would read a character of the path in its own way.
++    #[error("this folder can't be opened here, because its path has one of these characters: & | < > ^ % !")]
++    PathForCommandLine,
++
+     #[error("tool not installed: {0}")]
+     ToolNotInstalled(String),
+ 
+diff --git a/crates/aionui-shell/src/opener.rs b/crates/aionui-shell/src/opener.rs
+index 19cc835c9f00fb92a93ae2bebd388a6461212669..686567fdbbdd9face5698e516b37796b84cf0b4c 100644
+--- a/crates/aionui-shell/src/opener.rs
++++ b/crates/aionui-shell/src/opener.rs
+@@ -1,3 +1,5 @@
++use std::path::{Path, PathBuf};
++
+ use aionui_runtime::Builder as CmdBuilder;
+ 
+ use crate::error::ShellError;
+@@ -6,13 +8,23 @@ use crate::error::ShellError;
+ pub trait ISystemOpener: Send + Sync {
+     fn open_detached(&self, target: &str) -> Result<(), ShellError>;
+     async fn run_command(&self, program: &str, args: &[&str]) -> Result<(), ShellError>;
++    /// AionDX core-0057: the same with `folder` as the folder it starts in.
++    async fn run_command_in(&self, folder: &Path, program: &str, args: &[&str]) -> Result<(), ShellError>;
++    /// AionDX core-0057: starts one of the user's programs and doesn't wait for its end.
++    async fn start_program(&self, program: &Path, args: &[&str]) -> Result<(), ShellError>;
+     fn is_tool_available(&self, tool_name: &str) -> bool;
++    /// AionDX core-0057: where this tool is.
++    fn find_tool(&self, tool_name: &str) -> Option<PathBuf>;
+     /// Write `text` to the OS clipboard. Used by the copy-absolute-path endpoint
+     /// so the resolved path is placed on the clipboard entirely server-side and
+     /// never returned to the client (mirrors the reveal/open capabilities: the
+     /// backend performs the OS action itself). Fails on headless/no-clipboard
+     /// environments rather than panicking.
+     fn copy_to_clipboard(&self, text: &str) -> Result<(), ShellError>;
++    /// AionDX core-0005: shows what is in the folder.
++    fn open_folder(&self, folder: &Path) -> Result<(), ShellError>;
++    /// AionDX core-0005: shows the file selected in its folder.
++    fn reveal(&self, file: &Path) -> Result<(), ShellError>;
+ }
+ 
+ pub struct DefaultSystemOpener;
+@@ -20,36 +32,45 @@ pub struct DefaultSystemOpener;
+ #[async_trait::async_trait]
+ impl ISystemOpener for DefaultSystemOpener {
+     fn open_detached(&self, target: &str) -> Result<(), ShellError> {
+-        open::that_detached(target).map_err(|e| ShellError::CommandFailed(format!("open: {e}")))?;
+-        Ok(())
++        match open::that_detached(target) {
++            // AionDX core-0057: ERROR_CANCELLED, the user said no when Windows asked. Nothing failed.
++            Err(e) if cfg!(windows) && e.raw_os_error() == Some(1223) => Ok(()),
++            result => result.map_err(|e| ShellError::CommandFailed(format!("open: {e}"))),
++        }
+     }
+ 
+     async fn run_command(&self, program: &str, args: &[&str]) -> Result<(), ShellError> {
+-        let mut builder = CmdBuilder::clean_cli(program);
++        run(None, program, args).await
++    }
++
++    async fn run_command_in(&self, folder: &Path, program: &str, args: &[&str]) -> Result<(), ShellError> {
++        run(Some(folder), program, args).await
++    }
++
++    async fn start_program(&self, program: &Path, args: &[&str]) -> Result<(), ShellError> {
++        let mut builder = CmdBuilder::new(program);
+         builder
+             .args(args)
++            // With it, a program made with Electron takes its argument for a script and runs that.
++            .env_remove("ELECTRON_RUN_AS_NODE")
++            .stdin(std::process::Stdio::null())
+             .stdout(std::process::Stdio::null())
+-            .stderr(std::process::Stdio::piped());
+-        let output = builder
++            .stderr(std::process::Stdio::null())
++            .keep_running();
++        builder
+             .spawn()
+-            .map_err(|e| ShellError::CommandFailed(format!("{program}: {e}")))?;
+-
+-        let result = output
+-            .wait_with_output()
+-            .await
+-            .map_err(|e| ShellError::CommandFailed(format!("{program}: {e}")))?;
+-
+-        if !result.status.success() {
+-            let stderr = String::from_utf8_lossy(&result.stderr);
+-            tracing::warn!(program, ?args, %stderr, "command exited with non-zero status");
+-        }
+-        Ok(())
++            .map(|_| ())
++            .map_err(|e| ShellError::CommandFailed(format!("{}: {e}", program.display())))
+     }
+ 
+     fn is_tool_available(&self, tool_name: &str) -> bool {
+         which::which(tool_name).is_ok()
+     }
+ 
++    fn find_tool(&self, tool_name: &str) -> Option<PathBuf> {
++        which::which(tool_name).ok()
++    }
++
+     fn copy_to_clipboard(&self, text: &str) -> Result<(), ShellError> {
+         // arboard is cross-platform (mac/win/linux). Any failure — including a
+         // headless/no-display environment (e.g. a remote WebUI server) — maps to a
+@@ -61,6 +82,40 @@ impl ISystemOpener for DefaultSystemOpener {
+             .set_text(text.to_owned())
+             .map_err(|e| ShellError::CommandFailed(format!("clipboard: {e}")))
+     }
++
++    fn open_folder(&self, folder: &Path) -> Result<(), ShellError> {
++        crate::shell::open_folder_here(folder)
++    }
++
++    fn reveal(&self, file: &Path) -> Result<(), ShellError> {
++        crate::shell::reveal_here(file)
++    }
++}
++
++/// Runs a short command and waits for its end.
++async fn run(folder: Option<&Path>, program: &str, args: &[&str]) -> Result<(), ShellError> {
++    let mut builder = CmdBuilder::clean_cli(program);
++    builder
++        .args(args)
++        .stdout(std::process::Stdio::null())
++        .stderr(std::process::Stdio::piped());
++    if let Some(folder) = folder {
++        builder.current_dir(folder);
++    }
++    let output = builder
++        .spawn()
++        .map_err(|e| ShellError::CommandFailed(format!("{program}: {e}")))?;
++
++    let result = output
++        .wait_with_output()
++        .await
++        .map_err(|e| ShellError::CommandFailed(format!("{program}: {e}")))?;
++
++    if !result.status.success() {
++        let stderr = String::from_utf8_lossy(&result.stderr);
++        tracing::warn!(program, ?args, %stderr, "command exited with non-zero status");
++    }
++    Ok(())
+ }
+ 
+ pub struct NoopSystemOpener;
+@@ -75,13 +130,33 @@ impl ISystemOpener for NoopSystemOpener {
+         Ok(())
+     }
+ 
++    async fn run_command_in(&self, _folder: &Path, _program: &str, _args: &[&str]) -> Result<(), ShellError> {
++        Ok(())
++    }
++
++    async fn start_program(&self, _program: &Path, _args: &[&str]) -> Result<(), ShellError> {
++        Ok(())
++    }
++
+     fn is_tool_available(&self, _tool_name: &str) -> bool {
+         true
+     }
+ 
++    fn find_tool(&self, _tool_name: &str) -> Option<PathBuf> {
++        None
++    }
++
+     fn copy_to_clipboard(&self, _text: &str) -> Result<(), ShellError> {
+         Ok(())
+     }
++
++    fn open_folder(&self, _folder: &Path) -> Result<(), ShellError> {
++        Ok(())
++    }
++
++    fn reveal(&self, _file: &Path) -> Result<(), ShellError> {
++        Ok(())
++    }
+ }
+ 
+ #[cfg(test)]
+diff --git a/crates/aionui-shell/src/routes.rs b/crates/aionui-shell/src/routes.rs
+index c2fbef8db49bbe4934b347afa19213e3e5ca9868..45e6972d8b2343a18bfcf53e8997adb9caaef7ab 100644
+--- a/crates/aionui-shell/src/routes.rs
++++ b/crates/aionui-shell/src/routes.rs
+@@ -33,6 +33,7 @@ impl From<ShellError> for ApiError {
+             ShellError::FileNotFound(path) => ApiError::BadRequest(format!("file not found: {path}")),
+             ShellError::DirectoryNotFound(path) => ApiError::BadRequest(format!("directory not found: {path}")),
+             ShellError::InvalidUrl(msg) => ApiError::BadRequest(format!("invalid URL: {msg}")),
++            err @ ShellError::PathForCommandLine => ApiError::BadRequest(err.to_string()),
+             ShellError::ToolNotInstalled(tool) => ApiError::BadRequest(format!("tool not installed: {tool}")),
+             ShellError::CommandFailed(msg) => ApiError::Internal(format!("command failed: {msg}")),
+             ShellError::Io(e) => ApiError::Internal(format!("IO error: {e}")),
+diff --git a/crates/aionui-shell/src/shell.rs b/crates/aionui-shell/src/shell.rs
+index 99a1bee66fb3122099d1d0f0489828a0eb930143..7bf7dfcf1e70fad264227d87ae80a602e5811189 100644
+--- a/crates/aionui-shell/src/shell.rs
++++ b/crates/aionui-shell/src/shell.rs
+@@ -1,4 +1,4 @@
+-use std::path::Path;
++use std::path::{Path, PathBuf};
+ use std::sync::Arc;
+ 
+ use aionui_api_types::ToolType;
+@@ -17,30 +17,55 @@ impl ShellService {
+         Self { opener }
+     }
+ 
++    /// Opens a file in its own program. AionDX core-0057: only a type on the list of [`opens_on_a_click`]; any other is shown in
++    /// its folder.
+     pub async fn open_file(&self, file_path: &str) -> Result<(), ShellError> {
+         let path = validate_file_exists(file_path)?;
+-        self.opener.open_detached(&path.to_string_lossy())
++        self.open_or_reveal(&path).await.map(|_| ())
+     }
+ 
+-    /// AionDX core-0005: open a path the way a person clicking a link to it means it. A folder opens in Explorer; a program or
+-    /// installer is shown selected in its folder (it is not run unless `action` is "run"); anything else opens in its own program;
+-    /// "reveal" shows any file selected in its folder. The path may use either slash, a `\\?\` prefix, or a leading slash before
+-    /// the drive letter, and may hold spaces, "!" and anything else a Windows name can. Answers what was done.
++    /// AionDX core-0057: `path` is the real one, so its type is the one that Windows would open.
++    async fn open_or_reveal(&self, path: &Path) -> Result<&'static str, ShellError> {
++        let shown = without_long_prefix(path);
++        if !opens_on_a_click(path) {
++            self.opener.reveal(&shown)?;
++            return Ok("revealed");
++        }
++        self.open_detached(shown.to_string_lossy().into_owned()).await?;
++        Ok("opened")
++    }
++
++    /// AionDX core-0057: Windows may ask the user something first (a downloaded program, administrator rights) and answers only
++    /// after that, so the wait has its own thread.
++    async fn open_detached(&self, target: String) -> Result<(), ShellError> {
++        let opener = self.opener.clone();
++        tokio::task::spawn_blocking(move || opener.open_detached(&target))
++            .await
++            .map_err(|e| ShellError::CommandFailed(format!("open: {e}")))?
++    }
++
++    /// AionDX core-0005: open a path the way a person clicking a link to it means it. A folder opens in Explorer; a file opens in its
++    /// own program if its type is on the list of [`opens_on_a_click`], and any other is shown selected in its folder (it is not run
++    /// unless `action` is "run"); "reveal" shows any file selected in its folder. The path may use either slash, a `\\?\` prefix, or a
++    /// leading slash before the drive letter, and may hold spaces, "!" and anything else a Windows name can. Answers what was done.
+     pub async fn open_path(&self, raw: &str, action: &str) -> Result<&'static str, ShellError> {
+         let cleaned = clean_user_path(raw);
+-        let path = Path::new(&cleaned);
+-        let meta = std::fs::metadata(path).map_err(|_| ShellError::FileNotFound(raw.to_owned()))?;
+-        if meta.is_dir() {
+-            open_folder_here(path)?;
++        let not_found = |_| ShellError::FileNotFound(raw.to_owned());
++        // The window has shown the user this very path and asked.
++        if action == "run" && std::fs::metadata(&cleaned).map_err(not_found)?.is_file() {
++            self.open_detached(cleaned).await?;
++            return Ok("ran");
++        }
++        let path = real_path(&cleaned).map_err(|_| ShellError::FileNotFound(raw.to_owned()))?;
++        if path.is_dir() {
++            self.opener.open_folder(&without_long_prefix(&path))?;
+             return Ok("opened_folder");
+         }
+-        let reveal = action == "reveal" || (action != "run" && is_program_file(path));
+-        if reveal {
+-            reveal_here(path)?;
++        if action == "reveal" {
++            self.opener.reveal(&without_long_prefix(&path))?;
+             return Ok("revealed");
+         }
+-        self.opener.open_detached(&path.to_string_lossy())?;
+-        Ok(if action == "run" { "ran" } else { "opened" })
++        self.open_or_reveal(&path).await
+     }
+ 
+     /// Write `text` to the OS clipboard (used by the copy-absolute-path endpoint,
+@@ -72,8 +97,11 @@ impl ShellService {
+     }
+ 
+     pub async fn open_external(&self, url: &str) -> Result<(), ShellError> {
+-        validate_url(url)?;
+-        self.opener.open_detached(url)
++        // AionDX core-0057: the address that was checked is the one that is opened. A program gets it between quotes, and a
++        // parsed address can still hold one (in a mailto text or a host name).
++        let checked = validate_url(url)?;
++        let address = checked.as_str().replace('"', "%22").replace(' ', "%20");
++        self.open_detached(address).await
+     }
+ 
+     pub async fn check_tool_installed(&self, tool: ToolType) -> bool {
+@@ -107,7 +135,18 @@ impl ShellService {
+         if !self.detect_vscode() {
+             return Err(ShellError::ToolNotInstalled("vscode".to_owned()));
+         }
+-        self.opener.run_command("code", &[&path.to_string_lossy()]).await
++        let folder = without_long_prefix(path).to_string_lossy().into_owned();
++        // AionDX core-0057: on Windows `code` is a script, and a script gets its arguments through a command line. The program
++        // it starts lies next to its folder.
++        if cfg!(target_os = "windows")
++            && let Some(script) = self.opener.find_tool("code").filter(|tool| is_command_script(tool))
++        {
++            if let Some(program) = vscode_of(&script) {
++                return self.opener.start_program(&program, &[&folder]).await;
++            }
++            check_for_command_line(&folder)?;
++        }
++        self.opener.run_command("code", &[&folder]).await
+     }
+ 
+     async fn open_folder_terminal(&self, path: &Path) -> Result<(), ShellError> {
+@@ -115,9 +154,21 @@ impl ShellService {
+         if cfg!(target_os = "macos") {
+             self.opener.run_command("open", &["-a", "Terminal", &path_str]).await
+         } else if cfg!(target_os = "windows") {
+-            let command = build_windows_terminal_command(&path_str);
++            // AionDX core-0057: the terminal starts in the folder, so no command line has its name. By its full path, because
++            // Windows would take a cmd.exe that lies in the folder first.
++            let folder = without_long_prefix(path);
++            let name = folder.to_string_lossy();
++            let cmd = windows_cmd();
++            if !name.starts_with(r"\\") {
++                return self
++                    .opener
++                    .run_command_in(&folder, &cmd, &["/d", "/c", "start", &cmd, "/K"])
++                    .await;
++            }
++            // cmd can't start in a network folder. `pushd` gives it a drive letter.
++            check_for_command_line(&name)?;
+             self.opener
+-                .run_command("cmd", &["/c", "start", "cmd", "/K", &command])
++                .run_command(&cmd, &["/d", "/c", "start", &cmd, "/K", "pushd", &name])
+                 .await
+         } else {
+             self.try_linux_terminal(&path_str).await
+@@ -175,16 +226,58 @@ fn clean_user_path(raw: &str) -> String {
+     s
+ }
+ 
+-/// AionDX core-0005: files that run when opened. A link to one shows it in its folder instead of starting it.
+-fn is_program_file(path: &Path) -> bool {
+-    const PROGRAMS: &[&str] = &[
+-        "exe", "msi", "msix", "msp", "appx", "bat", "cmd", "com", "scr", "ps1", "vbs", "vbe", "js", "jse", "wsf", "hta", "lnk",
+-        "reg", "jar", "cpl",
++/// AionDX core-0057: the file or folder that Windows finds under this name. It drops dots and spaces at the end of a name and
++/// follows links, so the name that was written doesn't say what would open. After the drive letter a `:` names a part of a file
++/// that has another type than the name shows; that is refused.
++fn real_path(raw: &str) -> Result<PathBuf, ShellError> {
++    let not_found = || ShellError::FileNotFound(raw.to_owned());
++    let names_a_part = |path: &str| {
++        let path = path.strip_prefix(r"\\?\").unwrap_or(path);
++        cfg!(windows) && path.char_indices().any(|(at, c)| c == ':' && at != 1)
++    };
++    if names_a_part(raw) {
++        return Err(not_found());
++    }
++    let path = Path::new(raw).canonicalize().map_err(|_| not_found())?;
++    if names_a_part(&path.to_string_lossy()) {
++        return Err(not_found());
++    }
++    Ok(path)
++}
++
++/// AionDX core-0057: a real path without the `\\?\` that some programs can't read, if it is the same one without it.
++fn without_long_prefix(path: &Path) -> PathBuf {
++    let plain = PathBuf::from(clean_user_path(&path.to_string_lossy()));
++    match plain.canonicalize() {
++        Ok(same) if same == path => plain,
++        _ => path.to_owned(),
++    }
++}
++
++/// AionDX core-0057: the types that a click on a link opens. The list names what is only read or shown. What some program may run on
++/// some PC isn't on it, and neither is a type we don't know: those are shown in their folder. If in doubt, leave a type out.
++fn opens_on_a_click(path: &Path) -> bool {
++    #[rustfmt::skip]
++    const OPENED: &[&str] = &[
++        // Text and data
++        "txt", "text", "md", "markdown", "rst", "adoc", "log", "csv", "tsv", "json", "jsonl", "ndjson", "json5", "yaml", "yml",
++        "toml", "ini", "cfg", "conf", "xml", "xsd", "html", "htm", "css", "scss", "less", "svg", "sql", "diff", "patch", "tex",
++        "bib", "srt", "vtt",
++        // Source code that no program runs on a double click
++        "ts", "tsx", "jsx", "vue", "svelte", "c", "h", "cc", "cpp", "cxx", "hh", "hpp", "cs", "java", "kt", "go", "rs", "swift",
++        "proto", "graphql", "glsl", "hlsl", "wgsl",
++        // Documents, without the types of Office that can hold a macro. OpenDocument can hold one, and LibreOffice has its own protection for that.
++        "pdf", "epub", "docx", "xlsx", "pptx", "odt", "ods", "odp",
++        // Pictures, audio and video
++        "png", "jpg", "jpeg", "jfif", "gif", "webp", "bmp", "ico", "tif", "tiff", "heic", "heif", "avif",
++        "mp3", "wav", "flac", "ogg", "oga", "opus", "m4a", "aac",
++        "mp4", "m4v", "mkv", "webm", "mov", "avi", "mpg", "mpeg",
++        // Archives
++        "zip", "7z", "rar", "tar", "gz",
+     ];
+     path.extension()
+         .and_then(|e| e.to_str())
+-        .map(|e| PROGRAMS.contains(&e.to_ascii_lowercase().as_str()))
+-        .unwrap_or(false)
++        .is_some_and(|e| OPENED.contains(&e.to_ascii_lowercase().as_str()))
+ }
+ 
+ /// AionDX core-0005: Explorer is given the argument text exactly as Explorer wants it (`/select,"path"`); a path with a space or a
+@@ -203,31 +296,28 @@ fn spawn_explorer(raw_args: &str) -> Result<(), ShellError> {
+ }
+ 
+ #[cfg(windows)]
+-fn open_folder_here(path: &Path) -> Result<(), ShellError> {
++pub(crate) fn open_folder_here(path: &Path) -> Result<(), ShellError> {
+     spawn_explorer(&format!("\"{}\"", path.to_string_lossy()))
+ }
+ 
+ #[cfg(windows)]
+-fn reveal_here(path: &Path) -> Result<(), ShellError> {
++pub(crate) fn reveal_here(path: &Path) -> Result<(), ShellError> {
+     spawn_explorer(&format!("/select,\"{}\"", path.to_string_lossy()))
+ }
+ 
+ #[cfg(not(windows))]
+-fn open_folder_here(path: &Path) -> Result<(), ShellError> {
++pub(crate) fn open_folder_here(path: &Path) -> Result<(), ShellError> {
+     open::that_detached(path).map_err(|e| ShellError::CommandFailed(format!("open: {e}")))
+ }
+ 
+ #[cfg(not(windows))]
+-fn reveal_here(path: &Path) -> Result<(), ShellError> {
++pub(crate) fn reveal_here(path: &Path) -> Result<(), ShellError> {
+     let parent = path.parent().unwrap_or(path);
+     open::that_detached(parent).map_err(|e| ShellError::CommandFailed(format!("open: {e}")))
+ }
+ 
+ fn validate_file_exists(file_path: &str) -> Result<std::path::PathBuf, ShellError> {
+-    let path = Path::new(file_path);
+-    let canonical = path
+-        .canonicalize()
+-        .map_err(|_| ShellError::FileNotFound(file_path.to_owned()))?;
++    let canonical = real_path(file_path)?;
+     if !canonical.is_file() {
+         return Err(ShellError::FileNotFound(file_path.to_owned()));
+     }
+@@ -256,10 +346,39 @@ fn validate_directory_exists(dir_path: &str) -> Result<std::path::PathBuf, Shell
+     Ok(canonical)
+ }
+ 
++/// Only its tests still use it: since AionDX core-0057 no command has the name of a local folder in it.
++#[cfg(test)]
+ fn build_windows_terminal_command(path: &str) -> String {
+     format!(r#"pushd "{path}""#)
+ }
+ 
++/// AionDX core-0057: cmd of this Windows.
++fn windows_cmd() -> String {
++    let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_owned());
++    format!(r"{root}\System32\cmd.exe")
++}
++
++/// AionDX core-0057: refuses a path with a character that a command line reads in its own way, also between quotes.
++fn check_for_command_line(path: &str) -> Result<(), ShellError> {
++    if path.contains(|c: char| c.is_control() || "&|<>^%!\"".contains(c)) {
++        return Err(ShellError::PathForCommandLine);
++    }
++    Ok(())
++}
++
++fn is_command_script(tool: &Path) -> bool {
++    tool.extension()
++        .is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"))
++}
++
++/// AionDX core-0057: `Code.exe` next to the `bin` folder that this `code.cmd` is in.
++fn vscode_of(script: &Path) -> Option<PathBuf> {
++    let bin = script
++        .parent()
++        .filter(|b| b.file_name().is_some_and(|n| n.eq_ignore_ascii_case("bin")))?;
++    Some(bin.parent()?.join("Code.exe")).filter(|program| program.is_file())
++}
++
+ /// Build the `(program, args)` used to reveal `path` in the Linux file manager.
+ ///
+ /// When `gdbus` is available we call `org.freedesktop.FileManager1.ShowItems`,
+@@ -299,7 +418,7 @@ fn linux_show_item_command(path: &Path, gdbus_available: bool) -> (String, Vec<S
+     }
+ }
+ 
+-fn validate_url(url: &str) -> Result<(), ShellError> {
++fn validate_url(url: &str) -> Result<reqwest::Url, ShellError> {
+     let parsed = reqwest::Url::parse(url).map_err(|_| ShellError::InvalidUrl(url.to_owned()))?;
+     if !ALLOWED_URL_SCHEMES.contains(&parsed.scheme()) {
+         return Err(ShellError::InvalidUrl(format!(
+@@ -307,7 +426,7 @@ fn validate_url(url: &str) -> Result<(), ShellError> {
+             parsed.scheme()
+         )));
+     }
+-    Ok(())
++    Ok(parsed)
+ }
+ 
+ #[cfg(test)]
+@@ -498,6 +617,89 @@ mod tests {
+         assert!(matches!(result, Err(ShellError::InvalidUrl(_))));
+     }
+ 
++    /// Keeps what it was asked to open. The second part is where a tool is found.
++    #[derive(Default)]
++    pub(super) struct KeepingOpener(pub(super) std::sync::Mutex<Vec<String>>, Option<PathBuf>);
++
++    #[async_trait::async_trait]
++    impl ISystemOpener for KeepingOpener {
++        fn open_detached(&self, target: &str) -> Result<(), ShellError> {
++            self.0.lock().unwrap().push(target.to_owned());
++            Ok(())
++        }
++        async fn run_command(&self, program: &str, args: &[&str]) -> Result<(), ShellError> {
++            self.0.lock().unwrap().push(format!("run {program} {args:?}"));
++            Ok(())
++        }
++        fn is_tool_available(&self, _tool_name: &str) -> bool {
++            true
++        }
++        fn copy_to_clipboard(&self, _text: &str) -> Result<(), ShellError> {
++            Ok(())
++        }
++        async fn run_command_in(&self, folder: &Path, program: &str, args: &[&str]) -> Result<(), ShellError> {
++            self.0
++                .lock()
++                .unwrap()
++                .push(format!("in {}: {program} {args:?}", folder.display()));
++            Ok(())
++        }
++        async fn start_program(&self, program: &Path, args: &[&str]) -> Result<(), ShellError> {
++            self.0
++                .lock()
++                .unwrap()
++                .push(format!("start {} {args:?}", program.display()));
++            Ok(())
++        }
++        fn find_tool(&self, _tool_name: &str) -> Option<PathBuf> {
++            self.1.clone()
++        }
++        fn open_folder(&self, folder: &Path) -> Result<(), ShellError> {
++            self.0.lock().unwrap().push(format!("folder {}", folder.display()));
++            Ok(())
++        }
++        fn reveal(&self, file: &Path) -> Result<(), ShellError> {
++            self.0.lock().unwrap().push(format!("reveal {}", file.display()));
++            Ok(())
++        }
++    }
++
++    /// AionDX core-0057
++    #[tokio::test]
++    async fn open_external_opens_the_address_it_checked() {
++        for (given, opened) in [
++            ("https://a.example/x?q=1&r=%20#top", "https://a.example/x?q=1&r=%20#top"),
++            ("  HTTPS://A.example/a b\n", "https://a.example/a%20b"),
++            ("https:\\\\a.example\\x", "https://a.example/x"),
++            (
++                "https://a.example/\"b\"?c=\"d\"#\"e\"",
++                "https://a.example/%22b%22?c=%22d%22#%22e%22",
++            ),
++            (
++                "mailto:a@b.example?subject=\"x\" y&body=z",
++                "mailto:a@b.example?subject=%22x%22%20y&body=z",
++            ),
++        ] {
++            let opener = Arc::new(KeepingOpener::default());
++            ShellService::new(opener.clone())
++                .open_external(given)
++                .await
++                .expect(given);
++            assert_eq!(*opener.0.lock().unwrap(), [opened], "{given}");
++        }
++        // Whatever the parser makes of a quote in the other places: none reaches the program.
++        for given in [
++            "https://a\"b.example/",
++            "https://u\"s:p\"w@a.example/",
++            "mailto:\"a b\"@c.example",
++        ] {
++            let opener = Arc::new(KeepingOpener::default());
++            let _ = ShellService::new(opener.clone()).open_external(given).await;
++            let opened = opener.0.lock().unwrap().concat();
++            assert!(!opened.contains(['"', ' ']), "{given}: {opened}");
++        }
++    }
++
+     #[tokio::test]
+     async fn open_external_fails_for_file_scheme() {
+         let svc = ShellService::new(Arc::new(NoopSystemOpener));
+@@ -535,18 +737,301 @@ mod tests {
+         let command = build_windows_terminal_command(r#"\\server\share\My Project"#);
+         assert_eq!(command, r#"pushd "\\server\share\My Project""#);
+     }
++
++    /// Folder names that a command line would read in its own way.
++    #[cfg(windows)]
++    const ODD: [&str; 6] = ["a&b", "a & b", "%PATH%", "a^b", "100% !x!", "a&b (1)"];
++
++    /// AionDX core-0057
++    #[cfg(windows)]
++    #[tokio::test]
++    async fn a_terminal_starts_in_the_folder_and_no_command_line_has_its_name() {
++        let dir = tempfile::tempdir().unwrap();
++        let cmd = windows_cmd();
++        assert!(Path::new(&cmd).is_file(), "{cmd}");
++        for name in ["plain", "with space"].iter().chain(&ODD) {
++            let folder = dir.path().join(name);
++            fs::create_dir(&folder).unwrap();
++            let folder = without_long_prefix(&folder.canonicalize().unwrap());
++            let opener = Arc::new(KeepingOpener::default());
++            let svc = ShellService::new(opener.clone());
++            svc.open_folder_with(folder.to_str().unwrap(), ToolType::Terminal)
++                .await
++                .unwrap();
++            let expected = format!("in {}: {cmd} {:?}", folder.display(), ["/d", "/c", "start", &cmd, "/K"]);
++            assert_eq!(*opener.0.lock().unwrap(), [expected], "{name}");
++        }
++    }
++
++    /// AionDX core-0057: a network folder needs a command for it.
++    #[cfg(windows)]
++    #[tokio::test]
++    async fn a_terminal_in_a_network_folder_takes_only_a_plain_path() {
++        let cmd = windows_cmd();
++        for path in [r"\\server\share", r"\\server\my share (1)\x"] {
++            let opener = Arc::new(KeepingOpener::default());
++            ShellService::new(opener.clone())
++                .open_folder_terminal(Path::new(path))
++                .await
++                .unwrap();
++            let expected = format!("run {cmd} {:?}", ["/d", "/c", "start", &cmd, "/K", "pushd", path]);
++            assert_eq!(*opener.0.lock().unwrap(), [expected], "{path}");
++        }
++        for name in ODD {
++            let opener = Arc::new(KeepingOpener::default());
++            let path = format!(r"\\server\share\{name}");
++            let result = ShellService::new(opener.clone())
++                .open_folder_terminal(Path::new(&path))
++                .await;
++            assert!(matches!(result, Err(ShellError::PathForCommandLine)), "{name}");
++            assert!(opener.0.lock().unwrap().is_empty(), "{name}");
++        }
++    }
++
++    /// AionDX core-0057
++    #[cfg(windows)]
++    #[tokio::test]
++    async fn vscode_gets_the_folder_as_its_argument_or_only_a_plain_path() {
++        let dir = tempfile::tempdir().unwrap();
++        let app = dir.path().join("Microsoft VS Code");
++        fs::create_dir_all(app.join("bin")).unwrap();
++        let script = app.join("bin").join("code.cmd");
++        fs::write(&script, "").unwrap();
++        let open = async |name: &str, tool: &Path| {
++            let folder = dir.path().join(name);
++            fs::create_dir_all(&folder).unwrap();
++            let folder = without_long_prefix(&folder.canonicalize().unwrap())
++                .to_string_lossy()
++                .into_owned();
++            let opener = Arc::new(KeepingOpener(Default::default(), Some(tool.to_owned())));
++            let result = ShellService::new(opener.clone())
++                .open_folder_with(&folder, ToolType::Vscode)
++                .await;
++            let did = opener.0.lock().unwrap().join("|");
++            (result, did, folder)
++        };
++        // Only the script is there.
++        for name in ["plain", "with space"] {
++            let (result, did, folder) = open(name, &script).await;
++            assert!(result.is_ok(), "{name}");
++            assert_eq!(did, format!("run code {:?}", [&folder]), "{name}");
++        }
++        for name in ODD {
++            let (result, did, _) = open(name, &script).await;
++            assert!(matches!(result, Err(ShellError::PathForCommandLine)), "{name}");
++            assert_eq!(did, "", "{name}");
++        }
++        // The program lies next to the script's folder.
++        let program = app.join("Code.exe");
++        fs::write(&program, "").unwrap();
++        for name in ["plain", "with space"].iter().chain(&ODD) {
++            let (result, did, folder) = open(name, &script).await;
++            assert!(result.is_ok(), "{name}");
++            assert_eq!(did, format!("start {} {:?}", program.display(), [&folder]), "{name}");
++        }
++        // `code` is a program itself, so no command line is made for it.
++        let (result, did, folder) = open("a&b", &program).await;
++        assert!(result.is_ok());
++        assert_eq!(did, format!("run code {:?}", [&folder]));
++    }
++
++    /// AionDX core-0057: the real cmd, without a window. The folder's name is only where it starts, and a cmd.exe that lies
++    /// there isn't the one that runs.
++    #[cfg(windows)]
++    #[tokio::test]
++    async fn the_real_cmd_starts_in_a_folder_with_any_name() {
++        let dir = tempfile::tempdir().unwrap();
++        let cmd = windows_cmd();
++        for name in ["plain", "with space"].iter().chain(&ODD) {
++            let folder = dir.path().join(name);
++            fs::create_dir(&folder).unwrap();
++            fs::write(folder.join("cmd.exe"), "not a program").unwrap();
++            fs::write(folder.join("cmd.bat"), "@echo x> wrong").unwrap();
++            let args = [
++                "/d", "/c", "start", "/b", "/wait", &cmd, "/d", "/c", "echo", "x^>", "mark",
++            ];
++            crate::DefaultSystemOpener
++                .run_command_in(&folder, &cmd, &args)
++                .await
++                .unwrap();
++            // The second cmd wrote it: the first one only took the ^ away.
++            assert_eq!(fs::read_to_string(folder.join("mark")).unwrap().trim(), "x", "{name}");
++            assert!(!folder.join("wrong").exists(), "{name}");
++        }
++        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2 + ODD.len());
++    }
+ }
+ 
+ #[cfg(test)]
+ mod open_path_tests {
++    use super::tests::KeepingOpener;
+     use super::*;
++    use std::fs;
++    use std::sync::Arc;
+ 
+-    #[test]
+-    fn program_files_are_found_by_extension() {
+-        assert!(is_program_file(Path::new("C:\\x\\Install Game (test build).exe")));
+-        assert!(is_program_file(Path::new("setup.MSI")));
+-        assert!(!is_program_file(Path::new("notes.txt")));
+-        assert!(!is_program_file(Path::new("folder")));
++    /// What a click on `path` does, by each of the two ways the window has: the answer, and what was opened.
++    async fn click(path: &str) -> [(Option<&'static str>, String); 2] {
++        let by_path = Arc::new(KeepingOpener::default());
++        let did = ShellService::new(by_path.clone()).open_path(path, "auto").await.ok();
++        let by_file = Arc::new(KeepingOpener::default());
++        let done = ShellService::new(by_file.clone()).open_file(path).await.ok();
++        [
++            (did, by_path.0.lock().unwrap().join("|")),
++            (done.map(|_| "done"), by_file.0.lock().unwrap().join("|")),
++        ]
++    }
++
++    fn folder() -> (tempfile::TempDir, PathBuf) {
++        let dir = tempfile::tempdir().unwrap();
++        let real = without_long_prefix(&dir.path().canonicalize().unwrap());
++        (dir, real)
++    }
++
++    #[tokio::test]
++    async fn a_click_opens_what_is_only_read_or_shown() {
++        let (_keep, dir) = folder();
++        for name in [
++            "a.txt",
++            "B.PDF",
++            "c d.png",
++            "e.tar.gz",
++            "f & g.docx",
++            "h.exe.md",
++            "i.html",
++            "j.mp4",
++            "k.rs",
++        ] {
++            let file = dir.join(name);
++            fs::write(&file, "x").unwrap();
++            let file = file.display().to_string();
++            assert_eq!(
++                click(&file).await,
++                [(Some("opened"), file.clone()), (Some("done"), file.clone())],
++                "{name}"
++            );
++        }
++    }
++
++    #[tokio::test]
++    async fn a_click_shows_any_other_type_in_its_folder() {
++        let (_keep, dir) = folder();
++        for name in [
++            "setup.exe",
++            "Install Game (test build).EXE",
++            "a.pdf.exe",
++            "b.msi",
++            "c.lnk",
++            "d.url",
++            "e.msc",
++            "f.py",
++            "g.pif",
++            "h.chm",
++            "i.js",
++            "j.sh",
++            "k.ps1",
++            "l.docm",
++            "m.doc",
++            "n.xlsm",
++            "o.sln",
++            "p.uproject",
++            "q.iso",
++            "r.rdp",
++            "s.settingcontent-ms",
++            "t.library-ms",
++            "u.unknown",
++            "no type",
++            ".txt",
++        ] {
++            let file = dir.join(name);
++            fs::write(&file, "x").unwrap();
++            let shown = format!("reveal {}", file.display());
++            let expected = [(Some("revealed"), shown.clone()), (Some("done"), shown)];
++            assert_eq!(click(&file.display().to_string()).await, expected, "{name}");
++        }
++    }
++
++    #[cfg(windows)]
++    #[tokio::test]
++    async fn a_name_that_windows_cleans_up_is_judged_by_the_file_it_means() {
++        let (_keep, dir) = folder();
++        let program = dir.join("setup.exe").display().to_string();
++        fs::write(&program, "x").unwrap();
++        let shown = format!("reveal {program}");
++        for given in [
++            format!("{program}."),
++            format!("{program}..."),
++            format!("{program}. ."),
++            program.replace("setup", ".\\SETUP"),
++        ] {
++            let expected = [(Some("revealed"), shown.clone()), (Some("done"), shown.clone())];
++            assert_eq!(click(&given).await, expected, "{given}");
++        }
++        fs::write(format!("{program}:a.txt"), "x").unwrap();
++        for part in ["::$DATA", ":a.txt", ":a.txt:$DATA"] {
++            let given = format!("{program}{part}");
++            for given in [given.clone(), format!("\\\\?\\{given}")] {
++                assert_eq!(
++                    click(&given).await,
++                    [(None, String::new()), (None, String::new())],
++                    "{given}"
++                );
++            }
++        }
++        // A file whose name really ends in a dot: only the long form of its path means it.
++        let odd = format!("\\\\?\\{}.", dir.join("notes.txt").display());
++        fs::write(&odd, "x").unwrap();
++        let opener = Arc::new(KeepingOpener::default());
++        ShellService::new(opener.clone()).open_file(&odd).await.unwrap();
++        assert_eq!(*opener.0.lock().unwrap(), [format!("reveal {odd}")]);
++        fs::remove_file(&odd).unwrap();
++    }
++
++    #[tokio::test]
++    async fn a_link_is_judged_by_where_it_leads() {
++        let (_keep, dir) = folder();
++        let (program, link) = (dir.join("setup.exe"), dir.join("a.txt"));
++        fs::write(&program, "x").unwrap();
++        #[cfg(windows)]
++        let made = std::os::windows::fs::symlink_file(&program, &link);
++        #[cfg(unix)]
++        let made = std::os::unix::fs::symlink(&program, &link);
++        if let Err(e) = made {
++            assert_eq!(e.raw_os_error(), Some(1314), "{e}");
++            eprintln!("NOT CHECKED: this Windows account may not make links");
++            return;
++        }
++        let shown = format!("reveal {}", program.display());
++        assert_eq!(
++            click(&link.display().to_string()).await,
++            [(Some("revealed"), shown.clone()), (Some("done"), shown)]
++        );
++    }
++
++    #[tokio::test]
++    async fn only_run_starts_a_program_and_reveal_and_folders_are_as_before() {
++        let (_keep, dir) = folder();
++        let (program, text) = (
++            dir.join("setup.exe").display().to_string(),
++            dir.join("a.txt").display().to_string(),
++        );
++        fs::write(&program, "x").unwrap();
++        fs::write(&text, "x").unwrap();
++        let folder = dir.display().to_string();
++        for (path, action, did, opened) in [
++            (&program, "run", "ran", program.clone()),
++            (&program, "open", "revealed", format!("reveal {program}")),
++            (&text, "reveal", "revealed", format!("reveal {text}")),
++            (&folder, "auto", "opened_folder", format!("folder {folder}")),
++            (&folder, "run", "opened_folder", format!("folder {folder}")),
++        ] {
++            let opener = Arc::new(KeepingOpener::default());
++            assert_eq!(
++                ShellService::new(opener.clone()).open_path(path, action).await.unwrap(),
++                did,
++                "{path} {action}"
++            );
++            assert_eq!(*opener.0.lock().unwrap(), [opened], "{path} {action}");
++        }
+     }
+ 
+     #[cfg(windows)]
+diff --git a/crates/aionui-shell/tests/open_links.rs b/crates/aionui-shell/tests/open_links.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..c086437801caf4b3de1b75c60afa1add9c75c64b
+--- /dev/null
++++ b/crates/aionui-shell/tests/open_links.rs
+@@ -0,0 +1,152 @@
++//! AionDX core-0057: links, files and sign-in pages are opened by Windows itself, never through a command line.
++
++use std::fs;
++use std::path::{Path, PathBuf};
++
++fn workspace() -> PathBuf {
++    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
++}
++
++fn files(dir: &Path, wanted: &dyn Fn(&Path) -> bool, found: &mut Vec<PathBuf>) {
++    for entry in fs::read_dir(dir).unwrap() {
++        let path = entry.unwrap().path();
++        if path.is_dir() {
++            if path.file_name().unwrap() != "target" {
++                files(&path, wanted, found);
++            }
++        } else if wanted(&path) {
++            found.push(path);
++        }
++    }
++}
++
++/// What is used of the `open` crate in this source, except the one function that starts no command line.
++fn other_uses(source: &str) -> Vec<String> {
++    let name = concat!("open", "::");
++    let mut uses = Vec::new();
++    for (at, _) in source.match_indices(name) {
++        let part_of_a_name = |c: char| c.is_alphanumeric() || c == '_';
++        if source[..at].ends_with(part_of_a_name) {
++            continue;
++        }
++        let used: String = source[at + name.len()..]
++            .chars()
++            .take_while(|c| part_of_a_name(*c))
++            .collect();
++        if used != "that_detached" {
++            let line = source[..at].matches('\n').count() + 1;
++            uses.push(format!("line {line}: {name}{used}"));
++        }
++    }
++    uses
++}
++
++#[test]
++fn the_check_sees_the_functions_that_start_a_command_line() {
++    let name = concat!("open", "::");
++    for used in ["that(x)", "commands(x)", "with(x, y)", "with_command(x, y)", "{that}"] {
++        assert_eq!(other_uses(&format!("fn a() {{ {name}{used} }}")).len(), 1, "{used}");
++    }
++    assert!(other_uses(&format!("{name}that_detached(x); re{name}that(x)")).is_empty());
++}
++
++#[test]
++fn nothing_is_opened_through_a_command_line() {
++    let mut sources = Vec::new();
++    files(
++        &workspace().join("crates"),
++        &|p| p.extension().is_some_and(|e| e == "rs"),
++        &mut sources,
++    );
++    assert!(sources.len() > 500, "only {} sources found", sources.len());
++    let mut wrong = Vec::new();
++    for path in &sources {
++        for found in other_uses(&fs::read_to_string(path).unwrap()) {
++            wrong.push(format!("{}, {found}", path.display()));
++        }
++    }
++    assert!(
++        wrong.is_empty(),
++        "use open's that_detached instead:\n{}",
++        wrong.join("\n")
++    );
++}
++
++#[test]
++fn the_open_crate_has_the_feature_for_windows() {
++    let line_of = |path: &Path| {
++        let text = fs::read_to_string(path).unwrap();
++        text.lines()
++            .find(|l| l.starts_with("open ") || l.starts_with("open.") || l.starts_with("open="))
++            .map(str::to_owned)
++    };
++    let line = line_of(&workspace().join("Cargo.toml")).expect("the workspace names the open crate");
++    assert!(line.contains("\"shellexecute-on-windows\""), "{line}");
++    let mut manifests = Vec::new();
++    files(
++        &workspace().join("crates"),
++        &|p| p.file_name().is_some_and(|n| n == "Cargo.toml"),
++        &mut manifests,
++    );
++    let users: Vec<_> = manifests.iter().filter_map(|m| line_of(m)).collect();
++    assert_eq!(
++        users, ["open.workspace = true"; 2],
++        "a crate has its own version of the open crate"
++    );
++}
++
++/// Starts a small script through Windows, so it runs only when asked for: `cargo test -p aionui-shell --test open_links -- --ignored`
++#[cfg(windows)]
++#[test]
++#[ignore = "starts a script on the desktop"]
++fn a_file_opens_with_its_name_taken_as_it_is() {
++    use aionui_shell::{DefaultSystemOpener, ISystemOpener};
++    let dir = tempfile::tempdir().unwrap();
++    for (n, name) in ["plain.vbs", "a & b.vbs", "%OS% 100% !x! ^(1).vbs"].iter().enumerate() {
++        let (script, mark) = (dir.path().join(name), dir.path().join(format!("mark{n}")));
++        fs::write(
++            &script,
++            format!(
++                "CreateObject(\"Scripting.FileSystemObject\").CreateTextFile \"{}\"",
++                mark.display()
++            ),
++        )
++        .unwrap();
++        // As open_file passes it on, with the prefix that canonicalize adds.
++        DefaultSystemOpener
++            .open_detached(&script.canonicalize().unwrap().to_string_lossy())
++            .unwrap();
++        let ran = (0..100).any(|_| {
++            std::thread::sleep(std::time::Duration::from_millis(100));
++            mark.exists()
++        });
++        assert!(ran, "{name} didn't run");
++    }
++}
++
++/// Opens a page in the browser, so it runs only when asked for too.
++#[cfg(windows)]
++#[test]
++#[ignore = "opens a page in the browser"]
++fn a_web_address_opens_with_its_text_taken_as_it_is() {
++    use aionui_shell::{DefaultSystemOpener, ISystemOpener};
++    use std::io::{Read, Write};
++    let page = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
++    let address = format!("http://{}/a%20b?a=1&b=2%263&c=(d)", page.local_addr().unwrap());
++    let (tell, told) = std::sync::mpsc::channel();
++    std::thread::spawn(move || {
++        for stream in page.incoming() {
++            let mut stream = stream.unwrap();
++            let mut asked = [0; 4096];
++            let n = stream.read(&mut asked).unwrap_or(0);
++            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
++            let asked = String::from_utf8_lossy(&asked[..n]).into_owned();
++            if asked.contains("a=1") {
++                let _ = tell.send(asked.lines().next().unwrap_or_default().to_owned());
++            }
++        }
++    });
++    DefaultSystemOpener.open_detached(&address).unwrap();
++    let asked = told.recv_timeout(std::time::Duration::from_secs(30)).expect("no browser came");
++    assert!(asked.starts_with("GET /a%20b?a=1&b=2%263&c=(d) "), "{asked}");
++}

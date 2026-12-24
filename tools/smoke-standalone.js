@@ -9,7 +9,7 @@
  * (<userData>\aionui: database, skills, Node runtime), at %TEMP%\aiondx-smoke-profile. AionUi links no
  * ~\.aionui folder on Windows. AIONDX_NO_ACTIVATE=1 keeps the per-user setup from running. The one
  * machine-wide thing the app changes, the aionui:// link handler (HKCU\Software\Classes\aionui), is
- * exported first and put back afterwards. The window is minimized as soon as the debugging port answers.
+ * put back to the user's own afterwards (protocol-handler.js; the run fails if it can't be). The window is minimized as soon as the debugging port answers.
  *
  * Checks: the window loads AionDX's page (title, the renderer script and its build); no aionui.com
  * sign-in (no #/login); AionUi's Opening guide stays shut; the backend answers; first-run setup records
@@ -27,7 +27,7 @@ const STAGE = path.join(__dirname, '..', 'vendor', 'release', 'stage', 'AionDX')
 const EXE = path.join(STAGE, 'AionDX.exe');
 const PROFILE = path.join(os.tmpdir(), 'aiondx-smoke-profile');
 const PORT = 9555;
-const REG_BACKUP = path.join(os.tmpdir(), 'aiondx-smoke-aionui-protocol.reg');
+const guard = require('./protocol-handler').createGuard();
 // The one-click setup scans and imports this made-up home folder, never the real one (AIONDX_SETUP_TEST_HOME, patch 0009).
 const SETUP_HOME = path.join(os.tmpdir(), 'aiondx-smoke-home');
 const NODE_EXE = path.join(STAGE, 'resources', 'bundled-aioncore', 'win32-x64', 'managed-resources', 'node', 'node-v24.11.0-win-x64', 'node.exe');
@@ -36,17 +36,12 @@ const results = [];
 const check = (name, ok, detail) => { results.push({ name, ok: !!ok, detail: detail === undefined ? '' : String(detail).slice(0, 300) }); };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 let app = null;
-let hadProtocolKey = false;
+let handler = null;
 
-function reg(args) { return spawnSync('reg.exe', args, { encoding: 'utf8', windowsHide: true, timeout: 15000 }); }
-function restoreProtocol() {
-  if (hadProtocolKey && fs.existsSync(REG_BACKUP)) reg(['import', REG_BACKUP]);
-  else if (!hadProtocolKey) reg(['delete', 'HKCU\\Software\\Classes\\aionui', '/f']);
-}
 function finish(code, msg) {
   if (msg) console.log(msg);
   if (app && app.pid) spawnSync('taskkill.exe', ['/PID', String(app.pid), '/T', '/F'], { windowsHide: true, timeout: 20000 });
-  try { restoreProtocol(); } catch { /* best effort */ }
+  if (handler) { try { guard.end(handler); handler = null; } catch (e) { console.error('!!! ' + e.message); code = code || 1; } }
   try { fs.rmSync(SETUP_HOME, { recursive: true, force: true }); } catch { /* a process may still hold a file */ }
   let failed = 0;
   for (const r of results) { if (!r.ok) failed++; console.log(`${r.ok ? 'PASS' : 'FAIL'}  ${r.name}${r.ok || !r.detail ? '' : '   [' + r.detail + ']'}`); }
@@ -69,8 +64,7 @@ async function target() {
 
 (async () => {
   if (!fs.existsSync(EXE)) finish(2, 'no staged app at ' + EXE + ' (run tools\\build-release.ps1 first)');
-  hadProtocolKey = reg(['query', 'HKCU\\Software\\Classes\\aionui']).status === 0;
-  if (hadProtocolKey) reg(['export', 'HKCU\\Software\\Classes\\aionui', REG_BACKUP, '/y']);
+  handler = guard.begin(EXE);
   fs.rmSync(PROFILE, { recursive: true, force: true });
   fs.mkdirSync(PROFILE, { recursive: true });
   fs.rmSync(SETUP_HOME, { recursive: true, force: true });

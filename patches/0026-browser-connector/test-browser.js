@@ -103,15 +103,6 @@ async function browser() {
   const kill = () => { try { edge.kill(); } catch (e) { /* gone */ } };
   const deadline = setTimeout(() => { console.log('FAIL  the browser test ran past 90 s'); kill(); process.exit(1); }, 90000);
   try {
-    let targets = [];
-    for (let i = 0; i < 40; i++) {
-      await sleep(500);
-      targets = await new Promise((r) => http.get('http://127.0.0.1:' + dbg + '/json/list', (res) => { let o = ''; res.on('data', (d) => { o += d; }); res.on('end', () => r(JSON.parse(o))); }).on('error', () => r([])));
-      if (targets.some((t) => /^chrome-extension:\/\/.*background\.js$/.test(t.url))) break;
-    }
-    const sw = targets.find((t) => /^chrome-extension:\/\/.*background\.js$/.test(t.url));
-    check('the extension loads', !!sw, JSON.stringify(targets.map((t) => t.url)));
-    if (!sw) return;
     const connect = (wsUrl) => new Promise((resolve) => {
       const ws = new WebSocket(wsUrl);
       let n = 0; const waiting = new Map();
@@ -119,7 +110,20 @@ async function browser() {
       const call = (method, params) => new Promise((ok) => { const id = ++n; waiting.set(id, ok); ws.send(JSON.stringify({ id, method, params: params || {} })); });
       ws.onopen = () => resolve({ js: async (e) => { const r = await call('Runtime.evaluate', { expression: e, awaitPromise: true, returnByValue: true }); return r.result && r.result.result ? r.result.result.value : r; }, ws });
     });
-    const w = await connect(sw.webSocketDebuggerUrl);
+    // Edge brings extensions of its own, and one of them has a background.js too: ours is told by its name.
+    const ours = require('./extension/manifest.json').name;
+    let targets = [], sw = null, w = null;
+    for (let i = 0; i < 40 && !sw; i++) {
+      await sleep(500);
+      targets = await new Promise((r) => http.get('http://127.0.0.1:' + dbg + '/json/list', (res) => { let o = ''; res.on('data', (d) => { o += d; }); res.on('end', () => r(JSON.parse(o))); }).on('error', () => r([])));
+      for (const t of targets.filter((x) => /^chrome-extension:\/\/.*background\.js$/.test(x.url))) {
+        const at = await connect(t.webSocketDebuggerUrl);
+        if (await at.js('chrome.runtime.getManifest().name') === ours) { sw = t; w = at; break; }
+        at.ws.close();
+      }
+    }
+    check('the extension loads', !!sw, JSON.stringify(targets.map((t) => t.url)));
+    if (!sw) return;
     const pair = await svc.ui({ op: 'pair' });
     // the popup's message, sent the way the popup sends it, from a page of the extension
     const popupUrl = sw.url.replace('background.js', 'popup.html');

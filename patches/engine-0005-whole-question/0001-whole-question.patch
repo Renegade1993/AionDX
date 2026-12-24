@@ -1,0 +1,319 @@
+diff --git a/crates/aion-agent/src/orchestration.rs b/crates/aion-agent/src/orchestration.rs
+index b08c22e9539c881f59980d31955ee85a271f9314..90c38890c224760bf9b33a707be27b10dd5c5da8 100644
+--- a/crates/aion-agent/src/orchestration.rs
++++ b/crates/aion-agent/src/orchestration.rs
+@@ -140,10 +140,7 @@ fn confirm_call(
+     let answer = match extras {
+         Some(extras) if confirmer.allows(&extras.card) => ConfirmResult::Approved,
+         Some(extras) => confirmer.check_as(&extras.approved_as, &extras.card),
+-        None => {
+-            let input_display = serde_json::to_string(input).unwrap_or_default();
+-            confirmer.check(name, &truncate_display(&input_display, 200))
+-        }
++        None => confirmer.check_as(name, &shown_in_terminal(registry, name, input)),
+     };
+     match answer {
+         ConfirmResult::Approved => Ok(None),
+@@ -156,6 +153,31 @@ fn confirm_call(
+     }
+ }
+ 
++/// What a terminal shows of a call that only does its own work.
++fn shown_in_terminal(registry: &ToolRegistry, name: &str, input: &serde_json::Value) -> String {
++    const MAX_INPUT: usize = 200;
++    let described = registry.get(name).map(|tool| shown_below(&tool.describe(input)));
++    let changes_a_file = registry
++        .get(name)
++        .is_some_and(|tool| tool.category() == ToolCategory::Edit);
++    if let Some(described) = &described
++        && !changes_a_file
++    {
++        return format!("{name}\n{described}");
++    }
++
++    let whole = shown_below(&input.to_string());
++    let mut shown = truncate_display(&whole, MAX_INPUT);
++    let left = whole.chars().count().saturating_sub(MAX_INPUT);
++    if left > 0 {
++        shown.push_str(&format!(" ({left} more characters, not shown)"));
++    }
++    match described {
++        Some(described) => format!("{name}\n{described}\n{shown}"),
++        None => format!("{name}({shown})"),
++    }
++}
++
+ /// The tool whose approvals count for a call that runs commands.
+ const COMMAND_TOOL: &str = "ExecCommand";
+ 
+@@ -247,7 +269,7 @@ fn card_with(description: &str, unasked: &Unasked) -> String {
+     card
+ }
+ 
+-/// A command of several lines, with those after the first set in.
++/// A command or another text of several lines, with those after the first set in.
+ fn shown_below(command: &str) -> String {
+     let mut shown = String::new();
+     for c in command.replace("\r\n", "\n").chars() {
+@@ -414,7 +436,10 @@ pub async fn execute_tool_calls_with_approval(
+ 
+         let tool = registry.get(name);
+         let mut category = tool.map(|t| t.category()).unwrap_or(ToolCategory::Exec);
+-        let mut description = tool.map(|t| t.describe(input)).unwrap_or_default();
++        let mut description = match tool {
++            Some(tool) => shown_below(&tool.describe(input)),
++            None => format!("{name}: {}", shown_below(&input.to_string())),
++        };
+         let mut approved_as = name.clone();
+         let extras = extras_of(registry, name, input, |tool| {
+             allow_list.iter().any(|allowed| allowed == tool)
+diff --git a/crates/aion-agent/src/orchestration_test.rs b/crates/aion-agent/src/orchestration_test.rs
+index 03380dcfaab9b424241b871f9cbd480383763915..746dd542fa9c2ed02652623c8b8bff2bd80adb67 100644
+--- a/crates/aion-agent/src/orchestration_test.rs
++++ b/crates/aion-agent/src/orchestration_test.rs
+@@ -126,7 +126,9 @@ mod tests {
+     // -- execute_single integration tests (deferred tool hint) ----------------
+ 
+     use aion_tools::Tool;
++    use aion_tools::exec_command::ExecCommandTool;
+     use aion_tools::registry::ToolRegistry;
++    use aion_tools::write::WriteTool;
+ 
+     struct MockDeferredTool {
+         schema: serde_json::Value,
+@@ -367,6 +369,27 @@ mod tests {
+         assert_eq!(run("Spawn", "Spawn").await, UNASKED_AGENTS_REFUSED);
+     }
+ 
++    /// The path of a file comes after its text there, so it would be what is cut off.
++    #[test]
++    fn a_terminal_shows_a_whole_command_and_says_what_it_leaves_out() {
++        let mut registry = ToolRegistry::new();
++        registry.register(Box::new(ExecCommandTool::new(std::env::temp_dir())));
++        registry.register(Box::new(WriteTool::new(None)));
++        let command = format!("git status{}\necho END", " ".repeat(300));
++        assert_eq!(
++            shown_in_terminal(&registry, "ExecCommand", &json!({ "cmd": command })),
++            format!("ExecCommand\nExecute: {}", command.replace('\n', "\n   | "))
++        );
++        let input = json!({ "file_path": "a.txt", "content": "x".repeat(300) });
++        let left = input.to_string().len() - 200;
++        let shown = shown_in_terminal(&registry, "Write", &input);
++        assert!(shown.starts_with("Write\nWrite to a.txt\n{"), "{shown}");
++        assert!(
++            shown.ends_with(&format!("x... ({left} more characters, not shown)")),
++            "{shown}"
++        );
++    }
++
+     #[test]
+     fn a_card_hides_nothing_and_keeps_each_command_apart() {
+         let later = |when: &str, command: &str| LaterCommand {
+diff --git a/crates/aion-agent/src/spawn_tool.rs b/crates/aion-agent/src/spawn_tool.rs
+index 2d407126d2c327df8a509be70ff0dd65125642ad..850407e2a7c2ac48b3c5837134904f2a9f5f3c9c 100644
+--- a/crates/aion-agent/src/spawn_tool.rs
++++ b/crates/aion-agent/src/spawn_tool.rs
+@@ -129,8 +129,14 @@ impl Tool for SpawnTool {
+     }
+ 
+     fn describe(&self, input: &Value) -> String {
+-        let task = input.get("task").and_then(|v| v.as_str()).unwrap_or("sub-agent");
+-        format!("Spawn: {}", aion_tools::truncate_utf8(task, 80))
++        let Ok(tasks) = parse_tasks(input) else {
++            return format!("Spawn: {input}");
++        };
++        let tasks: Vec<_> = tasks
++            .iter()
++            .map(|task| format!("{}: {}", task.name, task.prompt))
++            .collect();
++        format!("Spawn sub-agents ({}):\n{}", tasks.len(), tasks.join("\n"))
+     }
+ }
+ 
+diff --git a/crates/aion-agent/tests/project_trust_test.rs b/crates/aion-agent/tests/project_trust_test.rs
+index d28b77aa7a8dc0d0c692b54c7eb157c5a82320fe..7204e007637b1b0acac4141019f3865d7f70d2cc 100644
+--- a/crates/aion-agent/tests/project_trust_test.rs
++++ b/crates/aion-agent/tests/project_trust_test.rs
+@@ -114,6 +114,59 @@ fn write(path: &Path, text: &str) {
+     fs::write(path, text).unwrap();
+ }
+ 
++/// What the card for a command shows, and the input that goes with it.
++async fn card_for(input: Value) -> (String, Value) {
++    #[derive(Default)]
++    struct Card(Mutex<Option<(String, Value)>>);
++    impl ProtocolEmitter for Card {
++        fn emit(&self, event: &ProtocolEvent) -> io::Result<()> {
++            if let ProtocolEvent::ToolRequest { tool, .. } = event {
++                *self.0.lock().unwrap() = Some((tool.description.clone(), tool.args.clone()));
++            }
++            Ok(())
++        }
++    }
++    let project = TempDir::new().unwrap();
++    let mut session = start(project.path(), Some(("ExecCommand", input)), &[]).await;
++    let card = Arc::new(Card::default());
++    session
++        .engine
++        .set_approval_manager(Arc::new(ToolApprovalManager::new()));
++    session.engine.set_protocol_writer(card.clone());
++    // Nobody answers.
++    let ran = timeout(Duration::from_secs(2), session.engine.run("go", "m")).await;
++    assert!(ran.is_err(), "it waits for the answer");
++    let shown = card.0.lock().unwrap().take();
++    shown.expect("a card")
++}
++
++/// The user says yes to what the card shows, so all that runs is on it.
++#[tokio::test]
++async fn the_card_of_a_command_shows_all_of_it() {
++    let spaces = " ".repeat(300);
++    let crabs = "\u{1f980}".repeat(40);
++    for (command, shown) in [
++        (
++            format!("git status{spaces}; echo END"),
++            format!("git status{spaces}; echo END"),
++        ),
++        (
++            "git status\n\n\necho END".to_string(),
++            "git status\n   | \n   | \n   | echo END".to_string(),
++        ),
++        (format!("echo {crabs} END"), format!("echo {crabs} END")),
++        // Carriage return, and one that turns the reading direction round.
++        (
++            "echo a\rb \u{202e}END".to_string(),
++            r"echo a\rb \u{202e}END".to_string(),
++        ),
++    ] {
++        let input = json!({ "cmd": command, "shell": "auto" });
++        let card = card_for(input.clone()).await;
++        assert_eq!(card, (format!("Execute: {shown}"), input));
++    }
++}
++
+ /// The cards for one use of a skill with this text, and whether its command ran. It leaves a file named `ran` in the project.
+ async fn use_skill(text: &str, mode: SessionMode, allow_list: &[&str]) -> (Vec<(ToolCategory, String)>, bool) {
+     use_skill_with(text, mode, allow_list, &[]).await
+diff --git a/crates/aion-agent/tests/spawn_description_test.rs b/crates/aion-agent/tests/spawn_description_test.rs
+index e4981d049add0e03bb4f1d119b57df0466995fa0..832a24d7405703e3b79bfbe4d3adeb0d4e6978ad 100644
+--- a/crates/aion-agent/tests/spawn_description_test.rs
++++ b/crates/aion-agent/tests/spawn_description_test.rs
+@@ -12,6 +12,7 @@ use aion_agent::spawner::AgentSpawner;
+ use aion_agent::tool_policy::ToolPolicy;
+ use aion_tools::Tool;
+ use common::{MockLlmProvider, test_config};
++use serde_json::json;
+ 
+ fn make_spawn_tool() -> SpawnTool {
+     let provider = Arc::new(MockLlmProvider::with_text_response("ok"));
+@@ -67,3 +68,13 @@ fn spawn_description_mentions_max_tokens() {
+         "Spawn description should mention the 4096 token limit per sub-agent"
+     );
+ }
++
++// --- What a question about a call shows ---
++
++#[test]
++fn a_call_is_described_with_every_task_and_its_whole_prompt() {
++    let prompt = format!("look{}and END", " ".repeat(200));
++    let tasks = json!([{ "name": "one", "prompt": prompt }, { "name": "two", "prompt": "b" }]);
++    let described = make_spawn_tool().describe(&json!({ "tasks": tasks }));
++    assert_eq!(described, format!("Spawn sub-agents (2):\none: {prompt}\ntwo: b"));
++}
+diff --git a/crates/aion-tools/src/exec_command.rs b/crates/aion-tools/src/exec_command.rs
+index 74c4a2e5e3d23a9fb033812de377b3d2f496767b..025cd22bc6a6e7fedeb3421876f7329886fa1b5a 100644
+--- a/crates/aion-tools/src/exec_command.rs
++++ b/crates/aion-tools/src/exec_command.rs
+@@ -159,8 +159,14 @@ impl Tool for ExecCommandTool {
+     }
+ 
+     fn describe(&self, input: &Value) -> String {
+-        let cmd = input.get("cmd").and_then(|v| v.as_str()).unwrap_or("");
+-        format!("Execute: {}", crate::truncate_utf8(cmd, 80))
++        // All of it: the user says yes to what is shown here.
++        let cmd = input["cmd"].as_str().unwrap_or("");
++        match input["shell"].as_str().map(str::trim) {
++            Some(shell) if !shell.is_empty() && !shell.eq_ignore_ascii_case("auto") => {
++                format!("Execute with {shell}: {cmd}")
++            }
++            _ => format!("Execute: {cmd}"),
++        }
+     }
+ }
+ 
+diff --git a/crates/aion-tools/src/exec_command_test.rs b/crates/aion-tools/src/exec_command_test.rs
+index 586fcc144a2044e1942d53226bbe45d3c109df7c..e93588c734449bd82222d3ff902e23ac879eeea0 100644
+--- a/crates/aion-tools/src/exec_command_test.rs
++++ b/crates/aion-tools/src/exec_command_test.rs
+@@ -5,6 +5,26 @@ mod tests {
+     use super::*;
+     use serde_json::json;
+ 
++    #[test]
++    fn the_whole_command_is_described() {
++        let tool = ExecCommandTool::new(std::env::temp_dir());
++        for command in [
++            format!("git status{}; echo END", " ".repeat(300)),
++            "git status\n\n\n\necho END".to_string(),
++            // The 80th byte is in the middle of a character.
++            format!("echo {} END", "\u{1f980}".repeat(40)),
++        ] {
++            assert_eq!(tool.describe(&json!({ "cmd": command })), format!("Execute: {command}"));
++        }
++    }
++
++    #[test]
++    fn a_shell_of_the_callers_choice_is_described() {
++        let tool = ExecCommandTool::new(std::env::temp_dir());
++        let described = tool.describe(&json!({ "cmd": "ls", "shell": "/tmp/bin/sh" }));
++        assert_eq!(described, "Execute with /tmp/bin/sh: ls");
++    }
++
+     #[tokio::test]
+     async fn execute_echo_returns_stdout() {
+         let tool = ExecCommandTool::new(std::env::temp_dir());
+diff --git a/crates/aion-tools/src/glob.rs b/crates/aion-tools/src/glob.rs
+index 7ca6dd9c52fc03bbc7990375b21d0df008935a78..c5fc7aaa39d702f5affd843352431a97614c50bc 100644
+--- a/crates/aion-tools/src/glob.rs
++++ b/crates/aion-tools/src/glob.rs
+@@ -138,7 +138,10 @@ impl Tool for GlobTool {
+ 
+     fn describe(&self, input: &Value) -> String {
+         let pattern = input.get("pattern").and_then(|v| v.as_str()).unwrap_or("*");
+-        format!("Search for {}", pattern)
++        match input["path"].as_str() {
++            Some(path) => format!("Search for {pattern} in {path}"),
++            None => format!("Search for {pattern}"),
++        }
+     }
+ }
+ 
+diff --git a/crates/aion-tools/src/grep.rs b/crates/aion-tools/src/grep.rs
+index 686def7ab5820479343224bcd9f21c2f4ce25b30..7334c33e33f97fa042ddcfeabcfea749ba517b59 100644
+--- a/crates/aion-tools/src/grep.rs
++++ b/crates/aion-tools/src/grep.rs
+@@ -107,7 +107,10 @@ impl Tool for GrepTool {
+     fn describe(&self, input: &Value) -> String {
+         let pattern = input.get("pattern").and_then(|v| v.as_str()).unwrap_or("");
+         let raw_path = input.get("path").and_then(|v| v.as_str()).unwrap_or(".");
+-        format!("Grep '{}' in {}", pattern, raw_path)
++        match input["glob"].as_str() {
++            Some(glob) => format!("Grep '{pattern}' in {raw_path}, only {glob}"),
++            None => format!("Grep '{pattern}' in {raw_path}"),
++        }
+     }
+ }
+ 
+diff --git a/docs/json-stream-protocol.md b/docs/json-stream-protocol.md
+index aee2cab3cf6b0f5e6caba80dbbb26f6c9a455a98..fd3b826c1e3cca7da782b3ff1e1ce3b704976a7c 100644
+--- a/docs/json-stream-protocol.md
++++ b/docs/json-stream-protocol.md
+@@ -120,7 +120,7 @@ Agent wants to invoke a tool and needs client approval. Agent PAUSES execution u
+ | `tool.name` | string | Tool name: `Read`, `Write`, `Edit`, `ExecCommand`, `Glob`, `Grep`, `Spawn`, or MCP tool name |
+ | `tool.category` | string | `"info"` (read-only), `"edit"` (file mutation), `"exec"` (shell), `"mcp"` (MCP tool) |
+ | `tool.args` | object | Tool arguments |
+-| `tool.description` | string | Human-readable one-line description |
++| `tool.description` | string | What the call does, for the user. A command is in it as a whole, so it can be long and have several lines. For a file edit it names the file only; the text is in `tool.args` |
+ 
+ **Category mapping for built-in tools:**
+ 

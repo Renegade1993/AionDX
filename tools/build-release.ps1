@@ -21,7 +21,7 @@
 # until the next build, for tools\smoke-standalone.js. Research: ! LLM Files\Research\
 # 2026-09-26_installer-and-breadcrumbs.md.
 param(
-  [string]$Version = '0.1.0',
+  [string]$Version = '0.28.17',
   [string]$AionUiDir = 'C:\Program Files\AionUi',
   # Ship AionDX's own AionCore build (vendor\aioncore) in place of the stock binary. Off unless given: a patched
   # AionCore goes to another PC only after it has passed its tests here (September 26th).
@@ -117,7 +117,7 @@ if ($idx -notmatch 'aiondx-ui\.js') {
   Set-Content "$ext\out\renderer\index.html" $idx -NoNewline -Encoding utf8
 }
 # A name declared twice as a function silently replaces the first (2026-11-10: the Loop menu stopped opening): refused here.
-Run $node @("$root\tools\check-page-script.js", "$root\patches\0001-renderer-dx\aiondx-ui.js", "$root\patches\0011-voice\aiondx-voice-ui.js", "$root\patches\0020-mobile-settings\aiondx-mobile-settings.js") 'page script check'
+Run $node @("$root\tools\check-page-script.js", "$root\patches\0001-renderer-dx\aiondx-ui.js", "$root\patches\0011-voice\aiondx-voice-ui.js", "$root\patches\0020-mobile-settings\aiondx-mobile-settings.js", "$root\patches\0022-federation-ui\aiondx-federation.js", "$root\patches\0022-federation-ui\aiondx-federation-team.js") 'page script check'
 Copy-Item "$root\patches\0001-renderer-dx\aiondx-ui.js" "$ext\out\renderer\aiondx-ui.js" -Force
 # the Changelog's pictures (Settings > About > Changelog; made by tools\dx-harness\changelog-shots.js), beside the page script
 $clogSrc = "$root\patches\0001-renderer-dx\changelog"
@@ -148,7 +148,16 @@ if ($idx -notmatch 'aiondx-mobile-settings\.js') {
 Copy-Item "$root\patches\0020-mobile-settings\qrcodegen.js" "$ext\out\renderer\aiondx-qrcodegen.js" -Force
 Copy-Item "$root\patches\0020-mobile-settings\aiondx-mobile-settings.js" "$ext\out\renderer\aiondx-mobile-settings.js" -Force
 Say "patch 0020: aiondx-qrcodegen.js, aiondx-mobile-settings.js and their script tags"
-foreach ($p in @('0003-local-account', '0006-butler-to-antigravity', '0009-identity', '0012-no-builtin-browser', '0013-chat-anchors', '0014-mcp-oauth-ui-state', '0017-dollar-text', '0018-reply-lane', '0019-question-notice', '0021-send-files-only', '0027-fast-streams', '0028-upstream-fixes')) {
+# Patch 0022: Settings > Federation, People and the team page's part. After 0020's tags: it draws its pairing QR with 0020's qrcodegen.
+if ($idx -notmatch 'aiondx-federation\.js') {
+  $idx = $idx -replace '(<script src="\./aiondx-mobile-settings\.js" defer></script>)', "`$1`r`n    <script src=`"./aiondx-federation.js`" defer></script>`r`n    <script src=`"./aiondx-federation-team.js`" defer></script>"
+  if ($idx -notmatch 'aiondx-federation-team\.js') { throw 'patch 0022: the aiondx-mobile-settings.js script tag to insert after was not found' }
+  Set-Content "$ext\out\renderer\index.html" $idx -NoNewline -Encoding utf8
+}
+foreach ($n in @('aiondx-federation.js', 'aiondx-federation-team.js')) { Copy-Item "$root\patches\0022-federation-ui\$n" "$ext\out\renderer\$n" -Force }
+Say "patch 0022: aiondx-federation.js, aiondx-federation-team.js and their script tags"
+# 0027-fast-streams and 0028-upstream-fixes share their numbers with two others. 0027-live-connection goes after 0027-fast-streams: it edits what that one wrote.
+foreach ($p in @('0003-local-account', '0006-butler-to-antigravity', '0009-identity', '0012-no-builtin-browser', '0013-chat-anchors', '0014-mcp-oauth-ui-state', '0017-dollar-text', '0018-reply-lane', '0019-question-notice', '0021-send-files-only', '0027-fast-streams', '0028-upstream-fixes', '0027-live-connection', '0028-restored-card', '0029-start-gate')) {
   Run $node @("$root\patches\$p\apply.js", $ext) "patch $p"
   Say "patch $p applied"
 }
@@ -165,6 +174,9 @@ Run $node @("$root\tools\brand-names.js", $ext, '--mode', 'asar', '--skip', 'out
 Say "names: AionUi renamed to AionDX (report: $work\brand-asar-report.json)"
 Run $node @("$root\patches\0015-data-folder\apply.js", $ext) 'patch 0015'
 Say "patch 0015 applied (data folder)"
+# The page's script rule holds a hash of every script in index.html itself, and the names step changed one of them: written again, as the last change.
+Run $node @("$root\patches\0009-identity\script-rule.js", $ext) 'script rule'
+Run $node @("$root\patches\0009-identity\script-rule.js", $ext, '--check') 'script rule check'
 Run $node @("$root\tools\pack-asar.js", $ext, "$work\stock\app.asar", "$work\packed\app.asar") 'pack'
 
 # 3. Stage the app. Everything AionUi's installer put here, except its uninstaller, its updater feed file
@@ -202,6 +214,7 @@ if ($AionDxCore) {
   }
   Copy-Item -LiteralPath $coreBuilt -Destination (Join-Path $stageCoreDir 'aioncore.exe') -Force
   Say "AionCore: AionDX's build of $($coreRec.tag) with $((@($coreRec.patches)) -join ', '), sha256 $($coreRec.sha256)"
+  if ($coreRec.engine) { Say "Aion CLI engine: $($coreRec.engine.commit) with $((@($coreRec.engine.patches)) -join ', ')" }
 } elseif (Test-Path $coreRecFile) {
   Say 'AionCore: an AionDX build is in vendor\aioncore, left out (pass -AionDxCore to ship it)'
 }
@@ -315,6 +328,8 @@ Files AionDX changed or added:
   0020 mobile settings: Settings > Mobile, the PC side of the AionDX phone app - turning phone access on,
        pairing a phone (a QR code, then a code to compare), paired phones, the bridge's options
        (out/renderer/aiondx-qrcodegen.js, out/renderer/aiondx-mobile-settings.js and two script tags)
+  0022 federation: Settings > Federation and People - pairing AionDX on two PCs by comparing six words, and what each
+       person may do (out/renderer/aiondx-federation.js, out/renderer/aiondx-federation-team.js and two script tags)
   0024 Codex plan usage and context fill (main process, preload)
   0025 ChatGPT accounts and the Add an agent window (parts of 0001, 0007 and AionCore)
   0026 agents can use the user's own browser, where allowed (main process, preload, resources\aiondx\browser-extension)
@@ -346,7 +361,7 @@ $release = [ordered]@{
   files = [ordered]@{ 'AionDX.exe' = $exeSha; 'resources/app.asar' = $asarSha; 'resources/bundled-aioncore/win32-x64/aioncore.exe' = $coreSha }
   appBytes = $stageBytes
   patches = @('0001-renderer-dx', '0002-claude-model-currency', '0003-local-account', '0004-setup-butler', '0005-claude-exe-shim',
-    '0006-butler-to-antigravity', '0007-loop-tool', '0008-agy-signin', '0009-identity', '0010-official-identity', '0011-voice', '0020-mobile-settings', '0024-codex-usage', '0025-chatgpt', '0026-browser-connector', '0027-fast-streams', '0028-upstream-fixes') + @($(if ($coreRec) { @($coreRec.patches) } else { @() }))
+    '0006-butler-to-antigravity', '0007-loop-tool', '0008-agy-signin', '0009-identity', '0010-official-identity', '0011-voice', '0020-mobile-settings', '0022-federation-ui', '0023-fed-cli', '0024-codex-usage', '0025-chatgpt', '0026-browser-connector', '0027-fast-streams', '0027-live-connection', '0028-restored-card', '0028-upstream-fixes', '0029-start-gate') + @($(if ($coreRec) { @($coreRec.patches) } else { @() }))
   userFiles = @($userFiles)
 }
 [IO.File]::WriteAllText("$payload\release.json", ($release | ConvertTo-Json -Depth 6), $utf8)
@@ -406,7 +421,7 @@ Copy-Item "$dist\README.txt" "$stage\README.txt"
 # 7b. Nothing about this PC, its user, their accounts, people or other projects ships (a request of 2026-09-27, after team
 # names, a tester's name and this PC's name were found in the shipped comments and release.json). Every file AionDX
 # adds to the app: its renderer scripts, its block of the main process, the payload, the README. Any hit stops the build.
-Run $node @("$root\tools\privacy-check.js", '--files', "$ext\out\renderer\aiondx-ui.js", "$ext\out\renderer\aiondx-themes.js", "$ext\out\renderer\aiondx-voice.js", "$ext\out\renderer\aiondx-voice-ui.js", "$ext\out\renderer\aiondx-qrcodegen.js", "$ext\out\renderer\aiondx-mobile-settings.js", "$stage\README.txt") 'privacy check: renderer and README'
+Run $node @("$root\tools\privacy-check.js", '--files', "$ext\out\renderer\aiondx-ui.js", "$ext\out\renderer\aiondx-themes.js", "$ext\out\renderer\aiondx-voice.js", "$ext\out\renderer\aiondx-voice-ui.js", "$ext\out\renderer\aiondx-qrcodegen.js", "$ext\out\renderer\aiondx-mobile-settings.js", "$ext\out\renderer\aiondx-federation.js", "$ext\out\renderer\aiondx-federation-team.js", "$stage\README.txt") 'privacy check: renderer and README'
 Run $node @("$root\tools\privacy-check.js", '--block', "$ext\out\main\index.js") 'privacy check: main process block'
 Run $node @("$root\tools\privacy-check.js", '--dir', $payload) 'privacy check: payload'
 
