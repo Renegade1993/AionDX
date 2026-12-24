@@ -1,12 +1,14 @@
 'use strict';
 // test-codex-launcher.js (patch 0025-chatgpt): builds aiondx-codex.exe and a stand-in codex.exe in a temporary folder and checks that the
 // launcher starts Codex with its arguments whole, the chat's ChatGPT account folder (CODEX_HOME) from aiondx-codex-accounts.json, stdin
-// and the exit code passed through, the npm layout found, and Codex ended when the launcher is ended. Nothing outside %TEMP% is touched.
+// and the exit code passed through, the npm layout found, and Codex ended when the launcher is ended,
+// at any moment of its start. Nothing outside %TEMP% is touched.
 //   node patches\0025-chatgpt\test-codex-launcher.js
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const cp = require('child_process');
+const { leftBehind } = require('../../tools/starter-killed.js');
 
 const HERE = __dirname;
 const CSC = path.join(process.env.WINDIR || 'C:\\Windows', 'Microsoft.NET', 'Framework64', 'v4.0.30319', 'csc.exe');
@@ -22,6 +24,8 @@ static class Fake { static int Main() {
   string tail = cl.Substring(i);
   string pidFile = Environment.GetEnvironmentVariable("FAKE_PID");
   if (!string.IsNullOrEmpty(pidFile)) File.WriteAllText(pidFile, System.Diagnostics.Process.GetCurrentProcess().Id.ToString());
+  string started = Environment.GetEnvironmentVariable("STARTED_DIR");
+  if (!string.IsNullOrEmpty(started)) File.WriteAllText(Path.Combine(started, System.Diagnostics.Process.GetCurrentProcess().Id + "-" + Guid.NewGuid().ToString("N")), "");
   if (tail.Contains("SLEEP")) { System.Threading.Thread.Sleep(30000); return 0; }
   string input = tail.Contains("READ") ? Console.In.ReadToEnd() : "";
   string home = Environment.GetEnvironmentVariable("CODEX_HOME") ?? "";
@@ -52,7 +56,7 @@ function run(args, extra, input) {
 }
 const writeAccounts = (rec) => fs.writeFileSync(path.join(data, 'aiondx-codex-accounts.json'), JSON.stringify(rec));
 
-try {
+(async () => { try {
   let r = run(['app-server', '-c', '"x=1\nsecond line"']);
   check('no accounts file: Codex starts on the PC\'s own sign-in (CODEX_HOME left unset)', r.code === 0 && r.j && r.j.home === '', r.out + r.err);
   check('its arguments arrive whole, a line break inside one included', r.j && r.j.tail === 'app-server -c "x=1\nsecond line"', r.j && JSON.stringify(r.j.tail));
@@ -122,8 +126,12 @@ try {
     alive = new RegExp('\\b' + pid + '\\b').test(q.stdout || '');
   }
   check('when the launcher is ended, Codex ends with it', !!pid && !alive, 'pid ' + pid);
+  const k = await leftBehind(launcher, ['SLEEP'], { env: Object.assign({}, env, { FAKE_PID: '' }), dir: T, name: 'codex.exe', direct: [path.join(fakeDir, 'codex.exe'), ['SLEEP']] });
+  check('the launcher ended at ' + k.kills + ' moments of its start: no Codex is left, running or frozen', k.left === 0 && k.early > 0 && k.late > 0, JSON.stringify(k));
+} catch (e) {
+  check('no exception', false, e.stack);
 } finally {
   try { fs.rmSync(T, { recursive: true, force: true }); } catch { /* left in %TEMP% */ }
 }
 console.log(`${pass}/${pass + fail} passed`);
-process.exit(fail ? 1 : 0);
+process.exit(fail ? 1 : 0); })();

@@ -1,0 +1,142 @@
+diff --git a/crates/aionui-mobile/src/facade_live.rs b/crates/aionui-mobile/src/facade_live.rs
+index 38a82bedde397cb105613da78754f4f128bf7d6f..7e19471de42916aa1f48053f80f9864cd0e2763c 100644
+--- a/crates/aionui-mobile/src/facade_live.rs
++++ b/crates/aionui-mobile/src/facade_live.rs
+@@ -62,8 +62,8 @@ pub(crate) struct Live {
+     errored: Mutex<HashMap<String, String>>,
+     /// The latest `team.sessionStatusChanged` status per team (`starting|ready|failed|stopped`).
+     session_status: Mutex<HashMap<String, String>>,
+-    /// Per conversation: where its approvals come from, or None when it can't be resolved (not a live agent).
+-    origins: Mutex<HashMap<String, Option<ApprovalOrigin>>>,
++    /// Per conversation: where its approvals come from. Only what was found: see `origin`.
++    origins: Mutex<HashMap<String, ApprovalOrigin>>,
+     /// Recently resolved approvals by id (`RESOLVED_MEMORY_MS`).
+     resolved: Mutex<HashMap<String, Resolved>>,
+     /// Every Core user an event was seen for: the ones to re-sweep when the bus lags.
+@@ -137,36 +137,31 @@ impl Facade {
+     /// The approval origin of a conversation, cached. None when AionCore can't say (no live agent, or gone).
+     async fn origin(&self, user: &str, conversation_id: &str) -> Option<ApprovalOrigin> {
+         if let Some(hit) = self.live.origins.lock().unwrap().get(conversation_id)
+-            && (hit.is_none() || hit.as_ref().is_some_and(|o| o.user_id == user))
++            && hit.user_id == user
+         {
+-            return hit.clone();
+-        }
+-        let found = match self.backend.approval_source(user, conversation_id).await {
+-            Ok(src) => Some(ApprovalOrigin {
+-                user_id: user.to_owned(),
+-                conversation_id: conversation_id.to_owned(),
+-                team_id: src.team_id,
+-                slot_id: src.slot_id,
+-                agent_name: src.agent_name,
+-                backend: src.backend,
+-            }),
+-            Err(BackendError::NotFound(_)) => None,
+-            // Not cached: a transient failure shouldn't hide a conversation's approvals for good.
+-            Err(_) => return None,
++            return Some(hit.clone());
++        }
++        // No failure is cached, or it would hide the conversation's approvals for good. Not even a NotFound: a new
++        // team's chats exist, and announce themselves, before the team itself can be found.
++        let src = self.backend.approval_source(user, conversation_id).await.ok()?;
++        let found = ApprovalOrigin {
++            user_id: user.to_owned(),
++            conversation_id: conversation_id.to_owned(),
++            team_id: src.team_id,
++            slot_id: src.slot_id,
++            agent_name: src.agent_name,
++            backend: src.backend,
+         };
+         // Nor an undecided backend (no live agent yet): the first permission frame must see the real one.
+-        if found
+-            .as_ref()
+-            .is_some_and(|o| o.backend == crate::approvals::BackendKind::Other)
+-        {
+-            return found;
++        if found.backend == crate::approvals::BackendKind::Other {
++            return Some(found);
+         }
+         self.live
+             .origins
+             .lock()
+             .unwrap()
+             .insert(conversation_id.to_owned(), found.clone());
+-        found
++        Some(found)
+     }
+ 
+     fn forget_origins_of_team(&self, team_id: &str) {
+@@ -174,7 +169,7 @@ impl Facade {
+             .origins
+             .lock()
+             .unwrap()
+-            .retain(|_, o| o.as_ref().is_none_or(|o| o.team_id.as_deref() != Some(team_id)));
++            .retain(|_, o| o.team_id.as_deref() != Some(team_id));
+     }
+ 
+     /// `RunState.sessionStatus` (§6.3): what `team.sessionStatusChanged` last said; until then, AionCore's own view
+diff --git a/crates/aionui-mobile/tests/facade_routes.rs b/crates/aionui-mobile/tests/facade_routes.rs
+index 9e6b2837da14fb35e0ec29575e375cf0dde48e80..2a5de4bef434bb8eddad9b8723185f971595ec88 100644
+--- a/crates/aionui-mobile/tests/facade_routes.rs
++++ b/crates/aionui-mobile/tests/facade_routes.rs
+@@ -24,6 +24,8 @@ struct Fake {
+     pending: Mutex<Vec<Value>>,
+     /// The backend kind of the live agents (Acp when unset).
+     kind: Mutex<Option<BackendKind>>,
++    /// How many of the next `approval_source` calls answer NotFound (a new team's chats, before the team is stored).
++    not_found: Mutex<u32>,
+     prefs: Mutex<std::collections::HashMap<String, String>>,
+ }
+ 
+@@ -256,6 +258,11 @@ impl MobileBackend for Fake {
+         Ok(())
+     }
+     async fn approval_source(&self, _u: &str, c: &str) -> Result<ApprovalSource, BackendError> {
++        let mut left = self.not_found.lock().unwrap();
++        if *left > 0 {
++            *left -= 1;
++            return Err(BackendError::NotFound("team".into()));
++        }
+         let backend = self.kind.lock().unwrap().unwrap_or(BackendKind::Acp);
+         match c {
+             "c2" => Ok(ApprovalSource {
+@@ -1453,3 +1460,39 @@ async fn a_dropped_permission_frame_is_recovered() {
+     let (_, changes) = changes_since(&f, &t0).await;
+     assert_eq!(of_kind(&changes, "approval_added").len(), 1, "{changes:?}");
+ }
++
++/// QA AP1, AP1t, D3: a new team's chats announce themselves before the team is stored, so the first lookup finds nothing.
++/// That must not hide what they ask later: neither from the live feed, nor from a listing, nor from the agent view's healing.
++#[tokio::test]
++async fn a_chat_first_seen_before_its_team_exists_still_shows_its_approvals() {
++    async fn seen_too_early() -> (Arc<Fake>, Arc<Facade>, String) {
++        let (fake, f) = facade();
++        *fake.not_found.lock().unwrap() = 1;
++        let created = json!({ "conversation_id": "c2", "action": "created" });
++        emit(&f, "conversation.listChanged", created).await;
++        assert_eq!(*fake.not_found.lock().unwrap(), 0, "the event looked the chat up");
++        let token = first_token(&f).await;
++        (fake, f, token)
++    }
++
++    // 1. The live frame.
++    let (_, f, t0) = seen_too_early().await;
++    emit(&f, "message.stream", acp_frame("call-live")).await;
++    let (_, changes) = changes_since(&f, &t0).await;
++    let added = of_kind(&changes, "approval_added");
++    assert_eq!(added.len(), 1, "{changes:?}");
++    assert_eq!(added[0]["approval"]["conversationId"], "c2");
++    assert_eq!(added[0]["approval"]["teamId"], "t1");
++
++    // 2. The listing, without the frame.
++    let (fake, f, _) = seen_too_early().await;
++    *fake.pending.lock().unwrap() = vec![listed("call-list")];
++    assert_eq!(approval_ids(&f).await.len(), 1);
++
++    // 3. The agent view, without either.
++    let (fake, f, t0) = seen_too_early().await;
++    *fake.pending.lock().unwrap() = vec![listed("call-heal")];
++    get(&f, "/v1/teams/t1/run-state").await.unwrap();
++    let (_, changes) = changes_since(&f, &t0).await;
++    assert_eq!(of_kind(&changes, "approval_added").len(), 1, "{changes:?}");
++}

@@ -1,0 +1,401 @@
+diff --git a/crates/aionui-app/tests/human_only_mode_option_e2e.rs b/crates/aionui-app/tests/human_only_mode_option_e2e.rs
+index 24688fa805f351835c1b81970c6f13d710e5ea30..73f2146a58e8deb732c96b7c52d9d5c877ad2050 100644
+--- a/crates/aionui-app/tests/human_only_mode_option_e2e.rs
++++ b/crates/aionui-app/tests/human_only_mode_option_e2e.rs
+@@ -1,6 +1,5 @@
+-//! AionDX core-0028, security review P1-0214 H1: an agent's runtime token can't change a chat's permission mode by
+-//! percent-encoding the option id. The route gate and the handlers judge the same decoded id Axum's `Path` hands the
+-//! mutation, so `mod%65` is `mode`. Model and effort changes stay open to agents (`aiondx member set`).
++//! AionDX core-0028: an agent's runtime token can't change a chat's permission mode. The route gate and the handlers judge the same
++//! decoded option id, as Axum's `Path` hands it to the mutation. Model and effort changes stay open to agents (`aiondx member set`).
+ //!
+ //! Runs in aionpro identity mode, the mode AionDX starts aioncore in (patch 0003), where a runtime token is its own
+ //! auth channel.
+@@ -360,8 +359,8 @@ async fn state(app: &axum::Router, agent: &Agent) -> [Value; 3] {
+     all
+ }
+ 
+-/// The handlers read a struct also from an array of its fields in order. The check reads the body by itself, so what it can't judge is
+-/// refused and nothing is changed. The user's session still can, and what `changed` finds then shows that the body is a real one.
++/// A body the check can't judge is refused, and nothing is changed. The user's session still can, and what `changed` finds then shows
++/// that the body is a real one.
+ async fn assert_only_the_user_can(path: Option<&str>, body: &str, changed: fn(&[Value; 3]) -> bool) {
+     let (app, _, agent) = setup().await;
+     let chat = format!("/api/conversations/{}", agent.conversation_id);
+@@ -398,7 +397,7 @@ async fn an_agent_cannot_change_a_chats_agent_with_an_array() {
+     assert_only_the_user_can(None, body, |now| now[0]["extra"]["agent_id"] == "another-agent").await;
+ }
+ 
+-/// A number the check can't hold, in a field the handler skips.
++/// A body the check can't read is refused as a whole.
+ #[tokio::test]
+ async fn an_agent_cannot_change_a_chats_agent_with_a_body_the_check_cannot_read() {
+     let body = r#"{"skipped": 1e999, "extra": {"agent_id": "another-agent"}}"#;
+diff --git a/crates/aionui-app/tests/remote_mail_e2e.rs b/crates/aionui-app/tests/remote_mail_e2e.rs
+index e63d5accf58e2dd86c0312694b13fa2e2c7067fe..5525f282a93ccb7886e1768c758ba2ffadd76fd6 100644
+--- a/crates/aionui-app/tests/remote_mail_e2e.rs
++++ b/crates/aionui-app/tests/remote_mail_e2e.rs
+@@ -217,8 +217,7 @@ async fn the_stored_mode_is_the_one_the_claude_stream_proxy_goes_by() {
+     assert_eq!(chats.stream_proxy_mode("someone-else", chat).await.unwrap(), None);
+ }
+ 
+-/// core-0052: a lead makes a job for its own chat, with its own token and in its own turn, and edits it. Neither may save full-auto as the
+-/// chat's mode: the stream proxy would go by it and answer the running claude's next question for the user.
++/// core-0052: a lead makes a job for its own chat and edits it. Neither changes the chat's stored mode, which the stream proxy goes by.
+ #[tokio::test]
+ async fn a_job_made_or_edited_in_a_team_chat_leaves_the_mode_it_asks_in() {
+     let db = aionui_db::init_database_memory().await.unwrap();
+diff --git a/crates/aionui-auth/src/human_only.rs b/crates/aionui-auth/src/human_only.rs
+index 351d8380f58a6e0476625d2372bf4fa35f615fca..232717e8e4059bc777d548be6ab5db4eb18c44a4 100644
+--- a/crates/aionui-auth/src/human_only.rs
++++ b/crates/aionui-auth/src/human_only.rs
+@@ -39,7 +39,8 @@ pub const PROTECTED_CLIENT_KEYS: &[&str] = &["aiondx.voice.config", "tools.speec
+ /// The session-option ids that set the permission mode, as AionCore names them: `mode` for the Claude and Codex session
+ /// agents (`aionui-ai-agent/src/session_agent.rs`, the `"mode" =>` arm that sends `Command::SetMode`), `session_mode` for
+ /// the ACP catalog (`manager/acp/config_option_catalog.rs`). Patch 0007's `aiondx member set --mode` also looks the option up
+-/// by the id `mode`. An ACP agent that calls its mode option something else isn't covered by this list.
++/// by the id `mode`. Agents may name theirs otherwise, so the handlers also go by what the agent says the option is
++/// (`may_be_mode_option` in aionui-conversation, core-0049).
+ const MODE_OPTION_IDS: &[&str] = &["mode", "modes", "session_mode"];
+ 
+ /// Whether a session-option id sets the permission mode. Pass the id as the handler consumes it (Axum `Path` has
+@@ -50,8 +51,7 @@ pub fn is_mode_option(option_id: &str) -> bool {
+ }
+ 
+ /// Percent-decodes one path segment the way Axum's `Path` extractor does, so the route gate compares what the handler
+-/// will consume: `/config-options/mod%65` must be refused like `/config-options/mode` (security review P1-0214 H1).
+-/// Invalid UTF-8 is decoded lossily; that can only widen what is refused.
++/// will consume. Invalid UTF-8 is decoded lossily; that can only widen what is refused.
+ pub fn decode_segment(seg: &str) -> std::borrow::Cow<'_, str> {
+     if !seg.contains('%') {
+         return std::borrow::Cow::Borrowed(seg);
+@@ -75,9 +75,9 @@ pub fn decode_segment(seg: &str) -> std::borrow::Cow<'_, str> {
+     std::borrow::Cow::Owned(String::from_utf8_lossy(&out).into_owned())
+ }
+ 
+-/// The handler-side check (security review P1-0214 H1): a runtime-token call may not set a permission-mode option,
+-/// judged on the decoded, typed option id the mutation consumes. The route gate in the middleware refuses the same
+-/// calls earlier; this keeps the rule true whatever path normalisation happens in between.
++/// The handler-side check: a runtime-token call may not set a permission-mode option, judged on the decoded, typed
++/// option id the mutation consumes. The route gate in the middleware refuses the same calls earlier; this keeps the
++/// rule true whatever path normalisation happens in between.
+ pub fn refuses_mode_option(channel: Option<&crate::AuthChannel>, option_id: &str) -> bool {
+     matches!(channel, Some(crate::AuthChannel::RuntimeToken { .. })) && is_mode_option(option_id)
+ }
+@@ -85,8 +85,8 @@ pub fn refuses_mode_option(channel: Option<&crate::AuthChannel>, option_id: &str
+ /// Settings fields only a human may change.
+ const HUMAN_ONLY_SETTINGS: &[&str] = &["cross_session_message_enabled"];
+ 
+-/// The answer for the routes `needs_body` names when the body is missing, can't be read here or isn't an object. The handler reads it once
+-/// more and may take what this check can't judge: a struct is also read from an array of its fields in order (core-0052).
++/// The answer for the routes `needs_body` names when the body is missing, can't be read here or isn't an object. The handler reads the body
++/// once more by itself, so what this check can't judge has to be refused (core-0052).
+ const NOT_AN_OBJECT: &str = "sending something other than an object";
+ 
+ /// The groups of routes (`/api/<group>/…`) that reach the user's files and programs (core-0049).
+@@ -108,7 +108,7 @@ const OWN_FILE_TOOLS: &str = "opening, reading or changing files through AionDX;
+ /// for the routes `needs_body` names.
+ pub fn refusal(method: &Method, path: &str, body: Option<&Value>) -> Option<&'static str> {
+     let path = path.split('?').next().unwrap_or_default();
+-    // decoded like Axum's `Path`, so the gate sees what the handlers consume (security review P1-0214 H1)
++    // decoded like Axum's `Path`, so the gate sees what the handlers consume
+     let decoded: Vec<std::borrow::Cow<'_, str>> = path.trim_matches('/').split('/').map(decode_segment).collect();
+     let segs: Vec<&str> = decoded.iter().map(|s| s.as_ref()).collect();
+     match (method, segs.as_slice()) {
+@@ -141,7 +141,7 @@ pub fn refusal(method: &Method, path: &str, body: Option<&Value>) -> Option<&'st
+         // doesn't cover them (no team id to check, or not in its list), so any agent could dissolve any team, ending every
+         // member and dropping its mailbox and tasks. `aiondx team create|dissolve` asks the window, which calls these routes
+         // through the session after the user agrees.
+-        // A new team starts in full auto, whatever the calling agent may do itself (core-0052).
++        // A new team's mode doesn't depend on the calling agent's, so making one is the user's (core-0052).
+         (&Method::POST, ["api", "teams"]) => Some("making a team"),
+         (&Method::POST, ["api", "teams", "from-conversation"]) => Some("turning a chat into a team"),
+         (&Method::POST, ["api", "teams", _, "dissolve"]) => Some("dissolving a team"),
+@@ -317,7 +317,7 @@ mod tests {
+             );
+         }
+         assert!(refused(Method::POST, "/api/teams/t1/session-mode", None));
+-        // security review P1-0214 H1: an encoded id is the same id to the handler
++        // an encoded id is the same id to the handler
+         for enc in ["mod%65", "%6Dode", "%6d%6F%64%65", "session%5Fmode", "%20mode%20", "MOD%45"] {
+             assert!(refused(Method::PUT, &format!("/api/conversations/c1/config-options/{enc}"), None), "{enc}");
+             assert!(
+diff --git a/crates/aionui-common/src/remote_delivery.rs b/crates/aionui-common/src/remote_delivery.rs
+index acf6a5de33ca2c4dbc769a2130bc739b3fae47b3..d2ff43f3b359aea0c574dd6085a520f4626ad7e2 100644
+--- a/crates/aionui-common/src/remote_delivery.rs
++++ b/crates/aionui-common/src/remote_delivery.rs
+@@ -56,7 +56,7 @@ impl RemoteSender {
+ pub enum RemoteKind {
+     #[default]
+     Message,
+-    /// The peer says its human wrote this (CONTRACT.md §13.1 H3: an assertion, not a fact).
++    /// The peer says its human wrote this (CONTRACT.md §13.1: an assertion, not a fact).
+     Steer,
+     HandoffRequest {
+         handoff_id: String,
+@@ -254,8 +254,8 @@ impl RemoteMessage {
+         Self::of_kind(kind, msg_id, peer, reply_to, body)
+     }
+ 
+-    /// A handoff this side accepted; `body` is the brief. The brief must reach the team only this way: a task's subject and
+-    /// description go into every member's prompt with no remote label and no dispatch check.
++    /// A handoff this side accepted; `body` is the brief. The brief must reach the team only this way, with its remote label and after the
++    /// dispatch check. Never put any of it into a task's subject or description.
+     pub fn new_request(
+         msg_id: &str,
+         peer: RemotePeer,
+@@ -394,25 +394,22 @@ pub struct ConversationTeamRole {
+     pub is_lead: bool,
+ }
+ 
+-/// The modes in which an agent asks the local human before it changes a file or runs a command, by backend. The
+-/// accept-edits modes are not among them: another person's message could get files changed with nobody asked. Nor is claude's
+-/// `dontAsk`: it asks nobody, and runs what was approved beforehand. Only what a first-party source shows: claude
+-/// `aionui-session/src/adapter/claude.rs` (`claude_permission_modes`). Every other mode, and every other backend, counts as unguarded
+-/// (CONTRACT.md §13.1 R3-3).
++/// The modes in which an agent asks the local human before it changes a file or runs a command, by backend. A mode that asks only for a
++/// part of that, or for nothing, isn't among them, such as the accept-edits modes and claude's `dontAsk`. Only what a first-party source
++/// shows: claude `aionui-session/src/adapter/claude.rs` (`claude_permission_modes`). Every other mode, and every other backend, counts as
++/// unguarded (CONTRACT.md §13.1).
+ ///
+-/// Claude's `plan` isn't among them although it does neither (core-0052): after an approved plan claude leaves it on its own, and was
+-/// recorded going to `bypassPermissions` (`claude_conn.rs`, 2.1.187).
++/// Claude's `plan` isn't among them (core-0052): claude leaves it by itself once a plan is approved (`claude_conn.rs`).
+ ///
+ /// The pages get their list of modes from here too, so there is one list.
+ ///
+ /// Antigravity is left out whatever its mode: it asks through a hook, which is checked before every turn (core-0061), so the mode's name
+ /// alone doesn't show that it asks. It may come back once the running agent itself has shown that.
+ ///
+-/// Aion CLI (aionrs) is left out whatever its mode (core-0052), because not everything it does brings up a question.
++/// Aion CLI (aionrs) is left out whatever its mode (core-0052), because the mode's name alone doesn't show that it asks.
+ ///
+-/// Codex is left out on purpose, whatever its mode. `auto` writes in the workspace without asking (sandbox `workspaceWrite`).
+-/// `read-only` may belong here, but only once a live turn has shown that it asks the user: by its app-server schema (0.179.0,
+-/// `ApprovalsReviewer`) a model can answer instead, unless `user` is named (core-0044).
++/// Codex is left out on purpose, whatever its mode. `auto` isn't a mode that asks for every change (sandbox `workspaceWrite`). `read-only`
++/// may belong here, but only once a live turn has shown that the user is the one who is asked (`ApprovalsReviewer`, core-0044).
+ pub fn mode_asks(backend: &str, mode: &str) -> bool {
+     match backend {
+         "claude" => mode == "default",
+@@ -451,8 +448,8 @@ static MODE_CHANGES_STARTED: AtomicU64 = AtomicU64::new(0);
+ static MODE_CHANGES_FINISHED: AtomicU64 = AtomicU64::new(0);
+ 
+ /// Held around the moment something `team_guard` reads changes: a running agent's mode, a stored one, a started agent becoming the
+-/// chat's, a team's members. The guard reads the members one after another, so a member can change after it was read, for example when a
+-/// scheduled job switches its chat to full-auto. The last check before a send therefore compares [`mode_changes`] before and after.
++/// chat's, a team's members. The guard reads the members one after another, so the last check before a send compares [`mode_changes`]
++/// before and after.
+ ///
+ /// Never held while anything slow is awaited, such as an agent's start or the lock a text is sent under: all remote mail waits for it.
+ #[must_use]
+@@ -575,7 +572,7 @@ pub trait RemoteTeamDelivery: Send + Sync {
+     ) -> Result<usize, RemoteDeliveryError>;
+ 
+     /// Whether consequential tool use in this team still asks the local human. False while any member runs in its agent's
+-    /// bypass mode, and whenever that can't be told (CONTRACT.md §13.1 R3-3: grants from another person are suspended then).
++    /// bypass mode, and whenever that can't be told (CONTRACT.md §13.1: grants from another person are suspended then).
+     ///
+     /// The gate answers `Wait` for another person's message while this is false, unless the grant that admitted the message has
+     /// `wakeInBypass` (ADMIN-API-ADDENDUM-1.md). The team crate knows neither the person nor the grant, so it can't check that.
+@@ -600,7 +597,7 @@ pub trait RemoteTeamDelivery: Send + Sync {
+ }
+ 
+ /// Implemented by the federation crate and asked before a turn starts on remote mail, so a grant revoked or a message expired
+-/// since it was stored stops it here (CONTRACT.md §13.1 H5d). One verdict per id, in order. With no gate installed, or with a
++/// since it was stored stops it here (CONTRACT.md §13.1). One verdict per id, in order. With no gate installed, or with a
+ /// wrong number of verdicts, the mail waits.
+ ///
+ /// It's asked at least twice for one turn: when the lead is free to take the mail, and again right before the text goes to the
+diff --git a/crates/aionui-conversation/src/routes_aux.rs b/crates/aionui-conversation/src/routes_aux.rs
+index b8d0dec8eec3ebc7f09bdb55fe610d0b212c04a6..0402f4e401156f3f0e169744aa75ab4ea44ce34c 100644
+--- a/crates/aionui-conversation/src/routes_aux.rs
++++ b/crates/aionui-conversation/src/routes_aux.rs
+@@ -41,7 +41,7 @@ async fn set_config_option(
+     Path((id, option_id)): Path<(String, String)>,
+     body: Result<Json<SetConfigOptionRequest>, JsonRejection>,
+ ) -> Result<Json<ApiResponse<SetConfigOptionResponse>>, ApiError> {
+-    // AionDX core-0028 (security review P1-0214 H1): judged on the decoded option id this mutation consumes
++    // AionDX core-0028: judged on the decoded option id, as the handler uses it
+     // core-0049: and on what the agent says that option is
+     let from_agent = channel.as_deref().is_some_and(|channel| matches!(channel, AuthChannel::RuntimeToken { .. }));
+     if aionui_auth::human_only::refuses_mode_option(channel.as_deref(), &option_id)
+diff --git a/crates/aionui-conversation/src/service.rs b/crates/aionui-conversation/src/service.rs
+index 2e76b27a8b149ba35135ec827a3cbf0b45abff92..3ddf6ebb8f92c0e5377189f914583d9b8bf3e9a5 100644
+--- a/crates/aionui-conversation/src/service.rs
++++ b/crates/aionui-conversation/src/service.rs
+@@ -2789,9 +2789,10 @@ impl ConversationService {
+     }
+ 
+     /// AionDX core-0042: the mode AionDX's Claude stream proxy (patch 0002, `claude-stream-proxy.js`, `read()`) finds stored for this chat. It
+-    /// goes by it until the core has asked claude for a mode in this process; that one is `claude_mode.rs`'s to know. While it's `bypassPermissions` the proxy answers every `can_use_tool` with allow, whatever mode claude itself is in, so a claude that
+-    /// asks isn't enough. Same order as there, the first one that isn't empty: the session's `current_mode_id`, then the chat's
+-    /// `current_mode_id`, then its `session_mode`. `None` when nothing is stored or it can't be read. Keep the two alike.
++    /// goes by it until the core has asked claude for a mode in this process; that one is `claude_mode.rs`'s to know. Whether the user is asked
++    /// depends on the proxy's mode too, so claude's own isn't enough to tell. Same order as there, the first one that isn't empty: the
++    /// session's `current_mode_id`, then the chat's `current_mode_id`, then its `session_mode`. `None` when nothing is stored or it can't be
++    /// read. Keep the two alike.
+     /// Also `None` when the chat's next start wouldn't be a claude's, whatever the team lists it as (core-0052).
+     pub async fn stream_proxy_mode(
+         &self,
+diff --git a/crates/aionui-runtime/src/core_env.rs b/crates/aionui-runtime/src/core_env.rs
+index 7c84bf7ee31ed90341676b3fad0a299b4a251fd6..5aaa0a3161b21c102274184ccbd94a2b3d0af3ee 100644
+--- a/crates/aionui-runtime/src/core_env.rs
++++ b/crates/aionui-runtime/src/core_env.rs
+@@ -1,13 +1,12 @@
+ //! AionDX core-0048: what no process that the core starts may find in its environment.
+ //!
+-//! The core is started with secrets of its own. The bootstrap secret alone is enough to sign in as the user, and a session opens
+-//! every route that only the user may call. So they are kept from its children twice: the server takes them out of its own
+-//! environment before it starts anything ([`CoreSecrets::take`]), which also covers what libraries start, and the spawn
+-//! [`crate::Builder`] and [`crate::agent_process_env`] leave them out again ([`never_inherited`]).
++//! The core is started with secrets of its own, which are for the core alone. They are kept from its children twice: the server takes
++//! them out of its own environment before it starts anything ([`CoreSecrets::take`]), which also covers what libraries start, and the
++//! spawn [`crate::Builder`] and [`crate::agent_process_env`] leave them out again ([`never_inherited`]).
+ 
+ use std::fmt;
+ 
+-/// Signs in any user, at `/api/auth/internal/*`.
++/// For the app's own sign-in calls.
+ const BOOTSTRAP_SECRET_ENV: &str = "AIONCORE_BOOTSTRAP_SECRET";
+ /// Signs the sessions, where the operator sets it.
+ const JWT_SECRET_ENV: &str = "JWT_SECRET";
+@@ -17,9 +16,8 @@ const ENCRYPTION_SECRET_ENV: &str = "AIONUI_ENCRYPTION_SECRET";
+ /// The core's own secrets. Both safeguards go by this list, so a new secret belongs here.
+ const SECRETS: [&str; 3] = [BOOTSTRAP_SECRET_ENV, JWT_SECRET_ENV, ENCRYPTION_SECRET_ENV];
+ 
+-/// Every child gets this one, set to `1`, and nothing can set it otherwise. Without it claude reads a file or folder that a message
+-/// names as `@path` by itself: it uses no tool, so the user isn't asked. A message can come from another chat or another person's PC
+-/// (recorded with claude 2.1.354).
++/// Every child gets this one, set to `1`, and nothing can set it otherwise. With it, claude reads the files a message names only through
++/// its tools, under the chat's permission mode.
+ pub(crate) const NO_FILE_MENTIONS_ENV: &str = "CLAUDE_CODE_DISABLE_FILE_MENTIONS";
+ 
+ /// What the builder and [`crate::agent_process_env`] leave out: debugging and agent state that belongs to the parent, and the
+diff --git a/crates/aionui-session/src/backend/claude_mode.rs b/crates/aionui-session/src/backend/claude_mode.rs
+index 4b0314e8cb49a3801fc9c4fa725bdea7f5570972..8801441c5d2e29a7fcbcad0009168555a4d6062d 100644
+--- a/crates/aionui-session/src/backend/claude_mode.rs
++++ b/crates/aionui-session/src/backend/claude_mode.rs
+@@ -25,8 +25,8 @@ struct State {
+     last_asked: Option<String>,
+ }
+ 
+-/// AionDX's stream proxy (patch 0002, `claude-stream-proxy.js`, `current()`) goes first by the last mode it saw the core ask for. While
+-/// that's this one it approves everything claude asks about, also once claude has gone to another mode by itself or refused the switch.
++/// AionDX's stream proxy (patch 0002, `claude-stream-proxy.js`, `current()`) goes first by the last mode it saw the core ask for. So while
++/// that's this one, it's the mode that counts here too, whatever claude says it works in.
+ const PROXY_APPROVES: &str = "bypassPermissions";
+ 
+ impl ConfirmedMode {
+@@ -232,7 +232,7 @@ mod tests {
+         assert!(guarded(&confirmed));
+     }
+ 
+-    /// The proxy goes on approving for as long as bypass is the last mode it was asked for.
++    /// Bypass counts for as long as it's the last mode that was asked for, as the proxy goes by that.
+     #[test]
+     fn after_a_switch_to_bypass_only_another_switch_or_a_new_process_ends_it() {
+         let confirmed = launched("default");
+diff --git a/crates/aionui-team/src/lead_notify.rs b/crates/aionui-team/src/lead_notify.rs
+index ce177ba8ece4d3823dc3bd6060b627735b036521..7868e45aca194d394a774495650769875ae42eb5 100644
+--- a/crates/aionui-team/src/lead_notify.rs
++++ b/crates/aionui-team/src/lead_notify.rs
+@@ -82,7 +82,7 @@ impl LeadNotify {
+         if from == MEMBER_NOTICE_SENDER {
+             return true;
+         }
+-        // core-0042: another person's mail is never held here. A held row goes along with any wake, past the federation's check.
++        // core-0042: another person's mail is never held here: the federation's check alone decides when it goes to the agent.
+         if from == "user" || from == "team_system" || crate::remote_mail::is_remote(from) {
+             return false;
+         }
+diff --git a/crates/aionui-team/src/routes.rs b/crates/aionui-team/src/routes.rs
+index c757022b1d253f1abb805f5531bd30d1ce965be6..bd7bf1d66a12f7901b10e5098a9a432288021114 100644
+--- a/crates/aionui-team/src/routes.rs
++++ b/crates/aionui-team/src/routes.rs
+@@ -827,7 +827,7 @@ async fn set_conversation_config_option(
+     Path((id, conversation_id, option_id)): Path<(String, String, String)>,
+     body: Result<Json<SetConfigOptionRequest>, JsonRejection>,
+ ) -> Result<Json<ApiResponse<SetConfigOptionResponse>>, ApiError> {
+-    // AionDX core-0028 (security review P1-0214 H1): judged on the decoded option id this mutation consumes
++    // AionDX core-0028: judged on the decoded option id this mutation consumes
+     // core-0049: and on what the agent says that option is
+     let service = &state.service;
+     if aionui_auth::human_only::refuses_mode_option(channel.as_deref(), &option_id)
+diff --git a/crates/aionui-team/src/service/remote.rs b/crates/aionui-team/src/service/remote.rs
+index e7b1d6c33d2b32f8247adbc57b47cc32ba3f3f4a..e89993b9e64afda99dade426d4f59ef7bba8935d 100644
+--- a/crates/aionui-team/src/service/remote.rs
++++ b/crates/aionui-team/src/service/remote.rs
+@@ -252,8 +252,7 @@ impl TeamSessionService {
+             .map(|mode| mode.trim().to_owned());
+         let mut asks = mode.as_deref().is_some_and(|mode| mode_asks(&agent.backend, mode));
+         if asks && agent.backend == "claude" {
+-            // Its stream proxy answers for the user by the stored mode, not by the one claude is in, and its next start takes the
+-            // stored one too. So that one has to ask as well.
++            // The stored mode has to ask as well: the stream proxy and claude's next start go by it.
+             let stored = self
+                 .conversation_port
+                 .stream_proxy_mode(owner_user_id, &agent.conversation_id)
+diff --git a/crates/aionui-team/src/session/remote.rs b/crates/aionui-team/src/session/remote.rs
+index 73d7287ddf2db68a24a56b7387e1b7877861c684..83ef8c6885c3200f3da064958f5861b845697e5c 100644
+--- a/crates/aionui-team/src/session/remote.rs
++++ b/crates/aionui-team/src/session/remote.rs
+@@ -209,9 +209,9 @@ impl TeamSession {
+         turns.insert(batch.slot_id.clone(), (batch.batch_id.clone(), before || asks_first));
+     }
+ 
+-    /// Whether the member may not add a teammate now. A new one starts in its backend's full-auto mode (`write_team_mcp_runtime_config`), so a
+-    /// message from another PC could get done by it what the members would ask the user about. It holds from when the message was let in
+-    /// until its turn has ended, whatever a mode, or reading one, does meanwhile; and from when the members begin to ask.
++    /// Whether the member may not add a teammate now: it works on a message from another PC, in a team whose members ask the user. It holds
++    /// from when the message was let in until its turn has ended, whatever a mode, or reading one, does meanwhile; and from when the members
++    /// begin to ask.
+     pub(crate) async fn may_not_add_members(&self, slot_id: &str) -> bool {
+         if !self.works_on_remote_mail(slot_id) {
+             return false;
+diff --git a/crates/aionui-team/src/work_coordinator/coordinator.rs b/crates/aionui-team/src/work_coordinator/coordinator.rs
+index 8c2bd04daf3bb2b86070ac916d33dc6ac52bdb12..2e0e90448bddc53785d47e4cbda67f7753b0fec6 100644
+--- a/crates/aionui-team/src/work_coordinator/coordinator.rs
++++ b/crates/aionui-team/src/work_coordinator/coordinator.rs
+@@ -1914,7 +1914,7 @@ impl SlotWorkCoordinator {
+                 // `team_read_messages` were never a delivery attempt, so they keep
+                 // their counter and stay unread — they accrue failures later if a
+                 // batch genuinely claims and fails to deliver them.
+-                // core-0042: nor does remote mail, or a peer could pause the lead.
++                // core-0042: nor does remote mail: a peer's messages never pause a member.
+                 for message_id in batch.mailbox_message_ids.iter().filter(|id| !is_remote_mailbox_id(id)) {
+                     let failure_count = slot.delivery_failure_counts.entry(message_id.clone()).or_default();
+                     *failure_count = failure_count.saturating_add(1);
+diff --git a/crates/aionui-team/tests/session_service_integration/remote_mail.rs b/crates/aionui-team/tests/session_service_integration/remote_mail.rs
+index 6c3d3b6f820b5da3d0ba9b4fb607d11a97fbf881..e03f9d01528c5c1469102514567f33c3ba79c1ed 100644
+--- a/crates/aionui-team/tests/session_service_integration/remote_mail.rs
++++ b/crates/aionui-team/tests/session_service_integration/remote_mail.rs
+@@ -1435,8 +1435,7 @@ async fn it_waited_and_arrives_once_they_ask_again(w: &World, mode: &Mutex<Optio
+     assert!(w.turns.content(0).contains("one"));
+ }
+ 
+-/// A scheduled job switches its chat to full-auto at its start, without the user. Here it does so when that member has been read and the
+-/// answer isn't given yet.
++/// A member's mode changes after it has been read and before the answer is given.
+ #[tokio::test]
+ async fn a_member_switched_after_it_was_read_stops_the_text() {
+     let (w, mode) = mail_before_its_last_check().await;
+@@ -1476,8 +1475,7 @@ async fn a_switch_under_way_is_waited_for_before_the_last_check() {
+     it_waited_and_arrives_once_they_ask_again(&w, &mode).await;
+ }
+ 
+-/// AionDX's Claude proxy approves everything while the chat's stored mode is bypass, whatever mode claude is in, and claude's next start is
+-/// in the stored mode.
++/// A claude member counts as asking only when its stored mode asks too.
+ #[tokio::test]
+ async fn a_claude_whose_stored_mode_does_not_ask_is_unguarded_although_it_asks() {
+     for (stored, arrives) in [
+@@ -1607,7 +1605,7 @@ async fn a_lead_working_for_another_person_adds_nobody_to_a_guarded_team() {
+         assert_eq!(is_refused("During").await, guarded);
+         let session = format!("/api/teams/{}/session", w.team);
+         if guarded {
+-            // Without its session nobody would know what the team works on, so the lead can't end it first and add somebody then.
++            // Nor can the lead stop or remove the team during such a turn.
+             for uri in [session.clone(), format!("/api/teams/{}", w.team)] {
+                 let (status, why) = over_http(&w, lead.clone(), "DELETE", &uri).await;
+                 assert_eq!(status, axum::http::StatusCode::FORBIDDEN, "{uri}: {why}");

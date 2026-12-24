@@ -112,6 +112,25 @@ const click = (t, label) => { const i = t.find((x) => x.label === label); log.le
     const vi = tm.find((i) => i.label === 'Open in photo viewer');
     vi.click();
     check('with no file, the menu item is still there and hands over the picture', vi.enabled === true && JSON.stringify(opened[opened.length - 1]) === JSON.stringify(['menu', '', 'data:image/png;']), JSON.stringify(opened[opened.length - 1]));
+    // only pictures are opened
+    shell.showItemInFolder = (p) => { opened.push(['show', p]); };
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aiondx-menu-test-'));
+    const does = (p, src) => { opened.length = 0; openPicture(shell, p, src || ''); return opened.map((o) => o[0]).join(); };
+    for (const [name, want] of [['a.exe', 'show'], ['a.png.exe', 'show'], ['a.lnk', 'show'], ['a.png.lnk', 'show'], ['a.cmd', 'show'], ['a.svg', 'show'], ['a.html', 'show'], ['noext', 'show'], ['b.PNG', 'path'], ['b.jpeg', 'path'], ['b.webp', 'path']]) {
+      const f = path.join(dir, name); fs.writeFileSync(f, 'x');
+      check('photo viewer: ' + name + (want === 'path' ? ' is opened' : ' is only shown in its folder'), does(f) === want && does('', require('url').pathToFileURL(f).href) === want, JSON.stringify(opened));
+    }
+    fs.mkdirSync(path.join(dir, 'folder.png'));
+    check('photo viewer: a folder named like a picture is only shown', does(path.join(dir, 'folder.png')) === 'show');
+    check('photo viewer: a stream inside a program is not opened', does(path.join(dir, 'a.exe:x.png')) !== 'path');
+    check('photo viewer: a file that is not there does nothing', does(path.join(dir, 'gone.png')) === '');
+    check('photo viewer: an SVG only in the page is written and shown, not opened', does('', 'data:image/svg+xml;base64,' + Buffer.from('<svg/>').toString('base64')) === 'show');
+    try { fs.rmSync(opened[0][1], { force: true }); } catch (e) { /* temp */ }
+    check('photo viewer: a file on another PC is not asked for', does('', 'file://server.invalid/share/x.png') === '');
+    const far = (o) => buildTemplate(Object.assign({ mediaType: 'image', x: 1, y: 2, srcURL: 'file://server.invalid/share/x.png' }, o), deps({ imagePath: '\\\\server.invalid\\share\\x.png', openPicture: () => {} })).filter((i) => /viewer|location/.test(i.label)).map((i) => i.enabled);
+    check('a picture on another PC that could not be shown: neither entry can be pressed', JSON.stringify(far({ hasImageContents: false })) === '[false,false]', JSON.stringify(far({ hasImageContents: false })));
+    check('one that is shown keeps both', JSON.stringify(far({ hasImageContents: true })) === '[true,true]');
+    fs.rmSync(dir, { recursive: true, force: true });
     try { fs.rmSync(tmpFile, { force: true }); fs.rmSync(got, { force: true }); } catch (e) { /* temp */ }
   }
 

@@ -85,13 +85,13 @@ into the page so the stage needs no rebuild. QA's phone client (`qa-k1-bridge\pa
 it reads the URI the QR encodes, sends a pairing request, and checks the SAS it computes against the one on screen; the PC side
 is driven only through the UI. The firewall route and `window.aiondxMobile` are stubbed in the page (it checks the page passes the
 port and nothing else, shows a refusal, and offers the command when the handler is missing). No rule was ever added or removed
-on the test PC; a real run needs Nathan's approval. Also: a real re-key end to end (a second phone with a session from QA's
+on the test PC; a real run needs the owner's approval. Also: a real re-key end to end (a second phone with a session from QA's
 client; the dialog opened in the UI; the phone sends `confirm-key` with the proof from the QR's secret; the dialog closes by
 itself with its note), a forced `failed` (a message, the dialog stays, Done closes it), the saved extra addresses back from
 `status.extraUrls` after a page reload, and `firewallEnabled: false` (stubbed until the route has it): "Windows Firewall is off
 on this PC - no rule is needed." and no button; `null` brings the button back.
 
 The firewall row also reads `firewallEnabled` from the route: `false` replaces the button with "Windows Firewall is off on this
-PC - no rule is needed." (Nathan keeps his firewall off); `null` or `true` keep the behaviour above.
+PC - no rule is needed."; `null` or `true` keep the behaviour above.
 
 Placement: a card on Settings > Remote with a sidebar entry, not a page of its own (approved).

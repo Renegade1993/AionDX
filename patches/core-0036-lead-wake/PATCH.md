@@ -27,4 +27,6 @@ The team screen's controls (patch 0001) and `aiondx team wake` (patch 0007) writ
 
 ## Verify
 
+`0002-api-types-test-note.patch` adds the new `note` field to a unit test in `aionui-api-types/src/team.rs`. Without it that crate's own unit tests do not compile. The app is not affected.
+
 `tools\core-unit-tests.ps1 -Crates aiondx-team`. Revert: remove this folder and rebuild.

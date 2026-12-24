@@ -1,0 +1,413 @@
+diff --git a/crates/aionui-app/tests/remote_mail_e2e.rs b/crates/aionui-app/tests/remote_mail_e2e.rs
+index 5525f282a93ccb7886e1768c758ba2ffadd76fd6..7fe40b62f67162cc24312c90419dc212880a79a9 100644
+--- a/crates/aionui-app/tests/remote_mail_e2e.rs
++++ b/crates/aionui-app/tests/remote_mail_e2e.rs
+@@ -61,7 +61,7 @@ async fn create_team(app: &mut axum::Router, services: &AppServices, token: &str
+ }
+ 
+ async fn unread(services: &AppServices, team_id: &str) -> i64 {
+-    sqlx::query_scalar("SELECT COUNT(*) FROM mailbox WHERE team_id = ? AND from_agent_id = ? AND read = 0")
++    sqlx::query_scalar("SELECT COUNT(*) FROM mailbox WHERE team_id = ? AND from_agent_id = ? AND read = 2")
+         .bind(team_id)
+         .bind(format!("remote:{PERSON}/{BOB}"))
+         .fetch_one(services.database.pool())
+@@ -149,6 +149,16 @@ async fn a_remote_message_is_kept_shown_and_withdrawn_even_from_an_archived_team
+     assert_eq!(unread(&services, team_id).await, 1);
+     assert_eq!(teams.discard_remote(&owner, &bob, None).await.unwrap(), 1);
+     assert_eq!(unread(&services, team_id).await, 0);
++    sqlx::query("UPDATE teams SET archived_at = NULL WHERE id = ?")
++        .bind(team_id)
++        .execute(services.database.pool())
++        .await
++        .unwrap();
++    let handled = teams
++        .store_remote(&owner, team_id, message(first, "hello there"), None)
++        .await
++        .unwrap();
++    assert_eq!(handled.status, RemoteStoreStatus::AlreadyRead);
+ }
+ 
+ /// The order in which AionDX's Claude stream proxy looks for the stored mode, which decides whether it approves for the user.
+diff --git a/crates/aionui-db/src/database.rs b/crates/aionui-db/src/database.rs
+index 62190d711f363fe6c182eb67e7ec6f3b0a3ee44f..fea4ff9e50f0b3d87c9c5da7a19612a971a95a1e 100644
+--- a/crates/aionui-db/src/database.rs
++++ b/crates/aionui-db/src/database.rs
+@@ -456,7 +456,22 @@ async fn run_migrations_staged(pool: &SqlitePool) -> Result<(), DatabaseInitErro
+     result?;
+     ensure_hosted_chats(&mut conn)
+         .await
+-        .map_err(|e| DatabaseInitError::new("database.migration", DbError::Query(e)))
++        .map_err(|e| DatabaseInitError::new("database.migration", DbError::Query(e)))?;
++    // our own queries find these rows either way, so this never keeps the database shut
++    if let Err(error) = rest_remote_mail(&mut conn).await {
++        warn!(%error, "waiting mail from other PCs was not marked for older versions");
++    }
++    Ok(())
++}
++
++/// AionDX core-0042: waiting mail from another PC that an earlier build stored like any other gets its mark, see
++/// `SqliteTeamRepository::write_message`.
++async fn rest_remote_mail(conn: &mut sqlx::SqliteConnection) -> Result<(), sqlx::Error> {
++    sqlx::query("UPDATE mailbox SET read = 2 WHERE read = 0 AND from_agent_id GLOB ? || '*'")
++        .bind(aionui_common::remote_delivery::REMOTE_SENDER_PREFIX)
++        .execute(conn)
++        .await?;
++    Ok(())
+ }
+ 
+ /// AionDX core-0043: the chats that hold what another person's team wrote, see `IConversationRepository::mark_hosted`. Not a numbered
+diff --git a/crates/aionui-db/src/models/team.rs b/crates/aionui-db/src/models/team.rs
+index bb1aa7dbfefe2443130f86521d8711ad0e0a1a25..64e0b90e44586e531b74682dcd25b894bb435cbe 100644
+--- a/crates/aionui-db/src/models/team.rs
++++ b/crates/aionui-db/src/models/team.rs
+@@ -27,7 +27,7 @@ pub struct TeamRow {
+ /// Row mapping for the `mailbox` table.
+ ///
+ /// Represents an inter-agent message within a team.
+-/// The `read` column tracks whether the message has been consumed.
++/// The `read` column tracks whether the message has been consumed: 1 if so, 0 if not, 2 if not and it came from another PC.
+ #[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
+ pub struct MailboxMessageRow {
+     pub id: String,
+diff --git a/crates/aionui-db/src/repository/sqlite_diagnostics.rs b/crates/aionui-db/src/repository/sqlite_diagnostics.rs
+index 43d755145c82662ffde3095cbfd106afcf9a3285..a9d29918391c8656a4a8bbe8be67ef166b271493 100644
+--- a/crates/aionui-db/src/repository/sqlite_diagnostics.rs
++++ b/crates/aionui-db/src/repository/sqlite_diagnostics.rs
+@@ -656,10 +656,10 @@ impl SqliteFeedbackDiagnosticsRepository {
+         .await?;
+ 
+         let mailbox_rows = sqlx::query(
+-            "SELECT type, read, COUNT(*) AS count, MAX(created_at) AS last_created_at \
++            "SELECT type, read = 1 AS read, COUNT(*) AS count, MAX(created_at) AS last_created_at \
+              FROM mailbox \
+              WHERE team_id = ? \
+-             GROUP BY type, read",
++             GROUP BY type, read = 1",
+         )
+         .bind(&team_id)
+         .fetch_all(&self.pool)
+diff --git a/crates/aionui-db/src/repository/sqlite_team.rs b/crates/aionui-db/src/repository/sqlite_team.rs
+index 3be4710e2101a92bfe021e943d92f077f4274654..199cad9e231ea16eed203eb481c0659ceb4b0e96 100644
+--- a/crates/aionui-db/src/repository/sqlite_team.rs
++++ b/crates/aionui-db/src/repository/sqlite_team.rs
+@@ -1,5 +1,5 @@
+ use aionui_common::now_ms;
+-use aionui_common::remote_delivery::ModeChange;
++use aionui_common::remote_delivery::{ModeChange, REMOTE_SENDER_PREFIX};
+ use sqlx::SqlitePool;
+ 
+ use crate::error::DbError;
+@@ -175,7 +175,14 @@ impl ITeamRepository for SqliteTeamRepository {
+ 
+     // ── Mailbox ──────────────────────────────────────────────────────
+ 
++    // AionDX core-0042: what waits here has `read` 0, or 2 for mail from another PC. An AionDX without that feature only gives out
++    // rows with 0 and takes any other value as read, so it never hands an agent such mail unchecked. It still waits after an update.
+     async fn write_message(&self, user_id: &str, row: &MailboxMessageRow) -> Result<(), DbError> {
++        let read = match row.read {
++            true => 1,
++            false if row.from_agent_id.starts_with(REMOTE_SENDER_PREFIX) => 2,
++            false => 0,
++        };
+         let result = sqlx::query(
+             "INSERT INTO mailbox \
+                 (id, team_id, to_agent_id, from_agent_id, type, content, summary, files, read, created_at) \
+@@ -190,7 +197,7 @@ impl ITeamRepository for SqliteTeamRepository {
+         .bind(&row.content)
+         .bind(&row.summary)
+         .bind(&row.files)
+-        .bind(row.read)
++        .bind(read)
+         .bind(row.created_at)
+         .bind(&row.team_id)
+         .bind(user_id)
+@@ -218,9 +225,9 @@ impl ITeamRepository for SqliteTeamRepository {
+ 
+         let rows = sqlx::query_as::<_, MailboxMessageRow>(
+             "SELECT id, team_id, to_agent_id, from_agent_id, \
+-                    type, content, summary, files, read, created_at \
++                    type, content, summary, files, read = 1 AS read, created_at \
+              FROM mailbox \
+-             WHERE team_id = ? AND to_agent_id = ? AND read = 0 \
++             WHERE team_id = ? AND to_agent_id = ? AND read IN (0, 2) \
+                AND EXISTS (SELECT 1 FROM teams t WHERE t.id = mailbox.team_id AND t.user_id = ?) \
+              ORDER BY created_at ASC",
+         )
+@@ -233,7 +240,7 @@ impl ITeamRepository for SqliteTeamRepository {
+         if !rows.is_empty() {
+             sqlx::query(
+                 "UPDATE mailbox SET read = 1 \
+-                 WHERE team_id = ? AND to_agent_id = ? AND read = 0 \
++                 WHERE team_id = ? AND to_agent_id = ? AND read IN (0, 2) \
+                    AND EXISTS (SELECT 1 FROM teams t WHERE t.id = mailbox.team_id AND t.user_id = ?)",
+             )
+             .bind(team_id)
+@@ -255,9 +262,9 @@ impl ITeamRepository for SqliteTeamRepository {
+     ) -> Result<Vec<MailboxMessageRow>, DbError> {
+         let rows = sqlx::query_as::<_, MailboxMessageRow>(
+             "SELECT id, team_id, to_agent_id, from_agent_id, \
+-                    type, content, summary, files, read, created_at \
++                    type, content, summary, files, read = 1 AS read, created_at \
+              FROM mailbox \
+-             WHERE team_id = ? AND to_agent_id = ? AND read = 0 \
++             WHERE team_id = ? AND to_agent_id = ? AND read IN (0, 2) \
+                AND EXISTS (SELECT 1 FROM teams t WHERE t.id = mailbox.team_id AND t.user_id = ?) \
+              ORDER BY created_at ASC, id ASC",
+         )
+@@ -285,9 +292,9 @@ impl ITeamRepository for SqliteTeamRepository {
+             let placeholders = chunk.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+             let sql = format!(
+                 "SELECT id, team_id, to_agent_id, from_agent_id, \
+-                        type, content, summary, files, read, created_at \
++                        type, content, summary, files, read = 1 AS read, created_at \
+                  FROM mailbox \
+-                 WHERE team_id = ? AND to_agent_id = ? AND read = 0 \
++                 WHERE team_id = ? AND to_agent_id = ? AND read IN (0, 2) \
+                    AND id IN ({placeholders}) \
+                    AND EXISTS (SELECT 1 FROM teams t WHERE t.id = mailbox.team_id AND t.user_id = ?) \
+                  ORDER BY created_at ASC, id ASC"
+@@ -344,7 +351,7 @@ impl ITeamRepository for SqliteTeamRepository {
+         let rows = if let Some(limit) = limit {
+             sqlx::query_as::<_, MailboxMessageRow>(
+                 "SELECT id, team_id, to_agent_id, from_agent_id, \
+-                        type, content, summary, files, read, created_at \
++                        type, content, summary, files, read = 1 AS read, created_at \
+                  FROM mailbox \
+                  WHERE team_id = ? AND to_agent_id = ? \
+                    AND EXISTS (SELECT 1 FROM teams t WHERE t.id = mailbox.team_id AND t.user_id = ?) \
+@@ -360,7 +367,7 @@ impl ITeamRepository for SqliteTeamRepository {
+         } else {
+             sqlx::query_as::<_, MailboxMessageRow>(
+                 "SELECT id, team_id, to_agent_id, from_agent_id, \
+-                        type, content, summary, files, read, created_at \
++                        type, content, summary, files, read = 1 AS read, created_at \
+                  FROM mailbox \
+                  WHERE team_id = ? AND to_agent_id = ? \
+                    AND EXISTS (SELECT 1 FROM teams t WHERE t.id = mailbox.team_id AND t.user_id = ?) \
+@@ -378,7 +385,7 @@ impl ITeamRepository for SqliteTeamRepository {
+     async fn list_messages_by_team(&self, team_id: &str, limit: i64) -> Result<Vec<MailboxMessageRow>, DbError> {
+         let rows = sqlx::query_as::<_, MailboxMessageRow>(
+             "SELECT id, team_id, to_agent_id, from_agent_id, \
+-                    type, content, summary, files, read, created_at \
++                    type, content, summary, files, read = 1 AS read, created_at \
+              FROM mailbox \
+              WHERE team_id = ? \
+              ORDER BY created_at DESC \
+@@ -409,7 +416,7 @@ impl ITeamRepository for SqliteTeamRepository {
+         };
+         let sql = format!(
+             "SELECT id, team_id, to_agent_id, from_agent_id, \
+-                    type, content, summary, files, read, created_at \
++                    type, content, summary, files, read = 1 AS read, created_at \
+              FROM mailbox \
+              WHERE team_id = ? {cursor_clause}\
+              ORDER BY created_at {order}, id {order} \
+@@ -434,7 +441,7 @@ impl ITeamRepository for SqliteTeamRepository {
+             let placeholders: String = chunk.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+             let sql = format!(
+                 "SELECT id, team_id, to_agent_id, from_agent_id, \
+-                        type, content, summary, files, read, created_at \
++                        type, content, summary, files, read = 1 AS read, created_at \
+                  FROM mailbox \
+                  WHERE id IN ({placeholders}) \
+                  ORDER BY created_at DESC"
+diff --git a/crates/aionui-db/tests/remote_mail_rests.rs b/crates/aionui-db/tests/remote_mail_rests.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..1a95016effde5ae11b55ff44e9b94db44bfe35ca
+--- /dev/null
++++ b/crates/aionui-db/tests/remote_mail_rests.rs
+@@ -0,0 +1,194 @@
++//! AionDX core-0042: mail from another PC that waits here is never given out by an AionDX without that feature.
++
++use aionui_db::models::{MailboxMessageRow, TeamRow};
++use aionui_db::{
++    FeedbackDiagnosticsDbContext, FeedbackDiagnosticsProfile, FeedbackDiagnosticsRequest,
++    IFeedbackDiagnosticsRepository, ITeamRepository, PageDirection, SqliteFeedbackDiagnosticsRepository,
++    SqliteTeamRepository, init_database, init_database_memory,
++};
++use sqlx::SqlitePool;
++
++const USER: &str = "system_default_user";
++const REMOTE: &str = "remote:person/pc";
++
++async fn setup() -> (SqliteTeamRepository, aionui_db::Database) {
++    fill(init_database_memory().await.unwrap()).await
++}
++
++async fn fill(db: aionui_db::Database) -> (SqliteTeamRepository, aionui_db::Database) {
++    let repo = SqliteTeamRepository::new(db.pool().clone());
++    repo.create_team(&TeamRow {
++        id: "t1".into(),
++        user_id: USER.into(),
++        name: "Team".into(),
++        workspace: String::new(),
++        workspace_mode: "shared".into(),
++        agents: "[]".into(),
++        lead_agent_id: Some("a1".into()),
++        session_mode: None,
++        agents_version: "1.0.1".into(),
++        created_at: 1,
++        updated_at: 1,
++        project_id: None,
++        folder_id: None,
++    })
++    .await
++    .unwrap();
++    for (id, from, at) in [("local", "a2", 1), ("fed:1", REMOTE, 2), ("fed:2", REMOTE, 3)] {
++        write(&repo, id, from, at).await;
++    }
++    (repo, db)
++}
++
++async fn write(repo: &SqliteTeamRepository, id: &str, from: &str, created_at: i64) {
++    let row = MailboxMessageRow {
++        id: id.into(),
++        team_id: "t1".into(),
++        to_agent_id: "a1".into(),
++        from_agent_id: from.into(),
++        msg_type: "message".into(),
++        content: id.into(),
++        summary: None,
++        files: None,
++        read: false,
++        created_at,
++    };
++    repo.write_message(USER, &row).await.unwrap();
++}
++
++/// The two statements of 0.28.16's `read_unread_and_mark`; its other queries for waiting mail have the same condition.
++async fn older_version_gives_out(pool: &SqlitePool) -> Vec<String> {
++    let given = sqlx::query_scalar(
++        "SELECT id FROM mailbox WHERE team_id = 't1' AND to_agent_id = 'a1' AND read = 0 ORDER BY created_at",
++    )
++    .fetch_all(pool)
++    .await
++    .unwrap();
++    sqlx::query("UPDATE mailbox SET read = 1 WHERE team_id = 't1' AND to_agent_id = 'a1' AND read = 0")
++        .execute(pool)
++        .await
++        .unwrap();
++    given
++}
++
++async fn marks(pool: &SqlitePool) -> Vec<i64> {
++    sqlx::query_scalar("SELECT read FROM mailbox ORDER BY created_at")
++        .fetch_all(pool)
++        .await
++        .unwrap()
++}
++
++fn ids(rows: &[MailboxMessageRow]) -> Vec<&str> {
++    assert!(rows.iter().all(|row| !row.read), "what waits is not read");
++    rows.iter().map(|row| row.id.as_str()).collect()
++}
++
++async fn waiting(repo: &SqliteTeamRepository) -> Vec<String> {
++    let rows = repo.peek_unread(USER, "t1", "a1").await.unwrap();
++    ids(&rows).into_iter().map(str::to_owned).collect()
++}
++
++#[tokio::test]
++async fn an_older_version_never_gives_out_mail_from_another_pc_and_it_still_waits_afterwards() {
++    let (repo, db) = setup().await;
++    assert_eq!(marks(db.pool()).await, [0, 2, 2]);
++    assert_eq!(waiting(&repo).await, ["local", "fed:1", "fed:2"]);
++
++    assert_eq!(older_version_gives_out(db.pool()).await, ["local"]);
++
++    assert_eq!(waiting(&repo).await, ["fed:1", "fed:2"]);
++    let all = ["local", "fed:1", "fed:2"].map(str::to_owned);
++    let some = repo.peek_unread_by_ids(USER, "t1", "a1", &all).await.unwrap();
++    assert_eq!(ids(&some), ["fed:1", "fed:2"]);
++}
++
++#[tokio::test]
++async fn every_list_says_what_is_read() {
++    let (repo, _db) = setup().await;
++    repo.mark_read_batch(USER, "t1", &["fed:1".into()]).await.unwrap();
++
++    let all = ["local", "fed:1", "fed:2"].map(str::to_owned);
++    let page = PageDirection::Asc;
++    for (list, rows) in [
++        ("history", repo.get_history(USER, "t1", "a1", None).await.unwrap()),
++        ("last", repo.get_history(USER, "t1", "a1", Some(9)).await.unwrap()),
++        ("team", repo.list_messages_by_team("t1", 9).await.unwrap()),
++        (
++            "page",
++            repo.list_messages_by_team_paged("t1", None, page, 9).await.unwrap(),
++        ),
++        ("ids", repo.list_messages_by_ids(&all).await.unwrap()),
++    ] {
++        let mut read: Vec<_> = rows.iter().map(|row| (row.id.as_str(), row.read)).collect();
++        read.sort();
++        assert_eq!(read, [("fed:1", true), ("fed:2", false), ("local", false)], "{list}");
++    }
++    assert_eq!(waiting(&repo).await, ["local", "fed:2"]);
++}
++
++#[tokio::test]
++async fn what_is_read_is_read_for_every_version() {
++    let (repo, db) = setup().await;
++    repo.mark_read_batch(USER, "t1", &["fed:1".into()]).await.unwrap();
++    let taken = repo.read_unread_and_mark(USER, "t1", "a1").await.unwrap();
++    assert_eq!(ids(&taken), ["local", "fed:2"]);
++
++    assert_eq!(waiting(&repo).await, Vec::<String>::new());
++    assert!(repo.read_unread_and_mark(USER, "t1", "a1").await.unwrap().is_empty());
++    assert_eq!(marks(db.pool()).await, [1, 1, 1]);
++}
++
++#[tokio::test]
++async fn a_row_an_earlier_build_wrote_still_waits() {
++    let (repo, db) = setup().await;
++    sqlx::query("UPDATE mailbox SET read = 0 WHERE id = 'fed:1'")
++        .execute(db.pool())
++        .await
++        .unwrap();
++    assert_eq!(waiting(&repo).await, ["local", "fed:1", "fed:2"]);
++    let taken = repo.read_unread_and_mark(USER, "t1", "a1").await.unwrap();
++    assert_eq!(ids(&taken), ["local", "fed:1", "fed:2"]);
++    assert_eq!(waiting(&repo).await, Vec::<String>::new());
++}
++
++#[tokio::test]
++async fn a_start_gives_the_rows_of_an_earlier_build_their_mark() {
++    let dir = tempfile::tempdir().unwrap();
++    let path = dir.path().join("test.db");
++    let (repo, db) = fill(init_database(&path).await.unwrap()).await;
++    repo.mark_read_batch(USER, "t1", &["fed:2".into()]).await.unwrap();
++    sqlx::query("UPDATE mailbox SET read = 0 WHERE id = 'fed:1'")
++        .execute(db.pool())
++        .await
++        .unwrap();
++    db.close().await;
++
++    let db = init_database(&path).await.unwrap();
++    assert_eq!(marks(db.pool()).await, [0, 2, 1]);
++    assert_eq!(older_version_gives_out(db.pool()).await, ["local"]);
++    let repo = SqliteTeamRepository::new(db.pool().clone());
++    assert_eq!(waiting(&repo).await, ["fed:1"]);
++    db.close().await;
++}
++
++#[tokio::test]
++async fn the_diagnostics_count_it_as_unread() {
++    let (repo, db) = setup().await;
++    repo.mark_read_batch(USER, "t1", &["fed:1".into()]).await.unwrap();
++    let request = FeedbackDiagnosticsRequest {
++        user_id: USER.into(),
++        profiles: vec![FeedbackDiagnosticsProfile::AgentTeam],
++        context: FeedbackDiagnosticsDbContext {
++            team_id: Some("t1".into()),
++            ..Default::default()
++        },
++    };
++    let report = SqliteFeedbackDiagnosticsRepository::new(db.pool().clone())
++        .collect_feedback_diagnostics(&request)
++        .await
++        .unwrap();
++    let mailbox = &report.profiles[0].data["mailbox"];
++    assert_eq!(mailbox["unread_count"], 2, "{mailbox}");
++    assert_eq!(mailbox["by_type"]["message:unread"]["count"], 2, "{mailbox}");
++    assert_eq!(mailbox["by_type"]["message:read"]["count"], 1, "{mailbox}");
++}

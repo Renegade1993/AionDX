@@ -1,0 +1,439 @@
+diff --git a/crates/aionui-ai-agent/src/manager/aionrs/agent_test.rs b/crates/aionui-ai-agent/src/manager/aionrs/agent_test.rs
+index 82b62142628573e529261e21177f352a51088c84..56a48b18cfd5474298ab1b90c80d3f5c7faa97fe 100644
+--- a/crates/aionui-ai-agent/src/manager/aionrs/agent_test.rs
++++ b/crates/aionui-ai-agent/src/manager/aionrs/agent_test.rs
+@@ -316,6 +316,7 @@ async fn a_yes_to_a_teammate_that_wont_ask_is_noted() {
+             description: format!("MCP aionui-team/team_spawn_agent: {input}"),
+             questions: None,
+             command_type: None,
++            raw_input: None,
+             options: Vec::new(),
+         });
+         agent.confirm("m", "call", serde_json::json!({ "value": answer }), false).unwrap();
+diff --git a/crates/aionui-ai-agent/src/session_agent.rs b/crates/aionui-ai-agent/src/session_agent.rs
+index bf359ed2211e3e0c2b01096ff7fdd75391937888..cc2e6dcd8a0b5f787433af56031039cc95997264 100644
+--- a/crates/aionui-ai-agent/src/session_agent.rs
++++ b/crates/aionui-ai-agent/src/session_agent.rs
+@@ -9452,6 +9452,7 @@ mod pump_tests {
+                         tool_name: "Bash".into(),
+                         questions: None,
+                         input: None,
++                        warning: None,
+                     });
+                 asks.into_iter().collect()
+             }
+diff --git a/crates/aionui-app/src/router/team_conversation_adapters.rs b/crates/aionui-app/src/router/team_conversation_adapters.rs
+index 29cc91204a2dfedae597285862acca2220187b99..f9a77bc7b395a9877b5b3fc51220771b69cbdaeb 100644
+--- a/crates/aionui-app/src/router/team_conversation_adapters.rs
++++ b/crates/aionui-app/src/router/team_conversation_adapters.rs
+@@ -5,6 +5,7 @@ use aionui_api_types::{
+     AssistantConversationRequest, CreateConversationRequest, GetConfigOptionsResponse, McpRuntimeSnapshot,
+     SetConfigOptionRequest, SetConfigOptionResponse, TeamMcpSelection,
+ };
++use aionui_common::mode_not_chosen::ModeNotChosen;
+ use aionui_common::AgentType;
+ use aionui_common::member_slots::MayHave;
+ use aionui_common::seat_terms::{Changed, SeatTerms};
+@@ -1019,12 +1020,12 @@ impl TeamConversationProvisioningPort for TeamConversationAdapters {
+         conversation_id: &str,
+         mode: &str,
+         _task_manager: &Arc<dyn IWorkerTaskManager>,
+-    ) -> Result<(), TeamError> {
++    ) -> Result<(), ModeNotChosen<TeamError>> {
+         let user_id = self.require_owner_user_id(conversation_id).await?;
+         self.conversation_service
+             .choose_member_mode(&user_id, conversation_id, mode)
+             .await
+-            .map_err(map_conversation_update_error)
++            .map_err(|error| error.map(map_conversation_update_error))
+     }
+ 
+     async fn may_be_mode_option(&self, conversation_id: &str, option_id: &str) -> Result<bool, TeamError> {
+diff --git a/crates/aionui-common/src/lib.rs b/crates/aionui-common/src/lib.rs
+index 207685511fd9b76d03f34c58f8214a53c4296612..c89420ea9efc33f2d2a239184bb518128a0691ff 100644
+--- a/crates/aionui-common/src/lib.rs
++++ b/crates/aionui-common/src/lib.rs
+@@ -7,6 +7,7 @@ pub mod hosted_mode;
+ pub mod job_mode;
+ pub mod member_slots;
+ pub mod mode_level;
++pub mod mode_not_chosen;
+ pub mod remote_delivery;
+ pub mod remote_member;
+ pub mod seat_terms;
+diff --git a/crates/aionui-common/src/mode_not_chosen.rs b/crates/aionui-common/src/mode_not_chosen.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..056f2fb9992ebcdb9d927384c21e9590d48dd446
+--- /dev/null
++++ b/crates/aionui-common/src/mode_not_chosen.rs
+@@ -0,0 +1,31 @@
++//! AionDX core-0047 with core-0049: why a chat didn't get the mode picked for it. A team tells its members apart by this.
++
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub enum ModeNotChosen<E> {
++    /// The running agent didn't take it. Nothing has changed.
++    Refused(E),
++    /// It couldn't be saved, so the next start is in the old one.
++    NotSaved(E),
++}
++
++impl<E> ModeNotChosen<E> {
++    pub fn into_inner(self) -> E {
++        match self {
++            Self::Refused(error) | Self::NotSaved(error) => error,
++        }
++    }
++
++    pub fn map<F>(self, to: impl FnOnce(E) -> F) -> ModeNotChosen<F> {
++        match self {
++            Self::Refused(error) => ModeNotChosen::Refused(to(error)),
++            Self::NotSaved(error) => ModeNotChosen::NotSaved(to(error)),
++        }
++    }
++}
++
++/// What fails on the way without the agent having refused.
++impl<E> From<E> for ModeNotChosen<E> {
++    fn from(error: E) -> Self {
++        Self::NotSaved(error)
++    }
++}
+diff --git a/crates/aionui-conversation/src/service.rs b/crates/aionui-conversation/src/service.rs
+index ac55b113358cfeb1f729f2324948d76a5e46c28d..8cee3eb493bd698afa69c8471200c1ed3ecb1a07 100644
+--- a/crates/aionui-conversation/src/service.rs
++++ b/crates/aionui-conversation/src/service.rs
+@@ -5919,7 +5919,7 @@ impl ConversationService {
+             .ok_or_else(|| ConversationError::NotFound { id: id.to_owned() })?;
+         reject_deprecated_runtime_row(&existing)?;
+         let agent_type: AgentType = string_to_enum(&existing.r#type)?;
+-        let mut extra: serde_json::Value = serde_json::from_str(&existing.extra)
++        let extra: serde_json::Value = serde_json::from_str(&existing.extra)
+             .map_err(|e| ConversationError::internal(format!("Invalid extra JSON: {e}")))?;
+         let team_id = team_id_from_extra(&existing.extra);
+         let source: Option<ConversationSource> = existing
+diff --git a/crates/aionui-conversation/src/service_ops.rs b/crates/aionui-conversation/src/service_ops.rs
+index 632b6209c9671fc2a7451fb552f632a2090cbf4c..505525208a1a72bef07e40b1abe149e7f6d00ace 100644
+--- a/crates/aionui-conversation/src/service_ops.rs
++++ b/crates/aionui-conversation/src/service_ops.rs
+@@ -17,6 +17,7 @@ use aionui_api_types::{
+     SideQuestionRequest, SideQuestionResponse, SlashCommandItem, WorkspaceBrowseQuery, WorkspaceEntry,
+ };
+ use aionui_common::hosted_mode::HOSTED_COMMANDS;
++use aionui_common::mode_not_chosen::ModeNotChosen;
+ use aionui_common::teammate_yes::after_users_choice;
+ use aionui_common::{AgentKillReason, AgentType, ErrorChain, job_mode, mode_freedom};
+ use aionui_db::SaveRuntimeStateParams;
+@@ -366,7 +367,8 @@ impl ConversationService {
+         conversation_id: &str,
+         mode: &str,
+         for_team: bool,
+-    ) -> Result<Option<SetConfigOptionResponse>, ConversationError> {
++    ) -> Result<Option<SetConfigOptionResponse>, ModeNotChosen<ConversationError>> {
++        let refused = |error: AgentError| ModeNotChosen::Refused(ConversationError::from(error));
+         let _change = self.runtime_state().mode_change(conversation_id).await;
+         let agent = if for_team {
+             self.task_manager().get_task(conversation_id)
+@@ -387,10 +389,10 @@ impl ConversationService {
+             None => None,
+             // a team has one mode for all its members, and this takes the names of other agents' modes too
+             Some(AgentInstance::Aionrs(agent)) if for_team => {
+-                agent.set_mode(mode).await?;
++                agent.set_mode(mode).await.map_err(refused)?;
+                 None
+             }
+-            Some(agent) => Some(agent.set_config_option("mode", mode).await?),
++            Some(agent) => Some(agent.set_config_option("mode", mode).await.map_err(refused)?),
+         };
+         let taken = answer.as_ref().and_then(|answer| mode_to_save(answer, mode.trim()));
+         if job.is_some() && !for_team && taken.is_none() {
+@@ -398,8 +400,6 @@ impl ConversationService {
+             return Ok(answer);
+         }
+         job_mode::clear(conversation_id);
+-        // While `_change` is held, so two quick choices are noted in the order the agent took them.
+-        self.note_users_choice(user_id, conversation_id, mode).await;
+         if for_team {
+             self.update_extra(user_id, conversation_id, serde_json::json!({ "session_mode": mode }))
+                 .await?;
+@@ -423,8 +423,11 @@ impl ConversationService {
+             {
+                 warn!(conversation_id, error = %ErrorChain(&error), "The agent couldn't be put back into its old mode");
+             }
+-            return Err(error);
++            return Err(error.into());
+         }
++        // Only now, as one that couldn't be saved isn't the chat's. Still while `_change` is held, so two quick choices are noted in the order
++        // the agent took them.
++        self.note_users_choice(user_id, conversation_id, mode).await;
+         Ok(answer)
+     }
+ 
+@@ -434,7 +437,7 @@ impl ConversationService {
+         user_id: &str,
+         conversation_id: &str,
+         mode: &str,
+-    ) -> Result<(), ConversationError> {
++    ) -> Result<(), ModeNotChosen<ConversationError>> {
+         self.choose_mode(user_id, conversation_id, mode, true).await.map(|_| ())
+     }
+ 
+@@ -480,6 +483,7 @@ impl ConversationService {
+         let answer = if is_mode {
+             self.choose_mode(user_id, conversation_id, &req.value, false)
+                 .await
++                .map_err(ModeNotChosen::into_inner)
+                 .and_then(|answer| {
+                     answer.ok_or_else(|| ConversationError::ActiveAgentNotFound {
+                         conversation_id: conversation_id.to_owned(),
+diff --git a/crates/aionui-conversation/src/service_test.rs b/crates/aionui-conversation/src/service_test.rs
+index 7688330a30c0cc84d22d66df243911ec257ea605..5925ebacf15420a6768246be3ca951f372ac7dcf 100644
+--- a/crates/aionui-conversation/src/service_test.rs
++++ b/crates/aionui-conversation/src/service_test.rs
+@@ -1284,6 +1284,7 @@ async fn clear_acp_context_anchor_drops_only_the_resume_anchor() {
+         runtime_state_saves: Mutex::new(Vec::new()),
+         session_id: Mutex::new(Some("session-to-clear".to_owned())),
+         runtime_state: Mutex::new(Some(runtime_state.clone())),
++        refuses_saves: AtomicBool::new(false),
+         keep_saves: false,
+     });
+     let (service, _broadcaster, _repo, _task_manager) = make_service_with_resolver_and_acp_session_repo(
+diff --git a/crates/aionui-conversation/src/service_test/job_run_mode_test.rs b/crates/aionui-conversation/src/service_test/job_run_mode_test.rs
+index 3900812efe4fff1bae32f7a277d49bf730b116ac..ce6dac16ba679d97b4b42648196e7bacd1da705b 100644
+--- a/crates/aionui-conversation/src/service_test/job_run_mode_test.rs
++++ b/crates/aionui-conversation/src/service_test/job_run_mode_test.rs
+@@ -1,5 +1,6 @@
+ //! AionDX core-0049: a scheduled job's mode holds for its run only, and is never the chat's stored one.
+ 
++use aionui_common::mode_not_chosen::ModeNotChosen;
+ use aionui_common::{job_mode, now_ms};
+ 
+ use crate::service::ConversationAgentTurnOutcome;
+@@ -285,7 +286,7 @@ async fn a_mode_the_user_chooses_during_a_run_stays() {
+ /// back after it.
+ #[tokio::test]
+ async fn a_choice_during_a_run_that_cannot_be_saved_leaves_the_chats_own_mode() {
+-    let run = Run::start(|_| {}).await;
++    let mut run = Run::start(|_| {}).await;
+     run.sessions.refuses_saves.store(true, Ordering::SeqCst);
+     let choice = SetConfigOptionRequest {
+         value: "acceptEdits".into(),
+@@ -297,7 +298,7 @@ async fn a_choice_during_a_run_that_cannot_be_saved_leaves_the_chats_own_mode()
+     assert_eq!(run.agent.mode_now(), JOB);
+     assert_eq!(job_mode::running(&run.chat).as_deref(), Some(JOB));
+     run.agent.go_on.notify_one();
+-    run.turn.await.unwrap().unwrap();
++    (&mut run.turn).await.unwrap().unwrap();
+     assert_eq!(run.agent.mode_now(), "default");
+     run.assert_nothing_stored();
+ }
+@@ -305,7 +306,7 @@ async fn a_choice_during_a_run_that_cannot_be_saved_leaves_the_chats_own_mode()
+ /// An agent that doesn't say whether it took the pick may still be in the job's mode, so that isn't stored and the chat's own comes back.
+ #[tokio::test]
+ async fn a_choice_during_a_run_that_is_not_confirmed_leaves_the_chats_own_mode() {
+-    let run = Run::start(|agent| agent.unsure_of = Some("acceptEdits")).await;
++    let mut run = Run::start(|agent| agent.unsure_of = Some("acceptEdits")).await;
+     let choice = SetConfigOptionRequest {
+         value: "acceptEdits".into(),
+     };
+@@ -315,7 +316,7 @@ async fn a_choice_during_a_run_that_is_not_confirmed_leaves_the_chats_own_mode()
+         .unwrap();
+     assert_eq!(job_mode::running(&run.chat).as_deref(), Some(JOB));
+     run.agent.go_on.notify_one();
+-    run.turn.await.unwrap().unwrap();
++    (&mut run.turn).await.unwrap().unwrap();
+     assert_eq!(run.agent.mode_now(), "default");
+     run.assert_nothing_stored();
+ }
+@@ -422,7 +423,7 @@ async fn of_two_quick_choices_the_last_one_is_noted() {
+             let (svc, chat) = (svc.clone(), chat.clone());
+             tokio::spawn(async move {
+                 if for_team {
+-                    return svc.choose_member_mode("user_1", &chat, mode).await;
++                    return svc.choose_member_mode("user_1", &chat, mode).await.map_err(ModeNotChosen::into_inner);
+                 }
+                 let picked = SetConfigOptionRequest { value: mode.into() };
+                 svc.set_config_option("user_1", &chat, "mode", picked).await.map(|_| ())
+@@ -459,11 +460,37 @@ async fn a_mode_the_agent_refuses_is_not_noted() {
+     agent.slow_no = Some(JOB);
+     agent.answer.notify_one();
+     tasks.insert_agent(&chat, AgentInstance::Mock(Arc::new(agent)));
+-    svc.choose_member_mode("user_1", &chat, JOB).await.unwrap_err();
++    let refused = svc.choose_member_mode("user_1", &chat, JOB).await.unwrap_err();
++    assert!(matches!(refused, ModeNotChosen::Refused(_)), "{refused:?}");
+     let extra: serde_json::Value = serde_json::from_str(&get_row(&repo, "user_1", &chat).await.extra).unwrap();
+     assert_eq!(extra["aiondx_agreed_on_card"], "default");
+ }
+ 
++/// Nor is one that can't be saved, for the team or in the chat itself while a job runs in it.
++#[tokio::test]
++async fn a_mode_that_cannot_be_saved_is_not_noted() {
++    for for_team in [true, false] {
++        let run = Run::start(|_| {}).await;
++        let mark = json!({ "aiondx_agreed_on_card": "default" });
++        run.svc.update_extra("user_1", &run.chat, mark).await.unwrap();
++        run.sessions.refuses_saves.store(true, Ordering::SeqCst);
++        if for_team {
++            let chosen = run.svc.choose_member_mode("user_1", &run.chat, "acceptEdits").await;
++            assert!(matches!(chosen, Err(ModeNotChosen::NotSaved(_))), "{chosen:?}");
++        } else {
++            let value = "acceptEdits".to_owned();
++            let picked = SetConfigOptionRequest { value };
++            let chosen = run.svc.set_config_option("user_1", &run.chat, "mode", picked).await;
++            chosen.unwrap_err();
++        }
++        let row = run.svc.conversation_repo().get("user_1", &run.chat).await;
++        let extra: serde_json::Value = serde_json::from_str(&row.unwrap().unwrap().extra).unwrap();
++        assert_eq!(extra["aiondx_agreed_on_card"], "default", "for the team: {for_team}");
++        run.agent.go_on.notify_one();
++        run.turn.await.unwrap().unwrap();
++    }
++}
++
+ /// Without a running agent the member's next start takes it.
+ #[tokio::test]
+ async fn a_mode_for_the_team_is_stored_for_a_member_that_does_not_run() {
+diff --git a/crates/aionui-team/src/provisioning.rs b/crates/aionui-team/src/provisioning.rs
+index c8c616476caf6d8daefea50baae75d489aa5dade..ea11555f025c02f562b4fc2d625eb829b9628618 100644
+--- a/crates/aionui-team/src/provisioning.rs
++++ b/crates/aionui-team/src/provisioning.rs
+@@ -8,6 +8,7 @@ use aionui_api_types::{
+ use aionui_common::constants::AIONRS_RUNTIME_BACKEND;
+ use aionui_common::member_slots::MayHave;
+ use aionui_common::mode_level::{ModeLevel, known_mode_level};
++use aionui_common::mode_not_chosen::ModeNotChosen;
+ use aionui_common::remote_member::{HostedSeat, SeatPlan};
+ use aionui_common::seat_terms::{Changed, SeatTerms};
+ use aionui_common::teammate_yes::{AGREED_ON_CARD, KEEPS_MODE};
+@@ -282,14 +283,15 @@ pub trait TeamConversationProvisioningPort: Send + Sync {
+     /// AionDX core-0049: the team's mode for one member: its running agent takes it, and then it's stored for the member's next starts. Not
+     /// stored when the agent refuses. One change of a chat's mode at a time, together with what a scheduled job does to it: the default
+     /// has nothing that could get in between. The real one also notes the user's choice for a teammate they agreed to on a card
+-    /// (`teammate_yes::after_users_choice`), before it stores the mode.
++    /// (`teammate_yes::after_users_choice`), once the mode is stored.
+     async fn choose_mode(
+         &self,
+         conversation_id: &str,
+         mode: &str,
+         task_manager: &Arc<dyn IWorkerTaskManager>,
+-    ) -> Result<(), TeamError> {
+-        let refused = |error: aionui_ai_agent::AgentError| TeamError::InvalidRequest(error.to_string());
++    ) -> Result<(), ModeNotChosen<TeamError>> {
++        let refused =
++            |error: aionui_ai_agent::AgentError| ModeNotChosen::Refused(TeamError::InvalidRequest(error.to_string()));
+         match task_manager.get_task(conversation_id) {
+             None => {}
+             Some(AgentInstance::Aionrs(agent)) => agent.set_mode(mode).await.map_err(refused)?,
+@@ -299,7 +301,8 @@ pub trait TeamConversationProvisioningPort: Send + Sync {
+         }
+         self.patch_runtime_config(conversation_id, serde_json::json!({ "session_mode": mode }))
+             .await?;
+-        self.save_acp_runtime_mode(conversation_id, mode).await
++        self.save_acp_runtime_mode(conversation_id, mode).await?;
++        Ok(())
+     }
+ 
+     /// AionDX core-0049: whether an option of this chat's agent is, or may be, its permission mode. The default can't tell.
+@@ -1239,7 +1242,7 @@ impl TeamAgentProvisioner {
+         agent: &TeamAgent,
+         mode: &str,
+         task_manager: &Arc<dyn IWorkerTaskManager>,
+-    ) -> Result<(), TeamError> {
++    ) -> Result<(), ModeNotChosen<TeamError>> {
+         // AionDX core-0047: told and saved in the member's own words.
+         let mode = match agent.backend.as_str() {
+             AIONRS_RUNTIME_BACKEND => team_mode_for_aionrs(mode),
+diff --git a/crates/aionui-team/src/service.rs b/crates/aionui-team/src/service.rs
+index 96385da12dea3b7c27e3e146427c9bbfa29136e2..42a44555fef305ade22b7f8c98a1425431ea1c71 100644
+--- a/crates/aionui-team/src/service.rs
++++ b/crates/aionui-team/src/service.rs
+@@ -20,6 +20,7 @@ use aionui_api_types::{
+     TeamSteerAgentResponse, TeamToolContextResponse, TeamToolErrorCode, TeamToolErrorPayload, TeamToolTransport,
+     WebSocketMessage,
+ };
++use aionui_common::mode_not_chosen::ModeNotChosen;
+ use aionui_common::remote_delivery::RemoteDispatchGate;
+ use aionui_common::remote_member::{MemberLink, ProxyState};
+ use aionui_common::{AgentKillReason, ConversationStatus, TimestampMs, generate_id, now_ms};
+@@ -3936,20 +3937,30 @@ impl TeamSessionService {
+         let mut not_saved = Vec::new();
+         for agent in stopped.into_iter().chain(running) {
+             // core-0049: one after the other. Each takes its chat's own turn for this, and gives it back before the next one.
+-            if let Err(e) = provisioner.choose_mode(agent, mode, &self.task_manager).await {
+-                warn!(
++            match provisioner.choose_mode(agent, mode, &self.task_manager).await {
++                Ok(()) => {}
++                Err(ModeNotChosen::Refused(e)) => warn!(
+                     team_id,
+                     slot_id = %agent.slot_id,
+                     conversation_id = %agent.conversation_id,
+                     error = %e,
+-                    "failed to set or store the team's session mode for a member"
+-                );
+-                // A member whose chat was deleted has nothing that could start in the old one.
+-                let chat = self
+-                    .conversation_port
+-                    .conversation_name_and_extra(user_id, &agent.conversation_id);
+-                if !matches!(chat.await, Ok(None)) {
+-                    not_saved.push(agent.name.as_str());
++                    "failed to set session mode on agent"
++                ),
++                Err(ModeNotChosen::NotSaved(e)) => {
++                    warn!(
++                        team_id,
++                        slot_id = %agent.slot_id,
++                        conversation_id = %agent.conversation_id,
++                        error = %e,
++                        "failed to store the team's session mode for a member"
++                    );
++                    // A member whose chat was deleted has nothing that could start in the old one.
++                    let chat = self
++                        .conversation_port
++                        .conversation_name_and_extra(user_id, &agent.conversation_id);
++                    if !matches!(chat.await, Ok(None)) {
++                        not_saved.push(agent.name.as_str());
++                    }
+                 }
+             }
+             switch.done_with(&agent.conversation_id);
+diff --git a/crates/aionui-team/tests/session_service_integration.rs b/crates/aionui-team/tests/session_service_integration.rs
+index a92f9ad83779b0df71ce33450af6cfb3257abce1..ce51730fec68da78c07ba4a79b4b31225be0fe8e 100644
+--- a/crates/aionui-team/tests/session_service_integration.rs
++++ b/crates/aionui-team/tests/session_service_integration.rs
+@@ -25,6 +25,7 @@ use aionui_api_types::{
+     SetConfigOptionRequest, SetConfigOptionResponse, TeamAgentInput, TeamMcpSelection, TeamRunSource, WebSocketMessage,
+     assistant_mcp_binding_fingerprint,
+ };
++use aionui_common::mode_not_chosen::ModeNotChosen;
+ use aionui_common::member_slots::MayHave;
+ use aionui_common::seat_terms::{Changed, SeatTerms};
+ use aionui_common::{
+@@ -864,22 +865,25 @@ impl TeamConversationProvisioningPort for FakeConversationPorts {
+         self.patch_runtime_config(conversation_id, patch).await
+     }
+ 
+-    /// As the real one, without its turns: the agent, then the note about the user's choice, then what the next start takes.
++    /// As the real one, without its turns: the agent, then what the next start takes, then the note about the user's choice.
+     async fn choose_mode(
+         &self,
+         conversation_id: &str,
+         mode: &str,
+         task_manager: &Arc<dyn IWorkerTaskManager>,
+-    ) -> Result<(), aionui_team::TeamError> {
++    ) -> Result<(), ModeNotChosen<aionui_team::TeamError>> {
+         if let Some(agent) = task_manager.get_task(conversation_id) {
+             let taken = agent.set_config_option("mode", mode).await;
+-            taken.map_err(|error| aionui_team::TeamError::InvalidRequest(error.to_string()))?;
++            taken.map_err(|error| {
++                ModeNotChosen::Refused(aionui_team::TeamError::InvalidRequest(error.to_string()))
++            })?;
+         }
++        self.save_acp_runtime_mode(conversation_id, mode).await?;
+         let settings = self.repo.get_extra(conversation_id).unwrap_or_default();
+         if let Some(note) = aionui_common::teammate_yes::after_users_choice(&settings, mode) {
+             self.patch_runtime_config(conversation_id, note).await?;
+         }
+-        self.save_acp_runtime_mode(conversation_id, mode).await
++        Ok(())
+     }
+ 
+     async fn conversation_name_and_extra(

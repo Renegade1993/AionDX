@@ -5,7 +5,7 @@
  * driver. For tests that need the real app (React's own message box, its attachment state, the backend) and not
  * the DOM harness in tools\dx-harness. Nothing of the installed AionDX or its data is touched: its own
  * --user-data-dir, AIONUI_E2E_TEST (no single-instance lock), no per-user setup (AIONDX_NO_ACTIVATE), and the
- * aionui:// link handler key exported first and put back afterwards.
+ * aionui:// link handler put back to the user's own value afterwards (tools\protocol-handler.js; close() throws if it can't).
  *
  *   const { launch } = require('./live-app');
  *   const app = await launch({ port: 9557, deadlineMs: 240000 });
@@ -13,7 +13,7 @@
  *   await app.key('z', { ctrl: true });       // a real key press through the browser's input path
  *   await app.type('hello');                  // Input.insertText
  *   await app.firstRunDone();                 // waits out the first-run setup and its one page reload; call before making anything
- *   await app.close();                        // kills the process tree, restores the registry key
+ *   await app.close();                        // kills the process tree, restores the link handler (throws if it can't)
  *
  * Every launch has a hard deadline (deadlineMs, default 300 s): the process tree is killed when it passes.
  */
@@ -24,9 +24,10 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 
+const { createGuard } = require('./protocol-handler');
+
 const ROOT = path.join(__dirname, '..');
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const reg = (args) => spawnSync('reg.exe', args, { encoding: 'utf8', windowsHide: true, timeout: 15000 });
 
 /** tools\hidden-run.exe, compiled from hidden-run.cs when it is missing or older than its source. Null when it cannot be built (the app then shows). */
 function hiddenRun() {
@@ -42,16 +43,45 @@ function hiddenRun() {
   } catch (e) { return null; }
 }
 
+/** The processes whose command line names this profile: pid, parent, name, start time. For the messages below only; nothing is ended by it. */
+function profileProcesses(profile) {
+  const r = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
+    "Get-CimInstance Win32_Process | ? { $_.CommandLine -and $_.CommandLine.Contains($env:LIVE_APP_PROFILE) -and $_.ProcessId -ne $PID } | % { '{0} parent {1} {2} since {3:HH:mm:ss}' -f $_.ProcessId, $_.ParentProcessId, $_.Name, $_.CreationDate }"],
+  { windowsHide: true, timeout: 45000, encoding: 'utf8', env: Object.assign({}, process.env, { LIVE_APP_PROFILE: profile, PSModulePath: '' }) });
+  if (r.error || r.status !== 0) return ['(the process list failed: ' + ((r.error && r.error.message) || String(r.stderr).slice(0, 200)) + ')'];
+  return String(r.stdout).split(/\r?\n/).filter(Boolean);
+}
+/** What the debugging port says: closed, silent, or the pages it lists. */
+async function portState(port) {
+  try {
+    const l = await (await fetch('http://127.0.0.1:' + port + '/json', { signal: AbortSignal.timeout(3000) })).json();
+    return 'answers with ' + l.length + ' target(s): ' + JSON.stringify(l.map((x) => x.type + ' ' + String(x.url).slice(-80))).slice(0, 400);
+  } catch (e) { return e.name === 'TimeoutError' ? 'open but silent' : 'closed (' + ((e.cause && e.cause.code) || e.message) + ')'; }
+}
+/** Copies the log files of a failed start (the folder in AIONDX_LOG_DIR, and *.log under the profile and the made-up app data) to dest. */
+function keepLogs(dest, dirs) {
+  let n = 0;
+  const walk = (dir, to, all, depth) => {
+    let list; try { list = fs.readdirSync(dir, { withFileTypes: true }); } catch (e) { return; }
+    for (const e of list) {
+      const from = path.join(dir, e.name);
+      if (e.isDirectory()) { if (depth < 8 && !/^(Cache|Code Cache|GPUCache|node_modules|runtime|builtin-skills)$/.test(e.name)) walk(from, path.join(to, e.name), all, depth + 1); }
+      else if (all || /\.(log|dmp)$|^LOG(\.old)?$/i.test(e.name)) { try { fs.mkdirSync(to, { recursive: true }); fs.copyFileSync(from, path.join(to, e.name)); n++; } catch (x) { /* still held */ } }
+    }
+  };
+  for (const [name, dir, all] of dirs) if (dir) walk(dir, path.join(dest, name), all, 0);
+  return n;
+}
+
 async function launch(opts) {
   opts = opts || {};
-  const stage = opts.stage || path.join(ROOT, 'vendor', 'release', 'stage', 'AionDX');
+  const stage = path.resolve(opts.stage || path.join(ROOT, 'vendor', 'release', 'stage', 'AionDX'));
   const exe = path.join(stage, opts.exeName || 'AionDX.exe');
   const port = opts.port || 9557;
   const profile = opts.profile || path.join(os.tmpdir(), 'aiondx-live-profile');
-  const regBackup = path.join(os.tmpdir(), 'aiondx-live-aionui-protocol.reg');
   if (!fs.existsSync(exe)) throw new Error('no app at ' + exe);
-  const hadKey = reg(['query', 'HKCU\\Software\\Classes\\aionui']).status === 0;
-  if (hadKey) reg(['export', 'HKCU\\Software\\Classes\\aionui', regBackup, '/y']);
+  const guard = createGuard();
+  const handler = guard.begin(exe);
   if (!opts.keepProfile) fs.rmSync(profile, { recursive: true, force: true });
   fs.mkdirSync(profile, { recursive: true });
   // The app scans every drive for chats kept on one, and would take in and write back to the user's real packages (November 16th,
@@ -75,28 +105,82 @@ async function launch(opts) {
     : spawn(exe, appArgs, { env, stdio: 'ignore', windowsHide: true, detached: false });
   let closed = false;
   let deadline = null;
+  const started = Date.now();
+  const killApp = () => {
+    if (!child.pid) return;
+    const t = Date.now(), r = spawnSync('taskkill.exe', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true, timeout: 20000 });
+    if (r.error) console.log('live-app: taskkill gave up after ' + (Date.now() - t) + ' ms: ' + r.error.message);   // the job object of hidden-run may still end them
+  };
+  // taskkill returns before the last process is gone. A start on the same profile right after that met what was left of the old app (December 22nd, 2026).
+  const waitGone = async () => {
+    const lock = path.join(profile, 'lockfile'), t = Date.now();
+    let left = [];
+    do {
+      left = [];
+      if (child.pid && child.exitCode === null && child.signalCode === null) left.push('its process ' + child.pid);
+      if (fs.existsSync(lock)) left.push('the profile\'s lockfile');
+      const p = await portState(port); if (!p.startsWith('closed')) left.push('the debugging port ' + port);
+      if (!left.length) return;
+      await sleep(100);
+    } while (Date.now() - t < 15000);
+    console.log('live-app: 15 s after the app was ended, still there: ' + left.join(', ') + '; processes: ' + (profileProcesses(profile).join(' | ') || 'none'));
+  };
+  let handlerDone = false;
+  const putHandlerBack = () => {
+    if (handlerDone) return;
+    try { guard.end(handler); handlerDone = true; }
+    catch (e) {
+      console.error('live-app: !!! ' + e.message);
+      process.exitCode = 1;
+      process.once('exit', () => { process.exitCode = 1; });   // a test that swallows this and calls process.exit(0) still fails
+      throw e;
+    }
+  };
+  // A test that dies, exits or is interrupted without close() still ends the app and puts the handler back (a failed try is
+  // made once more here). The app goes first: it registers itself while starting.
+  const onExit = () => { if (!closed) killApp(); try { putHandlerBack(); } catch (e) { /* printed above */ } };
+  process.once('exit', onExit);
+  for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP', 'SIGBREAK']) {
+    if (!process.listenerCount(sig)) process.once(sig, () => process.exit(130));   // without a listener, node ends on it with no 'exit'
+  }
   const close = async () => {
     if (closed) return;
     closed = true;
     clearTimeout(deadline);        // a test that opens a second app must not be ended by the first one's deadline
-    try { if (child.pid) spawnSync('taskkill.exe', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true, timeout: 20000 }); } catch (e) { /* gone */ }
-    try { if (hadKey && fs.existsSync(regBackup)) reg(['import', regBackup]); else if (!hadKey) reg(['delete', 'HKCU\\Software\\Classes\\aionui', '/f']); } catch (e) { /* best effort */ }
+    killApp();
+    await waitGone();
+    putHandlerBack();
+    process.removeListener('exit', onExit);
   };
-  deadline = setTimeout(() => { console.log('live-app: deadline passed, killing the app'); close().then(() => process.exit(3)); }, opts.deadlineMs || 300000);
+  deadline = setTimeout(() => { console.log('live-app: deadline passed, killing the app'); close().catch(() => {}).then(() => process.exit(3)); }, opts.deadlineMs || 300000);
   if (deadline.unref) deadline.unref();
-  child.on('error', () => { closed = true; });
+  child.on('error', () => { closed = true; try { putHandlerBack(); process.removeListener('exit', onExit); } catch (e) { /* printed; tried again on exit */ } });
 
   let page = null;
-  for (let i = 0; i < 240 && !page; i++) {
+  const until = Date.now() + (opts.pageMs || 120000);
+  while (!page && Date.now() < until && !(child.exitCode !== null || child.signalCode !== null)) {   // an app that has quit opens no page any more
     try {
-      const list = await (await fetch('http://127.0.0.1:' + port + '/json')).json();
+      const list = await (await fetch('http://127.0.0.1:' + port + '/json', { signal: AbortSignal.timeout(5000) })).json();
       page = list.find((x) => x.type === 'page' && /index\.html/.test(x.url));
     } catch (e) { /* not up yet */ }
     if (!page) await sleep(500);
   }
-  if (!page) { await close(); throw new Error('the app never opened a page on the debugging port'); }
+  if (!page) {
+    // Enough to tell an app that quit, one that hangs and one that never got its port apart, and the logs, before the next start wipes them.
+    const alive = child.exitCode === null && child.signalCode === null;
+    const what = ['after ' + Math.round((Date.now() - started) / 1000) + ' s', alive ? 'the started process ' + child.pid + ' is still running' : 'the started process ended with ' + (child.signalCode || 'exit code ' + child.exitCode),
+      'debugging port ' + port + ': ' + await portState(port), 'lockfile: ' + (fs.existsSync(path.join(profile, 'lockfile')) ? 'there' : 'not there'),
+      'processes on this profile: ' + (profileProcesses(profile).join(' | ') || 'none')];
+    const dest = path.join(process.env.LIVE_APP_FAILURES || path.join(os.tmpdir(), 'aiondx-live-failures'), new Date().toISOString().replace(/[:.]/g, '-') + '-port' + port);
+    const dirs = [['logs', env.AIONDX_LOG_DIR, true], ['profile', profile, false], ['roaming', (opts.env || {}).APPDATA, false], ['local', (opts.env || {}).LOCALAPPDATA, false]];
+    fs.mkdirSync(dest, { recursive: true });
+    fs.writeFileSync(path.join(dest, 'what.txt'), what.join('\n') + '\n');
+    keepLogs(dest, dirs);
+    try { await close(); } finally { what.push(keepLogs(dest, dirs) + ' log files kept in ' + dest); }   // once more: now nothing holds them
+    throw new Error('the app never opened a page on the debugging port: ' + what.join('; '));
+  }
   const ws = new WebSocket(page.webSocketDebuggerUrl);
-  await new Promise((res, rej) => { ws.onopen = res; ws.onerror = rej; });
+  try { await new Promise((res, rej) => { ws.onopen = res; ws.onerror = () => rej(new Error('the debugging connection to the app failed')); }); } catch (e) { await close(); throw e; }
   let seq = 0;
   const waiting = new Map();
   const events = [];
@@ -190,4 +274,4 @@ async function launch(opts) {
   return { js, send, key, type, events, close, port, profile, page, sleep, overrideScript, overrideFolder, firstRunDone, pid: child.pid };
 }
 
-module.exports = { launch, sleep };
+module.exports = { launch, sleep, keepLogs };

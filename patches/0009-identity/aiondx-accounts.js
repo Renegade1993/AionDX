@@ -40,6 +40,20 @@ function plain(s) { return String(s || '').replace(/\x1b\[[0-9;?]*[A-Za-z]/g, ''
 function linkIn(s) { const m = /https:\/\/\S+/.exec(s); return m ? m[0].replace(/[)\].,]+$/, '') : null; }
 function readJson(f) { try { return JSON.parse(fs.readFileSync(f, 'utf8')); } catch { return null; } }
 
+/** Ends a sign-in or an install with everything it started. claude.exe on PATH can be a launcher that starts the real one, and ending the first
+ *  leaves the rest at work. Only programs of these names, found from this process down: the browser it opened for the sign-in is the user's. */
+const OURS = ['claude.exe', 'codex.exe', 'node.exe', 'cmd.exe'];
+function endTree(child) {
+  const kill = () => { try { child.kill(); } catch { /* gone */ } };
+  if (process.platform !== 'win32' || !Number.isInteger(child.pid)) { kill(); return; }
+  const script = '$all = @(Get-CimInstance Win32_Process -Property ProcessId,ParentProcessId,Name,CreationDate); $root = $all | Where-Object { $_.ProcessId -eq ' + child.pid + ' }; $end = @(); $next = @($root); '
+    + 'while ($next) { $end += $next; $up = $next; $next = @(foreach ($p in $up) { $all | Where-Object { $_.ParentProcessId -eq $p.ProcessId -and $_.ProcessId -ne $p.ProcessId -and $_.CreationDate -ge $p.CreationDate -and '
+    + OURS.map((n) => '$_.Name -eq "' + n + '"').join(' -or ').replace(/^/, '(') + ') } }) } '
+    + 'foreach ($p in $end) { Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue }';
+  const shell = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+  try { cp.execFile(shell, ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')], { windowsHide: true, timeout: 20000 }, kill); } catch { kill(); }
+}
+
 function create(opts) {
   const o = opts || {};
   const home = o.home || os.homedir();
@@ -60,22 +74,31 @@ function create(opts) {
   const dataDir = o.dataDir || (() => null);
   const spawn = o.spawn || cp.spawn;
   const execFile = o.execFile || cp.execFile;
+  const end = (r) => { r.ending = true; (o.endTree || endTree)(r.child); };
   const folderOf = (name) => path.join(home, '.claude-' + name);
   const tokenFileOf = (name) => path.join(folderOf(name), 'aiondx-oauth-token');
   const envFor = (dir, token) => {
     const env = Object.assign({}, process.env);
     for (const k of ['ELECTRON_RUN_AS_NODE', 'CLAUDE_CODE_OAUTH_TOKEN', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_API_KEY', 'AIONUI_CONVERSATION_ID', 'AIONDX_CONVERSATION_ID']) delete env[k];
+    // the sign-in is at Anthropic: no other address, cloud provider or profile that this PC's variables name
+    for (const k of Object.keys(env)) if (/^(ANTHROPIC_.+|CLAUDE_CODE_USE_(BEDROCK|MANTLE|VERTEX|FOUNDRY|ANTHROPIC_AWS|ANTHROPIC_GOOGLE_CLOUD)|CLAUDE_CODE_OAUTH_TOKEN)$/i.test(k)) delete env[k];
     env.CLAUDE_CONFIG_DIR = dir;
     env.CLAUDE_SECURESTORAGE_CONFIG_DIR = dir;
     if (token) env.CLAUDE_CODE_OAUTH_TOKEN = token;
     return env;
   };
   let run = null;   // { child, out, code, name, kind, started }
+  // a start waits until the cancelled one is gone. Cancel while it waits, or a newer start, ends it before it has started anything.
+  let asked = 0;
+  const STOPPED = { ok: false, canceled: true, error: 'Cancelled.' };
 
   async function start(req) {
     const name = String(req.name || '');
     if (!NAME_RE.test(name)) return { ok: false, error: 'Give the account a short name: letters, digits and dashes (for example work2).' };
     const kind = KIND_ASKS[req.kind] ? req.kind : 'full';
+    const mine = ++asked;
+    for (let i = 0; i < 40 && run && run.code === null && run.ending; i++) await new Promise((res) => setTimeout(res, 250));   // a cancelled one is about to be gone
+    if (mine !== asked) return STOPPED;
     if (run && run.code === null) return { ok: false, error: 'A sign-in is already going; finish it or cancel it first.' };
     const exe = findClaude();
     if (!exe) return { ok: false, error: 'Claude Code is not installed on this PC.' };
@@ -105,7 +128,7 @@ function create(opts) {
         r.out = plain(r.out).replace(new RegExp(TOKEN_RE.source, 'g'), '(key saved)');
       }
     });
-    r.timer = setTimeout(() => { try { child.kill(); } catch { /* gone */ } }, 600000);
+    r.timer = setTimeout(() => end(r), 600000);
     for (let i = 0; i < 60 && r.code === null && !linkIn(plain(r.out)); i++) await new Promise((res) => setTimeout(res, 250));
     const url = linkIn(plain(r.out));
     return { ok: r.code === null || r.code === 0, url, kind, folder: dir };
@@ -127,7 +150,8 @@ function create(opts) {
   }
 
   function cancel() {
-    if (run && run.code === null) { try { run.child.kill(); } catch { /* gone */ } }
+    asked++;
+    if (run && run.code === null && !run.ending) end(run);
     return { ok: true };
   }
 
@@ -328,7 +352,7 @@ function install(electron) {
   // ChatGPT accounts (0.28.10): the same channel with provider "chatgpt" (aiondx-codex-accounts.js, beside this file)
   let codex = null;
   try {
-    codex = require('./aiondx-codex-accounts.js').create({ dataDir: () => electron.app.getPath('userData'),
+    codex = require('./aiondx-codex-accounts.js').create({ endTree, dataDir: () => electron.app.getPath('userData'),
       launcher: () => (process.resourcesPath && process.env.LOCALAPPDATA ? { src: path.join(process.resourcesPath, 'aiondx', 'bin', 'codex.exe'), dst: path.join(process.env.LOCALAPPDATA, 'AionDX', 'bin', 'codex.exe') } : null) });
   } catch { /* Claude only */ }
   electron.ipcMain.handle('aiondx:accounts', async (_e, req) => {
@@ -339,4 +363,4 @@ function install(electron) {
   });
 }
 
-module.exports = { install, create, NAME_RE, TOKEN_RE, SCOPE_WORDS, KIND_ASKS };
+module.exports = { install, create, endTree, NAME_RE, TOKEN_RE, SCOPE_WORDS, KIND_ASKS };

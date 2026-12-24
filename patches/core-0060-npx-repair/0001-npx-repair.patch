@@ -1,0 +1,223 @@
+diff --git a/crates/aionui-ai-agent/src/protocol/npx_cache_repair.rs b/crates/aionui-ai-agent/src/protocol/npx_cache_repair.rs
+index a6c6f9a51abccdefbfd42d22d3e92fff3a1d93f3..d4b2e1b2e982c79d9ba71de26a77012e94851cdd 100644
+--- a/crates/aionui-ai-agent/src/protocol/npx_cache_repair.rs
++++ b/crates/aionui-ai-agent/src/protocol/npx_cache_repair.rs
+@@ -29,10 +29,71 @@ pub(crate) fn repair_corrupt_npx_cache(command_spec: &CommandSpec, stderr: &str)
+         return Some(cache_entry);
+     }
+ 
+-    let cache_entry = corrupt_npx_cache_entry_from_stderr(stderr)?;
++    let named = corrupt_npx_cache_entry_from_stderr(stderr)?;
++    let env = |name: &str| std::env::var(name).ok();
++    let cache = npm_cache_in_use(command_spec, env, dirs::home_dir());
++    let Some(cache_entry) = cache.and_then(|cache| entry_of_cache(&named, &cache)) else {
++        warn!(
++            npm_npx_cache_entry = %named.display(),
++            "Not clearing the folder an ACP startup crash names: it is no entry of the npm npx cache in use"
++        );
++        return None;
++    };
+     clear_npx_cache_entry(&cache_entry, MissingEntryPolicy::Repaired)
+ }
+ 
++/// AionDX core-0060: the npm cache this command works with. An agent doesn't get the `npm_config_*` of the app's own environment
++/// (`agent_env.rs`), so without one of its own it's npm's default folder.
++fn npm_cache_in_use(
++    command_spec: &CommandSpec,
++    app_env: impl Fn(&str) -> Option<String>,
++    home: Option<PathBuf>,
++) -> Option<PathBuf> {
++    let is_set = |value: &String| !value.trim().is_empty();
++    let own = |name: &str| command_spec_env(command_spec, name).map(str::to_owned).filter(is_set);
++    if let Some(cache) = own("npm_config_cache") {
++        return Some(PathBuf::from(cache));
++    }
++    if !cfg!(windows) {
++        let home = own("HOME").map(PathBuf::from).or(home);
++        return home.map(|home| home.join(".npm"));
++    }
++    let local = own("LOCALAPPDATA").or_else(|| app_env("LOCALAPPDATA").filter(is_set));
++    local.map(PathBuf::from).or(home).map(|folder| folder.join("npm-cache"))
++}
++
++/// AionDX core-0060: the entry of this cache that a text of the agent names. `None` unless it names exactly such a folder: one with a name
++/// as npm gives them, directly in the cache's `_npx`. The path is made from the cache, and only compared with the text.
++fn entry_of_cache(named: &Path, cache: &Path) -> Option<PathBuf> {
++    let text = named.to_str()?;
++    let has_dots = split_path_with_separators(text)
++        .iter()
++        .any(|part| matches!(part.segment, "." | ".."));
++    if has_dots || !named.is_absolute() || !cache.is_absolute() {
++        return None;
++    }
++    let hash = named.file_name()?.to_str()?;
++    if hash.len() != 16 || !hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
++        return None;
++    }
++    let entry = cache.join("_npx").join(hash);
++    is_same_path(named, &entry).then_some(entry)
++}
++
++/// Compared as written, part by part, as nothing is opened that a text names.
++fn is_same_path(left: &Path, right: &Path) -> bool {
++    if !cfg!(windows) {
++        return left == right;
++    }
++    let parts = |path: &Path| {
++        let parts = path.components();
++        parts
++            .map(|part| part.as_os_str().to_string_lossy().replace('/', "\\").to_lowercase())
++            .collect::<Vec<_>>()
++    };
++    parts(left) == parts(right)
++}
++
+ fn computed_existing_npx_cache_entry(command_spec: &CommandSpec) -> Option<PathBuf> {
+     let npx_cache_entry = computed_npx_cache_entry(command_spec)?;
+     if !npx_cache_entry.exists() {
+@@ -320,7 +381,8 @@ mod tests {
+     use aionui_common::{CommandSpec, EnvVar};
+ 
+     use super::{
+-        computed_npx_cache_entry, corrupt_npx_cache_entry_from_stderr, npm_npx_cache_hash, repair_corrupt_npx_cache,
++        computed_npx_cache_entry, corrupt_npx_cache_entry_from_stderr, entry_of_cache, npm_cache_in_use,
++        npm_npx_cache_hash, repair_corrupt_npx_cache,
+     };
+ 
+     fn npx_command_spec(cache: &Path, args: &[&str]) -> CommandSpec {
+@@ -457,6 +519,135 @@ npm error enoent Could not read package.json
+         assert!(!repaired.exists());
+     }
+ 
++    fn crash_that_names(path: &str) -> String {
++        format!("npm error code ENOENT\nnpm error path {path}\nnpm error enoent Could not read package.json\n")
++    }
++
++    /// Each of the folders is there and has a file in it, so a wrong one would be gone.
++    #[test]
++    fn clears_nothing_but_an_entry_of_the_cache_in_use() {
++        let temp = tempfile::tempdir().unwrap();
++        let cache = temp.path().join("cache");
++        let spec = npx_command_spec(&cache, &["-y", "other-package"]);
++        let own = cache.join("_npx").join("c16927192d2e8dc3");
++        let folders = [
++            own.clone(),
++            cache.join("_npx").join("documents"),
++            cache.join("_npx").join("c16927192d2e8dc"),
++            cache.join("_npx").join("c16927192d2e8dc30"),
++            cache.join("_npx").join("c16927192d2e8dcg"),
++            cache.join("_npx").join("inner").join("_npx").join("c16927192d2e8dc3"),
++            temp.path().join("other").join("_npx").join("c16927192d2e8dc3"),
++            temp.path().join("_npx").join("c16927192d2e8dc3"),
++        ];
++        for folder in &folders {
++            std::fs::create_dir_all(folder).unwrap();
++            std::fs::write(folder.join("kept.txt"), "kept").unwrap();
++        }
++        let all_there = || folders.iter().all(|folder| folder.join("kept.txt").is_file());
++        let named = |folder: &Path| format!("{}/package.json", folder.display());
++        let (cache_text, temp_text) = (cache.display(), temp.path().display());
++        let mut refused: Vec<String> = folders[1..].iter().map(|folder| named(folder)).collect();
++        refused.extend([
++            format!("{cache_text}/_npx/../package.json"),
++            format!("{cache_text}/_npx/./c16927192d2e8dc3/package.json"),
++            // as paths these are the same as the entry's own
++            format!("{cache_text}/./_npx/c16927192d2e8dc3/package.json"),
++            format!("{temp_text}/./cache/_npx/c16927192d2e8dc3/package.json"),
++            format!("{cache_text}/../cache/_npx/c16927192d2e8dc3/package.json"),
++            format!("{temp_text}/other/../cache/_npx/c16927192d2e8dc3/package.json"),
++            "cache/_npx/c16927192d2e8dc3/package.json".to_owned(),
++        ]);
++        for path in &refused {
++            assert_eq!(repair_corrupt_npx_cache(&spec, &crash_that_names(path)), None, "{path}");
++            assert!(all_there(), "{path}");
++        }
++
++        let repaired = repair_corrupt_npx_cache(&spec, &crash_that_names(&named(&own)));
++        assert_eq!(repaired, Some(own.clone()));
++        assert!(!own.exists());
++        assert!(folders[1..].iter().all(|folder| folder.join("kept.txt").is_file()));
++    }
++
++    /// npm wants the folder that a crash names, so a retry makes sense when it's gone already.
++    #[test]
++    fn an_entry_that_is_gone_counts_as_repaired_only_in_the_cache_in_use() {
++        let temp = tempfile::tempdir().unwrap();
++        let spec = npx_command_spec(temp.path(), &["-y", "other-package"]);
++        let entry = temp.path().join("_npx").join("c16927192d2e8dc3");
++        let crash = crash_that_names(&entry.join("package.json").display().to_string());
++        assert_eq!(repair_corrupt_npx_cache(&spec, &crash), Some(entry));
++        let elsewhere = temp.path().join("other").join("_npx").join("c16927192d2e8dc3");
++        let crash = crash_that_names(&elsewhere.join("package.json").display().to_string());
++        assert_eq!(repair_corrupt_npx_cache(&spec, &crash), None);
++    }
++
++    #[test]
++    fn the_cache_in_use_is_the_commands_or_npms_default() {
++        let temp = tempfile::tempdir().unwrap();
++        let (home, local) = (temp.path().join("home"), temp.path().join("local"));
++        let local_text = local.display().to_string();
++        let app_env = |name: &str| (name == "LOCALAPPDATA").then(|| local_text.clone());
++        let mut spec = npx_command_spec(&temp.path().join("own"), &["-y", "other-package"]);
++        let in_use = |spec: &CommandSpec| npm_cache_in_use(spec, app_env, Some(home.clone()));
++        assert_eq!(in_use(&spec), Some(temp.path().join("own")));
++
++        let default = match cfg!(windows) {
++            true => local.join("npm-cache"),
++            false => home.join(".npm"),
++        };
++        spec.env[0].value = " ".to_owned();
++        assert_eq!(in_use(&spec), Some(default.clone()));
++        spec.env.clear();
++        assert_eq!(in_use(&spec), Some(default));
++
++        let (name, folder) = match cfg!(windows) {
++            true => ("LOCALAPPDATA", "npm-cache"),
++            false => ("HOME", ".npm"),
++        };
++        spec.env.push(EnvVar {
++            name: name.to_owned(),
++            value: temp.path().join("agent").display().to_string(),
++        });
++        assert_eq!(in_use(&spec), Some(temp.path().join("agent").join(folder)));
++
++        let without = npm_cache_in_use(&npx_command_spec(Path::new(""), &[]), |_| None, None);
++        assert_eq!(without, None);
++    }
++
++    #[cfg(windows)]
++    #[test]
++    fn the_same_folder_can_be_written_in_two_ways_on_windows() {
++        let cache = Path::new(r"C:\Users\me\npm-cache");
++        let entry = cache.join("_npx").join("c16927192d2e8dc3");
++        for named in [
++            r"C:\Users\me\npm-cache\_npx\c16927192d2e8dc3",
++            "c:/users/me/NPM-cache/_npx/c16927192d2e8dc3",
++        ] {
++            assert_eq!(entry_of_cache(Path::new(named), cache), Some(entry.clone()), "{named}");
++        }
++        for named in [
++            r"C:Users\me\npm-cache\_npx\c16927192d2e8dc3",
++            r"\Users\me\npm-cache\_npx\c16927192d2e8dc3",
++            r"D:\Users\me\npm-cache\_npx\c16927192d2e8dc3",
++            r"\\server\npm-cache\_npx\c16927192d2e8dc3",
++            r"C:\Users\me\npm-cache \_npx\c16927192d2e8dc3",
++        ] {
++            assert_eq!(entry_of_cache(Path::new(named), cache), None, "{named}");
++        }
++        assert_eq!(
++            entry_of_cache(Path::new(r"npm-cache\_npx\c16927192d2e8dc3"), Path::new("npm-cache")),
++            None
++        );
++    }
++
++    #[cfg(not(windows))]
++    #[test]
++    fn a_cache_that_is_no_absolute_path_has_no_entry_to_clear() {
++        let named = Path::new("npm-cache/_npx/c16927192d2e8dc3");
++        assert_eq!(entry_of_cache(named, Path::new("npm-cache")), None);
++    }
++
+     #[test]
+     fn computes_npx_cache_entry_from_direct_package_argument() {
+         let temp = tempfile::tempdir().unwrap();

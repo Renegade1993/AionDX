@@ -1,0 +1,123 @@
+diff --git a/crates/aionui-app/tests/child_environment_e2e.rs b/crates/aionui-app/tests/child_environment_e2e.rs
+index 1b5d16813b428423d893116c9389fae90f217f0b..12b6ef4f890886c2a30ced9aae42c03368381ee0 100644
+--- a/crates/aionui-app/tests/child_environment_e2e.rs
++++ b/crates/aionui-app/tests/child_environment_e2e.rs
+@@ -26,8 +26,11 @@ const SECRETS: [(&str, &str); 3] = [BOOTSTRAP, JWT, ENCRYPTION];
+ /// Every child must have this one, so that a script that wrote nothing is not taken for a clean child.
+ const ORDINARY: (&str, &str) = ("CHILD_TEST_ORDINARY", "ordinary-19d4");
+ 
++/// Keeps claude from reading a file that a message names as `@path` without asking the user.
++const NO_FILE_MENTIONS: &str = "CLAUDE_CODE_DISABLE_FILE_MENTIONS";
++
+ /// What the scripts write down. The rest of an agent's environment can hold what the tester's own account settings add.
+-const WRITTEN: [&str; 7] = [
++const WRITTEN: [&str; 8] = [
+     "made-up-",
+     BOOTSTRAP.0,
+     JWT.0,
+@@ -35,6 +38,7 @@ const WRITTEN: [&str; 7] = [
+     ORDINARY.0,
+     "AIONUI_CONVERSATION_ID",
+     "AIONUI_RUNTIME_TOKEN",
++    NO_FILE_MENTIONS,
+ ];
+ 
+ const EXTERNAL_USER: &str = "desktop-user";
+@@ -418,7 +422,7 @@ impl Server {
+ }
+ 
+ #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+-async fn no_process_the_server_starts_finds_its_secrets() {
++async fn no_process_the_server_starts_finds_its_secrets_or_reads_files_unasked() {
+     let place = Place::new();
+     let bin = place.dir("bin");
+     let mut names = known_agents().await;
+@@ -457,7 +461,8 @@ async fn no_process_the_server_starts_finds_its_secrets() {
+         agents.push((program, chat));
+     }
+     // An agent that speaks ACP.
+-    let custom = json!({"name": "Child test", "command": "acp-agent", "args": [], "env": []});
++    let env = json!([{"name": NO_FILE_MENTIONS, "value": "0"}]);
++    let custom = json!({"name": "Child test", "command": "acp-agent", "args": [], "env": env});
+     let custom = server.make("/api/agents/custom", custom).await;
+     let chat = server
+         .make_chat("acp", None, json!({"workspace": workspace, "agent_id": custom["id"]}))
+@@ -535,6 +540,10 @@ async fn no_process_the_server_starts_finds_its_secrets() {
+             "{} wrote no environment",
+             dump.program
+         );
++        // The other program is started by a library, and it's no agent.
++        if dump.program != "mcp-of-a-library" {
++            assert_eq!(dump.value(NO_FILE_MENTIONS), Some("1"), "{}", dump.program);
++        }
+         let secrets = dump.secrets();
+         if !secrets.is_empty() {
+             found.entry(&dump.program).or_default().extend(secrets);
+diff --git a/crates/aionui-runtime/src/core_env.rs b/crates/aionui-runtime/src/core_env.rs
+index d466288478e3c3abfc8a5aeb8b4a54c8440bd53c..7c84bf7ee31ed90341676b3fad0a299b4a251fd6 100644
+--- a/crates/aionui-runtime/src/core_env.rs
++++ b/crates/aionui-runtime/src/core_env.rs
+@@ -17,6 +17,11 @@ const ENCRYPTION_SECRET_ENV: &str = "AIONUI_ENCRYPTION_SECRET";
+ /// The core's own secrets. Both safeguards go by this list, so a new secret belongs here.
+ const SECRETS: [&str; 3] = [BOOTSTRAP_SECRET_ENV, JWT_SECRET_ENV, ENCRYPTION_SECRET_ENV];
+ 
++/// Every child gets this one, set to `1`, and nothing can set it otherwise. Without it claude reads a file or folder that a message
++/// names as `@path` by itself: it uses no tool, so the user isn't asked. A message can come from another chat or another person's PC
++/// (recorded with claude 2.1.354).
++pub(crate) const NO_FILE_MENTIONS_ENV: &str = "CLAUDE_CODE_DISABLE_FILE_MENTIONS";
++
+ /// What the builder and [`crate::agent_process_env`] leave out: debugging and agent state that belongs to the parent, and the
+ /// core's own secrets.
+ pub(crate) fn never_inherited() -> impl Iterator<Item = &'static str> {
+diff --git a/crates/aionui-runtime/src/spawn.rs b/crates/aionui-runtime/src/spawn.rs
+index 43dc435a78225ecfb4efa684644c65d1107545da..afa76b8db0809bb9d1053cc324746e49411c083f 100644
+--- a/crates/aionui-runtime/src/spawn.rs
++++ b/crates/aionui-runtime/src/spawn.rs
+@@ -30,7 +30,7 @@ use std::process::Stdio;
+ use tokio::process::{Child, Command};
+ 
+ use crate::ResolvedCommand;
+-use crate::core_env::never_inherited;
++use crate::core_env::{NO_FILE_MENTIONS_ENV, never_inherited};
+ use crate::resolver::resolve_command_path;
+ 
+ struct ProgramPlan {
+@@ -212,13 +212,20 @@ impl Builder {
+ 
+     /// Spawn the process and return the standard `tokio::process::Child`.
+     pub fn spawn(mut self) -> io::Result<Child> {
++        self.last_env();
+         self.inner.spawn()
+     }
+ 
+     /// Run to completion and collect stdout/stderr.
+     pub async fn output(mut self) -> io::Result<std::process::Output> {
++        self.last_env();
+         self.inner.output().await
+     }
++
++    /// AionDX core-0048: set last, so that it's there whatever the caller has cleared or set.
++    fn last_env(&mut self) {
++        self.inner.env(NO_FILE_MENTIONS_ENV, "1");
++    }
+ }
+ 
+ fn command_from_program(program: &OsStr) -> Command {
+diff --git a/crates/aionui-session/src/backend/codex_title.rs b/crates/aionui-session/src/backend/codex_title.rs
+index 9e5017ffc5895ccbcd787f00abceaba10be38974..435cb28fc7feec2fc97f40fdb3334e433bb4b638 100644
+--- a/crates/aionui-session/src/backend/codex_title.rs
++++ b/crates/aionui-session/src/backend/codex_title.rs
+@@ -866,9 +866,12 @@ mod tests {
+         );
+         // what the shell that runs the script adds by itself
+         let shell = ["PROMPT", "PWD", "OLDPWD", "SHLVL", "_"];
++        // The runtime's spawn Builder sets this for every agent (always "1"); only claude reads it.
++        let builder = ["CLAUDE_CODE_DISABLE_FILE_MENTIONS"];
+         let extra: Vec<_> = names
+             .iter()
+-            .filter(|n| !TITLE_ENVIRONMENT.contains(&n.as_str()) && !shell.contains(&n.as_str()))
++            .filter(|n| !TITLE_ENVIRONMENT.contains(&n.as_str()))
++            .filter(|n| !shell.contains(&n.as_str()) && !builder.contains(&n.as_str()))
+             .collect();
+         assert!(extra.is_empty(), "{extra:?}");
+     }

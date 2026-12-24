@@ -117,6 +117,26 @@ const ask = async (req) => { const r = await svc.handle(req); answers.push(r); r
     r = await ask({ op: 'remove', name: 'second' });
     check('removing it again says there is no such account', !r.ok, JSON.stringify(r));
 
+    // a start that waits for a cancelled one: Cancel ends it too, and of several waiting ones only the newest goes on
+    {
+      let begun = 0, held = null;
+      const slow = M.create({ home, dataDir: () => data, findCodex: () => 'C:\\fake\\codex.exe', execFile: fakeExecFile, env: { PATH: '' }, spawn: (e, a, op) => { begun++; return fakeSpawn(e, a, op); }, endTree: (c) => { held = c; } });
+      const S = (n) => slow.handle({ op: 'start', name: n, how: 'browser' });
+      script = { out: "https://auth.openai.com/x\n", code: null };
+      await S('slow1'); await slow.handle({ op: 'cancel' });
+      const late = S('slow2'); await new Promise((r) => setTimeout(r, 20)); await slow.handle({ op: 'cancel' }); held.emit('exit', 1);
+      const one = await late, none = begun;
+      check('Cancel while a new start waits for the cancelled one: nothing is started', one.ok === false && one.canceled === true && none === 1, JSON.stringify([one, none]));
+      await S('slow3'); await slow.handle({ op: 'cancel' });
+      const older = S('slow4'); await new Promise((r) => setTimeout(r, 20)); const newer = S('slow5'); await new Promise((r) => setTimeout(r, 20)); held.emit('exit', 1);
+      const both = [await older, await newer];
+      check('of two starts that wait, the newer one goes on', both[0].canceled === true && both[1].ok === true && begun === 3, JSON.stringify([both, begun]));
+      await slow.handle({ op: 'cancel' });
+      const inst = slow.handle({ op: 'install' }); await new Promise((r) => setTimeout(r, 20)); await slow.handle({ op: 'cancel' }); held.emit('exit', 1);
+      const notInst = await inst;
+      check('an install that waits is stopped the same way', notInst.canceled === true && begun === 3, JSON.stringify([notInst, begun]));
+    }
+
     // installing Codex: npm install -g @openai/codex, hidden, followed by poll
     script = { out: 'added 1 package in 9s\n', code: 0 };
     r = await ask({ op: 'install' });

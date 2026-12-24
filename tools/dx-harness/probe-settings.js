@@ -18,25 +18,23 @@ const EXE = path.join(STAGE, 'AionDX.exe');
 const PROFILE = path.join(os.tmpdir(), 'aiondx-probe-settings-profile');
 const PORT = 9557;
 const OUT = path.join(os.tmpdir(), 'aiondx-probe-settings.txt');
-const REG_BACKUP = path.join(os.tmpdir(), 'aiondx-probe-settings-protocol.reg');
+const guard = require('../protocol-handler').createGuard();   // puts the user's aionui:// link handler back afterwards
 const hashes = process.argv.slice(2).length ? process.argv.slice(2) : ['#/settings/agent', '#/guid'];
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const lines = [];
 const say = (s) => { lines.push(s); try { fs.writeFileSync(OUT, lines.join('\n')); } catch { /* temp */ } };
-let app = null, hadProtocolKey = false;
-const reg = (args) => spawnSync('reg.exe', args, { encoding: 'utf8', windowsHide: true, timeout: 15000 });
+let app = null, handler = null;
 function done(code, msg) {
   if (msg) say(msg);
   if (app && app.pid) spawnSync('taskkill.exe', ['/PID', String(app.pid), '/T', '/F'], { windowsHide: true, timeout: 20000 });
-  try { if (hadProtocolKey && fs.existsSync(REG_BACKUP)) reg(['import', REG_BACKUP]); else if (!hadProtocolKey) reg(['delete', 'HKCU\\Software\\Classes\\aionui', '/f']); } catch { /* best effort */ }
+  if (handler) { try { guard.end(handler); handler = null; } catch (e) { console.error('!!! ' + e.message); code = code || 1; } }
   try { fs.rmSync(PROFILE, { recursive: true, force: true }); } catch { /* busy files go with the next run */ }
   process.exit(code);
 }
 setTimeout(() => done(2, 'DEADLINE: 180 s'), 180000).unref();
 
 (async () => {
-  hadProtocolKey = reg(['query', 'HKCU\\Software\\Classes\\aionui']).status === 0;
-  if (hadProtocolKey) reg(['export', 'HKCU\\Software\\Classes\\aionui', REG_BACKUP, '/y']);
+  handler = guard.begin(EXE);
   fs.rmSync(PROFILE, { recursive: true, force: true });
   fs.mkdirSync(PROFILE, { recursive: true });
   app = spawn(EXE, [`--user-data-dir=${PROFILE}`, `--remote-debugging-port=${PORT}`], {

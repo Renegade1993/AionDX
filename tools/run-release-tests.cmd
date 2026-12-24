@@ -37,6 +37,8 @@ echo ==== swap a member >> "%OUT%"
 node tools\test-live-swap.js >> "%OUT%" 2>&1
 echo ==== codex resume >> "%OUT%"
 node tools\test-live-codex-resume.js >> "%OUT%" 2>&1
+echo ==== codex approval card >> "%OUT%"
+node tools\test-live-codex-approval.js --stage "%CD%\vendor\release\stage\AionDX" >> "%OUT%" 2>&1
 echo ==== the profile package carries the data folder AionDX uses >> "%OUT%"
 node tools\profile-move\test-profile-move.js >> "%OUT%" 2>&1
 echo ==== the Files panel opens only when the user opens it >> "%OUT%"

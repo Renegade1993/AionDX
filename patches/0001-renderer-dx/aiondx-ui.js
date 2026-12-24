@@ -256,7 +256,7 @@
     '"Delivery retry limit reached" notice; those can be stale.';
 
   // Shared with agents; see the header.
-  var BUILD = '2026-12-23.1';
+  var BUILD = '2026-12-24.1';
   var PAGE_LOADED_AT = /[?&]dxopen=0(&|$)/.test(String(location.search || '')) ? 0 : Date.now();   // (the test harness passes dxopen=0) 2026-10-31: nothing the Loop does starts within a minute of the page opening, and a resume time that passed before it opened is dropped
   var SHARED_PREFIX = 'aiondx.loop.';
   var STATUS_PREFIX = 'aiondx.loopstatus.';
@@ -656,7 +656,7 @@
   //            assistants: slotId -> assistant id }
   var teamCache = {};
   function readTeam(teamId, data) {
-    var c = { at: Date.now(), ok: false, name: '', map: {}, backend: {}, names: {}, assistants: {}, roles: {}, models: {}, order: [] };
+    var c = { at: Date.now(), ok: false, name: '', map: {}, backend: {}, names: {}, assistants: {}, roles: {}, models: {}, hosted: {}, order: [] };
     var members = data && (data.assistants || data.agents);
     if (Array.isArray(members)) {
       c.ok = true;
@@ -670,6 +670,7 @@
         c.assistants[m.slot_id] = String(m.assistant_id || '');
         c.roles[m.slot_id] = String(m.role || '');
         c.models[m.slot_id] = String(m.model || '');
+        c.hosted[m.slot_id] = !!m.hosted;
         c.order.push(String(m.slot_id));
       }
       c.order.sort(function (a, b) { return (isLeadRole(c.roles[b]) ? 1 : 0) - (isLeadRole(c.roles[a]) ? 1 : 0); });
@@ -1035,7 +1036,7 @@
         it.style.setProperty('--dxl-c', dxlColour(pg.id));
         it.innerHTML = '<span class="aiondx-setnav-icon">' + SVG_DXSET[pg.id] + '</span><span class="settings-sider__item-label aiondx-setnav-label"></span>';
         it.querySelector('.aiondx-setnav-label').textContent = pg.label;
-        it.addEventListener('click', function () { dxset.advanced = false; location.hash = '#/settings/agent?aiondx=' + pg.id; });
+        it.addEventListener('click', function () { dxset.advanced = false; location.hash = '#/settings/agent?aiondx=' + pg.id; schedule(); });   // the address can be the same
         block.appendChild(it);
       });
     }
@@ -1768,7 +1769,7 @@
   /** Read every Loop record, take what changed, and announce what an agent did. */
   async function pullShared() {
     if (sharedGone) return;
-    var g;
+    var g, began = deadSeq;
     try { g = await getJson('/api/settings/client'); } catch (e) { return; }
     if (g.err === 404) { sharedGone = true; return; }
     if (g.err || !g.data || typeof g.data !== 'object') return;
@@ -1790,7 +1791,7 @@
     takeSched(g.data);
     provision(g.data).catch(function () {});
     try { themeKeep(g.data); } catch (e) { console.log('[dx] theme keep', e); }
-    try { takeDead(g.data); } catch (e) { console.log('[dx] stopped chats', e); }
+    try { takeDead(g.data, began); } catch (e) { console.log('[dx] stopped chats', e); }
     takeWelcome(g.data);
     if (!sharedReady) { sharedReady = true; migrate(); }
     Object.keys(shared).forEach(function (k) { var t = targetOfKey(k); if (t) applyShared(t, shared[k]); });
@@ -1809,7 +1810,7 @@
   var OPTIONS = [
     { id: 'meters.place', group: 'Usage meters', type: 'choice', default: 'bar', choices: [['bar', 'In the top bar, one for each plan the chat or team uses'], ['agent', 'On each agent\u2019s button and lane tab']],
       label: 'Show usage meters', desc: 'The 5-hour and weekly use of your Claude and ChatGPT plans. Point at a meter for the reset times; click a Claude one for usage alerts.' },
-    { id: 'links.files', group: 'Links', type: 'choice', default: 'outside', choices: [['outside', 'Outside AionDX (its own program, or Explorer for a folder)'], ['preview', 'A preview tab inside AionDX']],
+    { id: 'links.files', group: 'Links', type: 'choice', default: 'outside', choices: [['outside', 'Outside AionDX (its own program, or its folder in Explorer)'], ['preview', 'A preview tab inside AionDX']],
       label: 'Open file and folder links in', desc: 'Where a link to a file or folder on this PC opens. A folder always opens in Explorer. Alt+click uses the other one; Shift+click shows it in its folder.' },
     { id: 'links.docs', group: 'Links', type: 'choice', default: 'browser', choices: [['pane', 'A pane beside the chat, inside AionDX'], ['browser', 'Your web browser']],
       label: 'Open Claude Docs in', desc: 'Where a Claude Doc link opens. The pane keeps its own Claude sign-in, asked for once. Alt+click uses the other one.' },
@@ -2038,6 +2039,18 @@
     });
   }
 
+  /** Dates ahead of this PC's clock, saved while the clock was wrong or by an earlier version: they count as now, once and for all.
+   *  Otherwise everything honest that comes later is older than them until that day. */
+  function soundDates(t, s) {
+    var now = Date.now(), was = [s.sharedAt, s.compactAt, s.compactSentAt].join();
+    if (Number(s.sharedAt) > now) { s.sharedAhead = Math.max(Number(s.sharedAhead) || 0, s.sharedAt); s.sharedAt = 0; }
+    if (Number(s.compactAt) > now || Number(s.compactSentAt) > now) {
+      var waits = compactPending(s);
+      if (Number(s.compactAt) > now) { s.compactAsked = Math.max(Number(s.compactAsked) || 0, s.compactAt); s.compactAt = now; }
+      s.compactSentAt = waits ? Math.min(Number(s.compactSentAt) || 0, now - 1) : s.compactAt || 0;
+    }
+    if (was !== [s.sharedAt, s.compactAt, s.compactSentAt].join()) save(t, s);
+  }
   /** A newer record from the store (an agent's Loop tool, or this app in another window) wins over
    *  what this window holds. Newer by the record's timestamp: both sides stamp with this machine's
    *  clock, and a revision counter cannot tell a write that failed here from one that landed. */
@@ -2045,7 +2058,13 @@
     if (!rec || typeof rec !== 'object') return;
     var at = Number(rec.at) || 0;
     var s = state(t);
-    if (!at || at <= (s.sharedAt || 0)) return;
+    soundDates(t, s);
+    if (!at || at === s.sharedAhead || at <= (s.sharedAt || 0)) return;
+    if (at > Date.now()) {   // dated ahead: taken once, and the next honest one is still newer. Among those dated ahead, only a newer one counts.
+      if (at <= (Number(s.sharedAhead) || 0)) return;
+      s.sharedAhead = at;
+      at = Date.now();
+    }
     // A Loop set to run until the user stops it: an agent cannot switch it off or take that away (the Loop tool
     // refuses; this covers an older copy of the tool) unless the user asked for it in their own words, which the
     // tool marks with askedAt. Otherwise the user's record goes back into the store.
@@ -2081,8 +2100,11 @@
       s.wakeBy = typeof rec.wakeBy === 'string' ? rec.wakeBy : '';
       s.wakeSelf = rec.wakeSelf === true;
     }
-    var ca = Number(rec.compactAt) || 0;
-    if (ca > (s.compactAt || 0)) { s.compactAt = ca; s.compactUntil = 0; }
+    // One dated ahead counts from now, and once: it would stay "newer than the last one sent", and go out again each time the chat is idle.
+    var asked = Number(rec.compactAt) || 0, ca = Math.min(asked, Date.now());
+    var had = Number(s.compactAsked) || 0;
+    if (ca > (s.compactAt || 0) && asked !== had && !(asked > ca && asked <= had)) { s.compactAt = ca; s.compactUntil = 0; }
+    if (asked > ca) s.compactAsked = Math.max(had, asked);
     if (rec.by === 'agent') {
       s.agentMark = {
         at: at, who: String(rec.who || 'An agent').slice(0, 80), target: String(rec['for'] || ''),
@@ -2107,7 +2129,8 @@
     var rec = { v: 1, on: !!s.on, forever: !!(s.on && s.forever), foreverAt: s.on && s.forever ? s.foreverAt || 0 : 0, msg: s.msg, compactAt: s.compactAt || 0, holdMin: holdMinutes(s), rev: (Number(cur.rev) || 0) + 1,
       wakeAt: s.on ? s.wakeAt || 0 : 0, wakeMsg: s.wakeMsg || '', wakeBy: s.wakeBy || '', wakeSelf: !!s.wakeSelf,
       by: by, who: by === 'user' ? 'the user' : 'the Loop', 'for': '', at: at, note: note || '' };
-    s.sharedAt = at;
+    if (at > Date.now()) s.sharedAhead = Math.max(Number(s.sharedAhead) || 0, at);
+    s.sharedAt = Math.min(at, Date.now());
     save(t, s);
     shared[k] = rec;
     var body = {};
@@ -3682,6 +3705,10 @@
   function takeMcpLog(data) {
     var log = Array.isArray(data[MCP_LOG_KEY]) ? data[MCP_LOG_KEY] : [];
     var since = mcpSeenAt || (Date.now() - ANNOUNCE_MS);   // the first read announces only what just happened
+    // AionCore moves an entry from the future back to now. If this window has read such an entry, it would skip everything up to that time.
+    // Only then: an entry also goes when its change failed.
+    var top = log.reduce(function (m, e) { return Math.max(m, Number(e && e.at) || 0); }, 0);
+    if (mcpSeenAt > Date.now() + 5000 && top < mcpSeenAt) since = Date.now() - ANNOUNCE_MS;
     var newest = since;
     log.forEach(function (e) {
       var at = Number(e && e.at) || 0;
@@ -3780,6 +3807,7 @@
    *  message). A request from the ring's menu, the Loop or an agent has no window and waits for the agent as before. */
   var COMPACT_MAX_AGE_MS = 12 * 3600000;
   function dropStaleCompact(t, s, convId) {
+    soundDates(t, s);
     // any request still waiting after 12 hours is dropped: sent now it would land on a chat that has moved on (November 17th, 2026: four
     // team members' compactions, refused for a day and a half, would otherwise have gone out the moment the route was fixed)
     if (compactPending(s) && Number(s.compactAt) > 0 && Date.now() - Number(s.compactAt) > COMPACT_MAX_AGE_MS) {
@@ -5800,18 +5828,36 @@
   // Doc releases the hold first. The hold is put back whenever this page finds it missing (an AionCore restart releases holds).
   var DEAD_PREFIX = 'aiondx.dead.';
   var deadStops = {};          // conversation id -> { at, key }
-  var deadHeldAt = {};         // conversation id -> when this page last made sure AionCore holds it
+  var deadHeldAt = {};         // conversation id -> when this page last made sure AionCore holds it, or left that to a Stop under way
+  // A settings read shows the marks as they were when it began. What this page changed since then is newer: a read answered in the middle of a
+  // Stop took its mark away, and the Stop then held nothing (2026-12-23). Counted, not timed.
+  var deadTurn = {};           // conversation id -> how often this page changed its mark: only the newest write says that it is stored
+  var deadSeq = 0, deadMoved = {};   // conversation id -> the count at its mark's last change here; Infinity until the settings store has it
+  async function putDead(convId, rec) {
+    var turn = deadTurn[convId] = (deadTurn[convId] || 0) + 1;
+    deadMoved[convId] = Infinity;
+    var b = {};
+    b[DEAD_PREFIX + convId] = rec;
+    var r = await putPrefs(b);
+    if (r && r.ok && deadTurn[convId] === turn) deadMoved[convId] = ++deadSeq;   // not stored: this page's word stands until it is loaded again
+  }
   var userActAt = 0;           // when you last sent, pressed a bolt or answered in a doc: a send soon after is yours
   function isDead(convId) { return !!(convId && deadStops[convId]); }
-  function takeDead(data) {
+  function takeDead(data, began) {
     var d = {};
     Object.keys(data).forEach(function (k) { if (k.indexOf(DEAD_PREFIX) === 0 && data[k] && data[k].at) d[k.slice(DEAD_PREFIX.length)] = data[k]; });
+    Object.keys(deadMoved).forEach(function (id) { if (!(deadMoved[id] > began)) return; if (deadStops[id]) d[id] = deadStops[id]; else delete d[id]; });
     deadStops = d;
     Object.keys(d).forEach(function (id) {
       if (Date.now() - (deadHeldAt[id] || 0) < 60000) return;
       deadHeldAt[id] = Date.now();
-      holdConv(id, true, false).catch(function () {});
+      holdConv(id, true, false).then(function (h) { heldOrNot(id, h); });
     });
+  }
+  /** Not taken: the next settings read tries again. A chat AionCore doesn't know (404) is asked about once a minute. */
+  function heldOrNot(id, h) {
+    if (h.ok || h.status === 404) deadHeldAt[id] = Date.now(); else delete deadHeldAt[id];
+    return h.ok;
   }
   // crew: stopped by a Stop of the whole team (its menu's Stop every member). A request of 2026-11-29: after such a Stop the user told the
   // lead "continue running the team"; the lead's messages to its members were refused (they were held) and left five of them failed to
@@ -5820,23 +5866,22 @@
     var rec = { at: Date.now(), key: t.key };
     if (crew && t.kind === 'team') { rec.team = t.teamId; rec.slot = t.slotId; rec.crew = true; }
     deadStops[convId] = rec;
-    var b = {};
-    b[DEAD_PREFIX + convId] = rec;
-    await putPrefs(b);
+    deadHeldAt[convId] = Date.now();   // the Stop holds it itself, once its turn has ended (holdDead)
+    await putDead(convId, rec);
   }
+  /** Whether AionCore holds it now; null when you released it in between. */
   async function holdDead(convId) {
-    if (!isDead(convId)) return;
+    if (!isDead(convId)) return null;
     var h = await holdConv(convId, true, true);
-    deadHeldAt[convId] = Date.now();
-    if (h && !h.ok && !h.working) console.log('[dx] stop: the hold was not taken', h.status || h.error);
+    if (!isDead(convId)) return null;
+    if (!h.ok) console.log('[dx] stop: the hold was not taken', h.working ? 'working' : h.status || h.error);
+    return heldOrNot(convId, h);
   }
   async function releaseDead(convId, t) {
     if (!isDead(convId)) return;
     delete deadStops[convId];
     delete deadHeldAt[convId];
-    var b = {};
-    b[DEAD_PREFIX + convId] = null;
-    await putPrefs(b);
+    await putDead(convId, null);
     await holdConv(convId, false, false);
     // a wake refused while it was held leaves a lane marked failed to start; AionCore's own retry-start (attach) clears that
     if (t && t.kind === 'team' && t.teamId && t.slotId) await postJson('/api/teams/' + t.teamId + '/agents/' + encodeURIComponent(t.slotId) + '/attach', {}).catch(function () {});
@@ -5914,7 +5959,9 @@
         var busy = convBusy(g.data), rt = g.data.runtime || {};
         if (!busy) {
           if ((userSendAt[key] || 0) > start) return;
-          await holdDead(convId);
+          var held = await holdDead(convId);
+          if (held === null) return;
+          if (!held) { haltNote('Stopped, but not locked yet.', 'AionDX keeps trying to lock it. Until then another chat, its team or a schedule can still wake it.'); return; }
           haltNote('Stopped.', 'Nothing wakes it now but you: not the Loop, its team, another chat or a schedule. Send it a message to start it again.');
           return;
         }
@@ -5976,7 +6023,7 @@
   // Code's own "claude plugin ..." commands through the main process (window.aiondxPlugins, patch 0009), so what it
   // changes is the user's Claude Code setup, the same as the terminal's /plugin. "/plugin install x@y" and the like
   // run straight away.
-  var plugins = { el: null, tab: 'installed', installed: [], available: [], markets: '', query: '', busy: false, pending: null };
+  var plugins = { el: null, tab: 'installed', installed: [], available: [], noOffer: false, markets: '', query: '', busy: false, pending: null };
   var PLUGIN_ROWS_MAX = 60;
   function isPluginCommand(text) { return /^\s*\/plugins?(?:\s|$)/i.test(String(text || '')); }
   function pluginArgs(text) { return String(text || '').trim().replace(/^\/plugins?\s*/i, '').split(/\s+/).filter(Boolean); }
@@ -6001,16 +6048,25 @@
   function pluginMarket(id) { var s = String(id || ''); var i = s.indexOf('@'); return i >= 0 ? s.slice(i + 1) : ''; }
   function pluginCount(n) { n = Number(n) || 0; return n >= 1000 ? (n / 1000).toFixed(n >= 100000 ? 0 : 1) + 'k installs' : n ? n + (n === 1 ? ' install' : ' installs') : ''; }
 
+  /** '' when all went well, else a sentence. What Claude Code printed is never shown as it is: a list can be megabytes long. */
   async function loadPlugins() {
+    var parsed = function (r) { try { return JSON.parse(String(r.out || '')); } catch (e) { return null; } };
     var r = await pluginRun(['list', '--json', '--available']);
-    var j = null;
-    try { j = JSON.parse(String(r.out || '')); } catch (e) {}
-    if (!j || !Array.isArray(j.installed)) return pluginResult(r).text || 'Claude Code did not list its plugins.';
+    var j = parsed(r);
+    var problem = '';
+    if (!j || !Array.isArray(j.installed)) {
+      // Those installed come as a list of their own, so they can still be managed.
+      var installed = parsed(await pluginRun(['list', '--json']));
+      if (!Array.isArray(installed)) return r.error || String(r.err || '').trim().slice(-700) || 'Claude Code did not list its plugins.';
+      j = { installed: installed };
+      problem = 'The plugins the marketplaces offer could not be listed. Those you have installed are below.';
+    }
     plugins.installed = j.installed;
     plugins.available = Array.isArray(j.available) ? j.available : [];
+    plugins.noOffer = !!problem;
     var m = await pluginRun(['marketplace', 'list']);
     plugins.markets = m.ok ? String(m.out || '').replace(/[❯✔✖]/g, '').replace(/^\s*Configured marketplaces:\s*/i, '').trim() : '';
-    return '';
+    return problem;
   }
 
   function openPlugins(args) {
@@ -6162,7 +6218,8 @@
       var none = document.createElement('div');
       none.className = 'aiondx-plugins-empty';
       none.textContent = q ? 'No plugin matches "' + plugins.query.trim() + '".'
-        : plugins.tab === 'installed' ? 'No plugins installed yet. The Available tab lists what the marketplaces offer.' : 'The marketplaces offer nothing more.';
+        : plugins.tab === 'installed' ? 'No plugins installed yet. The Available tab lists what the marketplaces offer.'
+          : plugins.noOffer ? 'The plugins the marketplaces offer could not be listed.' : 'The marketplaces offer nothing more.';
       list.appendChild(none);
     }
     rows.slice(0, PLUGIN_ROWS_MAX).forEach(function (r) {
@@ -6521,7 +6578,9 @@
   function takeTeamNotify(data) {
     var next = {};
     Object.keys(data || {}).forEach(function (k) { if (k.indexOf(NOTIFY_PREFIX) === 0 && data[k] && typeof data[k] === 'object') next[k.slice(NOTIFY_PREFIX.length)] = data[k]; });
+    var other = JSON.stringify(next) !== JSON.stringify(teamNotify);
     teamNotify = next;
+    if (other) schedule();   // the "Lead wakes" button says what is set
   }
   function notifyOf(teamId) { var r = teamNotify[teamId] || {}; return { quiet: r.quiet === true, idle: r.idle === true, members: Object.assign({}, r.members || {}) }; }
   function saveNotify(teamId, rec) {
@@ -6790,14 +6849,51 @@
     fillAcctMenu(m, pill);
     setTimeout(function () { document.addEventListener('mousedown', onAcctOutside, true); }, 0);
   }
+  // An agent that works for a team on another PC runs on this PC's own sign-in, or on the one its agent's variables name. The launcher
+  // never looks up a move for it, so a saved one would only be shown and never happen.
+  var STAYS = ' works for a team on another PC, so its account can\u2019t be changed here.';
+  /** what the teams read so far say about it */
+  function hostedKnown(teamId, slotId, convId) {
+    var c = teamId && teamCache[teamId];
+    if (!c) return false;
+    return Object.keys(c.hosted).some(function (s) { return c.hosted[s] && (slotId ? s === String(slotId) : c.map[s] === convId); });
+  }
+  /** the same, read now: true, false, or null when it can't be told. A chat opened by itself names its team. */
+  async function hostedNow(t, convId) {
+    try {
+      var teamId = t.teamId, g;
+      if (!teamId) {
+        g = await getJson('/api/conversations/' + encodeURIComponent(convId));
+        if (g.err || !g.data) return null;
+        teamId = (g.data.extra || {}).teamId;
+        if (!teamId) return false;
+      }
+      g = await getJson('/api/teams/' + encodeURIComponent(teamId));
+      if (g.err === 404) return false;   // the team is gone, its chat is left
+      if (g.err || !g.data || !readTeam(teamId, g.data).ok) return null;
+      return hostedKnown(teamId, t.slotId, convId);
+    } catch (e) { return null; }
+  }
+  /** Before anything of a move is saved: says why there is none, or resolves with false. */
+  async function moveRefused(t, convId) {
+    var stays = await hostedNow(t, convId);
+    if (stays === false) return false;
+    notify(t, stays ? 'Not moved: {who}' + STAYS : 'Not moved: AionDX could not check whether {who} works for a team on another PC. Try again.', '');
+    return true;
+  }
   function fillAcctMenu(m, pill) {
     var t = pill._t, convId = pill._convId, info = convInfo[convId];
     var cur = chatAgent(convId, info);
     m.innerHTML = '<div class="arco-dropdown-menu"><div class="arco-dropdown-menu-group-title">Agent for this chat</div>' +
       '<div class="aiondx-acct-items" data-group="here"></div><div class="aiondx-acct-more"></div><div class="aiondx-note aiondx-acct-note"></div></div>';
     var here = m.querySelector('[data-group="here"]');
-    var inPlace = info.backend === 'claude' ? claudeAgents() : [];
-    var codexMenu = info.backend === 'codex' && chatgptOn();
+    if (m._stays === undefined) {
+      m._stays = hostedKnown(t.teamId || info.teamId, t.slotId, convId);   // can be old, so it's read again
+      hostedNow(t, convId).then(function (y) { if (y !== null && y !== m._stays && acctMenu === m) { m._stays = y; if (!m._confirming) fillAcctMenu(m, pill); } });
+    }
+    var stays = m._stays;
+    var inPlace = info.backend === 'claude' && !stays ? claudeAgents() : [];
+    var codexMenu = info.backend === 'codex' && chatgptOn() && !stays;
     if (codexMenu) fillCodexAccounts(m, here, t, convId, info);
     else if (!inPlace.some(function (a) { return a.agentId === cur.id; })) inPlace.unshift({ agentId: cur.id, name: agentName(cur.id) });
     var stOf = {};
@@ -6821,7 +6917,7 @@
       here.appendChild(it);
     });
     // 0.28.6 item 12: another account can be added from here, so nobody has to know it lives on the new-chat page
-    if ((info.backend === 'claude' || codexMenu) && window.aiondxAccounts) {
+    if ((info.backend === 'claude' || codexMenu) && !stays && window.aiondxAccounts) {
       var addIt = menuItem('+ Add agent', 'Sign in another Claude or ChatGPT account; then move this chat to it here', 'data-add-account', '1');
       addIt.setAttribute('role', 'menuitem');
       addIt.setAttribute('data-testid', 'aiondx-acct-menu-add');
@@ -6831,7 +6927,7 @@
     var note = m.querySelector('.aiondx-acct-note');
     if (t.kind === 'conv') {
       var inPlaceIds = {};
-      inPlace.forEach(function (a) { inPlaceIds[a.agentId] = true; });
+      (stays && info.backend === 'claude' ? claudeAgents() : inPlace).forEach(function (a) { inPlaceIds[a.agentId] = true; });
       var others = enabledAgents().filter(function (a) {
         return !(a.source === 'generated' && inPlaceIds[a.agentId]) && !(a.agentId === info.agentId && a.source === 'generated');
       });
@@ -6864,7 +6960,7 @@
       var inPlaceT = {};
       inPlace.forEach(function (a) { inPlaceT[a.agentId] = true; });
       var swaps = enabledAgents().filter(function (a) { return a.id !== mine && a.status !== 'offline' && a.status !== 'missing' && !(a.source === 'generated' && inPlaceT[a.agentId]); });
-      if (swaps.length) {
+      if (swaps.length && !stays) {   // the core refuses that swap too
         var more2 = m.querySelector('.aiondx-acct-more');
         more2.innerHTML = '<div class="arco-dropdown-menu-group-title">Swap this ' + (isLeadRole(t.role) ? 'lead' : 'member') + ' for</div><div class="aiondx-acct-items" data-group="swap"></div>';
         var box2 = more2.querySelector('[data-group="swap"]');
@@ -6880,6 +6976,7 @@
         note.textContent += ' A swap puts another agent in this slot.';
       }
     }
+    if (stays) note.textContent = 'This agent' + STAYS;
     try { fillBrowserGroup(m, t, convId, info, pill); } catch (e) { console.log('[dx] browser group', e); }
     placeAcctMenu(pill);
   }
@@ -7019,7 +7116,8 @@
   /** The bind for a move between ChatGPT accounts. The session file moves only while Codex is not writing it, so it runs once the agent
    *  is between turns, just before its restart (restartForMove's prep). */
   function codexBindPrep(t, convId, a, name) {
-    return function () {
+    return async function () {
+      if (await moveRefused(t, convId)) return false;
       return window.aiondxAccounts.chatgpt({ op: 'bind', conversation: String(convId), account: a.id }).then(function (r) {
         if (!r || !r.ok) { notify(t, 'Not moved to ' + name + ': ' + ((r && r.error) || 'no answer') + '.', ''); return false; }
         codexAccts.chats[convId] = a.id;
@@ -7044,7 +7142,11 @@
     if (codexAccountOf(convId).id === a.id) return 'Nothing to do: it already runs on ' + name + '.';
     if (a.state !== 'ok') return 'Not moved: ' + name + ' is signed out. Ask the user to sign it in again (Settings > Account, Sign in again).';
     var t = q.kind === 'team' ? { kind: 'team', key: 'team:' + q.team + ':' + q.slot, teamId: q.team, slotId: q.slot, convId: convId } : convTarget(convId);
-    await restartForMove(t, convId, name, false, codexBindPrep(t, convId, a, name));
+    var prep = codexBindPrep(t, convId, a, name);
+    prep.asked = 'Move a chat to ' + shortName(name);   // until the bind nothing is saved, so a reload would lose it: noteAsks keeps this
+    var move = function () { return restartForMove(t, convId, name, false, prep); };
+    if (q.asks !== false) return askMove(q, convId, name, move);
+    await move();
     if (q.self) return 'Saved: this chat moves to ' + name + ' when this turn ends, and carries on there with its memory of the chat. The user sees a notice.';
     return 'Moving it to ' + name + ': it restarts between turns and carries on with its memory of the chat. The user sees a notice when it has moved.';
   }
@@ -7153,7 +7255,7 @@
         var pill = ev.target && ev.target.closest ? ev.target.closest(LANE_PILL_SEL) : null;
         if (!pill || pill === laneWakeOk) return;
         var t = lanePillTarget(pill);
-        if (!t) return;
+        if (!t || (teamCache[t.teamId] && teamCache[t.teamId].hosted[t.slotId])) return;   // one that works for a team on another PC keeps its model: AionUi's press starts it
         ev.preventDefault();
         ev.stopPropagation();
         if (ev.stopImmediatePropagation) ev.stopImmediatePropagation();
@@ -7252,6 +7354,7 @@
   }
   var pendingMoves = {};     // target key -> { t, convId, name, at }: restart once the agent is idle
   async function switchAgent(t, convId, info, a, byAgent) {
+    if (await moveRefused(t, convId)) return;
     var live = agentLive[t.key];
     if (!byAgent && live && (live.state === 'working' || live.state === 'queued')) {
       notify(t, 'Not moved: {who} is working. Move it once it stops.', '');
@@ -7271,6 +7374,7 @@
     render();
     await restartForMove(t, convId, a.name);
   }
+  function dropMove(key) { delete pendingMoves[key]; noteAsks(); }
   /** The restart that makes a move take effect, only while the agent is between turns: a restart cancels
    *  whatever turn is running (a Loop nudge or a queued message may have started one since the menu opened).
    *  AionCore turns a restart down with 409 for several reasons, told apart by the body's code (aionui-team routes.rs;
@@ -7285,22 +7389,23 @@
     var queue = function (why) {
       var had = !!pendingMoves[t.key];
       pendingMoves[t.key] = { t: t, convId: convId, name: name, at: had ? pendingMoves[t.key].at : Date.now(), prep: prep || null };
+      noteAsks();
       if (quiet || had) return;
       notify(t, why === 'starting'
         ? 'Saved: ' + name + '. {who} is starting; it moves once it is up.'
         : 'Saved: ' + name + '. {who} is working; it moves when this turn ends.', '');
     };
     if (await agentBusyNow(t, convId)) { queue('busy'); return; }
-    if (prep) { var ready = await prep(); if (ready === false) { delete pendingMoves[t.key]; return; } prep = null; }
+    if (prep) { prep.started = true; noteAsks(); var ready = await prep(); if (ready === false) { dropMove(t.key); return; } prep = null; }
     var r = t.kind === 'conv'
       ? await postJson('/api/conversations/' + convId + '/runtime/restart', {})
       : await postJson('/api/teams/' + t.teamId + '/agents/' + encodeURIComponent(t.slotId) + '/runtime/restart', {});
-    if (r && r.ok) { delete pendingMoves[t.key]; notify(t, 'Moved to ' + name + '. The agent restarted and carries on there.', ''); return; }
+    if (r && r.ok) { dropMove(t.key); notify(t, 'Moved to ' + name + '. The agent restarted and carries on there.', ''); return; }
     var body = null;
     try { body = r ? await r.json() : null; } catch (e) { body = null; }
     var why = moveRefusal(r ? r.status : 0, body);
     if (why === 'busy' || why === 'starting') { queue(why); return; }
-    delete pendingMoves[t.key];
+    dropMove(t.key);
     if (why === 'cold') { notify(t, 'Moved to ' + name + '. {who} isn\'t running; it starts there with its next message.', ''); return; }
     var reason = body && (body.error || body.message) ? String(body.error || body.message) : (r ? 'error ' + r.status : 'no answer from AionCore');
     if (why === 'failed') {
@@ -7342,7 +7447,7 @@
     Object.keys(pendingMoves).forEach(function (k) {
       var m = pendingMoves[k];
       if (Date.now() - m.at > 3600000) {
-        delete pendingMoves[k];
+        dropMove(k);
         notify(m.t, 'Not moved to ' + m.name + ': {who} stayed busy for an hour. It moves at its next start.', '');
         return;
       }
@@ -7889,12 +7994,13 @@
     seen[nkey] = Date.now();
     try { localStorage.setItem(acctKey, JSON.stringify(seen)); } catch (e) { /* not kept */ }
     var acts = [];
-    var others = codexLim ? (codexAccts.list || []).filter(function (a) { return a.id !== codexAccountOf(convId).id && a.state === 'ok'; })
+    var stays = hostedKnown(t.teamId || info.teamId, t.slotId, convId);   // no other account can carry on for it
+    var others = stays ? [] : codexLim ? (codexAccts.list || []).filter(function (a) { return a.id !== codexAccountOf(convId).id && a.state === 'ok'; })
       : claudeAgents().filter(function (a) { return a.agentId !== chatAgent(convId, info).id; });
     if (others.length) acts.push({ label: 'Move to another account', run: function () { var el = acctEls[t.key]; if (el && document.body.contains(el)) openAcctMenu(el); else toast('Open the chat and use its agent button, just left of the model picker.', ''); } });
-    if (window.aiondxAccounts) acts.push({ label: 'Add another account', run: function () { openAccDlg(); } });
+    if (window.aiondxAccounts && !stays) acts.push({ label: 'Add another account', run: function () { openAccDlg(); } });
     notify(t, '{who}\u2019s ' + lim.provider + ' account is at its ' + lim.name + ' limit until ' + hhmm(lim.until) + '.',
-      others.length ? 'Another of your accounts can carry on now.' : 'Another ' + lim.provider + ' account could carry on now.', { stay: true, action: acts });
+      stays ? 'This agent' + STAYS : others.length ? 'Another of your accounts can carry on now.' : 'Another ' + lim.provider + ' account could carry on now.', { stay: true, action: acts });
   }
   /** The window that has hit its limit and when it resets ({ name, until } in ms), or null. A rejected window stays rejected
    *  until its reset, so an old reading is as good as a new one here. */
@@ -9803,6 +9909,7 @@
     Object.keys(unsendPending).forEach(function (mid) {
       var p = unsendPending[mid];
       var r = p.msgId ? res[p.msgId] : null;
+      if (r && r.conv !== p.conv) r = null;   // the router of this chat writes its own chat's id: anything else is no answer to this press
       if (!r) {
         if (p.msgId && Date.now() - p.at > UNSEND_WAIT_MS) {
           delete unsendPending[mid];
@@ -10394,7 +10501,7 @@
     '.aiondx-acc-meter-text{font-size:12px;color:var(--color-text-2);margin-bottom:4px}',
     '.aiondx-acc-meter-bar{height:6px;border-radius:3px;background:var(--color-fill-3,rgba(0,0,0,.08));overflow:hidden}',
     '.aiondx-acc-meter-bar>span{display:block;height:100%;width:0;background:rgb(var(--primary-6));border-radius:3px;transition:width .4s}',
-    '.aiondx-acc-meter--busy .aiondx-acc-meter-bar>span{width:35% !important;animation:aiondx-acc-busy 1.2s ease-in-out infinite}',
+    '.aiondx-acc-meter--busy .aiondx-acc-meter-bar>span{width:35% !important;animation:aiondx-acc-busy 1.2s steps(8) infinite}',
     '@keyframes aiondx-acc-busy{0%{margin-left:-35%}100%{margin-left:100%}}',
     '.aiondx-acc-ready{flex-basis:100%;display:flex;align-items:center;gap:12px;margin:10px 0 2px;padding:10px 12px;border-radius:8px;border:1px solid rgb(var(--primary-6));background:rgba(var(--primary-6),.08);font-size:13px;color:var(--color-text-1)}',
     '.aiondx-acc-ready[hidden]{display:none !important}',
@@ -11119,7 +11226,15 @@
     '.aiondx-gguid-chev{transform:rotate(90deg);opacity:.7}',
     '.aiondx-mcp-switch{margin-left:4px;flex:none}',
     '@keyframes aiondx-spin{to{transform:rotate(360deg)}}',
-    '@media (prefers-reduced-motion:no-preference){.aiondx-loop--busy .aiondx-loop-icon svg{animation:aiondx-spin 1.6s linear infinite}}',
+    '@media (prefers-reduced-motion:no-preference){.aiondx-loop--busy .aiondx-loop-icon svg{animation:aiondx-spin 1.6s steps(8) infinite}}',
+
+    // Endless animations draw a few pictures a second, not one per screen refresh (2026-12-23). A smooth one keeps the window's main thread
+    // at work for as long as it is there: with running steps on a team page that was most of a processor core, all day.
+    // test-endless.js finds every endless animation that is smooth and not on its list.
+    '.badge-breathing .arco-badge-status-dot{animation:none !important}',
+    // The stop button has its own pulse, in PERF_CSS: its colours would be drawn at every screen refresh in steps as well.
+    '.arco-icon-loading,.loading,.animate-spin,.speech-loader-spinner{animation-timing-function:steps(8) !important}',
+    '.team-warmup-sweep,.team-warmup-breathe,.bg-animate,.animate-pulse,.animate-wiggle{animation-timing-function:steps(4) !important}',
 
     // The Permission pill, shrunk to its shield (a request of 2026-09-24).
     // AionUi's own button and dropdown, restyled only: label and caret hidden, a 28 x 28
@@ -11544,6 +11659,7 @@
     }
   }
 
+  var OWN_PACE = [reconcileSpinners, hideDriftNotices, applySpellcheck];   // each asks every() itself, with more than 400 ms
   function render() {
     var list = targets();
     var live = {};
@@ -11576,7 +11692,8 @@
     });
     [labelPermissionButtons, paintLaneDefaults, paintContextRings, renderSched, reconcileSpinners, ensureAccentPicker, focusColour, renderAccounts, renderUnsend, renderRespondNow, hideDriftNotices, tagBubbles, renderMcpSwitches, markHeldStart, labelModels, holdTitle, applySpellcheck, renderAgentCacheButtons, renderGroups, renderGuidGroup, paintCostCard, renderChatMenuButton, renderBell, renderAccountPills, renderDxPanel, renderDxSkills, renderDxSettings, renderChangelog, renderSettingsLook].forEach(function (step, idx) {
       // On a page with a long message list each step is a sweep of the page: all but the context ring run at most every 400 ms there.
-      if (big && idx !== 1 && !every('step' + idx, 400)) return;
+      // Three have a longer pace of their own. Two limits on one step would lose it: the repaint booked for one is too early for the other.
+      if (big && idx !== 1 && OWN_PACE.indexOf(step) < 0 && !every('step' + idx, 400)) return;
       try { step(); } catch (e) { console.log('[dx] render step failed', e); }
     });
     if (menu) refreshMenu();
@@ -11929,9 +12046,11 @@
     var now = Date.now();
     if (sweepAt[name] && now - sweepAt[name] < ms) {
       // Skipped: one repaint is booked for when the interval is up, so a change that arrived in between (a spinner's verdict) is not left until the 15-second timer.
-      if (!sweepWait[name]) sweepWait[name] = setTimeout(function () { sweepWait[name] = 0; schedule(); }, ms - (now - sweepAt[name]) + 20);
+      // Only a repaint for a change books one: the booked ones skip other sweeps, and booking for those again never came to an end (2026-12-23).
+      if (!settling && !sweepWait[name]) sweepWait[name] = setTimeout(function () { sweepWait[name] = 0; book(); }, ms - (now - sweepAt[name]) + 20);
       return false;
     }
+    if (sweepWait[name]) { clearTimeout(sweepWait[name]); sweepWait[name] = 0; }   // booked for before this run: too early for the next, and in its way
     sweepAt[name] = now;
     return true;
   }
@@ -11947,16 +12066,24 @@
     bigVal = n > opt('lag.bigPage');
     return bigVal;
   }
-  var scheduled = false, lastRenderMs = 0, lastRenderAt = 0;
+  var scheduled = false, lastRenderMs = 0, lastRenderAt = 0, changed = false, settling = false, repaints = 0;
   var RENDER_GAP_MS = 100;
   function timedRender() {
     var t0 = performance.now();
-    render();
+    settling = !changed;
+    changed = false;
+    repaints++;
+    try { render(); } finally { settling = false; }
     if (chatPlaces.items && Object.keys(chatPlaces.missing).length) { try { placesMark(); } catch (e) {} }
     lastRenderMs = performance.now() - t0;
     lastRenderAt = Date.now();
   }
+  /** Something changed: repaint soon. */
   function schedule() {
+    changed = true;
+    book();
+  }
+  function book() {
     if (scheduled) return;
     scheduled = true;
     // At most ten repaints a second (December 21st, 2026): a streaming reply changes the page on every frame, and each repaint looks the page
@@ -12109,6 +12236,7 @@
       renderSched();   // also places the fallback Stop (paintStop), which waits on this state
     } finally {
       pulsing = false;
+      book();   // one repaint for what this check or the page itself changed without a word (meters, names, a mode, an open menu); it books no others
     }
   }
 
@@ -12138,7 +12266,9 @@
     box.querySelector('.aiondx-tip-body').textContent = mode.indexOf('→') >= 0
       ? 'What the agent may do without asking you first. The change after the arrow applies from its next turn.'
       : 'What the agent may do without asking you first.';
-    box.querySelector('.aiondx-tip-foot').textContent = 'Click to change it.';
+    // patch 0022 marks the picker of an agent whose mode can't be changed, with the reason
+    var fixed = btn.closest('[data-testid="mode-selector"]').getAttribute('data-aiondx-fixed');
+    box.querySelector('.aiondx-tip-foot').textContent = fixed || 'Click to change it.';
   }
   function labelPermissionButtons() {
     var btns = document.querySelectorAll('.sendbox-actions [data-testid="mode-selector"] button');
@@ -13884,12 +14014,21 @@
       '<button type="button" class="arco-btn arco-btn-primary aiondx-dissolve-go" data-testid="aiondx-dissolve-go">Turn into chats</button></div></div>';
     el.querySelector('h2').textContent = 'Turn "' + (d.name || 'this team') + '" back into chats';
     var box = el.querySelector('.aiondx-dissolve-rows');
+    var away = rows.filter(function (a) { return a.remote; }).length;
     rows.forEach(function (a) {
-      var lead = isLeadRole(String(a.role || ''));
+      if (a.remote) {   // there is nothing to keep here
+        var line = gEl('div', 'aiondx-accdlg-check aiondx-dissolve-row aiondx-dissolve-row--left');
+        line.setAttribute('data-testid', 'aiondx-dissolve-away');
+        line.appendChild(gEl('span', 'aiondx-dissolve-name', rowName(a) + (memberMark(rows, a) ? ' (' + memberMark(rows, a) + ')' : '')));
+        line.appendChild(gEl('span', 'aiondx-dissolve-state', ': runs on another PC. Its place there ends, and its chat here is deleted.'));
+        box.appendChild(line);
+        return;
+      }
+      var mark = memberMark(rows, a);
       var lab = document.createElement('label');
       lab.className = 'aiondx-accdlg-check aiondx-dissolve-row';
       lab.innerHTML = '<input type="checkbox" class="aiondx-dissolve-keep" checked> <span class="aiondx-dissolve-name"></span><span class="aiondx-dissolve-state"></span>';
-      lab.querySelector('.aiondx-dissolve-name').textContent = (a.name || a.slot_id) + (lead ? ' (lead)' : '');
+      lab.querySelector('.aiondx-dissolve-name').textContent = rowName(a) + (mark ? ' (' + mark + ')' : '');
       var cb = lab.querySelector('input');
       cb.setAttribute('data-slot', a.slot_id || '');
       cb.setAttribute('data-conv', a.conversation_id || '');
@@ -13910,8 +14049,9 @@
       lw.querySelector('.aiondx-dissolve-left-h').textContent = left.length === 1 ? 'The lane left behind:' : 'The ' + left.length + ' lanes left behind:';
       go.disabled = !kept.length;
       el.querySelector('.aiondx-accdlg-err').textContent = kept.length ? '' : 'Keep at least one lane. To remove the whole team, use Delete in its menu.';
-      go.textContent = del && left.length ? 'Turn into chats and delete ' + left.length : 'Turn into chats';
-      go.classList.toggle('arco-btn-status-danger', !!(del && left.length));
+      var gone = (del ? left.length : 0) + away;
+      go.textContent = gone ? 'Turn into chats and delete ' + gone : 'Turn into chats';
+      go.classList.toggle('arco-btn-status-danger', !!gone);
       return { kept: kept.map(function (x) { return x.getAttribute('data-conv'); }), left: left.map(function (x) { return x.getAttribute('data-conv'); }), del: del };
     }
     el.addEventListener('change', dissolveChoices);
@@ -13964,11 +14104,17 @@
   }
   /** opt: { left: [conversation ids left behind with the team], del: delete them (else archive them) }. At least one lane is kept. */
   async function dissolveTeam(teamId, team, rows, opt) {
-    var left = (opt && opt.left) || [], del = !!(opt && opt.del);
-    var keptRows = rows.filter(function (a) { return left.indexOf(a.conversation_id) < 0; });
+    // AionCore ends the place of a member on another PC and deletes its chat here, so that one is neither kept nor left behind.
+    var away = rows.filter(function (a) { return a.remote; }).map(function (a) { return a.conversation_id; });
+    var left = ((opt && opt.left) || []).filter(function (id) { return away.indexOf(id) < 0; }), del = !!(opt && opt.del);
+    var keptRows = rows.filter(function (a) { return !a.remote && left.indexOf(a.conversation_id) < 0; });
     if (!keptRows.length) throw new Error('keep at least one lane');
     var saved = false;
-    try { saved = await dissolveSnapshot(teamId, team, rows, left); } catch (e) { saved = false; }
+    try { saved = await dissolveSnapshot(teamId, team, rows, left.concat(away)); } catch (e) { saved = false; }
+    // The choice was made for the members that were shown, and the doc took a while: the team is read once more right before it ends.
+    var now = await getJson('/api/teams/' + encodeURIComponent(teamId)), nd = now && now.data;
+    if (!nd) throw new Error('AionDX could not read the team, so it stays as it is.');
+    if (rosterOf(nd.assistants || nd.agents || []) !== rosterOf(rows)) throw new Error('The team stays as it is: its members have changed. Open this again to see them.');
     var r = await postJson('/api/teams/' + encodeURIComponent(teamId) + '/dissolve', {});
     if (r.status === 404 || r.status === 405) throw new Error('this AionCore cannot turn a team back into chats yet');
     var j = null;
@@ -13989,7 +14135,7 @@
     if (lead && lead.conversation_id) location.hash = '#/conversation/' + lead.conversation_id;
     var kept = keptRows.length;
     toast('"' + (team.name || 'The team') + '" is separate chats again.', kept + (kept === 1 ? ' chat' : ' chats') + ' kept' +
-      (done ? ', ' + done + (del ? ' deleted' : ' archived') : '') + (missed ? ', ' + missed + ' could not be ' + (del ? 'deleted' : 'archived') + ' (still in the list)' : '') + '. ' +
+      (done ? ', ' + done + (del ? ' deleted' : ' archived') : '') + (away.length ? ', ' + away.length + ' on another PC ended' : '') + (missed ? ', ' + missed + ' could not be ' + (del ? 'deleted' : 'archived') + ' (still in the list)' : '') + '. ' +
       (saved ? 'What was in flight is in a DX Doc in ' + (isLeadRole(String(lead.role || '')) ? 'the lead\u2019s chat' : (lead.name || 'a kept') + '\u2019s chat') + '.' : 'What was in flight could not be written to a doc.'), missed ? { stay: true } : undefined);
     schedule();
   }
@@ -14888,7 +15034,7 @@
             b.type = 'button';
             b.className = 'aiondx-ext';
             b.setAttribute('aria-label', 'Open outside AionDX');
-            b.title = 'Open outside AionDX (Shift+click: show it in its folder)';
+            b.title = 'Opens the file outside AionDX, or shows it in its folder (Shift+click: always its folder)';
             b.innerHTML = ICON_EXT;
             b.style.cssText = 'display:inline-flex;align-items:center;justify-content:center;width:20px;height:20px;padding:0;border:none;' +
               'border-radius:4px;background:transparent;color:inherit;opacity:.65;cursor:pointer;flex-shrink:0';
@@ -14901,8 +15047,8 @@
               if (inf.dir) chip.setAttribute('data-aiondx-dir', '1');
               if (noPreview(path, inf)) chip.setAttribute('data-aiondx-nopreview', '1');
               var toPreview = opt('links.files') === 'preview';
-              chip.title = inf.dir ? 'Opens the folder in Explorer' : !toPreview ? 'Opens the file outside AionDX (Alt+click: a preview; Shift+click: show it in its folder)' :
-                noPreview(path, inf) ? 'Shows the file in its folder (Explorer)' : 'Opens a preview; the arrow button opens it outside AionDX';
+              chip.title = inf.dir ? 'Opens the folder in Explorer' : !toPreview ? 'Opens the file outside AionDX, or shows it in its folder (Alt+click: a preview; Shift+click: always its folder)' :
+                noPreview(path, inf) ? 'Shows the file in its folder (Explorer)' : 'Opens a preview; the arrow button opens it outside AionDX, or shows it in its folder';
             });
           }
         })(chips[i]);
@@ -16289,17 +16435,32 @@
   // done by the update. Shown once per release (aionui.dx.whatsnew.seen); Got it or the close button puts it away. A brand-new install, which
   // opens on the Welcome screen, marks it seen without showing it.
   var WHATS_NEW = {
-    // the release being built: its date is set the day it is released (the Changelog shows it)
-    release: '0.28.16', date: '2026-12-23',
+    // the release being built: its date is set the day it is released (the Changelog shows it). NEXT stands for a number not decided yet;
+    // github-release.js refuses to publish it. The number goes here, in click-test.js, click-fed.js and the names of its pictures.
+    release: '0.28.17', date: '2026-12-24',
     items: [
+      ['Pair PCs on your home network', 'On both PCs, open Settings > Federation, turn on Work with other PCs and select the address on your home network. Choose Pair with a PC on one and Enter a code on the other. Paste the whole code. Confirm on both PCs only if all six words match in order. A new PC is not announced to your other PCs. Pair it with each of them.'],
+      ['Messages and task handoffs', 'Under Permissions, pick which teams can exchange messages or hand off tasks. Choose Service teams to receive tasks. Review requests under Waiting for you. Quiet mode holds messages and handoffs from other people until you turn it off.'],
+      ['See teams on your other PCs', 'Settings > People shows the PCs and teams shared with you.'],
+      ['Add a member from another PC', 'Open a team and press Add a member from another PC, then pick a paired PC and give the member a name. It shows as Requested until the owner of that PC accepts. The member then runs on that PC, with its owner\u2019s account, and the team\u2019s lead sends it messages and tasks. For now only Claude agents can work on another PC.'],
+      ['You decide what runs on your PC', 'When a team on another PC asks for a member here, the request is under Settings > Federation. Nothing runs until you accept. You choose the assistant, its permission mode and the folder it works in. The mode stays as you accepted it: to change it, end the member and accept a new request. To end it, press End under Members working here.'],
+      ['Archiving and deleting stop the agents', 'Archiving or deleting a chat, a team or a project now stops its agents at once. A member shared with another PC ends for good when its team is archived, on either PC.'],
+      ['You see what you allow', 'Wherever possible, a question for your permission shows the whole command or change as the agent sends it, also after a reload. When AionDX notices that it leaves something out, you can allow it only once, or not at all.'],
+      ['A team keeps its mode', 'A new teammate starts in the team\u2019s mode, or in its assistant\u2019s if that is stricter. The lead can add one that can\u2019t be held to it only if you agree. When you switch a team to a mode that asks, members with a freer mode switch with it. A member for which you picked a stricter mode keeps it, and you see its name.'],
+      ['Agents change less by themselves', 'Deleting and archiving chats and projects is up to you. Only a teammate that the team\u2019s lead removes takes its chat along. A scheduled job that an agent sets up or changes in a chat that asks is off until you switch it on. AionDX doesn\u2019t show agents the keys of the MCP servers in Settings > Tools, so an agent that changes how a server is reached has to send them again.'],
+      ['Claude chats ask again after a switch', 'A Claude chat or team started in bypass mode and later switched to a mode that asks could keep acting without asking, and go back to bypass by itself. Now the switch counts at once and stays. If you made such a switch in an earlier version, check the mode of that chat once more.'],
+      ['Codex approval settings', 'After you switch a running Codex chat from full access to a more restricted mode, it asks again from its next turn on. When Codex requests permission, you decide.'],
+      ['Your place in a chat stays after a lost connection', 'When AionDX loses the connection to its engine and gets it back, open chats stay where you were reading. If an agent was writing at that moment, its answer is complete once it has finished.'],
+      ['Fixes', 'On a busy PC, AionDX no longer stays on its loading circle after a start. The window for Claude\u2019s plugins shows its list again. MiMo Code can be installed again.'],
+    ],
+    // the releases before; their items follow for anyone updating from earlier
+    earlier: [{ release: '0.28.16', date: '2026-12-23', items: [
       ['Big teams stay responsive', 'Many agents replying at once no longer freeze the window. Lanes scrolled out of view update about once a second and catch up the moment you scroll to them. A long chat out of view keeps its newest messages; scroll up to load the older ones, which now come quickly in chats of any length.'],
       ['On time while minimized', 'The Loop, scheduled sends and account requests run on time when AionDX is minimized or covered. They could run a minute or more late.'],
       ['A lead sees who is idle', 'A team lead\u2019s Loop nudge names the teammates that are idle or paused, with their open tasks and usage. To switch it off: Settings, The Loop, Tell a team lead who is idle.'],
       ['A teammate that fails keeps its messages', 'When a teammate cannot take its messages (a usage limit, for one), they are kept until you or the lead resume it, and the lead is told why it failed.'],
       ['Fixes', 'An agent you stopped takes a new model or effort from its picker straight away, in a chat or a team lane; it starts with the new one when you send it a message. The colour picker in Settings saves as you pick, and Cancel puts the old colour back. Tips no longer open under a right-click menu. Enter that confirms an input-method choice no longer sends the message, and on a touch screen Enter adds a line. Copying works when the clipboard refuses. A lane moved while off screen now moves, and aiondx member list shows the account it was moved to. DX Docs a team wrote in its working folder are found again. A chat or team kept in a folder on this PC\u2019s own drive no longer stores a second copy of Claude\u2019s history there; moving it to a drive still takes the history along.'],
-    ],
-    // 0.28.15 came before; its items follow for anyone updating from earlier
-    earlier: [{ release: '0.28.15', date: '2026-12-21', items: [
+    ] }, { release: '0.28.15', date: '2026-12-21', items: [
       ['Usage meters in the top bar', 'The bar beside a chat\u2019s or team\u2019s name shows one meter for each Claude and ChatGPT plan in use there, with the 5-hour and weekly figures. Point at one for the reset times; click a Claude one for usage alerts. To have the bars on each agent\u2019s button and lane tab as before, right-click a meter and choose Usage meter settings.'],
       ['Right-click to reach a setting', 'Right-click a usage meter, an agent button, a team lane\u2019s tab, the Loop button, the context ring, the Stop button or a voice button and choose its setting: Settings opens at that option, which flashes.'],
       ['You choose what wakes a team lead', 'Idle notices no longer wake a team\u2019s lead. Press Lead wakes in a team\u2019s top bar to keep the lead quiet while you work with a teammate, or right-click a teammate\u2019s tab to choose what it may wake the lead for. What did not wake the lead goes along with its next turn, and a message sent twice arrives once.'],
@@ -16481,7 +16642,7 @@
     var el = gEl('div', 'aiondx-clog aiondx-dxl-page');
     el.setAttribute('data-testid', 'aiondx-changelog');
     el.style.setProperty('--dxl-c', dxlColour('changelog'));
-    el.appendChild(dxlHead('changelog', 'Changelog', 'Everything new in AionDX, release by release, newest first: the same items the What’s new card shows after an update, each with a picture of where it is.'));
+    el.appendChild(dxlHead('changelog', 'Changelog', 'Everything new in AionDX, release by release, newest first: the same items the What’s new card shows after an update, most with a picture of where it is.'));
     var th = clogTheme();
     clog.theme = th;
     clogReleases().forEach(function (r) {
@@ -19745,8 +19906,8 @@
       '.dx-body blockquote{margin:0 0 10px;padding-left:12px;border-left:3px solid var(--color-border-2,#ddd);color:var(--color-text-2)}',
       '.dx-body img{max-width:100%}',
       '.dx-pending{display:flex;align-items:center;gap:8px;margin:2px 0 12px;padding:8px 10px;border-radius:6px;font-size:12.5px;color:var(--color-text-3);',
-      '  background:linear-gradient(90deg,var(--color-fill-1,rgba(0,0,0,.03)),var(--color-fill-2,rgba(0,0,0,.07)),var(--color-fill-1,rgba(0,0,0,.03)));background-size:200% 100%;animation:dx-shimmer 1.6s linear infinite}',
-      '.dx-pending-dot{width:7px;height:7px;border-radius:50%;background:rgb(var(--primary-6,22,93,255));animation:dx-pulse 1.2s ease-in-out infinite}',
+      '  background:linear-gradient(90deg,var(--color-fill-1,rgba(0,0,0,.03)),var(--color-fill-2,rgba(0,0,0,.07)),var(--color-fill-1,rgba(0,0,0,.03)));background-size:200% 100%;animation:dx-shimmer 1.6s steps(8) infinite}',
+      '.dx-pending-dot{width:7px;height:7px;border-radius:50%;background:rgb(var(--primary-6,22,93,255));animation:dx-pulse 1.2s steps(4) infinite}',
       '@keyframes dx-shimmer{0%{background-position:100% 0}100%{background-position:-100% 0}}',
       '@keyframes dx-pulse{0%,100%{opacity:.35}50%{opacity:1}}',
       '@media (prefers-reduced-motion: reduce){.dx-pending,.dx-pending-dot{animation:none}}',
@@ -19836,26 +19997,33 @@
   function accountSlug(name) {
     return String(name || '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 24).replace(/-+$/, '');
   }
+  /** Whatever closes it also ends a sign-in or an install that is starting or going on in it. */
   function closeAccDlg() {
+    accCancelRun();
     if (accDlg && accDlg.timer) clearInterval(accDlg.timer);
+    if (accDlg) document.removeEventListener('keydown', accDlg.onKey);
     if (accDlg && accDlg.el && accDlg.el.parentNode) accDlg.el.parentNode.removeChild(accDlg.el);
     accDlg = null;
   }
   /** The sign-in or install going in the main process, stopped (Cancel, Escape). */
   function accCancelRun() {
-    if (!accDlg || !window.aiondxAccounts || (accDlg.step !== 'wait' && accDlg.step !== 'install')) return;
+    if (!accDlg || !window.aiondxAccounts || ['starting', 'wait', 'install'].indexOf(accDlg.step) < 0) return;
     if (accDlg.provider === 'chatgpt' && chatgptOn()) window.aiondxAccounts.chatgpt({ op: 'cancel' }); else window.aiondxAccounts.cancel();
   }
-  /** The Add an agent window; again = { provider, id, label, kind } opens Configure permissions for that account, its name fixed. */
-  function openAccDlg(again) {
+  /** The Add an agent window; again = { provider, id, label, kind } opens Configure permissions for that account, its name fixed.
+   *  quiet: an agent opened it, so the text box the user is typing in keeps the focus. */
+  function openAccDlg(again, quiet) {
     closeAccDlg();
     var el = document.createElement('div');
     el.className = 'aiondx-welcome-backdrop aiondx-accdlg-backdrop';
     el.innerHTML = '<div class="aiondx-welcome aiondx-accdlg" role="dialog" aria-modal="true" aria-labelledby="aiondx-accdlg-title" data-testid="aiondx-accdlg"></div>';
-    el.addEventListener('keydown', function (ev) { ev.stopPropagation(); if (ev.key === 'Escape') { accCancelRun(); closeAccDlg(); } });
+    el.addEventListener('keydown', function (ev) { ev.stopPropagation(); if (ev.key === 'Escape') closeAccDlg(); });
     el.addEventListener('mousedown', function (ev) { if (ev.target === el && accDlg && (accDlg.step === 'list' || accDlg.step === 'perms')) closeAccDlg(); });
     document.body.appendChild(el);
-    accDlg = { el: el, box: el.firstChild, step: 'list', again: again || null, name: again ? again.label : '', provider: '' };
+    accDlg = { el: el, box: el.firstChild, step: 'list', again: again || null, name: again ? again.label : '', provider: '', quiet: quiet === true };
+    // a button that is disabled while something starts drops the focus to the page, out of the window's hearing
+    accDlg.onKey = function (ev) { if (ev.key === 'Escape' && !agentAsks.some(function (x) { return x.el; }) && (ev.target === document.body || ev.target === document.documentElement)) closeAccDlg(); };
+    document.addEventListener('keydown', accDlg.onKey);
     if (again) accPerms(again.provider === 'chatgpt' ? 'chatgpt' : 'claude'); else accList();
     loadBrandMarks().then(function () { if (accDlg && accDlg.step === 'list') paintAddList(); });
     if (chatgptOn()) loadCodexAccts(true).then(function () { if (accDlg && accDlg.step === 'list') paintAddList(); });
@@ -19903,7 +20071,7 @@
     });
     paintAddList();
     b.querySelector('.aiondx-accdlg-cancel').addEventListener('click', closeAccDlg);
-    setTimeout(function () { name.focus(); }, 0);
+    if (accDlg.quiet) accDlg.quiet = false; else setTimeout(function () { name.focus(); }, 0);
   }
   /** The list's rows once the main process has answered: a provider's own logo (its mark and its name in its own lettering) where the
    *  user has its file, in place of the mark and the plain name; and Install Codex in place of Sign in with Browser on a PC without Codex. */
@@ -20008,10 +20176,17 @@
     };
     b.addEventListener('change', sync);
     sync();
-    b.querySelector('.aiondx-accdlg-back').addEventListener('click', function () { if (again) closeAccDlg(); else accList(); });
+    b.querySelector('.aiondx-accdlg-back').addEventListener('click', function () { if (again) closeAccDlg(); else { accCancelRun(); accList(); } });
     go.addEventListener('click', function () { if (pid === 'chatgpt') codexStart(); else accStart(); });
   }
   function accErr(text) { var e = accDlg && accDlg.box.querySelector('.aiondx-accdlg-err'); if (e) e.textContent = text || ''; }
+  /** The window goes on to a step. The answer says whether it's still there, for whoever waits for the main process: what was closed or left
+   *  meanwhile has been cancelled there and then, and its answer must not touch what is open now. */
+  function accStill(step) {
+    var d = accDlg, run = d.run = {};
+    d.step = step;
+    return function () { return accDlg === d && d.run === run && d.step === step; };
+  }
   async function accStart() {
     var b = accDlg.box, o = accDlg.o;
     o.kind = (b.querySelector('input[name="aiondx-acc-kind"]:checked') || {}).value || 'full';
@@ -20021,14 +20196,14 @@
     accErr('');
     var go = b.querySelector('.aiondx-accdlg-go');
     go.disabled = true;
+    var still = accStill('starting');
     var r = await window.aiondxAccounts.start({ name: o.name, label: o.label, kind: o.kind, docs: o.docs, sso: o.sso, email: o.email });
-    if (!accDlg) return;
-    if (!r || !r.ok) { go.disabled = false; accErr('The sign-in did not start: ' + ((r && r.error) || 'no answer') + '.'); return; }
+    if (!still()) return;
+    if (!r || !r.ok) { accDlg.step = 'perms'; go.disabled = false; accErr('The sign-in did not start: ' + ((r && r.error) || 'no answer') + '.'); return; }
     accWaiting(r.url);
   }
   function accWaiting(url) {
-    var b = accDlg.box;
-    accDlg.step = 'wait';
+    var b = accDlg.box, still = accStill('wait');
     b.innerHTML = '<h2 id="aiondx-accdlg-title" class="aiondx-accdlg-h">Sign in to Claude</h2>' +
       '<p class="aiondx-accdlg-p">The Claude sign-in page is open in your browser. Sign in there as the account you want for "' + escapeHtml(accDlg.o.label) + '"; this window updates by itself.</p>' +
       '<p class="aiondx-accdlg-p aiondx-accdlg-again"></p>' +
@@ -20042,17 +20217,17 @@
       a.textContent = 'Open the sign-in page again';
       b.querySelector('.aiondx-accdlg-again').appendChild(a);
     }
-    b.querySelector('.aiondx-accdlg-cancel').addEventListener('click', function () { window.aiondxAccounts.cancel(); closeAccDlg(); });
+    b.querySelector('.aiondx-accdlg-cancel').addEventListener('click', closeAccDlg);
     b.querySelector('.aiondx-accdlg-codego').addEventListener('click', function () {
       var c = b.querySelector('.aiondx-accdlg-codein').value.trim();
-      if (c) window.aiondxAccounts.code(c).then(function (r) { if (!r || !r.ok) accErr((r && r.error) || 'The code could not be passed on.'); });
+      if (c) window.aiondxAccounts.code(c).then(function (r) { if (still() && (!r || !r.ok)) accErr((r && r.error) || 'The code could not be passed on.'); });
     });
     var started = Date.now();
     accDlg.timer = setInterval(function () {
-      if (!accDlg) return;
+      if (!still()) return;
       if (Date.now() - started > 11 * 60000) { clearInterval(accDlg.timer); accErr('The sign-in took too long and was stopped. Cancel and try again.'); return; }
       window.aiondxAccounts.poll().then(function (p) {
-        if (!accDlg || !p) return;
+        if (!still() || !p) return;
         if (p.state === 'running') { b.querySelector('.aiondx-accdlg-code').hidden = !p.asksCode; return; }
         clearInterval(accDlg.timer);
         if (p.state === 'done') accVerify();
@@ -20087,17 +20262,17 @@
     b.querySelector('.aiondx-accdlg-done').addEventListener('click', closeAccDlg);
   }
   async function accVerify() {
-    var b = accDlg.box, o = accDlg.o;
-    accDlg.step = 'check';
+    var b = accDlg.box, o = accDlg.o, still = accStill('check');
     b.innerHTML = '<h2 id="aiondx-accdlg-title" class="aiondx-accdlg-h">Checking the key</h2><p class="aiondx-accdlg-p">Reading what the sign-in saved and asking Claude Code to accept it...</p>';
     var v = await window.aiondxAccounts.verify(o.name, o.kind);
-    if (!accDlg) return;
+    if (!still()) return;
     if (!v || !v.ok) { accFailed('The account was not added', (v && v.error) || 'The key could not be checked.', 'claude'); return; }
     var s = await window.aiondxAccounts.save({ name: o.name, label: o.label, kind: o.kind, docs: o.docs });
-    if (!accDlg) return;
+    if (!still()) return;
     if (!s || !s.ok) { accFailed('Signed in, but not added', (s && s.error) || 'no answer', 'claude'); return; }
     try { await rememberAccount(o.name, o.label, o.kind); } catch (e) { /* the launcher has it; the pill shows after the next read */ }
     if (typeof loadAcctStatus === 'function') loadAcctStatus(true);
+    if (!still()) return;
     var lines = [];
     lines.push('Signed in' + (v.email ? ' as ' + v.email : '') + (v.plan ? ' (' + v.plan + ')' : '') + '.');
     lines.push('Key saved and checked: ' + v.key + (v.renewsUntil ? '; it renews itself until ' + longDate(v.renewsUntil) : '') + '.');
@@ -20118,17 +20293,17 @@
     go.disabled = true;
     var req = { op: 'start', name: o.name, how: o.how };
     if (key) req.apiKey = key;
+    var still = accStill('starting');
     var r = await window.aiondxAccounts.chatgpt(req);
     req = null; key = '';
     if (keyBox) keyBox.value = '';
-    if (!accDlg) return;
+    if (!still()) return;
     if (r && r.install) { accInstall(); return; }
-    if (!r || !r.ok) { go.disabled = false; accErr('The sign-in did not start: ' + ((r && r.error) || 'no answer') + '.'); return; }
+    if (!r || !r.ok) { accDlg.step = 'perms'; go.disabled = false; accErr('The sign-in did not start: ' + ((r && r.error) || 'no answer') + '.'); return; }
     codexWaiting(r);
   }
   function codexWaiting(r) {
-    var b = accDlg.box, o = accDlg.o;
-    accDlg.step = 'wait';
+    var b = accDlg.box, o = accDlg.o, still = accStill('wait');
     var dev = o.how === 'device', key = o.how === 'apikey';
     b.innerHTML = '<h2 id="aiondx-accdlg-title" class="aiondx-accdlg-h">' + (key ? 'Saving the key' : 'Sign in to ChatGPT') + '</h2>' +
       '<p class="aiondx-accdlg-p aiondx-accdlg-say"></p>' +
@@ -20150,13 +20325,13 @@
       p.appendChild(a);
     };
     setLink(r.url);
-    b.querySelector('.aiondx-accdlg-cancel').addEventListener('click', function () { window.aiondxAccounts.chatgpt({ op: 'cancel' }); closeAccDlg(); });
+    b.querySelector('.aiondx-accdlg-cancel').addEventListener('click', closeAccDlg);
     var started = Date.now();
     accDlg.timer = setInterval(function () {
-      if (!accDlg) return;
+      if (!still()) return;
       if (Date.now() - started > 15 * 60000) { clearInterval(accDlg.timer); accErr('The sign-in took too long and was stopped. Cancel and try again.'); return; }
       window.aiondxAccounts.chatgpt({ op: 'poll' }).then(function (p) {
-        if (!accDlg || !p || accDlg.step !== 'wait') return;
+        if (!still() || !p) return;
         if (p.state === 'running') {
           setLink(p.url);
           var dc = b.querySelector('.aiondx-accdlg-devcode');
@@ -20171,17 +20346,16 @@
     }, 1500);
   }
   async function codexVerify() {
-    var b = accDlg.box, o = accDlg.o;
-    accDlg.step = 'check';
+    var b = accDlg.box, o = accDlg.o, still = accStill('check');
     b.innerHTML = '<h2 id="aiondx-accdlg-title" class="aiondx-accdlg-h">Checking the sign-in</h2><p class="aiondx-accdlg-p">Asking Codex whether it is signed in...</p>';
     var v = await window.aiondxAccounts.chatgpt({ op: 'verify', name: o.name });
-    if (!accDlg) return;
+    if (!still()) return;
     if (!v || !v.ok) { accFailed('The account was not added', (v && v.error) || 'Codex could not be asked.', 'chatgpt'); return; }
     var s = await window.aiondxAccounts.chatgpt({ op: 'save', name: o.name, label: o.label });
-    if (!accDlg) return;
+    if (!still()) return;
     if (!s || !s.ok) { accFailed('Signed in, but not added', (s && s.error) || 'no answer', 'chatgpt'); return; }
     await loadCodexAccts(true);
-    if (!accDlg) return;
+    if (!still()) return;
     var lines = [];
     lines.push('Signed in' + (v.email ? ' as ' + v.email : '') + (v.plan ? ' (' + v.plan + ')' : '') + '.');
     if (v.status) lines.push('Codex says: ' + v.status + '.');
@@ -20191,8 +20365,7 @@
   }
   /** Codex is missing: install it with npm (the way OpenAI's README says), then on to Configure permissions. */
   function accInstall() {
-    var b = accDlg.box;
-    accDlg.step = 'install';
+    var b = accDlg.box, still = accStill('install');
     accDlg.provider = 'chatgpt';
     b.innerHTML = '<h2 id="aiondx-accdlg-title" class="aiondx-accdlg-h">Install Codex</h2>' +
       '<p class="aiondx-accdlg-p">ChatGPT works in AionDX through Codex, OpenAI’s coding agent, which is not installed on this PC. AionDX installs it with npm (npm install -g @openai/codex), then comes back here.</p>' +
@@ -20205,23 +20378,23 @@
       go.disabled = true;
       accErr('');
       window.aiondxAccounts.chatgpt({ op: 'install' }).then(function (r) {
-        if (!accDlg || accDlg.step !== 'install') return;
+        if (!still()) return;
         if (!r || !r.ok) { go.disabled = false; accErr('Not installed: ' + ((r && r.error) || 'no answer') + '.'); return; }
         log.hidden = false;
         log.textContent = 'Installing...';
         var started = Date.now();
         accDlg.timer = setInterval(function () {
-          if (!accDlg || accDlg.step !== 'install') return;
+          if (!still()) return;
           if (Date.now() - started > 11 * 60000) { clearInterval(accDlg.timer); accDlg.timer = null; accErr('The install took too long and was stopped.'); return; }
           window.aiondxAccounts.chatgpt({ op: 'poll' }).then(function (p) {
-            if (!accDlg || !p || accDlg.step !== 'install') return;
+            if (!still() || !p) return;
             if (p.text) log.textContent = p.text.split('\n').filter(Boolean).slice(-6).join('\n');
             if (p.state === 'running') return;
             clearInterval(accDlg.timer);
             accDlg.timer = null;
             if (p.state !== 'done') { go.disabled = false; accErr('The install did not finish. ' + (p.text ? p.text.split('\n').filter(Boolean).slice(-1)[0] : '')); return; }
             loadCodexAccts(true).then(function () {
-              if (!accDlg || accDlg.step !== 'install') return;
+              if (!still()) return;
               if (codexAccts.codex === false) { go.disabled = false; accErr('npm finished, but Codex was not found where npm puts programs. Restart AionDX and try again.'); return; }
               accDlg.installed = true;
               accPerms('chatgpt');
@@ -20419,16 +20592,24 @@
   // window answers (aiondx.accounts.res.<id>): the list of accounts, the Add account window opened for the user, or a move done the way
   // the agent button does it. A chat that moves itself is still in its turn: the move waits for the turn to end.
   var ACCT_REQ = 'aiondx.accounts.req.', ACCT_RES = 'aiondx.accounts.res.';
-  var acctReqDone = {};
+  var acctReqDone = {}, acctReqOdd = {};   // taken, or cleared; and dated too far from now, since when it has been seen
   function takeAcctReqs(data) {
+    tellLostAsks();
     Object.keys(data).forEach(function (k) {
       if (k.indexOf(ACCT_REQ) !== 0) return;
       var id = k.slice(ACCT_REQ.length), q = data[k];
       if (acctReqDone[id] || !q || typeof q !== 'object') return;
-      acctReqDone[id] = true;
       var clear = {};
       clear[k] = null;
-      if (Date.now() - (Number(q.at) || 0) > 60000) { putPrefs(clear); return; }
+      // too old, or dated ahead: such a request would never get too old, and what it says about asking may no longer be true.
+      // A minute either way, because this window can be a browser on a device whose clock is off.
+      // It isn't taken here any more, but another window with the right time may be about to: it is cleared once nobody has for a minute.
+      if (acctReqOdd[id] || Math.abs(Date.now() - (Number(q.at) || 0)) > 60000) {
+        if (!acctReqOdd[id]) acctReqOdd[id] = Date.now();
+        else if (Date.now() - acctReqOdd[id] > 60000) { acctReqDone[id] = true; putPrefs(clear); }
+        return;
+      }
+      acctReqDone[id] = true;
       acctAnswer(q).then(function (text) {
         clear[ACCT_RES + id] = { text: text, at: Date.now() };
         return putPrefs(clear);
@@ -20448,7 +20629,10 @@
     if (!window.aiondxAccounts) return 'This AionDX window cannot manage accounts (it runs without AionDX’s main process).';
     var convId = String(q.conv || '');
     if (q.op === 'add') {
-      openAccDlg();
+      // one that is open stays as it is: a sign-in may be under way in it
+      if (agentAsks.length) return 'Not done: AionDX is still waiting for the user\u2019s answer to an earlier request. Don\u2019t ask again until they have answered.';
+      if (accDlg && accDlg.step !== 'done' && accDlg.step !== 'failed') return 'Nothing to do: a window for adding or setting up an agent is open in AionDX already. The user goes on there.';
+      openAccDlg(null, true);
       return 'The Add an agent window is open in AionDX. The user names the agent, picks Claude or ChatGPT and what it may do, and signs in in their browser; no key reaches you. Once added, it is in the agent button of every chat of that kind and in Settings > Account.';
     }
     var list = await loadAcctStatus(true) || [];
@@ -20483,6 +20667,10 @@
       return out.join('\n');
     }
     if (q.op === 'move') {
+      if (info) {   // before the user is asked
+        var stays = await hostedNow(q.kind === 'team' ? { teamId: q.team, slotId: q.slot } : {}, convId);
+        if (stays !== false) return stays ? 'Not moved: that agent' + STAYS : 'Not moved: AionDX could not check whether that agent works for a team on another PC. Try again.';
+      }
       if (info && info.backend === 'codex') return codexMoveAsked(q, convId);
       if (!info || info.backend !== 'claude') return 'Not moved: that chat is neither a Claude nor a ChatGPT (Codex) chat.';
       var want = String(q.to || '').trim().toLowerCase();
@@ -20494,22 +20682,155 @@
       var st = list.filter(function (x) { return x.id === a.agentId; })[0];
       if (st && st.state === 'signed-out') return 'Not moved: ' + a.name + ' is signed out. Ask the user to sign it in again (Settings > Account, Sign in again).';
       var t = q.kind === 'team' ? { kind: 'team', key: 'team:' + q.team + ':' + q.slot, teamId: q.team, slotId: q.slot, convId: convId } : convTarget(convId);
-      await switchAgent(t, convId, info, a, true);
+      var move = function () { return switchAgent(t, convId, info, a, true); };
+      if (q.asks !== false) return askMove(q, convId, a.name, move);
+      await move();
       if (q.self) return 'Saved: this chat moves to ' + a.name + ' when this turn ends, and carries on there with its memory of the chat. The user sees a notice.';
       return 'Moving it to ' + a.name + ': it restarts between turns and carries on with its memory of the chat. The user sees a notice when it has moved.';
     }
     return 'Unknown request "' + q.op + '".';
   }
+  // An agent that wants to make a team, end one or move a chat to another account (aiondx team, aiondx accounts move). AionCore marks the
+  // request `asks: false` when that agent may do it by itself. With any other mark, or none, the user is asked here first, and always before
+  // a team is ended. The agent is answered at once (its command waits 20 seconds), so it hears that the user is being asked, not the outcome.
+  // One question at a time; no answer within 10 minutes is a no.
+  var agentAsks = [], AGENT_ASK_MS = 600000;
+  /** A name as the question shows it: nothing in it that is invisible or turns the text around it. */
+  function plainName(x) { return String(x == null ? '' : x).replace(/[\p{C}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}\u2800]+/gu, ' ').replace(/\s+/g, ' ').trim(); }
+  var QUOTES = /["\u02BA\u02DD\u02EE\u05F4\u201C-\u201F\u2033\u2034\u2036\u2037\u2057\u275D\u275E\u301D-\u301F\u3003\uFF02]|\uD83D[\uDE76-\uDE78]/g;   // and what looks like one
+  /** A name in a question: short, and without the quotes around it, so that it can't pass for the app's own words or push them out of view. */
+  function shortName(x) {
+    var n = Array.from(plainName(x).replace(QUOTES, '\u2019'));
+    return n.length > 60 ? n.slice(0, 59).join('').trim() + '\u2026' : n.join('');
+  }
+  /** What a member is called: its name, or its id when nothing of the name can be seen. */
+  function rowName(a) { return shortName(a.name) || shortName(a.slot_id); }
+  /** What tells a member from the others, for the text beside its name: the lead, and its place in the team when another one's name looks the same. */
+  function memberMark(rows, a) {
+    var look = function (x) { return rowName(x).normalize('NFKC').toLowerCase().replace(/\s+/g, ''); }, mine = look(a);
+    var twin = rows.some(function (x) { return x !== a && look(x) === mine; });
+    return [isLeadRole(String(a.role || '')) ? 'lead' : '', twin ? 'number ' + (rows.indexOf(a) + 1) + ' in the team' : ''].filter(Boolean).join(', ');
+  }
+  // An open question or a yes that waits for the turn's end lives in this page only. A note of it outlasts a reload, so that the user is told.
+  var ASKS_NOTE = KEY_PREFIX + 'agentasks.open', asksNoteRead = false;
+  function noteAsks() {
+    tellLostAsks();   // what the last page left is read before it's written over
+    var open = agentAsks.map(function (x) { return { t: x.title }; }).concat(teamOps.map(function (x) { return { t: x.q.op === 'maketeam' ? 'Make the team "' + shortName(x.q.name) + '"' : 'End the team "' + (x.q.teamName || '') + '"', on: !!x.running }; }));
+    Object.keys(pendingMoves).forEach(function (k) { var p = pendingMoves[k].prep; if (p && p.asked) open.push({ t: p.asked, on: !!p.started }); });
+    try { if (open.length) sessionStorage.setItem(ASKS_NOTE, JSON.stringify(open)); else sessionStorage.removeItem(ASKS_NOTE); } catch (e) { /* no session store: no notice after a reload */ }
+  }
+  function tellLostAsks() {
+    if (asksNoteRead) return;
+    asksNoteRead = true;
+    var open = [];
+    try { open = JSON.parse(sessionStorage.getItem(ASKS_NOTE)) || []; sessionStorage.removeItem(ASKS_NOTE); } catch (e) { open = []; }
+    var names = function (on) { return open.filter(function (x) { return x && x.t && !!x.on === on; }).map(function (x) { return x.t; }).join('; '); };
+    if (names(false)) toast('An agent\u2019s request was not carried out in this window, because it was loaded again.', names(false), { stay: true });
+    if (names(true)) toast('An agent\u2019s request may be only partly done, because this window was loaded again in the middle of it.', names(true), { stay: true });
+  }
+  /** ask: { key (one open question for each), title, lines, list, yes (the button), danger, done (what happens after a yes, for the agent), run }
+   *  list: [name, what happens to it, what tells it from the others] each */
+  function askForAgent(ask) {
+    dropOldAsks();
+    if (agentAsks.some(function (x) { return x.key === ask.key; }) || agentAsks.length >= 5) return 'Not done: AionDX is still waiting for the user\u2019s answer to an earlier request. Don\u2019t ask again until they have answered.';
+    ask.at = Date.now();
+    agentAsks.push(ask);
+    noteAsks();
+    showAgentAsk();
+    return 'Not done yet: AionDX is asking the user now, in its window. If they say yes, ' + ask.done + ' If they say no, or nothing within 10 minutes, nothing changes. Don\u2019t ask again in the meantime.';
+  }
+  function dropOldAsks() {
+    agentAsks.slice().forEach(function (x) {
+      if (Date.now() - x.at < AGENT_ASK_MS) return;
+      endAgentAsk(x);
+      toast('An agent\u2019s request was not answered in this window, so this window changed nothing.', x.title, { stay: true });
+    });
+  }
+  function endAgentAsk(ask) {
+    var i = agentAsks.indexOf(ask);
+    if (i >= 0) agentAsks.splice(i, 1);
+    noteAsks();
+    clearInterval(ask.watch);
+    if (ask.el) { ask.el.remove(); ask.el = null; }
+    if (!agentAsks.length && agentAsks.timer) { clearInterval(agentAsks.timer); agentAsks.timer = null; }
+  }
+  function showAgentAsk() {
+    if (!agentAsks.timer && agentAsks.length) agentAsks.timer = setInterval(function () { dropOldAsks(); showAgentAsk(); }, 5000);
+    var ask = agentAsks[0];
+    if (!ask || ask.el) return;
+    var el = gEl('div', 'aiondx-welcome-backdrop aiondx-accdlg-backdrop'), box = gEl('div', 'aiondx-welcome aiondx-accdlg');
+    box.setAttribute('role', 'alertdialog');
+    box.setAttribute('aria-modal', 'true');
+    box.setAttribute('aria-label', ask.title);
+    box.setAttribute('data-testid', 'aiondx-agent-ask');
+    box.style.overflowWrap = 'anywhere';
+    box.appendChild(gEl('h2', 'aiondx-accdlg-h', ask.title));
+    ask.lines.forEach(function (l) { box.appendChild(gEl('p', 'aiondx-accdlg-p', l)); });
+    if (ask.list) { var ul = gEl('ul', 'aiondx-accdlg-list'); ask.list.forEach(function (l) { var li = gEl('li', ''); li.appendChild(gEl('b', '', l[0])); if (l[2]) li.appendChild(gEl('span', '', ' (' + l[2] + ')')); li.appendChild(gEl('div', '', l[1])); ul.appendChild(li); }); box.appendChild(ul); }
+    var btns = gEl('div', 'aiondx-accdlg-btns'), no = gEl('button', 'arco-btn arco-btn-secondary', 'No'), yes = gEl('button', 'arco-btn arco-btn-primary' + (ask.danger ? ' arco-btn-status-danger' : ''), ask.yes);
+    no.type = yes.type = 'button';
+    no.setAttribute('data-testid', 'aiondx-agent-ask-no');
+    yes.setAttribute('data-testid', 'aiondx-agent-ask-yes');
+    // The question comes up by itself, so it takes no focus from what the user is typing, and a click already on its way is no yes.
+    // The same second counts again whenever something has lain over the button: a click meant for that is no yes either.
+    var covered = performance.now();   // not the clock on the wall, which can be set back
+    yes.disabled = true;
+    ask.watch = setInterval(function () {
+      var r = yes.getBoundingClientRect(), top = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+      if (!top || !yes.contains(top)) covered = performance.now();
+      yes.disabled = performance.now() - covered < 1000;
+    }, 100);
+    no.addEventListener('click', function () { endAgentAsk(ask); showAgentAsk(); });
+    yes.addEventListener('click', function (ev) {
+      if (yes.disabled || ev.detail > 1 || agentAsks.indexOf(ask) < 0) return;
+      if (Date.now() - ask.at >= AGENT_ASK_MS) { dropOldAsks(); showAgentAsk(); return; }
+      endAgentAsk(ask);
+      showAgentAsk();
+      Promise.resolve().then(ask.run).catch(function (e) { toast('Not done.', String(e && e.message || e), { stay: true }); });
+    });
+    btns.appendChild(no);
+    btns.appendChild(yes);
+    box.appendChild(btns);
+    el.appendChild(box);
+    ask.el = el;
+    document.body.appendChild(el);
+  }
+  /** The question before a chat, or a team's member, moves to another account. */
+  async function askMove(q, convId, name, run) {
+    var who = '';
+    if (q.kind === 'team') {
+      var tg = await getJson('/api/teams/' + encodeURIComponent(q.team));
+      var rows = tg && tg.data ? (tg.data.assistants || tg.data.agents || []) : [];
+      var m = rows.filter(function (x) { return x && x.slot_id === q.slot && x.conversation_id === convId; })[0];
+      if (!m) return 'Not moved: AionDX could not find that member in the team.';
+      var mark = memberMark(rows, m);
+      who = 'member "' + rowName(m) + '"' + (mark ? ' (' + mark + ')' : '') + ' of the team "' + (shortName(tg.data.name) || 'without a name') + '"';
+    } else {
+      var g = await getJson('/api/conversations/' + encodeURIComponent(convId));
+      if (!g || !g.data) return 'Not moved: AionDX could not read that chat.';
+      who = 'chat "' + (shortName(g.data.name) || 'without a name') + '"';
+    }
+    return askForAgent({
+      key: 'move:' + convId, title: 'An agent wants to move a chat to another account', yes: 'Move it',
+      lines: ['The ' + who + ' would go on with ' + shortName(name) + '.', 'Everything in it so far goes to that account and its organization, and its next turn reads the whole chat there again.'],
+      done: 'it moves to ' + name + ' between turns and keeps its memory of the chat.', run: run
+    });
+  }
   // R-134 from an agent (aiondx team create / dissolve): done once the asking chat's turn has ended, since the change restarts its agent.
   var teamOps = [];
   async function teamOpAsked(q) {
-    if (q.op === 'maketeam' && !String(q.name || '').trim()) return 'Not done: the team needs a name.';
-    var leftWords = '';
+    if (q.op === 'maketeam') q.name = shortName(q.name).replace(/\u2026$/, '').trim();   // the name the question shows is the one the team gets
+    if (q.op === 'maketeam' && !q.name) return 'Not done: the team needs a name.';
+    var leftWords = '', team = null, rows = [];
+    q.leaveConvs = [];
+    if (q.op === 'dissolve') {
+      var tg = await getJson('/api/teams/' + encodeURIComponent(q.team));
+      team = tg && tg.data;
+      rows = team ? (team.assistants || team.agents || []) : [];
+      if (!rows.length) return 'Not done: AionDX could not read the team.';
+    }
     if (q.op === 'dissolve' && Array.isArray(q.leave) && q.leave.length) {
       // the lanes to leave behind, by name or member id, checked now so the agent hears about a wrong name in this turn
-      var tg = await getJson('/api/teams/' + encodeURIComponent(q.team));
-      var rows = tg && tg.data ? (tg.data.assistants || tg.data.agents || []) : [];
-      if (!rows.length) return 'Not done: AionDX could not read the team.';
       var picked = [], unknown = [];
       q.leave.forEach(function (w) {
         var s = String(w || '').trim().toLowerCase();
@@ -20518,32 +20839,70 @@
       });
       if (unknown.length) return 'Not done: no member named ' + unknown.map(function (x) { return '"' + x + '"'; }).join(', ') + '. The members are ' + rows.map(function (a) { return '"' + (a.name || a.slot_id) + '"'; }).join(', ') + '.';
       if (picked.some(function (a) { return a.conversation_id === q.conv || isLeadRole(String(a.role || '')); })) return 'Not done: the lead (this chat) is always kept when it asks. The user can leave the lead behind from the team’s menu.';
+      picked = picked.filter(function (a) { return !a.remote; });
       q.leaveConvs = picked.map(function (a) { return a.conversation_id; });
-      leftWords = ' Left behind with the team and ' + (q.left === 'delete' ? 'deleted with their history' : 'archived (Settings > Archived brings one back)') + ': ' + picked.map(function (a) { return a.name || a.slot_id; }).join(', ') + '.';
+      if (picked.length) leftWords = ' Left behind with the team and ' + (q.left === 'delete' ? 'deleted with their history' : 'archived (Settings > Archived brings one back)') + ': ' + picked.map(function (a) { return a.name || a.slot_id; }).join(', ') + '.';
     }
-    teamOps.push({ q: q, at: Date.now() });
-    if (!teamOps.timer) teamOps.timer = setInterval(teamOpsTick, 3000);
-    return q.op === 'maketeam'
-      ? 'Saved: when this turn ends, this chat becomes the lead of "' + q.name + '", with the same history and folder. Its agent restarts as the lead with the next message; then add members with team_spawn_agent (or the user adds them on the team page). The user sees a notice.'
-      : 'Saved: when this turn ends, the team goes back to separate chats, each with its history.' + leftWords + ' What was in flight is written to a DX Doc in this chat first. The user sees a notice.';
+    var away = rows.filter(function (a) { return a.remote; });
+    if (away.length) leftWords += ' On another PC, so their place there ends and their chat here is deleted: ' + away.map(function (a) { return a.name || a.slot_id; }).join(', ') + '.';
+    var start = function () {
+      teamOps.push({ q: q, at: Date.now() });
+      noteAsks();
+      if (!teamOps.timer) teamOps.timer = setInterval(teamOpsTick, 3000);
+    };
+    if (q.op === 'dissolve') {
+      q.shown = rosterOf(rows);
+      q.teamName = shortName(team.name) || 'without a name';
+      var gone = function (a) { return a.remote || (q.left === 'delete' && q.leaveConvs.indexOf(a.conversation_id) >= 0); };
+      var del = rows.filter(gone).length;
+      return askForAgent({
+        key: 'team:' + q.conv, danger: !!del, title: 'An agent wants to end the team "' + q.teamName + '"',
+        yes: del ? 'End it and delete ' + (del === 1 ? '1 chat' : del + ' chats') : 'End the team',
+        lines: ['Its members no longer work together. This happens to their chats:'],
+        list: rows.filter(gone).concat(rows.filter(function (a) { return !gone(a); })).map(function (a) {   // what is deleted comes first
+          return [rowName(a), a.remote ? 'Runs on another PC. Its place there ends, and its chat here is deleted for good.'
+            : gone(a) ? 'Its chat is deleted with its history, for good.'
+              : q.leaveConvs.indexOf(a.conversation_id) < 0 ? 'Stays as a chat of its own, with its history.' : 'Its chat is archived (Settings > Archived brings it back).', memberMark(rows, a)];
+        }),
+        done: 'the team goes back to separate chats when this turn has ended.' + leftWords + ' What was in flight is written to a DX Doc in this chat first.', run: start
+      });
+    }
+    if (q.asks !== false) {
+      var g = await getJson('/api/conversations/' + encodeURIComponent(q.conv));
+      if (!g || !g.data) return 'Not done: AionDX could not read this chat.';
+      return askForAgent({
+        key: 'team:' + q.conv, title: 'An agent wants to make a team', yes: 'Make the team',
+        lines: ['The chat "' + (shortName(g.data.name) || 'without a name') + '" would lead a new team named "' + q.name + '", with the same history and folder.', 'As its lead, the agent can add more agents, which use your plan too.'],
+        done: 'this chat becomes the lead of "' + q.name + '" when this turn has ended, with the same history and folder. Its agent restarts as the lead with the next message; then members can be added.', run: start
+      });
+    }
+    start();
+    return 'Saved: when this turn ends, this chat becomes the lead of "' + q.name + '", with the same history and folder. Its agent restarts as the lead with the next message; then add members with team_spawn_agent (or the user adds them on the team page). The user sees a notice.';
   }
+  /** Who is in a team, as one text: the user's yes counts for the members the question showed. */
+  function rosterOf(rows) { return rows.map(function (a) { return [a.slot_id, a.conversation_id, !!a.remote].join('|'); }).sort().join('\n'); }
+  function endTeamOp(op) { var i = teamOps.indexOf(op); if (i >= 0) teamOps.splice(i, 1); noteAsks(); }
   async function teamOpsTick() {
     if (!teamOps.length) { clearInterval(teamOps.timer); teamOps.timer = null; return; }
     var op = teamOps[0];
     if (op.running) return;
-    if (Date.now() - op.at > 3600000) { teamOps.shift(); toast(op.q.op === 'maketeam' ? 'Not made into a team: the chat stayed busy for an hour.' : 'The team was not turned back into chats: its lead stayed busy for an hour.', ''); return; }
+    if (Date.now() - op.at > 3600000) { endTeamOp(op); toast(op.q.op === 'maketeam' ? 'Not made into a team: the chat stayed busy for an hour.' : 'The team was not turned back into chats: its lead stayed busy for an hour.', ''); return; }
     var g = await getJson('/api/conversations/' + encodeURIComponent(op.q.conv));
     if (!g.data || convBusy(g.data)) return;
+    if (op.running || teamOps[0] !== op) return;   // another tick went on while this one waited for the answer
     op.running = true;
+    noteAsks();
     try {
       if (op.q.op === 'maketeam') await makeTeamFromChat(op.q.conv, String(op.q.name).trim());
       else {
         var tg = await getJson('/api/teams/' + encodeURIComponent(op.q.team));
         var d = tg && tg.data ? tg.data : null;
-        if (d) await dissolveTeam(op.q.team, d, d.assistants || d.agents || [], { left: op.q.leaveConvs || [], del: op.q.left === 'delete' });
+        if (!d) throw new Error('AionDX could not read the team, so it stays as it is.');
+        if (rosterOf(d.assistants || d.agents || []) !== op.q.shown) throw new Error('The team "' + shortName(d.name) + '" stays as it is: its members changed after you were asked.');
+        await dissolveTeam(op.q.team, d, d.assistants || d.agents || [], { left: op.q.leaveConvs || [], del: op.q.left === 'delete' });
       }
-    } catch (e) { toast('Not done.', String(e && e.message || e)); }
-    teamOps.shift();
+    } catch (e) { toast('Not done.', String(e && e.message || e), { stay: true }); }
+    endTeamOp(op);
   }
   async function removeClaudeAccount(a) {
     var r = await window.aiondxAccounts.remove(a.id);
@@ -20956,6 +21315,7 @@
     forgetCtx: function () { Object.keys(ctxInfo).forEach(function (k) { delete ctxInfo[k]; }); },
     stored: function () { return storedTargets().map(function (t) { return { key: t.key, on: state(t).on }; }); },
     repaint: function () { sweepAt = {}; render(); },
+    repaints: function () { return repaints; },   // how often the page was repainted for a change or a booked sweep
     pulseNow: function () { return Promise.resolve(pulseRun).then(function () { return pulse(); }); },
     agent: function (key) { return agentLive[key] || null; },
     heldWakes: function () { return heldWakes; },
@@ -20975,7 +21335,12 @@
     dead: function () { return JSON.parse(JSON.stringify(deadStops)); },
     userAct: function () { userActAt = Date.now(); },
     undoStep: function (dir) { return undoStepIn(document.activeElement, dir < 0 ? -1 : 1); },
-    clearTeamOps: function () { teamOps.length = 0; if (teamOps.timer) { clearInterval(teamOps.timer); teamOps.timer = null; } },
+    teamOps: function () { return teamOps.map(function (x) { return x.q; }); },
+    ageOddReqs: function (ms) { Object.keys(acctReqOdd).forEach(function (k) { acctReqOdd[k] -= ms; }); },
+    ageAgentAsks: function (ms) { agentAsks.forEach(function (x) { x.at -= ms; }); dropOldAsks(); showAgentAsk(); },
+    teamTick: function () { return teamOpsTick(); },
+    asksNoteUnread: function () { asksNoteRead = false; },
+    clearTeamOps: function () { teamOps.length = 0; noteAsks(); if (teamOps.timer) { clearInterval(teamOps.timer); teamOps.timer = null; } },
     moves: function (age) { return Object.keys(pendingMoves).map(function (k) { var m = pendingMoves[k]; if (age === 'retry') m.tried = 0; else if (age) m.at -= age; return k; }); },
     usage: function () { return { acct: usageAcct, conv: usageConv }; },
     statedResetMs: function (text, at) { return statedResetMs(text, at); },

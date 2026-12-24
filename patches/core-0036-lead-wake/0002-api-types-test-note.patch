@@ -1,0 +1,12 @@
+diff --git a/crates/aionui-api-types/src/team.rs b/crates/aionui-api-types/src/team.rs
+index 8b7aac74..f45dd836 100644
+--- a/crates/aionui-api-types/src/team.rs
++++ b/crates/aionui-api-types/src/team.rs
+@@ -1907,6 +1907,7 @@ mod tests {
+         let response = TeamSendMessageQueuedResponse {
+             team_run_id: Some("run-1".into()),
+             target: active_slot_work(),
++            note: None,
+         };
+         let value = serde_json::to_value(response).unwrap();
+ 

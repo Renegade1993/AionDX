@@ -15,6 +15,16 @@ AionUi comes from two public repositories, both cloned here at the installed tag
 | `upstream\` | github.com/iOfficeAI/AionUi | v2.2.2 | Electron app: renderer, main process, backend launcher |
 | `upstream-aioncore\` | github.com/iOfficeAI/AionCore | v0.2.2 | Rust backend `aioncore.exe`: database, agents, ACP, teams, API |
 
+AionCore has the engine of Aion CLI built in, a third public repository. It has no row in the matrix. `tools\build-aioncore.ps1` clones it
+for each build and applies `patches\engine-*`:
+
+| clone | repository | version | licence |
+|---|---|---|---|
+| `vendor\aionrs-src\` | github.com/iOfficeAI/aionrs | v0.2.11, commit 8e61a90329fa9f67c4fdf7e97fe02c24dba33f75 | Apache-2.0 |
+
+AionCore's `Cargo.toml` names that version. When a new AionCore names another one, change the commit in the script and check every engine
+patch against it.
+
 The installed app is not exactly the public frontend. It is AionUi's AionPro edition: its main
 process pins `CORE_IDENTITY_MODE = "aionpro"` and carries an aionui.com sign-in (`AuthManager`,
 `CoreUserBridge`, the "Sign in to AionUi" page, Settings > Account) that the public source does not

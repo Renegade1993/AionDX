@@ -1,0 +1,120 @@
+diff --git a/crates/aionui-ai-agent/src/task_manager.rs b/crates/aionui-ai-agent/src/task_manager.rs
+index d2e6a66ed2139b1beeebef71a7e5f99892055b43..6a8c1638243c92bb03bd4d5bf72f9671af849c59 100644
+--- a/crates/aionui-ai-agent/src/task_manager.rs
++++ b/crates/aionui-ai-agent/src/task_manager.rs
+@@ -1571,6 +1571,40 @@ mod tests {
+         assert!(start().await.unwrap().is_ok());
+     }
+ 
++    /// core-0052: nor does it wait for a switch first, as whoever holds that can be waiting for this very stop.
++    #[tokio::test]
++    async fn a_start_whose_slot_is_gone_does_not_wait_for_a_switch() {
++        let building = Arc::new(tokio::sync::Notify::new());
++        let factory: AgentFactory = Arc::new({
++            let building = building.clone();
++            move |_| {
++                building.notify_one();
++                std::future::pending().boxed()
++            }
++        });
++        let mgr = Arc::new(WorkerTaskManagerImpl::new(factory));
++        let mut first = Box::pin(mgr.get_or_build_task("c1", make_options("c1")));
++        tokio::select! {
++            _ = &mut first => panic!("nothing ends this start"),
++            _ = building.notified() => {}
++        }
++        let second = tokio::spawn({
++            let mgr = mgr.clone();
++            async move { mgr.get_or_build_task("c1", make_options("c1")).await }
++        });
++        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
++        let stop = tokio::spawn(mgr.kill_and_wait("c1", Some(AgentKillReason::RuntimeRestart)));
++        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
++
++        // Given up, and nothing else runs until the switch has begun.
++        drop(first);
++        let switch = mgr.begin_mode_switch(&["c1".to_owned()]).await.unwrap();
++        let both = async { (second.await.unwrap().is_err(), stop.await.unwrap()) };
++        let ended = tokio::time::timeout(std::time::Duration::from_secs(5), both).await;
++        assert!(ended.expect("the start waits for the switch").0);
++        drop(switch);
++    }
++
+     #[tokio::test]
+     async fn kill_and_wait_invalidates_runtime_tokens_for_removed_task() {
+         let runtime_tokens = Arc::new(RuntimeTokenService::new());
+diff --git a/crates/aionui-app/tests/teammate_mode_e2e.rs b/crates/aionui-app/tests/teammate_mode_e2e.rs
+index 47a59baff18e479495bff1eab21f50b53dd0d182..73f472cca7d3fe32c914a4de4ead5857e7d64f7c 100644
+--- a/crates/aionui-app/tests/teammate_mode_e2e.rs
++++ b/crates/aionui-app/tests/teammate_mode_e2e.rs
+@@ -339,20 +339,21 @@ fn chat_of((status, body): (StatusCode, Value)) -> String {
+         .to_owned()
+ }
+ 
++/// Since core-0052 one the user adds does too.
+ #[tokio::test]
+-async fn a_teammate_the_leads_agent_adds_starts_in_the_teams_mode_and_one_the_user_adds_as_before() {
+-    for (team_mode, agents_starts_in) in [("default", "default"), ("acceptEdits", "acceptEdits"), (BYPASS, BYPASS)] {
++async fn a_new_teammate_starts_in_the_teams_mode_whoever_adds_it() {
++    for team_mode in ["default", "acceptEdits", BYPASS] {
+         let w = world(team_mode).await;
+         let by_agent = chat_of(w.lead("POST", &w.path("agents"), w.new_member()).await);
+         assert_eq!(
+             w.start(&by_agent, 0).await,
+-            agents_starts_in,
++            team_mode,
+             "{team_mode}: by the agent"
+         );
+         let mut mine = w.new_member();
+         mine["name"] = "Mine".into();
+         let by_user = chat_of(w.user("POST", &w.path("agents"), mine).await);
+-        assert_eq!(w.start(&by_user, 0).await, BYPASS, "{team_mode}: by the user");
++        assert_eq!(w.start(&by_user, 0).await, team_mode, "{team_mode}: by the user");
+     }
+ }
+ 
+@@ -444,7 +445,7 @@ async fn an_assistant_that_wont_ask_is_only_put_in_by_the_user() {
+ }
+ 
+ #[tokio::test]
+-async fn an_assistant_the_leads_agent_swaps_in_starts_in_the_teams_mode() {
++async fn an_assistant_that_is_swapped_in_starts_in_the_teams_mode() {
+     let w = world("default").await;
+     let path = w.path(&format!("agents/{}/replace", w.worker_slot));
+     let swapped = chat_of(w.lead("POST", &path, json!({ "assistant_id": "second" })).await);
+@@ -455,7 +456,7 @@ async fn an_assistant_the_leads_agent_swaps_in_starts_in_the_teams_mode() {
+     let path = w.path(&format!("agents/{}/replace", w.worker_slot));
+     let swapped = chat_of(w.user("POST", &path, json!({ "assistant_id": "second" })).await);
+     w.start_member(&w.worker_slot).await;
+-    assert_eq!(w.start(&swapped, 0).await, BYPASS, "by the user");
++    assert_eq!(w.start(&swapped, 0).await, "default", "by the user");
+ }
+ 
+ /// A teammate the user agreed to on a card lets the lead's agent add another that won't ask only once the user has switched it to full-auto by
+diff --git a/crates/aionui-common/src/mode_freedom.rs b/crates/aionui-common/src/mode_freedom.rs
+index 17001c60ea3e28cd7f6cb0ee4fae03f193eb2f73..a682a6c73531b5cb17fa673ca3acfbf342af382c 100644
+--- a/crates/aionui-common/src/mode_freedom.rs
++++ b/crates/aionui-common/src/mode_freedom.rs
+@@ -22,3 +22,22 @@ pub fn mode_freedom(mode: &str) -> Option<u8> {
+         _ => None,
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn a_mode_that_refuses_what_it_would_ask_for_is_as_strict_as_one_that_asks() {
++        for asks in ["default", "plan", "dontAsk", "read-only", ":read-only", " default "] {
++            assert_eq!(mode_freedom(asks), Some(0), "{asks}");
++        }
++        for edits in ["auto", ":workspace", "auto_edit", "acceptEdits", "accept-edits", "autoEdit"] {
++            assert_eq!(mode_freedom(edits), Some(1), "{edits}");
++        }
++        for free in ["yolo", "bypassPermissions", "full-access", ":danger-full-access", "full_auto"] {
++            assert_eq!(mode_freedom(free), Some(2), "{free}");
++        }
++        assert_eq!(mode_freedom("somebody's own"), None);
++    }
++}

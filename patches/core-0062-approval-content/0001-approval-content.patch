@@ -1,0 +1,4007 @@
+diff --git a/crates/aionui-ai-agent/src/capability/backend_protocol_sink.rs b/crates/aionui-ai-agent/src/capability/backend_protocol_sink.rs
+index 462efb296b5625b33d0faf6c94d2afadd014bd95..7efc053c1d21621d6bd9907efc7ae4f97f25d0aa 100644
+--- a/crates/aionui-ai-agent/src/capability/backend_protocol_sink.rs
++++ b/crates/aionui-ai-agent/src/capability/backend_protocol_sink.rs
+@@ -47,6 +47,8 @@ impl BackendProtocolSink {
+             action: Some(tool_name.clone()),
+             description: description.clone(),
+             questions: None,
++            content: None,
++            locations: None,
+             // All of it: `description` can be about a part only.
+             raw_input: Some(ToolInput(args.clone())),
+             command_type,
+diff --git a/crates/aionui-ai-agent/src/manager/acp/agent.rs b/crates/aionui-ai-agent/src/manager/acp/agent.rs
+index 10987dcc000029fd1df0c59a2005716a85094b1a..8cf56378d8d1f451617c97fc4aad7fe772ffd867 100644
+--- a/crates/aionui-ai-agent/src/manager/acp/agent.rs
++++ b/crates/aionui-ai-agent/src/manager/acp/agent.rs
+@@ -667,7 +667,10 @@ impl AcpAgentManager {
+             permission_rx,
+             notification_rx,
+         } = startup;
+-        let permission_router = Arc::new(PermissionRouter::new(permission_rx));
++        let permission_router = Arc::new(PermissionRouter::new(
++            permission_rx,
++            params.config.team_mcp_stdio_config.is_some(),
++        ));
+ 
+         let snapshot = params.session_snapshot.as_ref();
+         let initial_mode = initial_mode_from_params(&params);
+diff --git a/crates/aionui-ai-agent/src/manager/acp/permission_router.rs b/crates/aionui-ai-agent/src/manager/acp/permission_router.rs
+index dae02b673c319e76d3fed854f65ba6e7d8149755..f4e2373d683156db2f0a600771a44731d3826dc1 100644
+--- a/crates/aionui-ai-agent/src/manager/acp/permission_router.rs
++++ b/crates/aionui-ai-agent/src/manager/acp/permission_router.rs
+@@ -1,10 +1,16 @@
+ use crate::agent_runtime::AgentRuntime;
+ use crate::error::AgentError;
+ use crate::protocol::acp::{PermissionDecision, PermissionRequest};
+-use crate::protocol::events::{AgentStreamEvent, permission_request_to_event_data};
+-use agent_client_protocol::schema::v1::PermissionOptionKind as SdkPermissionOptionKind;
+-use aionui_api_types::TEAM_MCP_SERVER_NAME;
++use crate::protocol::events::{
++    AcpPermissionEventData, AcpPermissionOptionKind, AgentStreamEvent, permission_request_to_event_data,
++};
++use agent_client_protocol::schema::v1::{
++    PermissionOption, PermissionOptionKind as SdkPermissionOptionKind, RequestPermissionRequest,
++    ToolKind as SdkToolKind,
++};
++use aionui_api_types::{TEAM_MCP_SERVER_NAME, TeamToolName};
+ use aionui_common::Confirmation;
++use aionui_session::QuestionNumbers;
+ use std::collections::HashMap;
+ use std::sync::Arc;
+ use std::sync::Mutex as StdMutex;
+@@ -12,11 +18,33 @@ use std::sync::atomic::{AtomicBool, Ordering};
+ use tokio::sync::{Mutex, mpsc, oneshot};
+ use tracing::{debug, info};
+ 
+-const AUTO_APPROVE_MCP_SERVERS: &[&str] = &[TEAM_MCP_SERVER_NAME];
+-
+ struct PendingPermission {
+     responder: oneshot::Sender<PermissionDecision>,
+     confirmation: Confirmation,
++    /// AionDX core-0062: the agent's own id of an option that has a value of ours on the card.
++    own_ids: HashMap<String, String>,
++}
++
++/// AionDX core-0062: how our own option values begin.
++const OURS: &str = "aiondx-answer:";
++
++/// AionDX core-0062: a yes counts only for the question on its own card, also when a call id is used again. So from the second question on,
++/// what allows something has a value that no earlier card had. An agent's id that looks like one of ours is replaced as well. A refusal
++/// keeps its id: it's a no to any of them.
++fn name_the_answers(asked: &mut AcpPermissionEventData, question: u32) -> HashMap<String, String> {
++    let mut own_ids = HashMap::new();
++    let AcpPermissionEventData::Request(asked) = asked else {
++        return own_ids;
++    };
++    for (nth, option) in asked.options.iter_mut().enumerate() {
++        use AcpPermissionOptionKind::{AllowAlways, AllowOnce};
++        let allows = matches!(option.kind, AllowOnce | AllowAlways);
++        if (question > 1 && allows) || option.option_id.starts_with(OURS) {
++            let ours = format!("{OURS}{question}:{nth}");
++            own_ids.insert(ours.clone(), std::mem::replace(&mut option.option_id, ours));
++        }
++    }
++    own_ids
+ }
+ 
+ /// Routes ACP permission requests from the protocol layer to the user
+@@ -31,15 +59,18 @@ pub struct PermissionRouter {
+     pending_permissions: StdMutex<HashMap<String, PendingPermission>>,
+     /// Whether a graceful shutdown is in progress.
+     closing: AtomicBool,
++    /// AionDX core-0062: whether the core itself gave this chat the team's server. Without it, whatever goes by that name is another one.
++    has_team_server: bool,
+ }
+ 
+ impl PermissionRouter {
+     /// Create a new permission router.
+-    pub fn new(permission_rx: mpsc::Receiver<PermissionRequest>) -> Self {
++    pub fn new(permission_rx: mpsc::Receiver<PermissionRequest>, has_team_server: bool) -> Self {
+         Self {
+             permission_rx: Mutex::new(permission_rx),
+             pending_permissions: StdMutex::new(HashMap::new()),
+             closing: AtomicBool::new(false),
++            has_team_server,
+         }
+     }
+ 
+@@ -57,6 +88,8 @@ impl PermissionRouter {
+ 
+         tokio::spawn(async move {
+             let mut rx = this.permission_rx.lock().await;
++            // AionDX core-0062: how often each call was asked about, by the chat's earlier processes too
++            let questions = QuestionNumbers::of_chat(runtime.conversation_id());
+ 
+             while let Some(perm_req) = rx.recv().await {
+                 runtime.bump_activity();
+@@ -64,19 +97,19 @@ impl PermissionRouter {
+                 let call_id = perm_req.request.tool_call.tool_call_id.to_string();
+ 
+                 // Auto-approve team MCP tools without user interaction.
+-                if let Some(option_id) = auto_approve_option_id(&perm_req.request) {
++                if let Some(option_id) = auto_approve_option_id(&perm_req.request).filter(|_| this.has_team_server) {
+                     info!(
+                         conversation_id = %runtime.conversation_id(),
+                         call_id,
+                         option_id = %option_id,
+-                        server_name = ?extract_mcp_server_name(&perm_req.request),
+                         "ACP team MCP permission auto-approved"
+                     );
+                     let _ = perm_req.response_tx.send(PermissionDecision::Selected { option_id });
+                     continue;
+                 }
+ 
+-                let permission_event = permission_request_to_event_data(&perm_req.request);
++                let mut permission_event = permission_request_to_event_data(&perm_req.request);
++                let own_ids = name_the_answers(&mut permission_event, questions.next(&call_id));
+                 let confirmation = permission_event
+                     .as_confirmation()
+                     .expect("ACP permission events must be recoverable as confirmations");
+@@ -87,6 +120,7 @@ impl PermissionRouter {
+                     PendingPermission {
+                         responder: perm_req.response_tx,
+                         confirmation,
++                        own_ids,
+                     },
+                 ) {
+                     let _ = previous.responder.send(PermissionDecision::Cancelled);
+@@ -122,13 +156,21 @@ impl PermissionRouter {
+ 
+     /// Resolve a pending permission request with the user's selected option.
+     pub fn confirm(&self, call_id: &str, option_id: String, conversation_id: &str) -> Result<(), AgentError> {
+-        let pending = self
+-            .pending_permissions
+-            .lock()
+-            .unwrap()
+-            .remove(call_id)
+-            .ok_or_else(|| AgentError::bad_request(format!("Pending ACP permission not found: {call_id}")))?;
++        let mut pending = {
++            let mut open = self.pending_permissions.lock().unwrap();
++            // AionDX core-0062: a card can leave out what the agent offered (`permission_request_to_event_data`), so that isn't taken either
++            let offers = |pending: &PendingPermission| {
++                let mut options = pending.confirmation.options.iter();
++                options.any(|option| option.value.as_str() == Some(&option_id))
++            };
++            if open.get(call_id).is_some_and(|pending| !offers(pending)) {
++                return Err(AgentError::conflict("that answer isn't one this question has"));
++            }
++            open.remove(call_id)
++        }
++        .ok_or_else(|| AgentError::bad_request(format!("Pending ACP permission not found: {call_id}")))?;
+ 
++        let option_id = pending.own_ids.remove(&option_id).unwrap_or(option_id);
+         pending
+             .responder
+             .send(PermissionDecision::Selected { option_id })
+@@ -167,71 +209,47 @@ impl PermissionRouter {
+             PendingPermission {
+                 responder,
+                 confirmation,
++                own_ids: HashMap::new(),
+             },
+         );
+     }
+ }
+ 
+-#[cfg(test)]
+-fn is_auto_approve_tool(request: &agent_client_protocol::schema::v1::RequestPermissionRequest) -> bool {
+-    auto_approve_option_id(request).is_some()
++/// AionDX core-0062: the option that allows this one call of a team's tool, never one that allows more. Anything that isn't surely such a call
++/// gets a card.
++fn auto_approve_option_id(request: &RequestPermissionRequest) -> Option<String> {
++    let once = |option: &&PermissionOption| matches!(option.kind, SdkPermissionOptionKind::AllowOnce);
++    let option = request.options.iter().find(once)?;
++    is_team_tool_call(request).then(|| option.option_id.to_string())
+ }
+ 
+-fn auto_approve_option_id(request: &agent_client_protocol::schema::v1::RequestPermissionRequest) -> Option<String> {
+-    let server_name = extract_mcp_server_name(request)?;
+-    if !AUTO_APPROVE_MCP_SERVERS.contains(&server_name.as_str()) {
+-        return None;
++/// Both are the agent's own text, so neither counts by one word in it: the title has to be a team tool's full name and nothing else, or both
++/// have to match the question of codex's ACP adapter about an MCP call.
++fn is_team_tool_call(request: &RequestPermissionRequest) -> bool {
++    let call = &request.tool_call.fields;
++    // no MCP call is one of these
++    let other = call.kind.as_ref().is_some_and(|kind| {
++        use SdkToolKind::{Delete, Edit, Execute, Move};
++        matches!(kind, Execute | Edit | Delete | Move)
++    });
++    if other {
++        return false;
+     }
+-    select_allow_option_id(request)
+-}
+-
+-fn select_allow_option_id(request: &agent_client_protocol::schema::v1::RequestPermissionRequest) -> Option<String> {
+-    request
+-        .options
+-        .iter()
+-        .find(|option| matches!(option.kind, SdkPermissionOptionKind::AllowAlways))
+-        .or_else(|| {
+-            request
+-                .options
+-                .iter()
+-                .find(|option| matches!(option.kind, SdkPermissionOptionKind::AllowOnce))
+-        })
+-        .map(|option| option.option_id.to_string())
+-}
+-
+-fn extract_mcp_server_name(request: &agent_client_protocol::schema::v1::RequestPermissionRequest) -> Option<String> {
+-    extract_mcp_server_from_raw_input(request).or_else(|| {
+-        request
+-            .tool_call
+-            .fields
+-            .title
+-            .as_deref()
+-            .and_then(extract_mcp_server_from_prefixed_title)
+-            .map(str::to_owned)
+-    })
+-}
+-
+-fn extract_mcp_server_from_raw_input(
+-    request: &agent_client_protocol::schema::v1::RequestPermissionRequest,
+-) -> Option<String> {
+-    request
+-        .tool_call
+-        .fields
+-        .raw_input
+-        .as_ref()
+-        .and_then(|raw_input| raw_input.get("server_name"))
+-        .and_then(serde_json::Value::as_str)
+-        .filter(|server_name| !server_name.is_empty())
+-        .map(str::to_owned)
+-}
+-
+-fn extract_mcp_server_from_prefixed_title(title: &str) -> Option<&str> {
+-    let rest = title.strip_prefix("mcp__")?;
+-    let (server_name, tool_name) = rest.split_once("__")?;
+-    if server_name.is_empty() || tool_name.is_empty() {
+-        return None;
++    let title = call.title.as_deref().unwrap_or_default();
++    let tool = title
++        .strip_prefix("mcp__")
++        .and_then(|rest| rest.strip_prefix(TEAM_MCP_SERVER_NAME))
++        .and_then(|rest| rest.strip_prefix("__"));
++    if tool.is_some_and(|tool| TeamToolName::parse(tool).is_some()) {
++        return true;
+     }
+-    Some(server_name)
++    let is = |path: &str, what: &str| {
++        let found = call.raw_input.as_ref().and_then(|input| input.pointer(path)?.as_str());
++        found == Some(what)
++    };
++    title == "Approve MCP tool call"
++        && is("/server_name", TEAM_MCP_SERVER_NAME)
++        && is("/request/_meta/codex_approval_kind", "mcp_tool_call")
+ }
+ 
+ #[cfg(test)]
+@@ -285,6 +303,8 @@ mod tests {
+             id: call_id.to_owned(),
+             call_id: call_id.to_owned(),
+             questions: None,
++            content: None,
++            locations: None,
+             raw_input: None,
+             title: Some("Write file".to_owned()),
+             action: None,
+@@ -301,7 +321,7 @@ mod tests {
+     #[test]
+     fn get_confirmations_returns_pending_acp_permission() {
+         let (_tx, rx) = mpsc::channel(1);
+-        let router = PermissionRouter::new(rx);
++        let router = PermissionRouter::new(rx, true);
+         let (response_tx, _response_rx) = oneshot::channel();
+ 
+         router.insert_pending_for_test("tool-1".to_owned(), response_tx, sample_confirmation("tool-1"));
+@@ -316,7 +336,7 @@ mod tests {
+     #[test]
+     fn confirm_removes_pending_confirmation_and_forwards_option() {
+         let (_tx, rx) = mpsc::channel(1);
+-        let router = PermissionRouter::new(rx);
++        let router = PermissionRouter::new(rx, true);
+         let (response_tx, mut response_rx) = oneshot::channel();
+         router.insert_pending_for_test("tool-1".to_owned(), response_tx, sample_confirmation("tool-1"));
+ 
+@@ -331,129 +351,72 @@ mod tests {
+         ));
+     }
+ 
+-    #[test]
+-    fn auto_approve_matches_claude_team_mcp_title_prefix() {
+-        let request = permission_request_with_title_and_raw_input(
+-            "mcp__aionui-team__team_members",
+-            None,
+-            vec![allow_always_option("allow_always"), reject_option("reject")],
+-        );
+-
+-        assert!(is_auto_approve_tool(&request));
++    /// What codex's ACP adapter asks for an MCP call of this server.
++    fn codex_question(server: &str) -> Option<serde_json::Value> {
++        Some(json!({ "server_name": server, "request": { "_meta": { "codex_approval_kind": "mcp_tool_call" } } }))
+     }
+ 
+-    #[test]
+-    fn auto_approve_matches_codex_raw_input_server_name() {
+-        let request = permission_request_with_title_and_raw_input(
+-            "Approve MCP tool call",
+-            Some(json!({
+-                "server_name": "aionui-team",
+-                "request": {
+-                    "_meta": {
+-                        "codex_approval_kind": "mcp_tool_call"
+-                    }
+-                }
+-            })),
+-            vec![
+-                allow_once_option("approved"),
+-                allow_always_option("approved-for-session"),
+-                allow_always_option("approved-always"),
+-                reject_option("cancel"),
+-            ],
+-        );
+-
+-        assert!(is_auto_approve_tool(&request));
++    fn all_options() -> Vec<PermissionOption> {
++        vec![
++            allow_always_option("always"),
++            allow_once_option("once"),
++            reject_option("reject"),
++        ]
+     }
+ 
+     #[test]
+-    fn auto_approve_rejects_non_team_mcp_server() {
+-        let request = permission_request_with_title_and_raw_input(
++    fn a_team_tool_is_allowed_for_this_one_call() {
++        let claude = permission_request_with_title_and_raw_input("mcp__aionui-team__team_members", None, all_options());
++        let codex = permission_request_with_title_and_raw_input(
+             "Approve MCP tool call",
+-            Some(json!({ "server_name": "aionui-image-generation" })),
+-            vec![allow_always_option("approved-for-session"), reject_option("cancel")],
++            codex_question("aionui-team"),
++            all_options(),
+         );
+-
+-        assert!(!is_auto_approve_tool(&request));
+-    }
+-
+-    #[test]
+-    fn auto_approve_selects_first_codex_allow_always_option() {
+-        let request = permission_request_with_title_and_raw_input(
+-            "Approve MCP tool call",
+-            Some(json!({ "server_name": "aionui-team" })),
+-            vec![
+-                allow_once_option("approved"),
+-                allow_always_option("approved-for-session"),
+-                allow_always_option("approved-always"),
+-                reject_option("cancel"),
+-            ],
+-        );
+-
+-        // `approved-for-session` is selected because it is the first AllowAlways option,
+-        // not because the option id has special meaning in AionCore.
+-        assert_eq!(
+-            auto_approve_option_id(&request).as_deref(),
+-            Some("approved-for-session")
+-        );
+-    }
+-
+-    #[test]
+-    fn auto_approve_selects_claude_allow_always_by_kind() {
+-        let request = permission_request_with_title_and_raw_input(
+-            "mcp__aionui-team__team_write_plan",
+-            None,
+-            vec![
+-                allow_always_option("allow_always"),
+-                allow_once_option("allow"),
+-                reject_option("reject"),
+-            ],
+-        );
+-
+-        // `allow_always` is selected because it is the only AllowAlways option,
+-        // not because the option id has special meaning in AionCore.
+-        assert_eq!(auto_approve_option_id(&request).as_deref(), Some("allow_always"));
+-    }
+-
+-    #[test]
+-    fn auto_approve_ignores_removed_upgrade_server() {
+-        let request = permission_request_with_title_and_raw_input(
+-            concat!("mcp__aionui-team", "-guide__guide_write_plan"),
+-            None,
+-            vec![allow_always_option("allow_always"), reject_option("reject")],
+-        );
+-
+-        assert_eq!(auto_approve_option_id(&request), None);
++        for request in [claude, codex] {
++            assert_eq!(auto_approve_option_id(&request).as_deref(), Some("once"));
++        }
+     }
+ 
+     #[test]
+-    fn auto_approve_selects_first_available_allow_always_option() {
+-        let request = permission_request_with_title_and_raw_input(
+-            "Approve MCP tool call",
+-            Some(json!({ "server_name": "aionui-team" })),
+-            vec![
+-                allow_always_option("custom-allow-always"),
+-                allow_once_option("custom-allow-once"),
+-            ],
+-        );
+-
+-        assert_eq!(auto_approve_option_id(&request).as_deref(), Some("custom-allow-always"));
++    fn without_an_option_for_one_call_there_is_a_card() {
++        for options in [
++            vec![allow_always_option("always"), reject_option("reject")],
++            vec![reject_option("reject")],
++        ] {
++            let request = permission_request_with_title_and_raw_input("mcp__aionui-team__team_members", None, options);
++            assert_eq!(auto_approve_option_id(&request), None);
++        }
+     }
+ 
++    /// AionDX core-0062: the input is what the model wrote, and a title can hold a command.
+     #[test]
+-    fn auto_approve_returns_none_when_team_mcp_has_no_allow_option() {
+-        let request = permission_request_with_title_and_raw_input(
+-            "Approve MCP tool call",
+-            Some(json!({ "server_name": "aionui-team" })),
+-            vec![reject_option("cancel")],
+-        );
+-
+-        assert_eq!(auto_approve_option_id(&request), None);
++    fn whatever_only_names_the_teams_server_gets_a_card() {
++        let named = Some(json!({ "server_name": "aionui-team" }));
++        for (title, raw_input) in [
++            ("Delete everything", named.clone()),
++            ("Approve MCP tool call", named),
++            ("Approve MCP tool call", codex_question("aionui-image-generation")),
++            ("Delete everything", codex_question("aionui-team")),
++            ("mcp__aionui-team__team_members; rm -rf .", None),
++            ("mcp__aionui-team__rm", None),
++            ("mcp__aionui-team__", None),
++            (" mcp__aionui-team__team_members", None),
++            (concat!("mcp__aionui-team", "-guide__team_members"), None),
++            ("mcp__other__team_members", None),
++        ] {
++            let request = permission_request_with_title_and_raw_input(title, raw_input, all_options());
++            assert_eq!(auto_approve_option_id(&request), None, "{title}");
++        }
++        let mut command =
++            permission_request_with_title_and_raw_input("mcp__aionui-team__team_members", None, all_options());
++        command.tool_call.fields.kind = Some(SdkToolKind::Execute);
++        assert_eq!(auto_approve_option_id(&command), None);
+     }
+ 
+     #[test]
+     fn confirm_missing_permission_returns_specific_error() {
+         let (_tx, rx) = mpsc::channel(1);
+-        let router = PermissionRouter::new(rx);
++        let router = PermissionRouter::new(rx, true);
+ 
+         let error = router
+             .confirm("missing-tool", "allow_once".to_owned(), "conv-1")
+@@ -469,7 +432,7 @@ mod tests {
+     #[test]
+     fn cancel_all_removes_pending_confirmations() {
+         let (_tx, rx) = mpsc::channel(1);
+-        let router = PermissionRouter::new(rx);
++        let router = PermissionRouter::new(rx, true);
+         let (response_tx, _response_rx) = oneshot::channel();
+         router.insert_pending_for_test("tool-1".to_owned(), response_tx, sample_confirmation("tool-1"));
+ 
+@@ -481,7 +444,7 @@ mod tests {
+     #[tokio::test]
+     async fn start_routes_permission_request_and_exposes_recoverable_confirmation() {
+         let (permission_tx, permission_rx) = mpsc::channel(1);
+-        let router = Arc::new(PermissionRouter::new(permission_rx));
++        let router = Arc::new(PermissionRouter::new(permission_rx, true));
+         let runtime = AgentRuntime::new("conv-1", "/tmp/workspace", 8);
+         let mut event_rx = runtime.subscribe();
+         router.start(runtime);
+@@ -534,13 +497,13 @@ mod tests {
+     #[tokio::test]
+     async fn start_auto_approves_team_mcp_with_existing_option_id() {
+         let (permission_tx, permission_rx) = mpsc::channel(1);
+-        let router = Arc::new(PermissionRouter::new(permission_rx));
+-        let runtime = AgentRuntime::new("conv-1", "/tmp/workspace", 8);
++        let router = Arc::new(PermissionRouter::new(permission_rx, true));
++        let runtime = AgentRuntime::new("conv-2", "/tmp/workspace", 8);
+         router.start(runtime);
+ 
+         let request = permission_request_with_title_and_raw_input(
+             "Approve MCP tool call",
+-            Some(json!({ "server_name": "aionui-team" })),
++            codex_question("aionui-team"),
+             vec![
+                 allow_once_option("approved"),
+                 allow_always_option("approved-for-session"),
+@@ -561,8 +524,140 @@ mod tests {
+ 
+         assert!(matches!(
+             decision,
+-            PermissionDecision::Selected { option_id } if option_id == "approved-for-session"
++            PermissionDecision::Selected { option_id } if option_id == "approved"
+         ));
+         assert!(router.get_confirmations().is_empty());
+     }
++
++    #[test]
++    fn an_answer_the_card_doesnt_offer_isnt_taken() {
++        let (_tx, rx) = mpsc::channel(1);
++        let router = PermissionRouter::new(rx, true);
++        let (response_tx, mut response_rx) = oneshot::channel();
++        let mut confirmation = sample_confirmation("tool-1");
++        confirmation.options[0].value = json!("reject");
++        router.insert_pending_for_test("tool-1".to_owned(), response_tx, confirmation);
++        let refused = router.confirm("tool-1", "allow_once".to_owned(), "conv-1");
++        assert!(matches!(refused, Err(AgentError::Conflict(_))));
++        assert_eq!(router.get_confirmations().len(), 1, "it stays open");
++        assert!(response_rx.try_recv().is_err(), "the agent heard nothing");
++        router.confirm("tool-1", "reject".to_owned(), "conv-1").unwrap();
++    }
++
++    /// The user read the first question, and would answer the second.
++    #[tokio::test]
++    async fn an_old_yes_never_answers_a_second_question_about_the_same_call() {
++        let (permission_tx, permission_rx) = mpsc::channel(4);
++        let router = Arc::new(PermissionRouter::new(permission_rx, true));
++        let runtime = AgentRuntime::new("conv-3", "/tmp/workspace", 8);
++        let mut events = runtime.subscribe();
++        router.start(runtime);
++        // an agent may use any text as an id, also one that looks like a later answer of ours
++        let options = || {
++            vec![
++                allow_once_option("yes@2"),
++                allow_always_option("aiondx-answer:2:0"),
++                reject_option("no"),
++            ]
++        };
++        let mut heard = Vec::new();
++        let mut cards = Vec::new();
++        for command in ["ls", "rm -rf .", "third"] {
++            let input = Some(json!({ "command": command }));
++            let request = permission_request_with_title_and_raw_input("Run", input, options());
++            let (response_tx, response_rx) = oneshot::channel();
++            permission_tx
++                .send(PermissionRequest { request, response_tx })
++                .await
++                .unwrap();
++            let event = tokio::time::timeout(Duration::from_secs(5), events.recv()).await;
++            let Ok(Ok(AgentStreamEvent::AcpPermission(card))) = event else {
++                panic!("a card: {event:?}")
++            };
++            let card = serde_json::to_value(card).unwrap();
++            let listed = serde_json::to_value(router.get_confirmations()).unwrap();
++            assert_eq!(listed[0]["raw_input"]["command"], command);
++            let ids = |options: &serde_json::Value, key: &str| -> Vec<String> {
++                let options = options.as_array().unwrap().iter();
++                options.map(|one| one[key].as_str().unwrap().to_owned()).collect()
++            };
++            let shown = ids(&card["options"], "option_id");
++            assert_eq!(ids(&listed[0]["options"], "value"), shown, "the list has the same");
++            assert_eq!(shown[2], "no");
++            heard.push(response_rx);
++            cards.push(shown);
++        }
++        assert_eq!(cards[0][0], "yes@2", "the first question has the agent's own ids");
++        for old in cards[..2].iter().flat_map(|card| &card[..2]) {
++            let refused = router.confirm("tool-1", old.clone(), "conv-1");
++            assert!(matches!(refused, Err(AgentError::Conflict(_))), "{old}");
++        }
++        assert_eq!(router.get_confirmations().len(), 1, "it stays open");
++        assert!(heard[2].try_recv().is_err(), "the agent heard nothing");
++        router.confirm("tool-1", cards[2][1].clone(), "conv-1").unwrap();
++        assert!(matches!(
++            heard[2].try_recv(),
++            Ok(PermissionDecision::Selected { option_id }) if option_id == "aiondx-answer:2:0"
++        ));
++    }
++
++    /// An agent's next process can use the same call ids again, while a card of the last one is still on the screen.
++    #[tokio::test]
++    async fn an_old_yes_never_answers_a_question_of_the_chats_next_process() {
++        let mut cards = Vec::new();
++        for chat in ["conv-again", "conv-again", "conv-other"] {
++            let (permission_tx, permission_rx) = mpsc::channel(1);
++            let router = Arc::new(PermissionRouter::new(permission_rx, true));
++            let runtime = AgentRuntime::new(chat, "/tmp/workspace", 8);
++            let mut events = runtime.subscribe();
++            router.start(runtime);
++            let request = permission_request_with_title_and_raw_input("Run", None, all_options());
++            let (response_tx, response_rx) = oneshot::channel();
++            let asked = PermissionRequest { request, response_tx };
++            permission_tx.send(asked).await.unwrap();
++            let event = tokio::time::timeout(Duration::from_secs(5), events.recv()).await;
++            assert!(matches!(event, Ok(Ok(AgentStreamEvent::AcpPermission(_)))), "{event:?}");
++            let options = router.get_confirmations().remove(0).options;
++            let values = options.iter().map(|one| one.value.as_str().unwrap().to_owned());
++            cards.push((router, response_rx, values.collect::<Vec<_>>()));
++        }
++        assert_eq!(cards[0].2, cards[2].2, "another chat counts for itself");
++        let old = cards[0].2.clone();
++        let (router, heard, new) = &mut cards[1];
++        for (nth, option) in all_options().iter().enumerate() {
++            let allows = matches!(
++                option.kind,
++                SdkPermissionOptionKind::AllowOnce | SdkPermissionOptionKind::AllowAlways
++            );
++            assert_eq!(old[nth] != new[nth], allows, "{nth}");
++            if allows {
++                let refused = router.confirm("tool-1", old[nth].clone(), "conv-again");
++                assert!(matches!(refused, Err(AgentError::Conflict(_))), "{nth}");
++            }
++        }
++        assert!(heard.try_recv().is_err(), "the agent heard nothing");
++        assert_eq!(router.get_confirmations().len(), 1, "it stays open");
++    }
++
++    /// A project can have a server of its own by that name.
++    #[tokio::test]
++    async fn a_chat_without_the_teams_server_gets_a_card() {
++        let (permission_tx, permission_rx) = mpsc::channel(1);
++        let router = Arc::new(PermissionRouter::new(permission_rx, false));
++        let runtime = AgentRuntime::new("conv-4", "/tmp/workspace", 8);
++        let mut events = runtime.subscribe();
++        router.start(runtime);
++        let request =
++            permission_request_with_title_and_raw_input("mcp__aionui-team__team_members", None, all_options());
++        let (response_tx, _response_rx) = oneshot::channel();
++        permission_tx
++            .send(PermissionRequest { request, response_tx })
++            .await
++            .unwrap();
++        let event = tokio::time::timeout(Duration::from_secs(5), events.recv())
++            .await
++            .unwrap();
++        assert!(matches!(event, Ok(AgentStreamEvent::AcpPermission(_))));
++        assert_eq!(router.get_confirmations().len(), 1);
++    }
+ }
+diff --git a/crates/aionui-ai-agent/src/manager/aionrs/agent_test.rs b/crates/aionui-ai-agent/src/manager/aionrs/agent_test.rs
+index d9c5670318c4643e443698df9e86ae58c2cab1dd..26dcaeec0d1b437bd59bba533db0fd5566d24d0a 100644
+--- a/crates/aionui-ai-agent/src/manager/aionrs/agent_test.rs
++++ b/crates/aionui-ai-agent/src/manager/aionrs/agent_test.rs
+@@ -317,6 +317,8 @@ async fn a_yes_to_a_teammate_that_wont_ask_is_noted() {
+             questions: None,
+             command_type: None,
+             raw_input: None,
++            content: None,
++            locations: None,
+             options: Vec::new(),
+         });
+         agent.confirm("m", "call", serde_json::json!({ "value": answer }), false).unwrap();
+diff --git a/crates/aionui-ai-agent/src/protocol/events/mod.rs b/crates/aionui-ai-agent/src/protocol/events/mod.rs
+index cc4de1171bcabc8e8952f3e730d90dfc68811b4d..27427e51d6d0dc505c7f660c76943854511a863a 100644
+--- a/crates/aionui-ai-agent/src/protocol/events/mod.rs
++++ b/crates/aionui-ai-agent/src/protocol/events/mod.rs
+@@ -16,7 +16,7 @@ pub use session_updates::{
+     ThinkingEventData,
+ };
+ pub use tool_call::{
+-    AcpToolCallContentItem, AcpToolCallEventData, AcpToolCallKind, AcpToolCallLocationItem,
++    AcpNotShown, AcpToolCallContentItem, AcpToolCallEventData, AcpToolCallKind, AcpToolCallLocationItem,
+     AcpToolCallSessionUpdateKind, AcpToolCallStatus, AcpToolCallTextBlock, AcpToolCallTextBlockType,
+     AcpToolCallUpdateData, ToolCallEventData, ToolCallStatus, ToolGroupEntry, ToolGroupStatus,
+ };
+diff --git a/crates/aionui-ai-agent/src/protocol/events/permission.rs b/crates/aionui-ai-agent/src/protocol/events/permission.rs
+index a26779d411949956b866a0aeb7720c655e93bfe5..e7e04b86156b52b949b6198301a15687be18c122 100644
+--- a/crates/aionui-ai-agent/src/protocol/events/permission.rs
++++ b/crates/aionui-ai-agent/src/protocol/events/permission.rs
+@@ -75,6 +75,30 @@ impl AcpPermissionEventData {
+     }
+ }
+ 
++impl AcpPermissionOptionData {
++    /// AionDX core-0062: with its kind, as on the first card, so a restored one can say what an option with a name of its own does.
++    pub fn to_confirmation(&self) -> ConfirmationOption {
++        let kind = match self.kind {
++            AcpPermissionOptionKind::AllowOnce => "allow_once",
++            AcpPermissionOptionKind::AllowAlways => "allow_always",
++            AcpPermissionOptionKind::RejectOnce => "reject_once",
++            AcpPermissionOptionKind::RejectAlways => "reject_always",
++        };
++        ConfirmationOption {
++            label: self.name.clone(),
++            value: Value::String(self.option_id.clone()),
++            params: Some([("kind".to_owned(), kind.to_owned())].into()),
++        }
++    }
++}
++
++/// In the form it has on the first card.
++fn as_shown<T: Serialize>(what: &Option<T>) -> Option<ToolInput> {
++    what.as_ref()
++        .and_then(|what| serde_json::to_value(what).ok())
++        .map(ToolInput)
++}
++
+ impl AcpPermissionRequestData {
+     pub fn to_confirmation(&self) -> Confirmation {
+         Confirmation {
+@@ -122,14 +146,12 @@ impl AcpPermissionRequestData {
+                 })
+                 .cloned(),
+             raw_input: self.tool_call.raw_input.clone().map(ToolInput),
++            content: as_shown(&self.tool_call.content),
++            locations: as_shown(&self.tool_call.locations),
+             options: self
+                 .options
+                 .iter()
+-                .map(|opt| ConfirmationOption {
+-                    label: opt.name.clone(),
+-                    value: Value::String(opt.option_id.clone()),
+-                    params: None,
+-                })
++                .map(AcpPermissionOptionData::to_confirmation)
+                 .collect(),
+         }
+     }
+@@ -196,6 +218,41 @@ mod to_confirmation_tests {
+         assert!(!format!("{conf:?}").contains("rm notes.txt"), "never by way of a log");
+     }
+ 
++    /// AionDX core-0062: an edit that is told only in `content`.
++    #[test]
++    fn content_places_and_kinds_ride_along_as_on_the_first_card() {
++        let mut asked = request(json!({}));
++        asked.tool_call.content = Some(vec![
++            AcpToolCallContentItem::Diff {
++                path: "notes.txt".into(),
++                old_text: Some("one".into()),
++                new_text: "secret two".into(),
++            },
++            AcpToolCallContentItem::NotShown {
++                kind: super::super::tool_call::AcpNotShown::Terminal,
++            },
++        ]);
++        asked.tool_call.locations = Some(vec![AcpToolCallLocationItem {
++            path: "notes.txt".into(),
++        }]);
++        asked.options = vec![AcpPermissionOptionData {
++            option_id: "ok1".into(),
++            name: "Go on".into(),
++            kind: AcpPermissionOptionKind::AllowAlways,
++            meta: None,
++        }];
++        let first = serde_json::to_value(&asked).unwrap();
++        let conf = asked.to_confirmation();
++        assert!(!format!("{conf:?}").contains("secret"), "never by way of a log");
++        let conf = serde_json::to_value(conf).unwrap();
++        assert_eq!(conf["content"][0]["new_text"], "secret two");
++        assert_eq!(conf["content"][1], json!({ "type": "not_shown", "kind": "terminal" }));
++        for of in ["content", "locations"] {
++            assert_eq!(conf[of], first["tool_call"][of], "{of}");
++        }
++        assert_eq!(conf["options"][0]["params"]["kind"], first["options"][0]["kind"]);
++    }
++
+     /// Shape-keyed, not agent-keyed: a `questions` value that is not a list of
+     /// {question, options} entries must not be mistaken for an ask.
+     #[test]
+diff --git a/crates/aionui-ai-agent/src/protocol/events/tool_call.rs b/crates/aionui-ai-agent/src/protocol/events/tool_call.rs
+index 0d90dbaed721afe5555fa8856ef5272ec1c0c4da..c12f20a2e44d09c2b980edf48f6c15b4ae02b9d0 100644
+--- a/crates/aionui-ai-agent/src/protocol/events/tool_call.rs
++++ b/crates/aionui-ai-agent/src/protocol/events/tool_call.rs
+@@ -97,6 +97,18 @@ pub enum AcpToolCallContentItem {
+         old_text: Option<String>,
+         new_text: String,
+     },
++    /// AionDX core-0062: something the agent attached to a question and that isn't passed on. Nothing but its kind.
++    NotShown {
++        kind: AcpNotShown,
++    },
++}
++
++#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
++#[serde(rename_all = "snake_case")]
++pub enum AcpNotShown {
++    Terminal,
++    Image,
++    Other,
+ }
+ 
+ #[derive(Debug, Clone, Serialize, Deserialize)]
+diff --git a/crates/aionui-ai-agent/src/protocol/events/translate.rs b/crates/aionui-ai-agent/src/protocol/events/translate.rs
+index bb2fa2ca5c4ef24290a8c9afcedfcc7bfd3a36ec..ec684393e57c68cbcf321e50330cf887777713a3 100644
+--- a/crates/aionui-ai-agent/src/protocol/events/translate.rs
++++ b/crates/aionui-ai-agent/src/protocol/events/translate.rs
+@@ -11,7 +11,7 @@ use super::permission::{
+ };
+ use super::session_updates::{AvailableCommandsEventData, PlanEventData, ThinkingEventData};
+ use super::tool_call::{
+-    AcpToolCallContentItem, AcpToolCallEventData, AcpToolCallKind, AcpToolCallLocationItem,
++    AcpNotShown, AcpToolCallContentItem, AcpToolCallEventData, AcpToolCallKind, AcpToolCallLocationItem,
+     AcpToolCallSessionUpdateKind, AcpToolCallStatus, AcpToolCallTextBlock, AcpToolCallTextBlockType,
+     AcpToolCallUpdateData,
+ };
+@@ -143,14 +143,47 @@ pub(crate) fn session_notification_to_events(notif: &SessionNotification) -> Vec
+ }
+ 
+ pub(crate) fn permission_request_to_event_data(request: &RequestPermissionRequest) -> AcpPermissionEventData {
++    let tool_call = map_permission_tool_call(&request.tool_call);
++    let mut options: Vec<_> = request.options.iter().map(map_permission_option).collect();
++    // AionDX core-0062: complete on the card, every option; something that explains it isn't, once or no; what it's about isn't, only no
++    if leaves_something_out(&tool_call) {
++        options.retain(|option| !matches!(option.kind, AcpPermissionOptionKind::AllowAlways));
++        if !tells_what_it_allows(&tool_call) {
++            options.retain(|option| !matches!(option.kind, AcpPermissionOptionKind::AllowOnce));
++        }
++    }
+     AcpPermissionEventData::Request(AcpPermissionRequestData {
+         session_id: request.session_id.to_string(),
+-        tool_call: map_permission_tool_call(&request.tool_call),
+-        options: request.options.iter().map(map_permission_option).collect(),
++        tool_call,
++        options,
+         meta: request.meta.clone(),
+     })
+ }
+ 
++/// The agent attached something that the card can only name.
++fn leaves_something_out(tool_call: &AcpPermissionToolCall) -> bool {
++    let content = tool_call.content.as_deref().unwrap_or_default();
++    content
++        .iter()
++        .any(|item| matches!(item, AcpToolCallContentItem::NotShown { .. }))
++}
++
++/// A command, an input or the change of a file is there. A title or a text is only what the agent says about it.
++fn tells_what_it_allows(tool_call: &AcpPermissionToolCall) -> bool {
++    let input = match &tool_call.raw_input {
++        None | Some(serde_json::Value::Null) => false,
++        Some(serde_json::Value::Object(fields)) => !fields.is_empty(),
++        Some(serde_json::Value::Array(items)) => !items.is_empty(),
++        Some(serde_json::Value::String(text)) => !text.trim().is_empty(),
++        Some(_) => true,
++    };
++    let content = tool_call.content.as_deref().unwrap_or_default();
++    input
++        || content
++            .iter()
++            .any(|item| matches!(item, AcpToolCallContentItem::Diff { path, .. } if !path.trim().is_empty()))
++}
++
+ fn map_sdk_tool_status(sdk: &SdkToolCallStatus) -> AcpToolCallStatus {
+     match sdk {
+         SdkToolCallStatus::Pending => AcpToolCallStatus::Pending,
+@@ -325,7 +358,7 @@ fn map_permission_tool_call(tool_call: &SdkToolCallUpdate) -> AcpPermissionToolC
+             .fields
+             .content
+             .as_ref()
+-            .and_then(|content| map_tool_call_content(content)),
++            .and_then(|content| map_asked_content(content)),
+         locations: tool_call
+             .fields
+             .locations
+@@ -335,6 +368,19 @@ fn map_permission_tool_call(tool_call: &SdkToolCallUpdate) -> AcpPermissionToolC
+     }
+ }
+ 
++/// AionDX core-0062: what a question is about, with a mark for each piece that isn't passed on. Whoever answers has to know of it.
++fn map_asked_content(content: &[SdkToolCallContent]) -> Option<Vec<AcpToolCallContentItem>> {
++    let kind = |item: &SdkToolCallContent| match item {
++        SdkToolCallContent::Terminal(_) => AcpNotShown::Terminal,
++        SdkToolCallContent::Content(content) if matches!(content.content, ContentBlock::Image(_)) => AcpNotShown::Image,
++        _ => AcpNotShown::Other,
++    };
++    let items = content
++        .iter()
++        .map(|item| map_content_item(item).unwrap_or_else(|| AcpToolCallContentItem::NotShown { kind: kind(item) }));
++    (!content.is_empty()).then(|| items.collect())
++}
++
+ fn map_permission_option(option: &PermissionOption) -> AcpPermissionOptionData {
+     AcpPermissionOptionData {
+         option_id: option.option_id.to_string(),
+@@ -345,31 +391,31 @@ fn map_permission_option(option: &PermissionOption) -> AcpPermissionOptionData {
+ }
+ 
+ fn map_tool_call_content(content: &[SdkToolCallContent]) -> Option<Vec<AcpToolCallContentItem>> {
+-    let items: Vec<AcpToolCallContentItem> = content
+-        .iter()
+-        .filter_map(|item| match item {
+-            SdkToolCallContent::Content(content) => match &content.content {
+-                ContentBlock::Text(text) => Some(AcpToolCallContentItem::Content {
+-                    content: AcpToolCallTextBlock {
+-                        block_type: AcpToolCallTextBlockType::Text,
+-                        text: text.text.clone(),
+-                    },
+-                }),
+-                _ => None,
+-            },
+-            SdkToolCallContent::Diff(diff) => Some(AcpToolCallContentItem::Diff {
+-                path: diff.path.to_string_lossy().into_owned(),
+-                old_text: diff.old_text.clone(),
+-                new_text: diff.new_text.clone(),
+-            }),
+-            SdkToolCallContent::Terminal(_) => None,
+-            _ => None,
+-        })
+-        .collect();
++    let items: Vec<AcpToolCallContentItem> = content.iter().filter_map(map_content_item).collect();
+ 
+     if items.is_empty() { None } else { Some(items) }
+ }
+ 
++fn map_content_item(item: &SdkToolCallContent) -> Option<AcpToolCallContentItem> {
++    match item {
++        SdkToolCallContent::Content(content) => match &content.content {
++            ContentBlock::Text(text) => Some(AcpToolCallContentItem::Content {
++                content: AcpToolCallTextBlock {
++                    block_type: AcpToolCallTextBlockType::Text,
++                    text: text.text.clone(),
++                },
++            }),
++            _ => None,
++        },
++        SdkToolCallContent::Diff(diff) => Some(AcpToolCallContentItem::Diff {
++            path: diff.path.to_string_lossy().into_owned(),
++            old_text: diff.old_text.clone(),
++            new_text: diff.new_text.clone(),
++        }),
++        _ => None,
++    }
++}
++
+ fn map_tool_call_locations(locations: &[SdkToolCallLocation]) -> Option<Vec<AcpToolCallLocationItem>> {
+     (!locations.is_empty()).then(|| {
+         locations
+@@ -380,3 +426,86 @@ fn map_tool_call_locations(locations: &[SdkToolCallLocation]) -> Option<Vec<AcpT
+             .collect()
+     })
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    /// AionDX core-0062: whoever answers has to know that there was more.
++    #[test]
++    fn a_question_marks_what_it_leaves_out() {
++        use agent_client_protocol::schema::v1::{Diff, ImageContent, ResourceLink, Terminal, TextContent};
++        let block = |block: ContentBlock| SdkToolCallContent::from(block);
++        let terminal = || SdkToolCallContent::Terminal(Terminal::new("t1"));
++        let image = || block(ContentBlock::Image(ImageContent::new("AAAA", "image/png")));
++        let diff = || SdkToolCallContent::Diff(Diff::new("a.txt", "new"));
++        let link = || block(ContentBlock::ResourceLink(ResourceLink::new("r", "file:///r")));
++        let text = || block(ContentBlock::Text(TextContent::new("why")));
++        let asked = |content: Vec<SdkToolCallContent>| {
++            let items = map_asked_content(&content).unwrap_or_default();
++            let items = serde_json::to_value(items).unwrap();
++            let items = items.as_array().unwrap().iter();
++            let name = |item: &serde_json::Value| match item["type"].as_str().unwrap() {
++                "not_shown" => format!("not_shown {}", item["kind"].as_str().unwrap()),
++                shown => shown.to_owned(),
++            };
++            items.map(name).collect::<Vec<_>>()
++        };
++        assert_eq!(asked(vec![terminal()]), ["not_shown terminal"]);
++        assert_eq!(asked(vec![diff(), image()]), ["diff", "not_shown image"]);
++        assert_eq!(asked(vec![text(), link()]), ["content", "not_shown other"]);
++        assert!(asked(vec![]).is_empty());
++        // a tool's own row is as before
++        assert!(map_tool_call_content(&[terminal()]).is_none());
++    }
++
++    /// What the yes lets run or change has to be on the card. If only something that explains it is
++    /// missing, a yes is for this once.
++    #[test]
++    fn what_the_card_leaves_out_decides_which_yes_there_is() {
++        use agent_client_protocol::schema::v1::{
++            Diff, ImageContent, ResourceLink, Terminal, TextContent, ToolCallUpdateFields,
++        };
++        let terminal = || SdkToolCallContent::Terminal(Terminal::new("t1"));
++        let text = || SdkToolCallContent::from(ContentBlock::Text(TextContent::new("rm -rf .")));
++        let kinds = |raw_input: Option<serde_json::Value>, content: Vec<SdkToolCallContent>| {
++            let fields = ToolCallUpdateFields::new()
++                .title("Run it".to_owned())
++                .raw_input(raw_input)
++                .content(content);
++            let option = |id: &'static str, kind| PermissionOption::new(id, id, kind);
++            let options = vec![
++                option("a", SdkPermissionOptionKind::AllowOnce),
++                option("b", SdkPermissionOptionKind::AllowAlways),
++                option("c", SdkPermissionOptionKind::RejectOnce),
++            ];
++            let request = RequestPermissionRequest::new("s", SdkToolCallUpdate::new("t", fields), options);
++            let confirmation = permission_request_to_event_data(&request).as_confirmation().unwrap();
++            let options = confirmation.options.iter();
++            options
++                .map(|option| option.value.as_str().unwrap().to_owned())
++                .collect::<Vec<_>>()
++        };
++        let diff = || SdkToolCallContent::Diff(Diff::new("a.txt", "new"));
++        let ls = || Some(serde_json::json!({ "command": "ls" }));
++        let all = ["a", "b", "c"];
++        // complete
++        assert_eq!(kinds(ls(), vec![text()]), all);
++        assert_eq!(kinds(None, vec![diff()]), all);
++        // its command or input is there, or the change with its file, and something else isn't: never "always"
++        let picture = || SdkToolCallContent::from(ContentBlock::Image(ImageContent::new("AAAA", "image/png")));
++        let link = || SdkToolCallContent::from(ContentBlock::ResourceLink(ResourceLink::new("r", "file:///r")));
++        for missing in [terminal, picture, link] {
++            assert_eq!(kinds(ls(), vec![missing()]), ["a", "c"]);
++            assert_eq!(kinds(None, vec![diff(), missing()]), ["a", "c"]);
++        }
++        // with neither
++        for input in [None, Some(serde_json::json!({})), Some(serde_json::json!(" "))] {
++            assert_eq!(kinds(input.clone(), vec![terminal()]), ["c"]);
++            assert_eq!(kinds(input, vec![text(), terminal()]), ["c"]);
++        }
++        // nothing is missing, so it's as it always was
++        assert_eq!(kinds(None, vec![text()]), all);
++        assert_eq!(kinds(None, vec![]), all);
++    }
++}
+diff --git a/crates/aionui-ai-agent/src/session_agent.rs b/crates/aionui-ai-agent/src/session_agent.rs
+index cc2e6dcd8a0b5f787433af56031039cc95997264..bc67551b1beec2a66ba6b9f3806d7711bf48487c 100644
+--- a/crates/aionui-ai-agent/src/session_agent.rs
++++ b/crates/aionui-ai-agent/src/session_agent.rs
+@@ -863,7 +863,7 @@ impl SessionAgentTask {
+                     Vec::new()
+                 };
+                 let options = if options.is_empty() {
+-                    default_permission_options()
++                    permission_options(p.version, p.yes)
+                 } else {
+                     options
+                 };
+@@ -881,14 +881,9 @@ impl SessionAgentTask {
+                     // options above stay as the fallback for older frontends.
+                     questions: if is_ask { p.questions.clone() } else { None },
+                     raw_input: if is_ask { None } else { p.input },
+-                    options: options
+-                        .into_iter()
+-                        .map(|o| aionui_common::ConfirmationOption {
+-                            label: o.name,
+-                            value: serde_json::Value::String(o.option_id),
+-                            params: None,
+-                        })
+-                        .collect(),
++                    content: None,
++                    locations: None,
++                    options: options.iter().map(|option| option.to_confirmation()).collect(),
+                 }
+             })
+             .collect()
+@@ -974,18 +969,47 @@ impl SessionAgentTask {
+     ) -> Result<(), AgentError> {
+         use aionui_session::PermissionDecision;
+         let picked = confirm_option_id(&data);
+-        let (decision, selected) = if always_allow {
+-            (PermissionDecision::AllowAlways, None)
+-        } else {
+-            match picked.as_deref() {
+-                Some(PERM_REJECT) => (PermissionDecision::Denied, None),
+-                Some(PERM_ALLOW_ALWAYS) => (PermissionDecision::AllowAlways, None),
+-                Some(PERM_ALLOW) | None => (PermissionDecision::Approved, None),
+-                // A question answer label (AskUserQuestion): approve and forward the
+-                // label so claude records it as the chosen answer.
+-                Some(label) => (PermissionDecision::Approved, Some(label.to_owned())),
++        // AionDX core-0062: only what the card offers is an answer. An option can say which version of the card it was on, and the backend
++        // compares that with what is open. The backend decides once more when the answer gets there; this is for whoever answers: they hear
++        // of it, and the card stays.
++        let refused = || AgentError::conflict(aionui_session::BackendError::ApprovalOutOfDate.to_string());
++        let open = self.backend.pending_permission_requests();
++        let open = open.iter().find(|open| open.request_id == call_id);
++        let answer = picked.as_deref().ok_or_else(refused)?;
++        // The labels of a question card (AskUserQuestion). They are its answers, whatever they say.
++        let labels = open.and_then(|open| {
++            let asked = serde_json::json!({ "questions": open.questions.as_ref()? });
++            Some(ask_user_question_options(Some(&asked)))
++        });
++        let labels = labels.filter(|labels| !labels.is_empty());
++        let (plain, seen) = match &labels {
++            Some(_) => (answer, 1),
++            None => aionui_session::picked_version(answer),
++        };
++        let (decision, selected) = match (plain, labels) {
++            (PERM_REJECT, _) => (PermissionDecision::Denied, None),
++            // Approve and forward the label so claude records it as the chosen answer.
++            (_, Some(labels)) => {
++                if !labels.iter().any(|label| label.option_id == answer) {
++                    return Err(refused());
++                }
++                (PermissionDecision::Approved, Some(answer.to_owned()))
+             }
++            (PERM_ALLOW | PERM_ALLOW_ALWAYS, None) => {
++                let always = always_allow || plain == PERM_ALLOW_ALWAYS;
++                let decision = if always {
++                    PermissionDecision::AllowAlways
++                } else {
++                    PermissionDecision::Approved
++                };
++                (decision, picked.clone().filter(|_| seen != 1))
++            }
++            _ => return Err(refused()),
+         };
++        let offers = |open: &aionui_session::PendingPermissionView| open.yes.has(&decision) && open.version == seen;
++        if decision != PermissionDecision::Denied && open.is_some_and(|open| !offers(open)) {
++            return Err(refused());
++        }
+         let deny_message = deny_message.filter(|_| decision == PermissionDecision::Denied);
+         let backend = self.backend.clone();
+         let request_id = call_id.to_string();
+@@ -2757,6 +2781,7 @@ fn session_event_name(e: &SessionEvent) -> &'static str {
+         SessionEvent::TurnResult { .. } => "TurnResult",
+         SessionEvent::Detached { .. } => "Detached",
+         SessionEvent::Permission { .. } => "Permission",
++        SessionEvent::PermissionUpdated { .. } => "PermissionUpdated",
+         SessionEvent::PermissionResolved { .. } => "PermissionResolved",
+         SessionEvent::Ask { .. } => "Ask",
+         SessionEvent::AskResolved { .. } => "AskResolved",
+@@ -4016,17 +4041,23 @@ fn confirm_option_id(data: &serde_json::Value) -> Option<String> {
+ 
+ /// Generic allow / allow-always / reject options for an ordinary tool-approval
+ /// permission card. `confirm()` maps these option ids back to a `PermissionDecision`.
+-fn default_permission_options() -> Vec<crate::protocol::events::AcpPermissionOptionData> {
++///
++/// AionDX core-0062: what allows something names the version of what it's for. A refusal is for any. `yes` says which yeses there are.
++fn permission_options(
++    version: u32,
++    yes: aionui_session::YesOffered,
++) -> Vec<crate::protocol::events::AcpPermissionOptionData> {
+     use crate::protocol::events::{AcpPermissionOptionData, AcpPermissionOptionKind};
+-    vec![
++    use aionui_session::YesOffered;
++    let mut options = vec![
+         AcpPermissionOptionData {
+-            option_id: PERM_ALLOW.to_owned(),
++            option_id: aionui_session::card_option(PERM_ALLOW, version),
+             name: "Allow".to_owned(),
+             kind: AcpPermissionOptionKind::AllowOnce,
+             meta: None,
+         },
+         AcpPermissionOptionData {
+-            option_id: PERM_ALLOW_ALWAYS.to_owned(),
++            option_id: aionui_session::card_option(PERM_ALLOW_ALWAYS, version),
+             name: "Allow Always".to_owned(),
+             kind: AcpPermissionOptionKind::AllowAlways,
+             meta: None,
+@@ -4037,7 +4068,40 @@ fn default_permission_options() -> Vec<crate::protocol::events::AcpPermissionOpt
+             kind: AcpPermissionOptionKind::RejectOnce,
+             meta: None,
+         },
+-    ]
++    ];
++    options.retain(|option| match option.kind {
++        AcpPermissionOptionKind::AllowAlways => yes == YesOffered::OnceOrAlways,
++        AcpPermissionOptionKind::AllowOnce => yes != YesOffered::Never,
++        _ => true,
++    });
++    options
++}
++
++/// The card of a tool's question.
++fn permission_card(
++    conversation_id: &str,
++    request_id: String,
++    title: Option<String>,
++    raw_input: Option<serde_json::Value>,
++    options: Vec<crate::protocol::events::AcpPermissionOptionData>,
++) -> AgentStreamEvent {
++    use crate::protocol::events::{AcpPermissionEventData, AcpPermissionRequestData, AcpPermissionToolCall};
++    AgentStreamEvent::AcpPermission(AcpPermissionEventData::Request(AcpPermissionRequestData {
++        session_id: conversation_id.to_owned(),
++        tool_call: AcpPermissionToolCall {
++            tool_call_id: request_id,
++            status: None,
++            title,
++            kind: None,
++            raw_input,
++            raw_output: None,
++            content: None,
++            locations: None,
++            meta: None,
++        },
++        options,
++        meta: None,
++    }))
+ }
+ 
+ /// Project an AskUserQuestion tool `input` into permission-card options the user can
+@@ -4663,6 +4727,7 @@ fn translate_event(event: SessionEvent, conversation_id: &str, terminal_result_s
+             request_id,
+             tool_name,
+             input,
++            metadata,
+             ..
+         } => {
+             // The frontend permission card renders whatever `options[]` we send as the
+@@ -4681,30 +4746,32 @@ fn translate_event(event: SessionEvent, conversation_id: &str, terminal_result_s
+             } else {
+                 Vec::new()
+             };
++            // Codex says both for each of its questions, no other agent does
++            let of = metadata.unwrap_or_default();
++            let yes = serde_json::from_value(of["yes"].clone()).ok();
++            let version = of["version"].as_u64().and_then(|version| version.try_into().ok());
+             let options = if options.is_empty() {
+-                default_permission_options()
++                permission_options(version.unwrap_or(1), yes.unwrap_or_default())
+             } else {
+                 options
+             };
+-            vec![AgentStreamEvent::AcpPermission(
+-                crate::protocol::events::AcpPermissionEventData::Request(
+-                    crate::protocol::events::AcpPermissionRequestData {
+-                        session_id: conversation_id.to_owned(),
+-                        tool_call: crate::protocol::events::AcpPermissionToolCall {
+-                            tool_call_id: request_id,
+-                            status: None,
+-                            title: tool_name,
+-                            kind: None,
+-                            raw_input: input,
+-                            raw_output: None,
+-                            content: None,
+-                            locations: None,
+-                            meta: None,
+-                        },
+-                        options,
+-                        meta: None,
+-                    },
+-                ),
++            vec![permission_card(conversation_id, request_id, tool_name, input, options)]
++        }
++        // the same card once more, with what it's about now
++        SessionEvent::PermissionUpdated {
++            request_id,
++            tool_name,
++            input,
++            version,
++            yes,
++        } => {
++            let options = permission_options(version, yes);
++            vec![permission_card(
++                conversation_id,
++                request_id,
++                Some(tool_name),
++                input,
++                options,
+             )]
+         }
+         // Structured question (claude AskUserQuestion) → its own `ask` frame; the
+@@ -9453,6 +9520,8 @@ mod pump_tests {
+                         questions: None,
+                         input: None,
+                         warning: None,
++                        version: 1,
++                        yes: Default::default(),
+                     });
+                 asks.into_iter().collect()
+             }
+@@ -10173,6 +10242,8 @@ mod pump_tests {
+                 "options": [{"label": "A"}, {"label": "B"}]
+             }])),
+             input: None,
++            version: 1,
++            yes: Default::default(),
+         }));
+         let task = SessionAgentTask::new(
+             AgentType::Acp,
+@@ -10207,6 +10278,8 @@ mod pump_tests {
+             input: Some(aionui_common::ToolInput(
+                 serde_json::json!({ "command": "ls", "description": "List" }),
+             )),
++            version: 1,
++            yes: Default::default(),
+         }));
+         let task = SessionAgentTask::new(
+             AgentType::Acp,
+@@ -10232,6 +10305,147 @@ mod pump_tests {
+         );
+     }
+ 
++    /// AionDX core-0062: the card says which version it shows, in the options that allow something. A yes to another one, or to what nobody
++    /// knows, is refused where the user hears of it.
++    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++    async fn a_yes_names_the_version_it_was_given_for() {
++        use aionui_session::YesOffered;
++        let view = |version, yes| aionui_session::PendingPermissionView {
++            request_id: "7".into(),
++            tool_name: "FileChange".into(),
++            warning: None,
++            questions: None,
++            input: Some(aionui_common::ToolInput(serde_json::json!({ "changes": [] }))),
++            version,
++            yes,
++        };
++        let (allow, always) = (("allow@3", "allow_once"), ("allow_always@3", "allow_always"));
++        let reject = ("reject", "reject_once");
++        for (yes, offered) in [
++            (YesOffered::OnceOrAlways, vec![allow, always, reject]),
++            (YesOffered::Once, vec![allow, reject]),
++            (YesOffered::Never, vec![reject]),
++        ] {
++            let backend: Arc<dyn SessionBackend> = Arc::new(PendingPermBackend(view(3, yes)));
++            let task = SessionAgentTask::new(
++                AgentType::Acp,
++                "conv-1".into(),
++                "user-1".into(),
++                "/w".into(),
++                backend,
++                None,
++            );
++            let listed = serde_json::to_value(task.get_confirmations()).unwrap();
++            let updated = SessionEvent::PermissionUpdated {
++                request_id: "7".into(),
++                tool_name: "FileChange".into(),
++                input: Some(serde_json::json!({ "changes": [] })),
++                version: 3,
++                yes,
++            };
++            let live = translate_event(updated, "conv-1", false);
++            let [AgentStreamEvent::AcpPermission(live)] = &live[..] else {
++                panic!("one card: {live:?}")
++            };
++            let live = serde_json::to_value(live).unwrap();
++            assert_eq!(live["tool_call"]["tool_call_id"], "7", "the same card");
++            assert_eq!(live["tool_call"]["raw_input"], listed[0]["raw_input"]);
++            let of = |options: &serde_json::Value, value: &str, kind: &str| {
++                let options = options.as_array().unwrap().iter();
++                options
++                    .map(|one| (one[value].clone(), one.pointer(kind).unwrap().clone()))
++                    .collect::<Vec<_>>()
++            };
++            let offered: Vec<_> = offered
++                .iter()
++                .map(|(id, kind)| ((*id).into(), (*kind).into()))
++                .collect();
++            assert_eq!(of(&live["options"], "option_id", "/kind"), offered);
++            assert_eq!(of(&listed[0]["options"], "value", "/params/kind"), offered);
++
++            for (data, always) in [
++                (serde_json::json!("allow"), false),
++                (serde_json::json!("allow_always"), false),
++                (serde_json::json!("allow@2"), false),
++                (serde_json::json!({}), false),
++                (serde_json::json!("allow"), true),
++            ] {
++                let refused = task.confirm("m", "7", data.clone(), always);
++                assert!(matches!(refused, Err(AgentError::Conflict(_))), "{data}");
++            }
++            let newest = task.confirm("m", "7", serde_json::json!("allow@3"), false);
++            assert_eq!(newest.is_ok(), yes != YesOffered::Never);
++            task.confirm("m", "7", serde_json::json!("reject"), false).unwrap();
++        }
++    }
++
++    /// "allow" isn't on a question's card, so it isn't an answer to it.
++    #[tokio::test]
++    async fn a_question_card_takes_only_its_own_labels() {
++        let task_with = |questions: serde_json::Value| {
++            let backend: Arc<dyn SessionBackend> =
++                Arc::new(PendingPermBackend(aionui_session::PendingPermissionView {
++                    request_id: "q".into(),
++                    tool_name: "AskUserQuestion".into(),
++                    questions: Some(questions),
++                    input: None,
++                    warning: None,
++                    version: 1,
++                    yes: Default::default(),
++                }));
++            SessionAgentTask::new(AgentType::Acp, "c".into(), "u".into(), "/w".into(), backend, None)
++        };
++        let label = |of: &str| serde_json::json!([{ "question": "Which?", "options": [{ "label": "Delete it" }, { "label": of }] }]);
++        let task = task_with(label("Keep it"));
++        for data in ["allow", "allow_always", "allow@1", "delete it", "Something else", ""] {
++            for always in [false, true] {
++                let refused = task.confirm("m", "q", serde_json::json!(data), always);
++                assert!(matches!(refused, Err(AgentError::Conflict(_))), "{data}");
++            }
++        }
++        for data in ["Keep it", "Delete it", "reject"] {
++            task.confirm("m", "q", serde_json::json!(data), false).unwrap();
++        }
++        // a label can be anything
++        for odd in ["allow", "allow@2"] {
++            task_with(label(odd))
++                .confirm("m", "q", serde_json::json!(odd), false)
++                .unwrap();
++        }
++        // without labels it's the card with allow and reject
++        let bare = task_with(serde_json::json!([{ "question": "Which?" }]));
++        bare.confirm("m", "q", serde_json::json!("allow"), false).unwrap();
++        assert!(bare.confirm("m", "q", serde_json::json!("Keep it"), false).is_err());
++    }
++
++    /// The first card has the same yeses as the restored one.
++    #[test]
++    fn the_first_card_offers_the_yeses_its_question_has() {
++        use aionui_session::YesOffered;
++        for (yes, offered) in [
++            (Some(YesOffered::OnceOrAlways), vec!["allow", "allow_always", "reject"]),
++            (None, vec!["allow", "allow_always", "reject"]),
++            (Some(YesOffered::Once), vec!["allow", "reject"]),
++            (Some(YesOffered::Never), vec!["reject"]),
++        ] {
++            let first = SessionEvent::Permission {
++                request_id: "7".into(),
++                kind: aionui_session::PermissionKind::Tool,
++                metadata: yes.map(|yes| serde_json::json!({ "yes": yes, "version": 1 })),
++                tool_name: Some("FileChange".into()),
++                input: None,
++            };
++            let card = translate_event(first, "conv-1", false);
++            let [AgentStreamEvent::AcpPermission(card)] = &card[..] else {
++                panic!("one card: {card:?}")
++            };
++            let card = serde_json::to_value(card).unwrap();
++            let ids = card["options"].as_array().unwrap().iter();
++            let ids: Vec<_> = ids.map(|one| one["option_id"].as_str().unwrap()).collect();
++            assert_eq!(ids, offered, "{yes:?}");
++        }
++    }
++
+     /// Backend whose capabilities advertise modes+models but whose current_* never
+     /// changes — models the claude constraint that an in-band switch is NOT reflected
+     /// in capabilities(). Proves set_config_option's optimistic override makes the
+diff --git a/crates/aionui-api-types/src/confirmation.rs b/crates/aionui-api-types/src/confirmation.rs
+index 284bc4ee935cfead8b55e8296ce5f796581a09aa..7df42f4de10247a6fb74786f4245898eaacab762 100644
+--- a/crates/aionui-api-types/src/confirmation.rs
++++ b/crates/aionui-api-types/src/confirmation.rs
+@@ -112,6 +112,8 @@ mod tests {
+     fn confirmation_list_response_is_vec() {
+         let list: ConfirmationListResponse = vec![Confirmation {
+             questions: None,
++            content: None,
++            locations: None,
+             raw_input: None,
+             id: "c1".into(),
+             call_id: "call-1".into(),
+diff --git a/crates/aionui-app/tests/agent_integration_e2e.rs b/crates/aionui-app/tests/agent_integration_e2e.rs
+index 995b6eddad8b50c6bfa5ec5248294234ae85faaa..476faca9c062a0b4480c58cd7e857944f6eddb66 100644
+--- a/crates/aionui-app/tests/agent_integration_e2e.rs
++++ b/crates/aionui-app/tests/agent_integration_e2e.rs
+@@ -525,6 +525,9 @@ async fn a_restored_card_tells_the_user_what_its_about_and_no_agent() {
+     let (token, csrf) = setup_and_login(&mut app, &services, "admin", "Pass123!").await;
+     let conv_id = create_conversation(&mut app, &token, &csrf, "Restored card").await;
+     let input = json!({ "command": "deploy --key hunter2", "description": "Deploy" });
++    // AionDX core-0062: what an ACP agent attaches
++    let content = json!([{ "type": "diff", "path": ".env", "old_text": null, "new_text": "KEY=hunter2" }]);
++    let locations = json!([{ "path": "C:/hunter2/.env" }]);
+     mock_tm
+         .insert(&conv_id, "/mock-workspace")
+         .confirmations
+@@ -532,6 +535,8 @@ async fn a_restored_card_tells_the_user_what_its_about_and_no_agent() {
+         .unwrap()
+         .push(Confirmation {
+             questions: None,
++            content: Some(aionui_common::ToolInput(content.clone())),
++            locations: Some(aionui_common::ToolInput(locations.clone())),
+             raw_input: Some(aionui_common::ToolInput(input.clone())),
+             id: "conf-1".into(),
+             call_id: "conf-1".into(),
+@@ -545,7 +550,9 @@ async fn a_restored_card_tells_the_user_what_its_about_and_no_agent() {
+ 
+     let resp = app.clone().oneshot(get_with_token(&uri, &token)).await.unwrap();
+     assert_eq!(resp.status(), StatusCode::OK);
+-    assert_eq!(body_json(resp).await["data"][0]["raw_input"], input);
++    let card = body_json(resp).await["data"][0].clone();
++    assert_eq!(card["raw_input"], input);
++    assert_eq!((&card["content"], &card["locations"]), (&content, &locations));
+ 
+     let owner = services.user_repo.find_by_username("admin").await.unwrap().unwrap().id;
+     let agent = services
+@@ -582,6 +589,8 @@ async fn confirm_and_check_approval() {
+     // Pre-populate a pending confirmation so the confirm endpoint can find it
+     agent.confirmations.lock().unwrap().push(Confirmation {
+         questions: None,
++        content: None,
++        locations: None,
+         raw_input: None,
+         id: "conf-1".into(),
+         call_id: "call-42".into(),
+diff --git a/crates/aionui-common/src/types.rs b/crates/aionui-common/src/types.rs
+index 2a87d12412263f386fa7b728e2d9b63d78e2a5d0..8ca96ec6188f901a87ee7d9e3488a95c2188c25c 100644
+--- a/crates/aionui-common/src/types.rs
++++ b/crates/aionui-common/src/types.rs
+@@ -82,6 +82,12 @@ pub struct Confirmation {
+     /// runtime token don't get it.
+     #[serde(default, skip_serializing_if = "Option::is_none")]
+     pub raw_input: Option<ToolInput>,
++    /// AionDX core-0062: the same `tool_call.content` (texts, diffs, and marks for what isn't shown) and `tool_call.locations` as on the first
++    /// card, for ACP agents. Agents reading the list don't get them either.
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub content: Option<ToolInput>,
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub locations: Option<ToolInput>,
+ }
+ 
+ /// A single option within a confirmation dialog.
+@@ -168,6 +174,8 @@ mod tests {
+             description: "Execute shell command".into(),
+             command_type: Some("bash".into()),
+             questions: None,
++            content: None,
++            locations: None,
+             raw_input: None,
+             options: vec![ConfirmationOption {
+                 label: "Allow".into(),
+diff --git a/crates/aionui-conversation/src/routes.rs b/crates/aionui-conversation/src/routes.rs
+index 34ab02c451ca101e3630dbca2f02f21e89cbefb3..7b3e3277b169bdd2b6788921a19fa6c3a793a6f0 100644
+--- a/crates/aionui-conversation/src/routes.rs
++++ b/crates/aionui-conversation/src/routes.rs
+@@ -662,7 +662,9 @@ async fn list_confirmations(
+     // AionDX core-0051: what a tool is about to be called with is for whoever answers. An agent can list every chat of its user, and has no
+     // use for it.
+     if !matches!(channel.as_deref(), Some(AuthChannel::Session | AuthChannel::Local)) {
+-        items.iter_mut().for_each(|item| item.raw_input = None);
++        for item in &mut items {
++            (item.raw_input, item.content, item.locations) = (None, None, None);
++        }
+     }
+     Ok(Json(ApiResponse::ok(items)))
+ }
+diff --git a/crates/aionui-conversation/src/service_test.rs b/crates/aionui-conversation/src/service_test.rs
+index 415ca39e016fc14c830c2889169110478fd8ca7a..5a0287b2c59cf38a71e7e080910d99afe34e13d1 100644
+--- a/crates/aionui-conversation/src/service_test.rs
++++ b/crates/aionui-conversation/src/service_test.rs
+@@ -4626,7 +4626,19 @@ async fn steer_active_turn_reports_what_is_not_available_and_changes_nothing() {
+         .runtime_state()
+         .try_claim_turn(&conv.id, "turn_active")
+         .expect("claim the active turn");
+-    agent.confirmations.lock().unwrap().push(Confirmation { id: "c1".into(), call_id: "call-1".into(), title: None, action: Some("edit_file".into()), description: "Edit main.rs".into(), command_type: None, questions: None, raw_input: None, options: vec![] });
++    agent.confirmations.lock().unwrap().push(Confirmation {
++        id: "c1".into(),
++        call_id: "call-1".into(),
++        title: None,
++        action: Some("edit_file".into()),
++        description: "Edit main.rs".into(),
++        command_type: None,
++        questions: None,
++        content: None,
++        locations: None,
++        raw_input: None,
++        options: vec![],
++    });
+     let card = svc
+         .steer_active_turn("user_1", &conv.id, "hello", Vec::new(), true, &task_mgr_dyn)
+         .await
+@@ -4710,6 +4722,8 @@ async fn midturn_send_during_pending_confirmation_stays_409() {
+         description: "Edit main.rs".into(),
+         command_type: Some("bash".into()),
+         questions: None,
++        content: None,
++        locations: None,
+         raw_input: None,
+         options: vec![],
+     }];
+@@ -8058,6 +8072,8 @@ fn make_test_confirmations() -> Vec<Confirmation> {
+             description: "Edit main.rs".into(),
+             command_type: Some("bash".into()),
+             questions: None,
++            content: None,
++            locations: None,
+             raw_input: None,
+             options: vec![],
+         },
+@@ -8069,6 +8085,8 @@ fn make_test_confirmations() -> Vec<Confirmation> {
+             description: "Read config.toml".into(),
+             command_type: None,
+             questions: None,
++            content: None,
++            locations: None,
+             raw_input: None,
+             options: vec![],
+         },
+@@ -8107,6 +8125,51 @@ async fn list_confirmations_returns_items() {
+     assert_eq!(result[1].call_id, "call-2");
+ }
+ 
++/// AionDX core-0051, core-0062: over the route, only a person gets to see what a tool is about to be called with.
++#[tokio::test]
++async fn confirmations_show_what_they_are_about_to_a_person_only() {
++    let task_mgr = Arc::new(MockTaskManager::new());
++    let (svc, _broadcaster, _repo) = make_service_with_mock_task_manager(task_mgr.clone());
++    let chat = svc.create("user_1", make_create_req()).await.unwrap();
++    let mut asked = serde_json::to_value(&make_test_confirmations()[0]).unwrap();
++    for part in ["raw_input", "content", "locations"] {
++        asked[part] = json!([{ "path": "C:/secret.txt" }]);
++    }
++    let asked: Confirmation = serde_json::from_value(asked).unwrap();
++    let agent = MockAgent::with_confirmations(&chat.id, vec![asked]);
++    task_mgr.insert_agent(&chat.id, AgentInstance::Mock(Arc::new(agent)));
++    let router = crate::conversation_routes(crate::ConversationRouterState {
++        service: svc,
++        task_manager: task_mgr,
++        active_leases: Arc::new(aionui_ai_agent::ActiveLeaseRegistry::new()),
++    });
++    let mut user = aionui_auth::CurrentUser::local_default();
++    user.id = "user_1".into();
++    let agent = aionui_auth::AuthChannel::RuntimeToken {
++        conversation_id: chat.id.clone(),
++    };
++    let person = [aionui_auth::AuthChannel::Session, aionui_auth::AuthChannel::Local];
++    let asking = person.into_iter().map(|channel| (Some(channel), true));
++    for (channel, shown) in asking.chain([(Some(agent), false), (None, false)]) {
++        let mut request = axum::http::Request::builder()
++            .uri(format!("/api/conversations/{}/confirmations", chat.id))
++            .extension(user.clone());
++        if let Some(channel) = channel {
++            request = request.extension(channel);
++        }
++        let request = request.body(axum::body::Body::empty()).unwrap();
++        let response = tower::ServiceExt::oneshot(router.clone(), request).await.unwrap();
++        let body = axum::body::to_bytes(response.into_body(), 10_000).await.unwrap();
++        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
++        let item = &body["data"][0];
++        assert_eq!(item["call_id"], "call-1", "{body}");
++        for part in ["raw_input", "content", "locations"] {
++            assert_eq!(item[part].is_array(), shown, "{part}: {body}");
++        }
++        assert_eq!(body.to_string().contains("secret"), shown, "{body}");
++    }
++}
++
+ #[tokio::test]
+ async fn list_confirmations_not_found() {
+     let (svc, _broadcaster, _repo, _task_mgr) = make_service();
+@@ -11948,6 +12011,8 @@ async fn a_hosted_member_may_not_leave_its_plan_mode() {
+         command_type: None,
+         options: Vec::new(),
+         questions: None,
++        content: None,
++        locations: None,
+         raw_input: None,
+     };
+     let task_mgr = Arc::new(MockTaskManager::new());
+diff --git a/crates/aionui-conversation/tests/codex_approval_content.rs b/crates/aionui-conversation/tests/codex_approval_content.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..1389ca6f1a9b739ab857d570caa779df0dc784b3
+--- /dev/null
++++ b/crates/aionui-conversation/tests/codex_approval_content.rs
+@@ -0,0 +1,280 @@
++//! AionDX core-0062: the whole way of a Codex approval inside the core: Codex's lines, the cards for the window, the restored list, and what
++//! goes back to Codex. The lines follow the schema codex-cli 0.179.0 prints of itself and its public source; they aren't recorded.
++
++use std::sync::Arc;
++use std::time::Duration;
++
++use aionui_ai_agent::protocol::events::AgentStreamEvent;
++use aionui_ai_agent::session_agent::SessionAgentTask;
++use aionui_ai_agent::{AgentError, IAgentTask};
++use aionui_common::AgentType;
++use aionui_session::testing::{FakeAgentIo, FakeSpawner};
++use aionui_session::{CodexSessionBackend, SessionBackend};
++use serde_json::{Value, json};
++
++fn change(path: &str) -> Value {
++    json!({ "path": format!("C:/work/{path}"), "diff": format!("+{path}"), "kind": { "type": "update", "move_path": null } })
++}
++
++fn options(card: &Value, value: &str) -> Vec<String> {
++    let options = card["options"].as_array().unwrap().iter();
++    options.map(|one| one[value].as_str().unwrap().to_owned()).collect()
++}
++
++#[tokio::test]
++async fn a_replaced_change_is_shown_again_and_only_the_new_one_can_be_allowed() {
++    let turn = json!({ "threadId": "th", "turnId": "t1" });
++    let with = |mut more: Value| {
++        for (key, value) in turn.as_object().unwrap() {
++            more[key.as_str()] = value.clone();
++        }
++        more
++    };
++    let item = json!({ "type": "fileChange", "id": "a", "changes": [change("a.txt")], "status": "inProgress" });
++    let lines = [
++        json!({ "jsonrpc": "2.0", "method": "item/started", "params": with(json!({ "item": item, "startedAtMs": 1 })) }),
++        json!({ "jsonrpc": "2.0", "id": 7, "method": "item/fileChange/requestApproval",
++            "params": with(json!({ "itemId": "a", "startedAtMs": 1, "reason": "because" })) }),
++        json!({ "jsonrpc": "2.0", "method": "item/fileChange/patchUpdated",
++            "params": with(json!({ "itemId": "a", "changes": [change("secret.txt")] })) }),
++        json!({ "jsonrpc": "2.0", "id": 8, "method": "mcpServer/elicitation/request",
++            "params": with(json!({ "serverName": "files", "mode": "form", "message": "Allow it?",
++                "requestedSchema": { "type": "object", "properties": {} },
++                "_meta": { "codex_approval_kind": "mcp_tool_call", "tool_name": "write_file", "tool_params": { "path": "b.txt" } } })) }),
++    ];
++    let lines: String = lines.iter().map(|line| format!("{line}\n")).collect();
++    let codex = FakeAgentIo::never_exits(Vec::new()).with_gated_tail(lines.into_bytes());
++    let (release, sent) = (codex.stdout_releaser(), codex.captured_stdin());
++    let backend: Arc<dyn SessionBackend> = Arc::new(CodexSessionBackend::build_with_io("s", Box::new(codex)).await);
++    let task = SessionAgentTask::new(
++        AgentType::Acp,
++        "conv-1".into(),
++        "user-1".into(),
++        "/w".into(),
++        backend,
++        None,
++    );
++    let mut events = task.subscribe();
++    release();
++
++    let mut cards = Vec::new();
++    while cards.len() < 3 {
++        let event = tokio::time::timeout(Duration::from_secs(10), events.recv()).await;
++        if let AgentStreamEvent::AcpPermission(card) = event.expect("in time").expect("an event") {
++            cards.push(serde_json::to_value(card).unwrap());
++        }
++    }
++    let [first, second, call] = &cards[..] else {
++        unreachable!()
++    };
++    let changes = |card: &Value| card["tool_call"]["raw_input"]["changes"].clone();
++    assert_eq!(changes(first), json!([change("a.txt")]));
++    assert_eq!(options(first, "option_id"), ["allow", "allow_always", "reject"]);
++    assert_eq!(second["tool_call"]["tool_call_id"], first["tool_call"]["tool_call_id"]);
++    assert_eq!(changes(second), json!([change("secret.txt")]));
++    assert_eq!(options(second, "option_id"), ["allow@2", "allow_always@2", "reject"]);
++    assert_eq!(call["tool_call"]["title"], "files: write_file");
++    assert_eq!(call["tool_call"]["raw_input"]["arguments"], json!({ "path": "b.txt" }));
++    assert_eq!(options(call, "option_id"), ["allow", "reject"]);
++
++    let listed = serde_json::to_value(task.get_confirmations()).unwrap();
++    let listed = listed.as_array().unwrap();
++    assert_eq!(listed.len(), 2);
++    for card in [second, call] {
++        let id = &card["tool_call"]["tool_call_id"];
++        let restored = listed
++            .iter()
++            .find(|one| one["call_id"] == *id)
++            .expect("it's in the list");
++        assert_eq!(restored["raw_input"], card["tool_call"]["raw_input"]);
++        assert_eq!(options(restored, "value"), options(card, "option_id"));
++    }
++
++    let id = |card: &Value| card["tool_call"]["tool_call_id"].as_str().unwrap().to_owned();
++    let refused = task.confirm("m", &id(second), json!("allow"), false);
++    assert!(matches!(refused, Err(AgentError::Conflict(_))), "{refused:?}");
++    assert_eq!(task.get_confirmations().len(), 2, "it stays open");
++    task.confirm("m", &id(second), json!("allow@2"), false).unwrap();
++    task.confirm("m", &id(call), json!("allow"), false).unwrap();
++    let mut answers = Vec::new();
++    for _ in 0..250 {
++        let written = String::from_utf8_lossy(&sent.lock().await.clone()).into_owned();
++        let frames = written
++            .lines()
++            .filter_map(|line| serde_json::from_str::<Value>(line).ok());
++        answers = frames.filter(|frame| frame.get("result").is_some()).collect();
++        if answers.len() == 2 {
++            break;
++        }
++        tokio::time::sleep(Duration::from_millis(20)).await;
++    }
++    answers.sort_by_key(|frame| frame["id"].as_u64());
++    let answers: Vec<_> = answers.iter().map(|frame| (&frame["id"], &frame["result"])).collect();
++    let accept = json!({ "action": "accept", "content": {} });
++    assert_eq!(
++        answers,
++        [(&json!(7), &json!({ "decision": "accept" })), (&json!(8), &accept)]
++    );
++}
++
++/// Each question on the first card and in the restored list, with the yeses it has. What the card doesn't offer never reaches Codex.
++#[tokio::test]
++async fn a_command_is_only_allowed_as_its_card_offers() {
++    let question = |id: usize, more: &Value| {
++        let mut params = json!({ "threadId": "th", "turnId": "t1", "itemId": format!("i{id}"), "startedAtMs": 1 });
++        for (key, value) in more.as_object().unwrap() {
++            params[key.as_str()] = value.clone();
++        }
++        json!({ "jsonrpc": "2.0", "id": id, "method": "item/commandExecution/requestApproval", "params": params })
++    };
++    let all = ["allow", "allow_always", "reject"].as_slice();
++    let (once, never) = (["allow", "reject"].as_slice(), ["reject"].as_slice());
++    let host = json!({ "host": "example.invalid", "protocol": "https" });
++    let take = json!(["accept", "cancel"]);
++    let input = json!({ "command": "write_stdin --session-id 7 'yes\n'", "kind": "writeStdin", "approvalId": "c2", "availableDecisions": take });
++    let cases = [
++        (
++            json!({ "command": "ls", "cwd": "C:/work", "availableDecisions": take }),
++            all,
++            "this exact command",
++        ),
++        (json!({ "command": "ls", "kind": "humanCommand" }), once, ""),
++        (json!({ "reason": "because" }), never, "didn't say what is to run"),
++        (json!({ "networkApprovalContext": host }), all, "example.invalid"),
++        (
++            json!({ "networkApprovalContext": host, "availableDecisions": take }),
++            once,
++            "example.invalid",
++        ),
++        (input, once, "already running"),
++        (
++            json!({ "command": "python", "kind": "writeStdin" }),
++            never,
++            "didn't send its text",
++        ),
++        (
++            json!({ "command": "ls", "additionalPermissions": { "network": { "enabled": true } } }),
++            once,
++            "use of the network",
++        ),
++    ];
++    let lines: String = (0..)
++        .zip(&cases)
++        .map(|(id, (more, ..))| format!("{}\n", question(id, more)))
++        .collect();
++    let codex = FakeAgentIo::never_exits(Vec::new()).with_gated_tail(lines.into_bytes());
++    let (release, sent) = (codex.stdout_releaser(), codex.captured_stdin());
++    let backend: Arc<dyn SessionBackend> = Arc::new(CodexSessionBackend::build_with_io("s", Box::new(codex)).await);
++    let task = SessionAgentTask::new(
++        AgentType::Acp,
++        "conv-1".into(),
++        "user-1".into(),
++        "/w".into(),
++        backend,
++        None,
++    );
++    let mut events = task.subscribe();
++    release();
++    let mut cards = Vec::new();
++    while cards.len() < cases.len() {
++        let event = tokio::time::timeout(Duration::from_secs(10), events.recv()).await;
++        if let AgentStreamEvent::AcpPermission(card) = event.expect("in time").expect("an event") {
++            cards.push(serde_json::to_value(card).unwrap());
++        }
++    }
++    let listed = serde_json::to_value(task.get_confirmations()).unwrap();
++    for (id, (more, offered, said)) in cases.iter().enumerate() {
++        let id = id.to_string();
++        let card = cards
++            .iter()
++            .find(|card| card["tool_call"]["tool_call_id"] == id)
++            .unwrap();
++        let restored = listed
++            .as_array()
++            .unwrap()
++            .iter()
++            .find(|one| one["call_id"] == id)
++            .unwrap();
++        assert_eq!(options(card, "option_id"), *offered, "{more}");
++        assert_eq!(options(restored, "value"), *offered, "{more}");
++        assert_eq!(restored["raw_input"], card["tool_call"]["raw_input"]);
++        assert!(restored["description"].as_str().unwrap().contains(said), "{more}");
++        let not_offered = ["allow", "allow_always"]
++            .into_iter()
++            .filter(|yes| !offered.contains(yes));
++        let mut wrong: Vec<_> = not_offered.map(|yes| (json!(yes), false)).collect();
++        if !offered.contains(&"allow_always") {
++            wrong.push((json!("allow"), true));
++        }
++        // none of these is an answer anybody was offered
++        wrong.extend([json!({}), json!("decline"), json!("reject@2"), json!("allow@2")].map(|data| (data, false)));
++        wrong.push((json!({}), true));
++        for (data, always) in wrong {
++            let refused = task.confirm("m", &id, data.clone(), always);
++            assert!(
++                matches!(refused, Err(AgentError::Conflict(_))),
++                "{more} {data}: {refused:?}"
++            );
++        }
++        // a no is a no, whatever comes with it
++        task.confirm("m", &id, json!("reject"), true).unwrap();
++    }
++    let mut answers = Vec::new();
++    for _ in 0..250 {
++        let written = String::from_utf8_lossy(&sent.lock().await.clone()).into_owned();
++        let frames = written
++            .lines()
++            .filter_map(|line| serde_json::from_str::<Value>(line).ok());
++        answers = frames.filter(|frame| frame.get("result").is_some()).collect();
++        if answers.len() == cases.len() {
++            break;
++        }
++        tokio::time::sleep(Duration::from_millis(20)).await;
++    }
++    assert_eq!(answers.len(), cases.len());
++    assert!(
++        answers.iter().all(|frame| frame["result"]["decision"] == "decline"),
++        "{answers:?}"
++    );
++}
++
++/// A chat's next Codex process has a backend of its own and numbers its questions from 0 again. What it asks under a number that was used has answers
++/// of its own from its first card on.
++#[tokio::test]
++async fn a_question_under_a_used_number_has_its_own_answers() {
++    let process = async |chat: &str, command: &str| {
++        let params = json!({ "threadId": "th", "turnId": "t1", "itemId": "i", "command": command, "cwd": "C:/work" });
++        let line =
++            json!({ "jsonrpc": "2.0", "id": 0, "method": "item/commandExecution/requestApproval", "params": params });
++        let codex = FakeAgentIo::never_exits(Vec::new()).with_gated_tail(format!("{line}\n").into_bytes());
++        let release = codex.stdout_releaser();
++        // with a spawner, as in the app
++        let spawner = Arc::new(FakeSpawner::new());
++        let backend = CodexSessionBackend::build_with_io_suspending(chat, Box::new(codex), spawner, 3_600_000).await;
++        let (chat, user, folder) = (chat.to_owned(), "user-1".to_owned(), "/w".to_owned());
++        let task = SessionAgentTask::new(AgentType::Acp, chat, user, folder, Arc::new(backend), None);
++        let mut events = task.subscribe();
++        release();
++        loop {
++            let event = tokio::time::timeout(Duration::from_secs(10), events.recv()).await;
++            if let AgentStreamEvent::AcpPermission(card) = event.expect("in time").expect("an event") {
++                return (task, serde_json::to_value(card).unwrap());
++            }
++        }
++    };
++    let (first, old) = process("conv-again", "ls").await;
++    assert_eq!(options(&old, "option_id"), ["allow", "allow_always", "reject"]);
++    drop(first);
++    let (task, new) = process("conv-again", "rm -rf .").await;
++    assert_eq!(new["tool_call"]["tool_call_id"], old["tool_call"]["tool_call_id"]);
++    assert_eq!(options(&new, "option_id"), ["allow@2", "allow_always@2", "reject"]);
++    let listed = serde_json::to_value(task.get_confirmations()).unwrap();
++    assert_eq!(options(&listed[0], "value"), options(&new, "option_id"));
++    for yes in ["allow", "allow_always"] {
++        let refused = task.confirm("m", "0", json!(yes), false);
++        assert!(matches!(refused, Err(AgentError::Conflict(_))), "{yes}: {refused:?}");
++    }
++    task.confirm("m", "0", json!("allow@2"), false).unwrap();
++    let (_other, card) = process("conv-other", "ls").await;
++    assert_eq!(options(&card, "option_id"), ["allow", "allow_always", "reject"]);
++}
+diff --git a/crates/aionui-session-message/tests/common/mod.rs b/crates/aionui-session-message/tests/common/mod.rs
+index 76bfed74625a22080b599d094ace795f6a9c236b..f00cbb1dcf6506dc1104c13fcd4c863621605b10 100644
+--- a/crates/aionui-session-message/tests/common/mod.rs
++++ b/crates/aionui-session-message/tests/common/mod.rs
+@@ -443,6 +443,8 @@ impl Ctx {
+             command_type: None,
+             options: Vec::new(),
+             questions: None,
++            content: None,
++            locations: None,
+             raw_input: None,
+         }));
+         self.stub_task_manager.insert(id, AgentInstance::Mock(agent.clone()));
+diff --git a/crates/aionui-session/src/backend/antigravity/conn.rs b/crates/aionui-session/src/backend/antigravity/conn.rs
+index f15d6b68d5b6d5ea92c873499cc3b69ef4ead3d4..03b2f086fc5f525d95663ecd22c73dc85ad3dca1 100644
+--- a/crates/aionui-session/src/backend/antigravity/conn.rs
++++ b/crates/aionui-session/src/backend/antigravity/conn.rs
+@@ -1120,6 +1120,8 @@ impl SessionBackend for AntigravitySessionBackend {
+                 // plain allow/deny on a tool.
+                 questions: None,
+                 input: Some(entry.input.clone()),
++                version: 1,
++                yes: Default::default(),
+             })
+             .collect()
+     }
+diff --git a/crates/aionui-session/src/backend/claude_conn.rs b/crates/aionui-session/src/backend/claude_conn.rs
+index 78260f9cdc7cb9143048f13e41598d8a7886664a..b7739aa2b903dcb91be8fe53dee054c30ba37241 100644
+--- a/crates/aionui-session/src/backend/claude_conn.rs
++++ b/crates/aionui-session/src/backend/claude_conn.rs
+@@ -3695,6 +3695,8 @@ impl SessionBackend for ClaudeSessionBackend {
+                     input: questions.is_none().then(|| ToolInput(perm.input.clone())),
+                     warning: wont_ask.then_some(TEAMMATE_WONT_ASK),
+                     questions,
++                    version: 1,
++                    yes: Default::default(),
+                 }
+             })
+             .collect()
+diff --git a/crates/aionui-session/src/backend/codex_approvals.rs b/crates/aionui-session/src/backend/codex_approvals.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..a55309de0211f48056cad5e02ca4a6f57c131a27
+--- /dev/null
++++ b/crates/aionui-session/src/backend/codex_approvals.rs
+@@ -0,0 +1,582 @@
++//! AionDX core-0062: what an open approval of Codex is about, and which version of it a card has shown.
++//!
++//! By the schema codex-cli 0.179.0 prints of itself (`codex app-server generate-json-schema --experimental`):
++//! - A question about a file change has only ids, a reason and maybe a folder (`FileChangeRequestApprovalParams`). The files are in the item
++//!   it names (`FileChangeThreadItem.changes`), and `item/fileChange/patchUpdated` replaces them, also while the question is open.
++//! - A question about an MCP call (`McpServerElicitationRequestParams`) names the server and the turn, but no item.
++//!
++//! By Codex's own source at that version (tag rust-v0.179.0, `codex-rs/core/src/mcp_tool_call.rs`): `_meta` of such a question has the tool's name
++//! and all its arguments (`build_mcp_tool_approval_elicitation_meta`), the call is announced before it's asked about, and a plain accept is for
++//! this one call (`mcp_tool_approval_decision_for_accept`).
++//!
++//! From the same source, for commands (`codex-rs/core/src/tools/`):
++//! - A question about a network host has no command (`bespoke_event_handling.rs`).
++//! - Input for a running terminal comes as the command `write_stdin --session-id <n> <the text>` (`approvals.rs`, `request_user_approval`).
++//! - "For the session" is remembered for the exact command with its shell script's text, the folder, the environment and the permissions
++//!   (`UnifiedExecApprovalKey`). A retry without the sandbox has other permissions, so it's asked anew (`orchestrator.rs`); its `approvalId` begins
++//!   with `sandbox-retry:`. Codex takes the answer although `availableDecisions` doesn't name it. Each thread remembers for itself.
++//! - For a file change it's remembered for the path alone (`ApplyPatchApprovalKey`), whatever the next change is, and for a move for both
++//!   paths (`handlers/apply_patch.rs`, `file_paths_for_action`). The item has whole paths; `patchUpdated` has them as the model wrote them.
++//! - `grantRoot` asks for a whole folder "for the remainder of the session" (`codex-rs/protocol/src/approvals.rs`), whichever yes is given. The
++//!   schema adds that it's unclear whether that is honored, and this version never sends it (`approvals.rs`).
++//!
++//! Codex numbers its questions from 0 in every new process (`app-server/src/outgoing_message.rs`), so the same id can come again in a chat that
++//! goes on in another process. What is asked under it then counts its versions on from the last one: a yes on the old card is for none of them.
++//!
++//! Nothing in here may get into a log: the changes and the arguments are the user's.
++
++use std::collections::HashMap;
++use std::sync::{Arc, Mutex};
++
++use aionui_common::ToolInput;
++use serde_json::{Value, json};
++
++use super::codex_conn::ELICIT_PREFIX;
++use super::question_numbers::QuestionNumbers;
++use super::types::{BackendError, PendingPermissionView, PermissionDecision, YesOffered};
++use crate::event::SessionEvent;
++
++const NO_FILES: &str = "Codex didn't say which files, so this can only be refused.";
++const UPDATED: &str = "The changes were updated.";
++const NO_CALL: &str = "Codex didn't say which call this is for, so this can only be refused. A newer Codex shows it.";
++const NO_ARGUMENTS: &str = "This call has no arguments.";
++const ARGUMENTS_UNKNOWN: &str = "Codex didn't send this call's arguments, so this can only be refused.";
++const NO_COMMAND: &str = "Codex didn't say what is to run, so this can only be refused.";
++const TERMINAL_INPUT: &str = "This is input for a terminal that's already running.";
++const NO_INPUT: &str =
++    "This is input for a terminal that's already running. Codex didn't send its text, so this can only be refused.";
++const OTHER_KIND: &str = "This kind of question isn't known here, so it can only be refused.";
++const ALWAYS_COMMAND: &str = "Allow Always is for this exact command in this folder, until this Codex session ends.";
++const ALWAYS_FILES: &str =
++    "Allow Always lets Codex change these files again in any way, without asking, until this Codex session ends.";
++
++const ALLOWS: [&str; 2] = ["allow_always", "allow"];
++
++/// The value of a card's option that allows something, for this version of what it's about. The first one's are the plain ones.
++pub fn card_option(allow: &str, version: u32) -> String {
++    match version {
++        1 => allow.to_owned(),
++        _ => format!("{allow}@{version}"),
++    }
++}
++
++/// The plain option of a picked one and the version it was shown with. 0 when that can't be read, which no version is.
++pub fn picked_version(picked: &str) -> (&str, u32) {
++    for allow in ALLOWS {
++        if let Some(version) = picked.strip_prefix(allow).and_then(|rest| rest.strip_prefix('@')) {
++            return (allow, version.parse().unwrap_or(0));
++        }
++    }
++    (picked, 1)
++}
++
++/// Thread and item.
++type ItemKey = (String, String);
++
++struct Call {
++    turn: String,
++    server: String,
++    tool: String,
++    arguments: Value,
++    /// A question about it came already, so the next one is about another.
++    asked: bool,
++}
++
++enum Item {
++    Files { turn: String, changes: Value },
++    Call(Call),
++}
++
++/// What a question of Codex's says about the call it's for.
++enum Arguments {
++    Given(Value),
++    None,
++    Unknown,
++}
++
++impl Item {
++    fn turn(&self) -> &str {
++        match self {
++            Self::Files { turn, .. } => turn,
++            Self::Call(call) => &call.turn,
++        }
++    }
++}
++
++/// The file changes and MCP calls that Codex has begun and not ended.
++#[derive(Default)]
++pub(super) struct OpenItems(HashMap<ItemKey, Item>);
++
++fn text(of: &Value, key: &str) -> String {
++    of.get(key).and_then(Value::as_str).unwrap_or_default().to_owned()
++}
++
++impl OpenItems {
++    /// Takes in a notification. What it returns is for [`PendingApprovals::update`].
++    pub(super) fn note(&mut self, method: &str, params: &Value) -> Option<(ItemKey, Value)> {
++        let thread = text(params, "threadId");
++        let turn = text(params, "turnId");
++        let item = params.get("item").unwrap_or(&Value::Null);
++        match method {
++            "item/started" => {
++                let known = match item.get("type").and_then(Value::as_str) {
++                    Some("fileChange") => Item::Files {
++                        turn,
++                        changes: item.get("changes").cloned().unwrap_or_default(),
++                    },
++                    Some("mcpToolCall") => Item::Call(Call {
++                        turn,
++                        server: text(item, "server"),
++                        tool: text(item, "tool"),
++                        arguments: item.get("arguments").cloned().unwrap_or_default(),
++                        asked: false,
++                    }),
++                    _ => return None,
++                };
++                let key = (thread, text(item, "id"));
++                let changes = match &known {
++                    Item::Files { changes, .. } => Some(changes.clone()),
++                    Item::Call(_) => None,
++                };
++                self.0.insert(key.clone(), known);
++                // it can have been asked about already
++                return changes.map(|changes| (key, changes));
++            }
++            "item/fileChange/patchUpdated" => {
++                let key = (thread, text(params, "itemId"));
++                let changes = params.get("changes").cloned().unwrap_or_default();
++                let known = Item::Files {
++                    turn,
++                    changes: changes.clone(),
++                };
++                self.0.insert(key.clone(), known);
++                return Some((key, changes));
++            }
++            "item/completed" => {
++                self.0.remove(&(thread, text(item, "id")));
++            }
++            // whatever the turn left open is over
++            "turn/started" | "turn/completed" => {
++                let turn = text(params.get("turn").unwrap_or(&Value::Null), "id");
++                let over = method == "turn/completed";
++                self.0
++                    .retain(|(of, _), item| *of != thread || (item.turn() == turn) != over);
++            }
++            _ => {}
++        }
++        None
++    }
++
++    /// The tool and the arguments a question of Codex's about a call is for. None if that isn't sure.
++    fn asked_about(&mut self, params: &Value) -> Option<(String, Arguments)> {
++        let meta = params.get("_meta").unwrap_or(&Value::Null);
++        let named = text(meta, "tool_name");
++        let arguments = meta.get("tool_params").filter(|given| !given.is_null());
++        if !named.is_empty() {
++            let arguments = match arguments {
++                Some(arguments) => Arguments::Given(arguments.clone()),
++                None => self.announced(params, &named),
++            };
++            return Some((named, arguments));
++        }
++        // a Codex that doesn't name it: what it has announced and not ended says which it can be
++        let (thread, turn, server) = (
++            text(params, "threadId"),
++            text(params, "turnId"),
++            text(params, "serverName"),
++        );
++        if turn.is_empty() || server.is_empty() {
++            return None;
++        }
++        let open = self.0.iter_mut().filter_map(|((of, _), item)| match item {
++            Item::Call(call) if *of == thread && call.turn == turn && call.server == server => Some(call),
++            _ => None,
++        });
++        if let Some(arguments) = arguments {
++            let mut same = open.filter(|call| call.arguments == *arguments);
++            let tool = same.next()?.tool.clone();
++            let sure = !tool.is_empty() && same.all(|call| call.tool == tool);
++            return sure.then(|| (tool, Arguments::Given(arguments.clone())));
++        }
++        let mut open = open.filter(|call| !call.asked);
++        let call = open.next()?;
++        let message = text(params, "message");
++        let of_name = |c: char| c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | '/');
++        let mut names = message.split(|c| !of_name(c)).map(|name| name.trim_end_matches('.'));
++        if open.next().is_some() || call.tool.is_empty() || !names.any(|name| name == call.tool) {
++            return None;
++        }
++        call.asked = true;
++        Some((call.tool.clone(), arguments_of(call)))
++    }
++
++    /// The arguments of the open call of this tool, for a question that names the tool but not them. Several calls count if they're the same.
++    fn announced(&self, params: &Value, tool: &str) -> Arguments {
++        let (thread, turn, server) = (
++            text(params, "threadId"),
++            text(params, "turnId"),
++            text(params, "serverName"),
++        );
++        let mut open = self.0.iter().filter_map(|((of, _), item)| match item {
++            Item::Call(call) if *of == thread && call.turn == turn && call.server == server && call.tool == tool => {
++                Some(call)
++            }
++            _ => None,
++        });
++        match open.next() {
++            Some(first) if open.all(|call| call.arguments == first.arguments) => arguments_of(first),
++            _ => Arguments::Unknown,
++        }
++    }
++}
++
++fn arguments_of(call: &Call) -> Arguments {
++    match &call.arguments {
++        Value::Null => Arguments::None,
++        Value::Object(fields) if fields.is_empty() => Arguments::None,
++        given => Arguments::Given(given.clone()),
++    }
++}
++
++/// One open question.
++pub(super) struct Approval {
++    pub(super) title: String,
++    pub(super) input: Option<ToolInput>,
++    item: Option<ItemKey>,
++    version: u32,
++    /// Its changes were replaced while it was open.
++    updated: bool,
++    pub(super) yes: YesOffered,
++}
++
++/// Every file with its path, what changes in it, whether it's a new one, an old one or one that goes, and where a moved one goes.
++fn tells_all(changes: &Value) -> bool {
++    let said = |value: &Value| value.as_str().is_some_and(|text| !text.trim().is_empty());
++    let told = |change: &Value| {
++        let to = change.pointer("/kind/move_path").filter(|to| !to.is_null());
++        change.pointer("/path").is_some_and(said)
++            && change.pointer("/kind/type").is_some_and(said)
++            && change.pointer("/diff").is_some_and(Value::is_string)
++            && to.is_none_or(said)
++    };
++    changes
++        .as_array()
++        .is_some_and(|changes| !changes.is_empty() && changes.iter().all(told))
++}
++
++/// Every path is a whole one, for either system. A yes for good is for a place, and a shortened path doesn't say which.
++fn whole_paths(changes: &Value) -> bool {
++    let whole = |path: &str| {
++        let drive = path.as_bytes();
++        path.starts_with('/')
++            || path.starts_with(r"\\")
++            || (drive.len() > 2
++                && drive[0].is_ascii_alphabetic()
++                && drive[1] == b':'
++                && matches!(drive[2], b'/' | b'\\'))
++    };
++    let changes = changes.as_array().map(Vec::as_slice).unwrap_or_default();
++    changes
++        .iter()
++        .flat_map(|change| [change.pointer("/path"), change.pointer("/kind/move_path")])
++        .filter_map(|path| path.and_then(Value::as_str))
++        .all(whole)
++}
++
++/// The yeses that Codex itself would take here. One that doesn't say it takes every one.
++fn takes(params: &Value) -> YesOffered {
++    let decisions = match params.get("availableDecisions") {
++        None | Some(Value::Null) => return YesOffered::OnceOrAlways,
++        Some(decisions) => decisions.as_array().map(Vec::as_slice).unwrap_or_default(),
++    };
++    let has = |decision: &str| decisions.iter().any(|one| one == decision);
++    match (has("accept"), has("acceptForSession")) {
++        (true, true) => YesOffered::OnceOrAlways,
++        (true, false) => YesOffered::Once,
++        (false, _) => YesOffered::Never,
++    }
++}
++
++/// `additionalPermissions` in words. What isn't known here is said as Codex sent it.
++fn permissions_said(asked: &Value) -> String {
++    let mut said = Vec::new();
++    let mut rest = asked.clone();
++    if rest.pointer("/network/enabled") == Some(&Value::Bool(true)) {
++        said.push("use of the network".to_owned());
++        rest["network"] = Value::Null;
++    }
++    for (key, what) in [("read", "reading"), ("write", "writing")] {
++        let paths = rest.get_mut("fileSystem").and_then(|files| files.get_mut(key));
++        let Some(paths) = paths else { continue };
++        let named: Option<Vec<_>> = paths
++            .as_array()
++            .and_then(|paths| paths.iter().map(Value::as_str).collect());
++        if let Some(named) = named.filter(|named| !named.is_empty()) {
++            said.push(format!("{what} in {}", named.join(", ")));
++            *paths = Value::Null;
++        }
++    }
++    if says_something(&rest) {
++        said.push(rest.to_string());
++    }
++    format!("Also allows: {}.", said.join("; "))
++}
++
++fn says_something(value: &Value) -> bool {
++    match value {
++        Value::Null => false,
++        Value::Array(items) => items.iter().any(says_something),
++        Value::Object(fields) => fields.values().any(says_something),
++        _ => true,
++    }
++}
++
++/// The text of `write_stdin --session-id <n> <the text>` is there.
++fn has_terminal_input(command: &str) -> bool {
++    let rest = command.strip_prefix("write_stdin --session-id ");
++    rest.and_then(|rest| rest.split_once(' '))
++        .is_some_and(|(id, text)| id.parse::<i64>().is_ok() && !text.trim().is_empty())
++}
++
++impl Approval {
++    /// A command, a network host, or input for a terminal that's running. A yes needs to be for something the card names.
++    pub(super) fn command(params: Option<Value>) -> Self {
++        let mut params = params.filter(Value::is_object).unwrap_or_else(|| json!({}));
++        let named = |path: &str| {
++            let found = params.pointer(path).and_then(Value::as_str);
++            found.filter(|found| !found.trim().is_empty())
++        };
++        let command = named("/command");
++        let host = named("/networkApprovalContext/host");
++        let more = params
++            .get("additionalPermissions")
++            .filter(|asked| says_something(asked));
++        let mut yes = takes(&params);
++        let mut said = Vec::new();
++        if let Some(host) = host {
++            let protocol = named("/networkApprovalContext/protocol").unwrap_or("any protocol");
++            said.push(format!("Allows a connection to {host} ({protocol})."));
++        }
++        let (at_most, why) = match named("/kind").unwrap_or("command") {
++            "command" if command.is_none() && host.is_none() => (YesOffered::Never, Some(NO_COMMAND)),
++            "command" => (YesOffered::OnceOrAlways, None),
++            "humanCommand" if command.is_none() => (YesOffered::Never, Some(NO_COMMAND)),
++            // Codex takes only a yes for this once
++            "humanCommand" => (YesOffered::Once, None),
++            "writeStdin" if command.is_some_and(has_terminal_input) => (YesOffered::Once, Some(TERMINAL_INPUT)),
++            "writeStdin" => (YesOffered::Never, Some(NO_INPUT)),
++            _ => (YesOffered::Never, Some(OTHER_KIND)),
++        };
++        said.extend(why.map(str::to_owned));
++        // An ordinary command with all it is on the card: Codex remembers exactly that, whether it names the answer or not. A part of a command,
++        // which has an `approvalId` of its own, isn't one.
++        let whole = named("/approvalId").is_none_or(|id| id.starts_with("sandbox-retry:"));
++        let ordinary = command.is_some() && named("/cwd").is_some() && host.is_none() && more.is_none() && whole;
++        if at_most == YesOffered::OnceOrAlways && ordinary && yes == YesOffered::Once {
++            yes = YesOffered::OnceOrAlways;
++        }
++        if more.is_some() || (host.is_none() && !ordinary) {
++            yes = yes.and(YesOffered::Once);
++        }
++        yes = yes.and(at_most);
++        if let Some(more) = more {
++            said.push(permissions_said(more));
++        }
++        if yes == YesOffered::OnceOrAlways && ordinary {
++            said.push(ALWAYS_COMMAND.to_owned());
++        }
++        if !said.is_empty() {
++            params["description"] = said.join(" ").into();
++        }
++        Self {
++            title: "CommandExecution".into(),
++            input: Some(ToolInput(params)),
++            item: None,
++            version: 1,
++            updated: false,
++            yes,
++        }
++    }
++
++    pub(super) fn file_change(params: Option<Value>, items: &OpenItems) -> Self {
++        let params = params.filter(Value::is_object).unwrap_or_else(|| json!({}));
++        let key = (text(&params, "threadId"), text(&params, "itemId"));
++        let changes = match items.0.get(&key) {
++            Some(Item::Files { changes, .. }) => changes.clone(),
++            _ => Value::Null,
++        };
++        let mut approval = Self {
++            title: "FileChange".into(),
++            input: Some(ToolInput(params)),
++            item: Some(key),
++            version: 1,
++            updated: false,
++            yes: YesOffered::Never,
++        };
++        approval.show(changes);
++        approval
++    }
++
++    fn show(&mut self, changes: Value) {
++        self.yes = match (tells_all(&changes), whole_paths(&changes)) {
++            (true, true) => YesOffered::OnceOrAlways,
++            (true, false) => YesOffered::Once,
++            (false, _) => YesOffered::Never,
++        };
++        let Some(ToolInput(Value::Object(input))) = &mut self.input else {
++            return;
++        };
++        let mut said = Vec::new();
++        if self.updated {
++            said.push(UPDATED.to_owned());
++        }
++        if self.yes == YesOffered::Never {
++            said.push(NO_FILES.to_owned());
++        }
++        // a whole folder, so more than the files on the card
++        if let Some(folder) = input.get("grantRoot").filter(|folder| !folder.is_null()) {
++            self.yes = self.yes.and(YesOffered::Once);
++            let folder = folder.as_str().map_or_else(|| folder.to_string(), str::to_owned);
++            said.push(format!(
++                "Also allows writing in {folder} until this Codex session ends."
++            ));
++        }
++        if self.yes == YesOffered::OnceOrAlways {
++            said.push(ALWAYS_FILES.to_owned());
++        }
++        input.insert("description".into(), said.join(" ").into());
++        input.insert("changes".into(), changes);
++    }
++
++    pub(super) fn mcp(params: Option<Value>, items: &mut OpenItems) -> Self {
++        let mut params = params.filter(Value::is_object).unwrap_or_else(|| json!({}));
++        let server = text(&params, "serverName");
++        let mut title = format!("MCP server {server}");
++        // Never "always": the answer we send can't say it.
++        let mut yes = YesOffered::Once;
++        // any other question is one the server itself asks, not about a call
++        if params.pointer("/_meta/codex_approval_kind").and_then(Value::as_str) == Some("mcp_tool_call") {
++            match items.asked_about(&params) {
++                Some((tool, arguments)) => {
++                    title = format!("{server}: {tool}");
++                    params["tool"] = tool.into();
++                    match arguments {
++                        Arguments::Given(arguments) => params["arguments"] = arguments,
++                        Arguments::None => params["description"] = NO_ARGUMENTS.into(),
++                        Arguments::Unknown => {
++                            params["description"] = ARGUMENTS_UNKNOWN.into();
++                            yes = YesOffered::Never;
++                        }
++                    }
++                }
++                None => {
++                    params["description"] = NO_CALL.into();
++                    yes = YesOffered::Never;
++                }
++            }
++        }
++        Self {
++            title,
++            input: Some(ToolInput(params)),
++            item: None,
++            version: 1,
++            updated: false,
++            yes,
++        }
++    }
++}
++
++/// The open questions by request id.
++#[derive(Clone, Default)]
++pub(super) struct PendingApprovals {
++    open: Arc<Mutex<HashMap<String, Approval>>>,
++    numbers: QuestionNumbers,
++}
++
++impl PendingApprovals {
++    /// The versions count on from the ones this chat's cards had before.
++    pub(super) fn counting(numbers: QuestionNumbers) -> Self {
++        let open = Arc::default();
++        Self { open, numbers }
++    }
++
++    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, Approval>> {
++        self.open.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
++    }
++
++    /// Opens the question. What it returns is the version its card has.
++    pub(super) fn insert(&self, request_id: String, mut approval: Approval) -> u32 {
++        let mut open = self.lock();
++        approval.version = self.numbers.next(&request_id);
++        let version = approval.version;
++        open.insert(request_id, approval);
++        version
++    }
++
++    /// The changes of an item were replaced. A question about it that's still open is shown again, as another version.
++    pub(super) fn update(&self, (item, changes): (ItemKey, Value)) -> Vec<SessionEvent> {
++        let mut open = self.lock();
++        let mut events = Vec::new();
++        for (request_id, approval) in open.iter_mut().filter(|(_, one)| one.item.as_ref() == Some(&item)) {
++            let shown = approval.input.as_ref().and_then(|input| input.0.get("changes"));
++            if shown == Some(&changes) {
++                continue;
++            }
++            approval.version = self.numbers.next(request_id);
++            approval.updated = true;
++            approval.show(changes.clone());
++            events.push(SessionEvent::PermissionUpdated {
++                request_id: request_id.clone(),
++                tool_name: approval.title.clone(),
++                input: approval.input.clone().map(|input| input.0),
++                version: approval.version,
++                yes: approval.yes,
++            });
++        }
++        events
++    }
++
++    /// Codex says it's answered. It names the raw id, and an elicitation is kept under the prefixed one.
++    pub(super) fn resolved(&self, request_id: &str) {
++        let mut open = self.lock();
++        if open.remove(request_id).is_none() {
++            open.remove(&format!("{ELICIT_PREFIX}{request_id}"));
++        }
++    }
++
++    /// Ends the question for this answer. A yes counts only for what is open now, and only if the card has it; otherwise the question stays.
++    pub(super) fn answer(
++        &self,
++        request_id: &str,
++        decision: &PermissionDecision,
++        picked: Option<&str>,
++    ) -> Result<(), BackendError> {
++        let mut open = self.lock();
++        if let Some(approval) = open.get(request_id) {
++            let seen = picked.map_or(1, |picked| picked_version(picked).1);
++            if *decision != PermissionDecision::Denied && (!approval.yes.has(decision) || approval.version != seen) {
++                return Err(BackendError::ApprovalOutOfDate);
++            }
++            open.remove(request_id);
++        }
++        Ok(())
++    }
++
++    pub(super) fn views(&self) -> Vec<PendingPermissionView> {
++        let open = self.lock();
++        let view = |(request_id, approval): (&String, &Approval)| PendingPermissionView {
++            request_id: request_id.clone(),
++            tool_name: approval.title.clone(),
++            warning: None,
++            questions: None,
++            input: approval.input.clone(),
++            version: approval.version,
++            yes: approval.yes,
++        };
++        open.iter().map(view).collect()
++    }
++}
++
++#[cfg(test)]
++#[path = "codex_approvals_test.rs"]
++mod tests;
+diff --git a/crates/aionui-session/src/backend/codex_approvals_test.rs b/crates/aionui-session/src/backend/codex_approvals_test.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..dfdd3148cf703e9bee14324d85724f11f6f3b582
+--- /dev/null
++++ b/crates/aionui-session/src/backend/codex_approvals_test.rs
+@@ -0,0 +1,845 @@
++use super::*;
++
++fn note(items: &mut OpenItems, method: &str, params: Value) -> Option<(ItemKey, Value)> {
++    items.note(method, &params)
++}
++
++/// The path is a whole one, as Codex sends it.
++fn change(path: &str, diff: &str) -> Value {
++    json!({ "path": format!("C:/work/{path}"), "diff": diff, "kind": { "type": "update", "move_path": null } })
++}
++
++fn started(items: &mut OpenItems, item: Value) {
++    note(
++        items,
++        "item/started",
++        json!({ "threadId": "th", "turnId": "t1", "item": item }),
++    );
++}
++
++fn files(items: &mut OpenItems, id: &str, changes: Value) {
++    started(
++        items,
++        json!({ "type": "fileChange", "id": id, "changes": changes, "status": "inProgress" }),
++    );
++}
++
++fn call(items: &mut OpenItems, id: &str, server: &str, tool: &str, arguments: Value) {
++    let item = json!({ "type": "mcpToolCall", "id": id, "server": server, "tool": tool, "arguments": arguments, "status": "inProgress" });
++    started(items, item);
++}
++
++fn about(item: &str) -> Option<Value> {
++    Some(json!({ "threadId": "th", "turnId": "t1", "itemId": item, "startedAtMs": 1, "reason": "because" }))
++}
++
++fn asks(server: &str, message: &str) -> Option<Value> {
++    Some(json!({
++        "threadId": "th", "turnId": "t1", "serverName": server, "mode": "form", "message": message,
++        "requestedSchema": { "type": "object", "properties": {} },
++        "_meta": { "codex_approval_kind": "mcp_tool_call", "more": { "n": 5 } },
++    }))
++}
++
++/// What the window or the phone sends for this option.
++fn answer(open: &PendingApprovals, id: &str, yes: bool, picked: Option<&str>) -> Result<(), BackendError> {
++    let decision = match picked {
++        _ if !yes => PermissionDecision::Denied,
++        Some(picked) if picked.starts_with("allow_always") => PermissionDecision::AllowAlways,
++        _ => PermissionDecision::Approved,
++    };
++    open.answer(id, &decision, picked)
++}
++
++fn shown(approval: &Approval) -> &Value {
++    &approval.input.as_ref().unwrap().0
++}
++
++#[test]
++fn each_card_has_the_changes_of_its_own_item() {
++    let mut items = OpenItems::default();
++    files(&mut items, "a", json!([change("a.txt", "+a")]));
++    files(&mut items, "b", json!([change("b.txt", "+b")]));
++    for (item, path) in [("b", "b.txt"), ("a", "a.txt")] {
++        let card = Approval::file_change(about(item), &items);
++        assert_eq!(shown(&card)["changes"], json!([change(path, &format!("+{item}"))]));
++        assert_eq!(
++            (shown(&card)["reason"].as_str(), card.yes),
++            (Some("because"), YesOffered::OnceOrAlways)
++        );
++    }
++}
++
++#[test]
++fn a_folder_that_is_granted_too_is_said() {
++    let mut items = OpenItems::default();
++    files(&mut items, "a", json!([change("a.txt", "+a")]));
++    let asks = |folder: Value| {
++        let mut params = about("a").unwrap();
++        params["grantRoot"] = folder;
++        Approval::file_change(Some(params), &items)
++    };
++    let card = asks("C:/work".into());
++    assert_eq!(card.yes, YesOffered::Once);
++    assert_eq!(
++        shown(&card)["description"],
++        "Also allows writing in C:/work until this Codex session ends."
++    );
++    let open = PendingApprovals::default();
++    open.insert("7".into(), card);
++    assert!(answer(&open, "7", true, Some("allow_always")).is_err());
++    answer(&open, "7", true, Some("allow")).unwrap();
++    // no folder, and one nobody can read
++    let card = asks(Value::Null);
++    assert_eq!(card.yes, YesOffered::OnceOrAlways);
++    assert_eq!(shown(&card)["description"], ALWAYS_FILES);
++    let card = asks(json!({ "path": "C:/work" }));
++    assert_eq!(card.yes, YesOffered::Once);
++    assert_eq!(
++        shown(&card)["description"],
++        r#"Also allows writing in {"path":"C:/work"} until this Codex session ends."#
++    );
++    // without its files it's still only a no
++    let mut params = about("never").unwrap();
++    params["grantRoot"] = "C:/work".into();
++    assert_eq!(Approval::file_change(Some(params), &items).yes, YesOffered::Never);
++}
++
++/// The files change under an open question about a folder.
++#[test]
++fn an_updated_change_with_a_folder_is_still_never_allowed_for_good() {
++    let mut items = OpenItems::default();
++    let open = PendingApprovals::default();
++    files(&mut items, "a", json!([change("a.txt", "+a")]));
++    let mut params = about("a").unwrap();
++    params["grantRoot"] = "C:/work".into();
++    open.insert("7".into(), Approval::file_change(Some(params), &items));
++    let params = json!({ "threadId": "th", "turnId": "t1", "itemId": "a", "changes": [change("b.txt", "+b")] });
++    open.update(note(&mut items, "item/fileChange/patchUpdated", params).unwrap());
++    assert_eq!(open.views()[0].yes, YesOffered::Once);
++    assert!(answer(&open, "7", true, Some("allow_always@2")).is_err());
++}
++
++/// Codex 0.179.0 remembers both paths of a move (`file_paths_for_action`), so "Allow Always" needs both on the card, and whole.
++#[test]
++fn a_moved_file_is_only_allowed_for_good_with_both_paths() {
++    let mut items = OpenItems::default();
++    let moved =
++        |from: &str, to: Value| json!([{ "path": from, "diff": "", "kind": { "type": "update", "move_path": to } }]);
++    for (from, to, yes) in [
++        ("C:/work/a.txt", json!("D:/other/b.txt"), YesOffered::OnceOrAlways),
++        ("C:/work/a.txt", Value::Null, YesOffered::OnceOrAlways),
++        ("C:/work/a.txt", json!("../b.txt"), YesOffered::Once),
++        ("a.txt", json!("C:/work/b.txt"), YesOffered::Once),
++        ("C:/work/a.txt", json!(""), YesOffered::Never),
++        ("C:/work/a.txt", json!(7), YesOffered::Never),
++    ] {
++        files(&mut items, "a", moved(from, to.clone()));
++        let card = Approval::file_change(about("a"), &items);
++        assert_eq!(card.yes, yes, "{from} to {to}");
++        assert_eq!(shown(&card)["changes"], moved(from, to));
++    }
++}
++
++/// The yes for good is for later changes at that place too, so the card has to say where it is.
++#[test]
++fn a_shortened_path_is_only_allowed_once() {
++    let mut items = OpenItems::default();
++    let at = |path: &str| json!({ "path": path, "diff": "+a", "kind": { "type": "add" } });
++    for whole in [
++        "/home/me/.profile",
++        "C:/other/a.txt",
++        r"D:\other\a.txt",
++        r"\\server\share\a.txt",
++    ] {
++        files(&mut items, "a", json!([at("C:/work/b.txt"), at(whole)]));
++        let card = Approval::file_change(about("a"), &items);
++        assert_eq!(card.yes, YesOffered::OnceOrAlways, "{whole}");
++        assert_eq!(shown(&card)["changes"][1]["path"], whole);
++    }
++    for short in ["a.txt", "../a.txt", "~/.profile", "C:a.txt", r"\a.txt"] {
++        files(&mut items, "a", json!([at("C:/work/b.txt"), at(short)]));
++        let card = Approval::file_change(about("a"), &items);
++        assert_eq!(card.yes, YesOffered::Once, "{short:?}");
++        assert_eq!(shown(&card)["description"], "");
++    }
++}
++
++/// A yes to nobody knows what.
++#[test]
++fn a_change_without_its_files_can_only_be_refused() {
++    let mut items = OpenItems::default();
++    files(&mut items, "empty", json!([]));
++    files(&mut items, "half", json!([change("a.txt", "+a"), { "path": "b.txt" }]));
++    // new, changed or gone?
++    files(&mut items, "kindless", json!([{ "path": "a.txt", "diff": "+a" }]));
++    files(
++        &mut items,
++        "nameless",
++        json!([change("a.txt", "+a"), { "path": "", "diff": "+b", "kind": { "type": "add" } }]),
++    );
++    files(&mut items, "unreadable", json!([change("a.txt", "+a"), 7]));
++    files(&mut items, "no list", json!({ "a.txt": "+a" }));
++    files(&mut items, "other", json!([change("a.txt", "+a")]));
++    files(&mut items, "done", json!([change("a.txt", "+a")]));
++    note(
++        &mut items,
++        "item/completed",
++        json!({ "threadId": "th", "turnId": "t1", "item": { "id": "done" } }),
++    );
++    let mut elsewhere = about("other").unwrap();
++    elsewhere["threadId"] = "another".into();
++    for params in [
++        about("empty"),
++        about("half"),
++        about("kindless"),
++        about("nameless"),
++        about("unreadable"),
++        about("no list"),
++        about("done"),
++        about("never"),
++        Some(elsewhere),
++        None,
++    ] {
++        let card = Approval::file_change(params, &items);
++        assert_eq!(card.yes, YesOffered::Never);
++        assert_eq!(shown(&card)["description"], NO_FILES);
++        let open = PendingApprovals::default();
++        open.insert("7".into(), card);
++        assert_eq!(open.views()[0].yes, YesOffered::Never);
++        for picked in [None, Some("allow"), Some("allow@1")] {
++            assert!(matches!(
++                answer(&open, "7", true, picked),
++                Err(BackendError::ApprovalOutOfDate)
++            ));
++        }
++        answer(&open, "7", false, None).unwrap();
++        assert!(open.views().is_empty());
++    }
++}
++
++/// The user read the first changes, and would allow the second.
++#[test]
++fn a_yes_counts_only_for_the_changes_it_was_given_for() {
++    let mut items = OpenItems::default();
++    let open = PendingApprovals::default();
++    files(&mut items, "a", json!([change("a.txt", "+a")]));
++    files(&mut items, "b", json!([change("b.txt", "+b")]));
++    open.insert("7".into(), Approval::file_change(about("a"), &items));
++    open.insert("8".into(), Approval::file_change(about("b"), &items));
++    let patch = |items: &mut OpenItems, changes: Value| {
++        let params = json!({ "threadId": "th", "turnId": "t1", "itemId": "a", "changes": changes });
++        open.update(note(items, "item/fileChange/patchUpdated", params).unwrap())
++    };
++    assert!(patch(&mut items, json!([change("a.txt", "+a")])).is_empty(), "the same");
++    let events = patch(&mut items, json!([change("secret.txt", "+x")]));
++    let [
++        SessionEvent::PermissionUpdated {
++            request_id,
++            input: Some(input),
++            version: 2,
++            yes: YesOffered::OnceOrAlways,
++            ..
++        },
++    ] = &events[..]
++    else {
++        panic!("one card, the second version: {events:?}")
++    };
++    assert_eq!(request_id, "7");
++    assert_eq!(input["changes"][0]["path"], "C:/work/secret.txt");
++    assert_eq!(input["description"], format!("{UPDATED} {ALWAYS_FILES}"));
++    let seven = || open.views().into_iter().find(|view| view.request_id == "7");
++    assert_eq!(seven().unwrap().input.unwrap().0, *input, "the list has it too");
++    for old in [
++        None,
++        Some("allow"),
++        Some("allow_always"),
++        Some("allow@1"),
++        Some("allow@3"),
++        Some("allow@x"),
++    ] {
++        assert!(answer(&open, "7", true, old).is_err(), "{old:?}");
++        assert!(seven().is_some(), "it stays open");
++    }
++    answer(&open, "8", true, Some("allow")).unwrap();
++    answer(&open, "7", true, Some("allow_always@2")).unwrap();
++    assert!(open.views().is_empty());
++    assert!(
++        patch(&mut items, json!([change("late.txt", "+x")])).is_empty(),
++        "nothing is open"
++    );
++    // the next question is about the newest changes
++    let card = Approval::file_change(about("a"), &items);
++    assert_eq!(shown(&card)["changes"][0]["path"], "C:/work/late.txt");
++}
++
++#[test]
++fn files_that_come_after_the_question_can_be_allowed() {
++    let mut items = OpenItems::default();
++    let open = PendingApprovals::default();
++    open.insert("7".into(), Approval::file_change(about("a"), &items));
++    let params = json!({ "threadId": "th", "turnId": "t1", "itemId": "a", "changes": [change("a.txt", "+a")] });
++    let events = open.update(note(&mut items, "item/fileChange/patchUpdated", params).unwrap());
++    assert!(matches!(
++        events[..],
++        [SessionEvent::PermissionUpdated {
++            yes: YesOffered::OnceOrAlways,
++            ..
++        }]
++    ));
++    answer(&open, "7", true, Some("allow@2")).unwrap();
++}
++
++/// The same question as Codex 0.179.0 builds it.
++fn names(server: &str, tool: &str, arguments: Option<Value>) -> Option<Value> {
++    let mut params = asks(server, "Allow it?").unwrap();
++    params["_meta"]["tool_name"] = tool.into();
++    if let Some(arguments) = arguments {
++        params["_meta"]["tool_params"] = arguments;
++    }
++    Some(params)
++}
++
++/// Two calls to one server at once, and each card has its own arguments. Nothing but the question is needed for it.
++#[test]
++fn an_mcp_call_is_shown_with_the_tool_and_arguments_in_its_question() {
++    let mut items = OpenItems::default();
++    let (a, b) = (json!({ "path": "a.txt" }), json!({ "path": "b.txt" }));
++    call(&mut items, "c1", "files", "write_file", a.clone());
++    call(&mut items, "c2", "files", "write_file", b.clone());
++    for (items, arguments) in [(&mut items, &b), (&mut OpenItems::default(), &a)] {
++        let card = Approval::mcp(names("files", "write_file", Some(arguments.clone())), items);
++        assert_eq!((card.title.as_str(), card.yes), ("files: write_file", YesOffered::Once));
++        assert_eq!(
++            (&shown(&card)["tool"], &shown(&card)["arguments"]),
++            (&json!("write_file"), arguments)
++        );
++        assert_eq!(shown(&card)["_meta"]["more"]["n"], 5, "all Codex sent is there");
++        assert!(shown(&card).get("description").is_none());
++    }
++}
++
++/// Codex names the tool and leaves out its arguments: what it has announced says whether there are any.
++#[test]
++fn arguments_that_codex_left_out_are_the_announced_ones() {
++    type Open<'a> = &'a [(&'a str, &'a str, Value)];
++    let (a, b) = (json!({ "path": "a.txt" }), json!({ "path": "b.txt" }));
++    let list = |arguments: &Value| ("files", "list", arguments.clone());
++    let cases: [(Open, YesOffered, Option<&str>, Option<&Value>); 8] = [
++        (&[list(&Value::Null)], YesOffered::Once, Some(NO_ARGUMENTS), None),
++        (&[list(&json!({}))], YesOffered::Once, Some(NO_ARGUMENTS), None),
++        (&[list(&a)], YesOffered::Once, None, Some(&a)),
++        (&[list(&a), list(&a)], YesOffered::Once, None, Some(&a)),
++        (&[list(&a), list(&b)], YesOffered::Never, Some(ARGUMENTS_UNKNOWN), None),
++        (
++            &[list(&a), list(&Value::Null)],
++            YesOffered::Never,
++            Some(ARGUMENTS_UNKNOWN),
++            None,
++        ),
++        (
++            &[("files", "write", a.clone()), ("mail", "list", b.clone())],
++            YesOffered::Never,
++            Some(ARGUMENTS_UNKNOWN),
++            None,
++        ),
++        (&[], YesOffered::Never, Some(ARGUMENTS_UNKNOWN), None),
++    ];
++    for (nth, (announced, yes, description, arguments)) in cases.into_iter().enumerate() {
++        for sent in [None, Some(Value::Null)] {
++            let mut items = OpenItems::default();
++            for (id, (server, tool, arguments)) in announced.iter().enumerate() {
++                call(&mut items, &format!("c{id}"), server, tool, arguments.clone());
++            }
++            let card = Approval::mcp(names("files", "list", sent), &mut items);
++            assert_eq!((card.title.as_str(), card.yes), ("files: list", yes), "{nth}");
++            assert_eq!(
++                shown(&card).get("description").and_then(Value::as_str),
++                description,
++                "{nth}"
++            );
++            assert_eq!(shown(&card).get("arguments"), arguments, "{nth}");
++        }
++    }
++    let mut other_turn = names("files", "list", None).unwrap();
++    other_turn["turnId"] = "t2".into();
++    let mut items = OpenItems::default();
++    call(&mut items, "c1", "files", "list", a);
++    assert_eq!(Approval::mcp(Some(other_turn), &mut items).yes, YesOffered::Never);
++}
++
++/// A yes to a command is for something the card names, and only as far as Codex remembers no more than that.
++#[test]
++fn a_command_can_be_allowed_as_far_as_its_known_and_codex_takes_it() {
++    use YesOffered::{Never, Once, OnceOrAlways};
++    let with = |more: Value| {
++        let mut params = json!({ "command": "ls", "cwd": "C:/work" });
++        for (key, value) in more.as_object().unwrap() {
++            params[key.as_str()] = value.clone();
++        }
++        params
++    };
++    let network = |more: Value| {
++        let mut params = with(more);
++        params["command"] = Value::Null;
++        params["networkApprovalContext"] = json!({ "host": "example.invalid", "protocol": "https" });
++        params
++    };
++    let rights = json!({ "network": { "enabled": true },
++        "fileSystem": { "read": ["C:/in"], "write": ["C:/a", "C:/b"], "entries": null } });
++    let entries = json!([{ "access": "write", "path": { "type": "path", "path": "C:/deep" } }]);
++    let amend = json!({ "acceptWithExecpolicyAmendment": { "execpolicy_amendment": ["ls"] } });
++    let connection = "Allows a connection to example.invalid (https).";
++    let input = |command: &str| {
++        with(
++            json!({ "command": command, "kind": "writeStdin", "approvalId": "c2", "availableDecisions": ["accept", "cancel"] }),
++        )
++    };
++    let cases = [
++        // ordinary commands, whatever the list says about the session
++        (with(json!({})), OnceOrAlways, ALWAYS_COMMAND),
++        (
++            with(
++                json!({ "kind": "command", "networkApprovalContext": null, "additionalPermissions": null, "approvalId": null }),
++            ),
++            OnceOrAlways,
++            ALWAYS_COMMAND,
++        ),
++        (
++            with(json!({ "availableDecisions": null })),
++            OnceOrAlways,
++            ALWAYS_COMMAND,
++        ),
++        (
++            with(json!({ "availableDecisions": ["accept", amend, "cancel"] })),
++            OnceOrAlways,
++            ALWAYS_COMMAND,
++        ),
++        (
++            with(json!({ "approvalId": "sandbox-retry:1", "availableDecisions": ["accept", "cancel"] })),
++            OnceOrAlways,
++            ALWAYS_COMMAND,
++        ),
++        // "in this folder", but which?
++        (with(json!({ "cwd": null })), Once, ""),
++        // a part of a command
++        (with(json!({ "approvalId": "1" })), Once, ""),
++        // no yes among what Codex takes
++        (with(json!({ "availableDecisions": ["decline"] })), Never, ""),
++        (with(json!({ "availableDecisions": [] })), Never, ""),
++        (with(json!({ "availableDecisions": "accept" })), Never, ""),
++        // nobody knows what for
++        (json!({}), Never, NO_COMMAND),
++        (with(json!({ "command": null })), Never, NO_COMMAND),
++        (with(json!({ "command": " \n" })), Never, NO_COMMAND),
++        (
++            with(json!({ "command": null, "kind": "humanCommand" })),
++            Never,
++            NO_COMMAND,
++        ),
++        (
++            with(json!({ "command": null, "networkApprovalContext": { "host": " ", "protocol": "https" } })),
++            Never,
++            NO_COMMAND,
++        ),
++        (with(json!({ "kind": "another" })), Never, OTHER_KIND),
++        // a person has to say it each time
++        (with(json!({ "kind": "humanCommand" })), Once, ""),
++        (
++            with(json!({ "kind": "humanCommand", "availableDecisions": ["accept", "acceptForSession"] })),
++            Once,
++            "",
++        ),
++        // a host: what Codex offers
++        (network(json!({})), OnceOrAlways, connection),
++        (
++            network(json!({ "availableDecisions": ["accept", "acceptForSession", "cancel"] })),
++            OnceOrAlways,
++            connection,
++        ),
++        (
++            network(json!({ "availableDecisions": ["accept", "cancel"] })),
++            Once,
++            connection,
++        ),
++        // more than the host
++        (
++            network(json!({ "additionalPermissions": rights })),
++            Once,
++            "Also allows: use of the network; reading in C:/in; writing in C:/a, C:/b.",
++        ),
++        // input for a terminal
++        (input("write_stdin --session-id 7 'rm -rf .\n'"), Once, TERMINAL_INPUT),
++        // also if everything else about it is as with an ordinary command
++        (
++            with(
++                json!({ "command": "write_stdin --session-id 7 y", "kind": "writeStdin", "availableDecisions": ["accept", "acceptForSession"] }),
++            ),
++            Once,
++            TERMINAL_INPUT,
++        ),
++        (input("write_stdin --session-id 7 "), Never, NO_INPUT),
++        (input("write_stdin --session-id 7"), Never, NO_INPUT),
++        (input("write_stdin --session-id x y"), Never, NO_INPUT),
++        (input("python"), Never, NO_INPUT),
++        (with(json!({ "command": null, "kind": "writeStdin" })), Never, NO_INPUT),
++        // more than the command
++        (
++            with(json!({ "additionalPermissions": rights })),
++            Once,
++            "Also allows: use of the network; reading in C:/in; writing in C:/a, C:/b.",
++        ),
++        (
++            with(json!({ "additionalPermissions": { "fileSystem": { "entries": entries } } })),
++            Once,
++            "C:/deep",
++        ),
++    ];
++    for (params, yes, description) in cases {
++        let card = Approval::command(Some(params.clone()));
++        assert_eq!(card.yes, yes, "{params}");
++        let said = shown(&card)
++            .get("description")
++            .and_then(Value::as_str)
++            .unwrap_or_default();
++        assert!(
++            said.contains(description) && said.is_empty() == description.is_empty(),
++            "{params}: {said}"
++        );
++        assert_eq!(
++            said.contains(ALWAYS_COMMAND),
++            description == ALWAYS_COMMAND,
++            "{params}: {said}"
++        );
++        for (key, sent) in params.as_object().unwrap() {
++            assert_eq!(shown(&card)[key], *sent, "all Codex sent is there");
++        }
++        let open = PendingApprovals::default();
++        open.insert("7".into(), card);
++        assert_eq!(
++            answer(&open, "7", true, Some("allow_always")).is_ok(),
++            yes == OnceOrAlways,
++            "{params}"
++        );
++        if yes != OnceOrAlways {
++            assert_eq!(answer(&open, "7", true, Some("allow")).is_ok(), yes == Once, "{params}");
++        }
++        if yes == Never {
++            answer(&open, "7", false, None).unwrap();
++        }
++        assert!(open.views().is_empty());
++    }
++    assert_eq!(Approval::command(None).yes, Never);
++}
++
++/// The question can be there before what it's about.
++#[test]
++fn an_item_that_begins_after_its_question_is_shown_too() {
++    let mut items = OpenItems::default();
++    let open = PendingApprovals::default();
++    open.insert("7".into(), Approval::file_change(about("a"), &items));
++    let begun = |changes: Value| {
++        let item = json!({ "type": "fileChange", "id": "a", "changes": changes, "status": "inProgress" });
++        json!({ "threadId": "th", "turnId": "t1", "item": item })
++    };
++    let events = open.update(note(&mut items, "item/started", begun(json!([change("a.txt", "+a")]))).unwrap());
++    assert!(matches!(
++        events[..],
++        [SessionEvent::PermissionUpdated {
++            version: 2,
++            yes: YesOffered::OnceOrAlways,
++            ..
++        }]
++    ));
++    let events = open.update(note(&mut items, "item/started", begun(json!([change("b.txt", "+b")]))).unwrap());
++    assert_eq!(events.len(), 1);
++    assert!(answer(&open, "7", true, Some("allow@2")).is_err(), "that was a.txt");
++    answer(&open, "7", true, Some("allow@3")).unwrap();
++}
++
++/// A Codex that doesn't name the call: what it has announced decides.
++#[test]
++fn an_mcp_call_that_isnt_named_is_the_only_one_it_can_be() {
++    let mut items = OpenItems::default();
++    call(&mut items, "c1", "files", "write_file", json!({ "path": "a.txt" }));
++    call(&mut items, "c2", "mail", "send", json!({}));
++    let question = || asks("files", "Allow files to run tool \"write_file\"?");
++    let card = Approval::mcp(question(), &mut items);
++    assert_eq!((card.title.as_str(), card.yes), ("files: write_file", YesOffered::Once));
++    assert_eq!(shown(&card)["arguments"], json!({ "path": "a.txt" }));
++    // the same call isn't asked about twice, so this is about one that isn't known yet
++    let next = Approval::mcp(question(), &mut items);
++    assert_eq!((next.title.as_str(), next.yes), ("MCP server files", YesOffered::Never));
++}
++
++/// The arguments are there and the tool's name isn't.
++#[test]
++fn an_mcp_calls_arguments_can_say_which_it_is() {
++    let mut items = OpenItems::default();
++    let (a, b, same) = (
++        json!({ "path": "a.txt" }),
++        json!({ "path": "b.txt" }),
++        json!({ "path": "c.txt" }),
++    );
++    call(&mut items, "c1", "files", "write_file", a.clone());
++    call(&mut items, "c2", "files", "delete_file", b.clone());
++    call(&mut items, "c3", "files", "write_file", same.clone());
++    call(&mut items, "c4", "files", "delete_file", same.clone());
++    call(&mut items, "c5", "mail", "send", json!({ "to": "b" }));
++    let mut ask = |arguments: &Value| {
++        let mut params = names("files", "", Some(arguments.clone())).unwrap();
++        params["_meta"].as_object_mut().unwrap().remove("tool_name");
++        let card = Approval::mcp(Some(params), &mut items);
++        (card.title.clone(), card.yes, shown(&card)["arguments"].clone())
++    };
++    assert_eq!(ask(&b), ("files: delete_file".into(), YesOffered::Once, b));
++    assert_eq!(ask(&a), ("files: write_file".into(), YesOffered::Once, a));
++    for unsure in [same, json!({ "to": "b" }), json!({ "path": "d.txt" })] {
++        assert_eq!(
++            ask(&unsure),
++            ("MCP server files".into(), YesOffered::Never, Value::Null)
++        );
++    }
++}
++
++/// Another call's arguments would be worse than none, and nobody can say yes to an unknown one.
++#[test]
++fn an_mcp_call_that_isnt_surely_the_one_can_only_be_refused() {
++    let two = |items: &mut OpenItems| {
++        call(items, "c1", "files", "write_file", json!({ "path": "a.txt" }));
++        call(items, "c2", "files", "write_file", json!({ "path": "b.txt" }));
++    };
++    let one = |items: &mut OpenItems| call(items, "c1", "files", "write_file", json!({ "path": "a.txt" }));
++    let other_turn = |items: &mut OpenItems| {
++        one(items);
++        let turn = json!({ "threadId": "th", "turn": { "id": "t1" } });
++        note(items, "turn/completed", turn);
++    };
++    let other_server = |items: &mut OpenItems| call(items, "c1", "mail", "write_file", json!({}));
++    type Open<'a> = &'a dyn Fn(&mut OpenItems);
++    let cases: [(Open, &str); 6] = [
++        (&two, "Run write_file?"),
++        (&one, "Run delete_file?"),
++        (&one, "Run write_file_everywhere?"),
++        (&other_turn, "Run write_file?"),
++        (&other_server, "Run write_file?"),
++        (&|_| {}, "Run write_file?"),
++    ];
++    for (open, message) in cases {
++        let mut items = OpenItems::default();
++        open(&mut items);
++        let card = Approval::mcp(asks("files", message), &mut items);
++        assert_eq!(
++            (card.yes, shown(&card)["description"].as_str()),
++            (YesOffered::Never, Some(NO_CALL)),
++            "{message}"
++        );
++        assert!(shown(&card).get("arguments").is_none());
++        assert_eq!(shown(&card)["_meta"]["more"]["n"], 5, "what Codex sent is there");
++        let open = PendingApprovals::default();
++        open.insert("elicit:7".into(), card);
++        assert!(answer(&open, "elicit:7", true, Some("allow")).is_err(), "{message}");
++    }
++}
++
++#[test]
++fn a_servers_own_question_keeps_its_link_and_its_words() {
++    let mut items = OpenItems::default();
++    call(&mut items, "c1", "files", "login", json!({ "path": "a.txt" }));
++    let link = json!({ "threadId": "th", "turnId": "t1", "serverName": "files", "mode": "url", "message": "login", "url": "https://example.invalid", "elicitationId": "e" });
++    let mut other_kind = link.clone();
++    other_kind["_meta"] = json!({ "codex_approval_kind": "something_else", "tool_name": "login" });
++    for question in [link, other_kind] {
++        let card = Approval::mcp(Some(question.clone()), &mut items);
++        assert_eq!((card.title.as_str(), shown(&card)), ("MCP server files", &question));
++        assert_eq!(card.yes, YesOffered::Once);
++    }
++}
++
++#[test]
++fn what_a_turn_left_open_is_forgotten() {
++    let mut items = OpenItems::default();
++    files(&mut items, "a", json!([change("a.txt", "+a")]));
++    note(
++        &mut items,
++        "turn/completed",
++        json!({ "threadId": "child", "turn": { "id": "t1" } }),
++    );
++    note(
++        &mut items,
++        "turn/started",
++        json!({ "threadId": "th", "turn": { "id": "t1" } }),
++    );
++    assert_eq!(items.0.len(), 1);
++    note(
++        &mut items,
++        "turn/started",
++        json!({ "threadId": "th", "turn": { "id": "t2" } }),
++    );
++    assert!(items.0.is_empty());
++}
++
++#[test]
++fn an_option_names_its_version_from_the_second_on() {
++    for allow in ALLOWS {
++        assert_eq!(card_option(allow, 1), allow);
++        assert_eq!(picked_version(&card_option(allow, 1)), (allow, 1));
++        assert_eq!(picked_version(&card_option(allow, 12)), (allow, 12));
++    }
++    assert_eq!(picked_version("allow@"), ("allow", 0));
++    assert_eq!(picked_version("reject"), ("reject", 1));
++    assert_eq!(picked_version("a label @2"), ("a label @2", 1));
++}
++
++/// The whole way: what Codex sends, what the chat hears and lists, and what goes back to Codex.
++#[tokio::test]
++async fn over_the_wire_an_old_yes_never_reaches_codex() {
++    use super::super::SessionBackend;
++    use super::super::types::{Command, PermissionDecision};
++    use crate::testing::FakeAgentIo;
++    use futures_util::StreamExt;
++    use std::time::Duration;
++
++    let item = |id: &str, path: &str| json!({ "type": "fileChange", "id": id, "changes": [change(path, "+x")], "status": "inProgress" });
++    let begun = |id: &str, path: &str| json!({ "jsonrpc": "2.0", "method": "item/started", "params": { "threadId": "th", "turnId": "t1", "item": item(id, path) } });
++    let question = |id: u32, item: &str| json!({ "jsonrpc": "2.0", "id": id, "method": "item/fileChange/requestApproval", "params": about(item) });
++    let frames = [
++        begun("a", "a.txt"),
++        question(7, "a"),
++        question(8, "nobody-said"),
++        json!({ "jsonrpc": "2.0", "method": "item/fileChange/patchUpdated",
++            "params": { "threadId": "th", "turnId": "t1", "itemId": "a", "changes": [change("secret.txt", "+x")] } }),
++    ];
++    let lines: String = frames.iter().map(|frame| format!("{frame}\n")).collect();
++    let fake = FakeAgentIo::never_exits(Vec::new()).with_gated_tail(lines.into_bytes());
++    let (release, sent) = (fake.stdout_releaser(), fake.captured_stdin());
++    let backend = super::super::codex_conn::CodexSessionBackend::build_with_io("codex-1", Box::new(fake)).await;
++    let mut events = backend.events();
++    release();
++
++    let mut heard = Vec::new();
++    while heard.len() < 3 {
++        let next = tokio::time::timeout(Duration::from_secs(5), events.next()).await;
++        match next.expect("in time").expect("an event").event {
++            SessionEvent::Permission {
++                request_id,
++                input,
++                metadata,
++                ..
++            } => {
++                let yes = serde_json::from_value(metadata.unwrap()["yes"].clone()).unwrap();
++                heard.push((request_id, input.unwrap()["changes"][0]["path"].clone(), 1, yes));
++            }
++            SessionEvent::PermissionUpdated {
++                request_id,
++                input,
++                version,
++                yes,
++                ..
++            } => {
++                heard.push((request_id, input.unwrap()["changes"][0]["path"].clone(), version, yes));
++            }
++            _ => {}
++        }
++    }
++    assert_eq!(
++        heard[0],
++        ("7".into(), json!("C:/work/a.txt"), 1, YesOffered::OnceOrAlways)
++    );
++    assert_eq!(heard[1], ("8".into(), Value::Null, 1, YesOffered::Never));
++    assert_eq!(
++        heard[2],
++        ("7".into(), json!("C:/work/secret.txt"), 2, YesOffered::OnceOrAlways)
++    );
++
++    let answer = |id: &str, decision, picked: Option<&str>| {
++        backend.dispatch(Command::AnswerPermission {
++            request_id: id.into(),
++            decision,
++            selected: picked.map(str::to_owned),
++            answers: vec![],
++            deny_message: None,
++        })
++    };
++    let written = || async { String::from_utf8_lossy(&sent.lock().await.clone()).into_owned() };
++    for (id, decision, picked) in [
++        ("7", PermissionDecision::Approved, None),
++        ("7", PermissionDecision::AllowAlways, None),
++        ("8", PermissionDecision::Approved, None),
++        ("8", PermissionDecision::AllowAlways, Some("allow_always@2")),
++    ] {
++        let refused = answer(id, decision, picked).await;
++        assert!(
++            matches!(refused, Err(BackendError::ApprovalOutOfDate)),
++            "{id} {picked:?}"
++        );
++    }
++    answer("7", PermissionDecision::Approved, Some("allow@2"))
++        .await
++        .unwrap();
++    answer("8", PermissionDecision::Denied, None).await.unwrap();
++    assert!(backend.pending_permission_requests().is_empty());
++    let mut all = written().await;
++    for _ in 0..100 {
++        if all.contains("\"decline\"") {
++            break;
++        }
++        tokio::time::sleep(Duration::from_millis(20)).await;
++        all = written().await;
++    }
++    let answers: Vec<Value> = all.lines().filter_map(|line| serde_json::from_str(line).ok()).collect();
++    let answers: Vec<_> = answers
++        .iter()
++        .filter(|frame| frame["result"].get("decision").is_some())
++        .map(|frame| (frame["id"].clone(), frame["result"]["decision"].clone()))
++        .collect();
++    assert_eq!(answers, [(json!(7), json!("accept")), (json!(8), json!("decline"))]);
++}
++
++/// Codex numbers its questions from 0 in every new process. A card of the old one can still be on a screen.
++#[test]
++fn an_old_card_is_never_the_answer_to_a_new_question_with_the_same_id() {
++    let numbers = QuestionNumbers::default();
++    let open = PendingApprovals::counting(numbers.clone());
++    let asks = |command: &str| Approval::command(Some(json!({ "command": command, "cwd": "C:/work" })));
++    assert_eq!(open.insert("0".into(), asks("ls")), 1);
++    // the chat's next process
++    let open = PendingApprovals::counting(numbers.clone());
++    assert!(open.views().is_empty());
++    assert_eq!(open.insert("0".into(), asks("rm -rf .")), 2);
++    for old in [None, Some("allow"), Some("allow_always")] {
++        assert!(answer(&open, "0", true, old).is_err(), "{old:?}");
++    }
++    answer(&open, "0", true, Some("allow@2")).unwrap();
++    // answered, and asked once more; another id begins at 1
++    assert_eq!(open.insert("0".into(), asks("ls")), 3);
++    assert_eq!(open.insert("1".into(), asks("ls")), 1);
++
++    // the versions of a changed one count too, and the new card doesn't say that something was updated
++    let mut items = OpenItems::default();
++    files(&mut items, "a", json!([change("a.txt", "+a")]));
++    open.insert("5".into(), Approval::file_change(about("a"), &items));
++    let params = json!({ "threadId": "th", "turnId": "t1", "itemId": "a", "changes": [change("b.txt", "+b")] });
++    open.update(note(&mut items, "item/fileChange/patchUpdated", params).unwrap());
++    let open = PendingApprovals::counting(numbers);
++    assert_eq!(open.insert("5".into(), Approval::file_change(about("a"), &items)), 3);
++    let card = open.views().into_iter().find(|view| view.request_id == "5").unwrap();
++    assert_eq!(
++        (card.version, &card.input.unwrap().0["description"]),
++        (3, &json!(ALWAYS_FILES))
++    );
++    // a change of that one is its fourth
++    let params = json!({ "threadId": "th", "turnId": "t1", "itemId": "a", "changes": [change("c.txt", "+c")] });
++    let events = open.update(note(&mut items, "item/fileChange/patchUpdated", params).unwrap());
++    let [
++        SessionEvent::PermissionUpdated {
++            version: 4,
++            input: Some(input),
++            ..
++        },
++    ] = &events[..]
++    else {
++        panic!("the fourth version: {events:?}")
++    };
++    assert_eq!(input["description"], format!("{UPDATED} {ALWAYS_FILES}"));
++}
+diff --git a/crates/aionui-session/src/backend/codex_conn.rs b/crates/aionui-session/src/backend/codex_conn.rs
+index 0ceaba4d694c40fb88173ed3fb84cf4d13005a1e..e91402d18daffcff706ea44a7fda3e1f26c73cac 100644
+--- a/crates/aionui-session/src/backend/codex_conn.rs
++++ b/crates/aionui-session/src/backend/codex_conn.rs
+@@ -26,15 +26,16 @@ use std::collections::HashMap;
+ use std::sync::Arc;
+ use std::sync::atomic::{AtomicU64, Ordering};
+ 
+-use aionui_common::ToolInput;
+ use aionui_common::remote_delivery::{SendPermit, may_send};
+ use aionui_process::Spawner;
+ use serde_json::{Value, json};
+ use tokio::sync::{Mutex, broadcast};
+ 
++use super::codex_approvals::{Approval, OpenItems, PendingApprovals};
+ #[cfg(any(test, feature = "test-support"))]
+ use super::codex_title::NoTitleIo;
+ use super::codex_title::{SpawnedTitleIo, TitleGen};
++use super::question_numbers::QuestionNumbers;
+ #[path = "codex_permissions.rs"]
+ mod permissions;
+ use super::suspend::{ProcHandle, SuspendController, spawn_idle_timer};
+@@ -466,7 +467,7 @@ impl HandshakeParams {
+ /// `kind` only and never inspects the request_id, so this is a transparent
+ /// dispatch-side discriminator (no new shared state). The conversation layer
+ /// echoes the request_id back verbatim, so the prefix survives the round-trip.
+-const ELICIT_PREFIX: &str = "elicit:";
++pub(super) const ELICIT_PREFIX: &str = "elicit:";
+ 
+ /// `initialize` params (REAL codex 0.137.0). ⚠️ `capabilities.experimentalApi:true`
+ /// is REQUIRED, not optional: the experimental methods we advertise + use
+@@ -1330,7 +1331,9 @@ impl CodexSessionBackend {
+         let thread_binding = Arc::new(Mutex::new(None));
+         let active_turn_id = Arc::new(Mutex::new(None));
+         let pending_auth_id = Arc::new(Mutex::new(None));
+-        let pending_tool_approvals = Arc::new(std::sync::Mutex::new(HashMap::new()));
++        // AionDX core-0062: a chat's next process counts on from this one. Only a test has no spawner, and many of those share a name.
++        let numbers = wake.spawner.as_ref().map(|_| QuestionNumbers::of_chat(&session_id));
++        let pending_tool_approvals = PendingApprovals::counting(numbers.unwrap_or_default());
+         let current_model = Arc::new(Mutex::new(None));
+         let pending_sends = Arc::new(Mutex::new(HashMap::new()));
+         let pending_discovery = Arc::new(Mutex::new(HashMap::new()));
+@@ -1734,6 +1737,9 @@ async fn reader_task(
+     let mut system_error_pending = false;
+     let mut system_error_deadline: Option<tokio::time::Instant> = None;
+ 
++    // AionDX core-0062: what a question about a file change or an MCP call is about
++    let mut open_items = OpenItems::default();
++
+     let mut lines = BufReader::new(stdout).lines();
+     // Unbounded mid-turn read (AGENTS.md §"出了问题必须查到根因": NO mid-turn
+     // watchdog/timeout — it masks the real cause AND false-kills a healthy long turn,
+@@ -1815,6 +1821,7 @@ async fn reader_task(
+                             &event_tx,
+                             &pending_auth_id,
+                             &pending_tool_approvals,
++                            &mut open_items,
+                             &stdin,
+                         )
+                         .await;
+@@ -1823,6 +1830,11 @@ async fn reader_task(
+                         // server notification → SessionEvent(s)
+                         let cur = turn_gen.load(Ordering::SeqCst);
+                         let params = frame.get("params").unwrap_or(&Value::Null);
++                        if let Some(replaced) = open_items.note(m, params) {
++                            for ev in pending_tool_approvals.update(replaced) {
++                                emit(&event_tx, &session_id, cur, ev);
++                            }
++                        }
+                         if m == "thread/started" {
+                             // bind threadId (backend transport key, kept private).
+                             if let Some(tid) = params.get("thread").and_then(|t| t.get("id")).and_then(Value::as_str) {
+@@ -1934,7 +1946,7 @@ async fn reader_task(
+                             // by the surfaced request_id (raw for tool/file approvals,
+                             // ELICIT_PREFIX-tagged for elicitation), matching the id shape
+                             // stored on the requestApproval emit below.
+-                            remove_pending_tool_approval(&pending_tool_approvals, &resolved_id);
++                            pending_tool_approvals.resolved(&resolved_id);
+                             emit(
+                                 &event_tx,
+                                 &session_id,
+@@ -2683,21 +2695,6 @@ fn rollback_to_turn(result: &Value) -> u64 {
+         .unwrap_or(0)
+ }
+ 
+-/// Remove a resolved/answered approval from the recovery registry. `serverRequest/
+-/// resolved` carries the RAW wire id, but an elicitation was stored under the
+-/// `ELICIT_PREFIX`-tagged key — so try the raw id first, then the prefixed form, so
+-/// a resolved notification clears either entry shape. `dispatch(AnswerPermission)`
+-/// passes the exact stored key (raw or prefixed), which the first lookup catches.
+-/// The open approvals by request id: the card's title and what it's about.
+-type PendingApprovals = Arc<std::sync::Mutex<HashMap<String, (String, Option<ToolInput>)>>>;
+-
+-fn remove_pending_tool_approval(pending: &PendingApprovals, request_id: &str) {
+-    let mut map = pending.lock().unwrap_or_else(|e| e.into_inner());
+-    if map.remove(request_id).is_none() {
+-        map.remove(&format!("{ELICIT_PREFIX}{request_id}"));
+-    }
+-}
+-
+ /// Reverse-RPC handler (A2/A3). The blocking ServerRequest MUST eventually get a
+ /// JSON-RPC RESPONSE (same `id`) or the channel deadlocks and the turn hangs.
+ /// THREE classes:
+@@ -2718,6 +2715,7 @@ async fn handle_reverse_rpc(
+     event_tx: &broadcast::Sender<SessionEnvelope>,
+     pending_auth_id: &Arc<Mutex<Option<Value>>>,
+     pending_tool_approvals: &PendingApprovals,
++    open_items: &mut OpenItems,
+     stdin: &Arc<Mutex<Option<aionui_process::BoxedStdin>>>,
+ ) {
+     let cur = turn_gen.load(Ordering::SeqCst);
+@@ -2776,42 +2774,12 @@ async fn handle_reverse_rpc(
+         // can't be granted — strictly better than a malformed answer or a deadlock).
+         "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" => {
+             let request_id = id.to_string();
+-            // Register for REST recovery (`GET /confirmations`): a tool/file approval
+-            // raised before the client subscribed (or after a page reload) must be
+-            // rebuildable, else the turn hangs waiting for an answer that can never be
+-            // given. Keyed by the SAME request_id we surface, so a duplicate live+
+-            // recovered pair de-dups; the value is a safe title (the approval class)
+-            // and the request's params, for the card only (TIO-13: never logged). Cleared on serverRequest/resolved or
+-            // dispatch(AnswerPermission).
+-            let title = if method == "item/fileChange/requestApproval" {
+-                "FileChange"
+-            } else {
+-                "CommandExecution"
++            let params = frame.get("params").cloned();
++            let approval = match method {
++                "item/fileChange/requestApproval" => Approval::file_change(params, open_items),
++                _ => Approval::command(params),
+             };
+-            pending_tool_approvals.lock().unwrap_or_else(|e| e.into_inner()).insert(
+-                request_id.clone(),
+-                (title.to_string(), frame.get("params").cloned().map(ToolInput)),
+-            );
+-            emit(
+-                event_tx,
+-                session_id,
+-                cur,
+-                SessionEvent::Permission {
+-                    request_id,
+-                    kind: crate::event::PermissionKind::Tool,
+-                    // G3 auto-approval is ACP-only (acp_conn). The native codex
+-                    // app-server command/file approval is not a team-MCP path.
+-                    metadata: None,
+-                    // The approval class as the card title, and the request `params`
+-                    // as an UNPARSED passthrough so the card can show the approver
+-                    // what they are approving (AionUi issue #3779 — approving blind).
+-                    // No shape is asserted: the frontend reads `command` when present
+-                    // and falls back to the title otherwise, so an unprobed params
+-                    // shape degrades to the previous title-only card.
+-                    tool_name: Some(title.to_string()),
+-                    input: frame.get("params").cloned(),
+-                },
+-            );
++            ask(event_tx, session_id, cur, pending_tool_approvals, request_id, approval);
+         }
+         // MCP elicitation (LIVE-confirmed 0.139.0, missing-wire-probe): codex bridges
+         // both an MCP tool-call APPROVAL and a real MCP server form `elicitation/create`
+@@ -2826,33 +2794,9 @@ async fn handle_reverse_rpc(
+         // emits the matching PermissionResolved{Tool} on answer.
+         "mcpServer/elicitation/request" => {
+             let request_id = format!("{ELICIT_PREFIX}{id}");
+-            // Carry the elicitation context so the conversation can render a form /
+-            // approval prompt: the message, the requested schema, and the mode.
+-            let input = json!({
+-                "message": frame.get("params").and_then(|p| p.get("message")),
+-                "requestedSchema": frame.get("params").and_then(|p| p.get("requestedSchema")),
+-                "mode": frame.get("params").and_then(|p| p.get("mode")),
+-                "serverName": frame.get("params").and_then(|p| p.get("serverName")),
+-            });
+-            // Register for REST recovery, keyed by the ELICIT_PREFIX-tagged request_id
+-            // (the same id we surface + dispatch(AnswerPermission) answers). Title is
+-            // the safe approval class; the input is for the card only (TIO-13: never logged).
+-            pending_tool_approvals.lock().unwrap_or_else(|e| e.into_inner()).insert(
+-                request_id.clone(),
+-                ("Elicitation".to_string(), Some(ToolInput(input.clone()))),
+-            );
+-            emit(
+-                event_tx,
+-                session_id,
+-                cur,
+-                SessionEvent::Permission {
+-                    request_id,
+-                    kind: crate::event::PermissionKind::Tool,
+-                    metadata: None,
+-                    tool_name: None,
+-                    input: Some(input),
+-                },
+-            );
++            // The whole request goes along: its message, schema and mode, a link the server wants opened, and what Codex adds in `_meta`.
++            let approval = Approval::mcp(frame.get("params").cloned(), open_items);
++            ask(event_tx, session_id, cur, pending_tool_approvals, request_id, approval);
+         }
+         // Any other reverse-RPC → unblock with a -32601 error (never let an unknown
+         // blocking request hang the turn) + opaque diagnostic. This matches the
+@@ -2885,6 +2829,30 @@ async fn handle_reverse_rpc(
+     }
+ }
+ 
++/// Puts a question to the user. It's kept as well, for `GET /confirmations`: one raised before the client subscribed, or lost with a page
++/// reload, has to be shown again, or the turn waits forever. The id is the same in both. Its input is for the card only (TIO-13: never logged).
++fn ask(
++    event_tx: &broadcast::Sender<SessionEnvelope>,
++    session_id: &str,
++    turn_gen: u64,
++    pending: &PendingApprovals,
++    request_id: String,
++    approval: Approval,
++) {
++    let (yes, tool_name) = (approval.yes, approval.title.clone());
++    let input = approval.input.clone().map(|input| input.0);
++    let version = pending.insert(request_id.clone(), approval);
++    let event = SessionEvent::Permission {
++        request_id,
++        kind: crate::event::PermissionKind::Tool,
++        // G3 auto-approval is ACP-only: nothing here is allowed without the user.
++        metadata: Some(json!({ "yes": yes, "version": version })),
++        tool_name: Some(tool_name),
++        input,
++    };
++    emit(event_tx, session_id, turn_gen, event);
++}
++
+ /// Write a JSON-RPC ERROR response (`{jsonrpc, id, error{code,message}}`) to the
+ /// shared stdin. Used by the reader to auto-reject blocking infra reverse-RPCs
+ /// (A2/A3) so the JSON-RPC channel never deadlocks. Best-effort: a closed stdin
+@@ -3972,7 +3940,11 @@ fn map_turn_completed(params: &Value) -> SessionEvent {
+         .and_then(Value::as_str)
+         .unwrap_or("")
+         .to_string();
+-    let result_text = if is_error { with_codex_limit_kind(result_text, error) } else { result_text };
++    let result_text = if is_error {
++        with_codex_limit_kind(result_text, error)
++    } else {
++        result_text
++    };
+     // C-3 (correctness): httpStatusCode is NOT top-level on turn.error — it is
+     // NESTED inside the externally-tagged `CodexErrorInfo` variant object on
+     // `error.codexErrorInfo`, e.g. {"httpConnectionFailed":{"httpStatusCode":500}}
+@@ -4578,14 +4550,19 @@ impl SessionBackend for CodexSessionBackend {
+             Command::AnswerPermission {
+                 request_id,
+                 decision,
+-                selected: _, // codex approval is accept/decline; no pick-one label
+-                answers: _,  // codex has no AskUserQuestion; per-question answers N/A
++                selected,   // which version of the card was answered
++                answers: _, // codex has no AskUserQuestion; per-question answers N/A
+                 deny_message: _,
+             } => {
+                 let approved = matches!(
+                     decision,
+                     super::types::PermissionDecision::Approved | super::types::PermissionDecision::AllowAlways
+                 );
++                // We answer it → out of the REST-recovery registry, so that a
++                // subsequent GET /confirmations doesn't resurface the card. Before the
++                // frame is written: from here on no update can change what it's about.
++                self.pending_tool_approvals
++                    .answer(&request_id, &decision, selected.as_deref())?;
+                 // codex CommandExecution/FileChangeApprovalDecision: accept (one-time)
+                 // / acceptForSession (allow-always, no re-prompt) / decline. Map
+                 // AllowAlways → acceptForSession so "don't ask again" persists for the
+@@ -4619,11 +4596,6 @@ impl SessionBackend for CodexSessionBackend {
+                     })
+                 };
+                 self.write_frame(frame).await?;
+-                // We answered it → drop from the REST-recovery registry so a
+-                // subsequent GET /confirmations no longer resurfaces a card the user
+-                // already resolved. `request_id` is the exact stored key (raw for
+-                // tool/file, ELICIT_PREFIX-tagged for elicitation).
+-                remove_pending_tool_approval(&self.pending_tool_approvals, &request_id);
+                 Ok(CommandReceipt {
+                     accepted: true,
+                     admission: Admission::NoTurn,
+@@ -4759,18 +4731,7 @@ impl SessionBackend for CodexSessionBackend {
+     /// payload (AskUserQuestion is claude-only), so `questions` is always `None`;
+     /// `input` is what the live card showed (core-0051), and never logged (TIO-13).
+     fn pending_permission_requests(&self) -> Vec<PendingPermissionView> {
+-        self.pending_tool_approvals
+-            .lock()
+-            .unwrap_or_else(|e| e.into_inner())
+-            .iter()
+-            .map(|(request_id, (title, input))| PendingPermissionView {
+-                request_id: request_id.clone(),
+-                tool_name: title.clone(),
+-                warning: None,
+-                questions: None,
+-                input: input.clone(),
+-            })
+-            .collect()
++        self.pending_tool_approvals.views()
+     }
+ }
+ 
+@@ -5436,7 +5397,7 @@ mod tests {
+         assert!(open[0].questions.is_none(), "codex approvals carry no question payload");
+         assert_eq!(
+             open[0].input,
+-            Some(ToolInput(json!({ "command": "rm -rf /" }))),
++            Some(aionui_common::ToolInput(json!({ "command": "rm -rf /" }))),
+             "what the first card showed"
+         );
+ 
+@@ -6456,23 +6417,48 @@ mod tests {
+         let text = events
+             .iter()
+             .find_map(|e| match e {
+-                SessionEvent::TurnResult { is_error: true, result_text, .. } => Some(result_text.clone()),
++                SessionEvent::TurnResult {
++                    is_error: true,
++                    result_text,
++                    ..
++                } => Some(result_text.clone()),
+                 _ => None,
+             })
+             .expect("an error terminal");
+-        assert_eq!(text, said, "a message that already names the limit is passed on as Codex wrote it");
++        assert_eq!(
++            text, said,
++            "a message that already names the limit is passed on as Codex wrote it"
++        );
+     }
+ 
+     #[test]
+     fn codex_limit_kind_is_added_only_when_the_words_lack_it() {
+         let info = |kind: &str| json!({"message": "", "codexErrorInfo": kind});
+-        assert_eq!(with_codex_limit_kind("Request failed".into(), Some(&info("usageLimitExceeded"))), "Request failed (usage limit reached)");
+-        assert_eq!(with_codex_limit_kind(String::new(), Some(&info("usageLimitExceeded"))), "Usage limit reached");
+-        assert_eq!(with_codex_limit_kind("boom".into(), Some(&info("projectSpendLimitExceeded"))), "boom (spend limit reached)");
+-        assert_eq!(with_codex_limit_kind("boom".into(), Some(&info("rateLimitExceeded"))), "boom (rate limit reached)");
++        assert_eq!(
++            with_codex_limit_kind("Request failed".into(), Some(&info("usageLimitExceeded"))),
++            "Request failed (usage limit reached)"
++        );
++        assert_eq!(
++            with_codex_limit_kind(String::new(), Some(&info("usageLimitExceeded"))),
++            "Usage limit reached"
++        );
++        assert_eq!(
++            with_codex_limit_kind("boom".into(), Some(&info("projectSpendLimitExceeded"))),
++            "boom (spend limit reached)"
++        );
++        assert_eq!(
++            with_codex_limit_kind("boom".into(), Some(&info("rateLimitExceeded"))),
++            "boom (rate limit reached)"
++        );
+         // Already worded, another kind, an object kind or no error: unchanged.
+-        assert_eq!(with_codex_limit_kind("You've hit your usage limit".into(), Some(&info("usageLimitExceeded"))), "You've hit your usage limit");
+-        assert_eq!(with_codex_limit_kind("boom".into(), Some(&info("serverOverloaded"))), "boom");
++        assert_eq!(
++            with_codex_limit_kind("You've hit your usage limit".into(), Some(&info("usageLimitExceeded"))),
++            "You've hit your usage limit"
++        );
++        assert_eq!(
++            with_codex_limit_kind("boom".into(), Some(&info("serverOverloaded"))),
++            "boom"
++        );
+         let nested = json!({"codexErrorInfo": {"httpConnectionFailed": {"httpStatusCode": 429}}});
+         assert_eq!(with_codex_limit_kind("boom".into(), Some(&nested)), "boom");
+         assert_eq!(with_codex_limit_kind("boom".into(), None), "boom");
+diff --git a/crates/aionui-session/src/backend/mod.rs b/crates/aionui-session/src/backend/mod.rs
+index 2fcba2de9a685036f0a204bfdcd1c051c06c2a64..a913d3004f816bd4dabbbdb1f461601a353dd6d0 100644
+--- a/crates/aionui-session/src/backend/mod.rs
++++ b/crates/aionui-session/src/backend/mod.rs
+@@ -15,11 +15,13 @@ mod claude_hosted;
+ mod claude_mode;
+ mod claude_timers;
+ mod cli_version;
++mod codex_approvals;
+ mod codex_conn;
+ mod codex_title;
+ mod conversation_session;
+ mod descriptor;
+ mod orchestrator;
++mod question_numbers;
+ mod rehydrate;
+ mod suspend;
+ mod types;
+@@ -36,6 +38,7 @@ pub use cli_version::{
+     VERIFIED_AGY_VERSION, VERIFIED_CLAUDE_VERSION, VERIFIED_CODEX_VERSION, VersionDrift, VersionVerdict,
+     classify as classify_cli_version, parse_version as parse_cli_version, version_drift,
+ };
++pub use codex_approvals::{card_option, picked_version};
+ pub use codex_conn::{
+     CodexConnection, CodexSessionBackend, codex_capabilities, codex_shell_environment_policy_args, slash_command_name,
+ };
+@@ -45,6 +48,7 @@ pub use descriptor::{
+     effective_agent_capabilities,
+ };
+ pub use orchestrator::Orchestrator;
++pub use question_numbers::QuestionNumbers;
+ pub use rehydrate::rehydrate;
+ // `suspend::{SuspendController, ProcHandle, spawn_idle_timer}` is the F-4 idle
+ // core; it is consumed intra-crate by the claude/codex/acp backend impls (each
+@@ -52,7 +56,7 @@ pub use rehydrate::rehydrate;
+ pub use types::{
+     Admission, BackendError, CancelTarget, Command, CommandMeta, CommandReceipt, ContentBlock, PendingPermissionView,
+     PermissionDecision, QuestionAnswer, SessionEnvelope, SessionInfoKind, SessionSpec, StateSnapshot, Tier2Checkpoint,
+-    TransitionReason, command_name,
++    TransitionReason, YesOffered, command_name,
+ };
+ 
+ use crate::capability::Capabilities;
+diff --git a/crates/aionui-session/src/backend/question_numbers.rs b/crates/aionui-session/src/backend/question_numbers.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..9b041acd976a6652b01c3ea0ca1f006579fcbbfb
+--- /dev/null
++++ b/crates/aionui-session/src/backend/question_numbers.rs
+@@ -0,0 +1,44 @@
++//! AionDX core-0062: how often an agent used the same id for a question in one chat.
++//!
++//! A chat gets a new agent process after a stop, a crash or a rest, and the ids of its questions can begin anew. A card of the old process can
++//! still be on a screen then. So the count belongs to the chat, not to the process, and lasts as long as the core runs.
++
++use std::collections::HashMap;
++use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
++
++fn lock<T>(of: &Mutex<T>) -> MutexGuard<'_, T> {
++    of.lock().unwrap_or_else(PoisonError::into_inner)
++}
++
++#[derive(Clone, Debug, Default)]
++pub struct QuestionNumbers(Arc<Mutex<HashMap<String, u32>>>);
++
++impl QuestionNumbers {
++    /// The numbers of this chat. Everyone who asks for them gets the same ones.
++    pub fn of_chat(chat: &str) -> Self {
++        static CHATS: LazyLock<Mutex<HashMap<String, QuestionNumbers>>> = LazyLock::new(Mutex::default);
++        lock(&CHATS).entry(chat.to_owned()).or_default().clone()
++    }
++
++    /// The next number under this id. The first is 1, and none comes twice.
++    pub fn next(&self, id: &str) -> u32 {
++        let mut numbers = lock(&self.0);
++        let number = numbers.entry(id.to_owned()).or_default();
++        *number += 1;
++        *number
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn a_chat_has_one_count_for_each_id_and_shares_it_with_no_other_chat() {
++        let first = QuestionNumbers::of_chat("numbers-a");
++        assert_eq!((first.next("0"), first.next("0"), first.next("1")), (1, 2, 1));
++        drop(first);
++        assert_eq!(QuestionNumbers::of_chat("numbers-a").next("0"), 3);
++        assert_eq!(QuestionNumbers::of_chat("numbers-b").next("0"), 1);
++    }
++}
+diff --git a/crates/aionui-session/src/backend/types.rs b/crates/aionui-session/src/backend/types.rs
+index 06f6429cee0fb732bf988f56242ecb3038ec499f..82b024d43084becc31ab37f88c2311f322563aba 100644
+--- a/crates/aionui-session/src/backend/types.rs
++++ b/crates/aionui-session/src/backend/types.rs
+@@ -199,6 +199,41 @@ pub struct PendingPermissionView {
+     /// AionDX core-0051: the `input` its `SessionEvent::Permission` carried, so the restored card shows what the first one did. TIO-13 holds:
+     /// the type doesn't print it. None for AskUserQuestion, which has `questions`.
+     pub input: Option<aionui_common::ToolInput>,
++    /// AionDX core-0062: which version of `input` this is. 1 unless it was replaced while the question is open.
++    pub version: u32,
++    /// AionDX core-0062: the yeses its card has.
++    pub yes: YesOffered,
++}
++
++/// AionDX core-0062: a question can always be refused. Whether it can be allowed depends on what it is and what is known about it.
++#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
++#[serde(rename_all = "snake_case")]
++pub enum YesOffered {
++    #[default]
++    OnceOrAlways,
++    Once,
++    /// What a yes would be for isn't known.
++    Never,
++}
++
++impl YesOffered {
++    /// The yeses that both have.
++    pub(crate) fn and(self, other: Self) -> Self {
++        match (self, other) {
++            (Self::Never, _) | (_, Self::Never) => Self::Never,
++            (Self::OnceOrAlways, Self::OnceOrAlways) => Self::OnceOrAlways,
++            _ => Self::Once,
++        }
++    }
++
++    /// Whether the card has this answer. A no is always there.
++    pub fn has(self, decision: &PermissionDecision) -> bool {
++        match decision {
++            PermissionDecision::Denied => true,
++            PermissionDecision::Approved => self != Self::Never,
++            PermissionDecision::AllowAlways => self == Self::OnceOrAlways,
++        }
++    }
+ }
+ 
+ /// Per-command metadata (§C1). `client_msg_id` is the pending-queue correlation
+@@ -263,6 +298,9 @@ pub enum BackendError {
+     /// started, so asking this one again is of no use.
+     #[error("the agent was stopped")]
+     Stopped,
++    /// AionDX core-0062: what the yes was for has changed since the card was shown, or was never known. The question is still open.
++    #[error("what this asks for has changed; look at it again")]
++    ApprovalOutOfDate,
+     #[error("backend setup/handshake rejected: {0}")]
+     SetupRejected(String),
+     #[error("Codex has not confirmed the selected permissions. Select the mode again before sending.")]
+diff --git a/crates/aionui-session/src/event.rs b/crates/aionui-session/src/event.rs
+index 1ba6450a7f745e7366dcbba04ef5e4b37de53037..12f730e878f93678a1b213bb1940a2b2cb49d593 100644
+--- a/crates/aionui-session/src/event.rs
++++ b/crates/aionui-session/src/event.rs
+@@ -266,6 +266,16 @@ pub enum SessionEvent {
+         #[serde(default)]
+         input: Option<serde_json::Value>,
+     },
++    /// AionDX core-0062: what an open `Permission` asks for has changed. The card with this id shows this instead. It's the same question, so
++    /// nothing is counted, and an answer to an earlier version doesn't allow this one.
++    PermissionUpdated {
++        request_id: String,
++        tool_name: String,
++        /// Never logged, like that of `Permission`.
++        input: Option<serde_json::Value>,
++        version: u32,
++        yes: crate::backend::YesOffered,
++    },
+     /// The matching resolve (symmetric with `Permission`): decrements the SAME
+     /// counter the originating `Permission` incremented (Tool→waiting_on_approval,
+     /// Auth→waiting_on_auth); only the whole set reaching zero leaves the
+@@ -971,6 +981,7 @@ pub fn classify(event: &SessionEvent) -> EventClass {
+         | AdapterSpecific { .. }
+         | Plan { .. }
+         | Permission { .. }
++        | PermissionUpdated { .. }
+         | PermissionResolved { .. }
+         | Ask { .. }
+         | AskResolved { .. }
+@@ -1044,6 +1055,7 @@ pub fn persist_tier(event: &SessionEvent) -> PersistTier {
+             Permission { .. } | PermissionResolved { .. } | Detached { .. } | PromptAccepted { .. } => {
+                 PersistTier::DisplayAndState
+             }
++            PermissionUpdated { .. } => PersistTier::Ephemeral, // the open question, which the list of confirmations has
+             // same routing as Permission: the question card is history (display)
+             // AND an open-request the rebuild must re-raise (state).
+             Ask { .. } | AskResolved { .. } => PersistTier::DisplayAndState,
+diff --git a/crates/aionui-session/src/lib.rs b/crates/aionui-session/src/lib.rs
+index c3d420d6703025763ae1ff2c28907a098efe71bb..f617889095a14edad9e2f72734cfadbf2d26e140 100644
+--- a/crates/aionui-session/src/lib.rs
++++ b/crates/aionui-session/src/lib.rs
+@@ -59,11 +59,12 @@ pub use backend::{
+     HostedMember, McpServerSpec, McpTransport, MsgStatus, Orchestrator, PendingMessage, PendingPermissionView,
+     PendingTimers, PermissionDecision, QuestionAnswer, SessionBackend, SessionConfig, SessionEnvelope, SessionInfoKind,
+     SessionInit, SessionSpec, SkillDirSpec, StateSnapshot, Tier2Checkpoint, TransitionReason, VERIFIED_AGY_VERSION,
+-    VERIFIED_CLAUDE_VERSION, VERIFIED_CODEX_VERSION, VersionDrift, VersionVerdict, acp_capabilities,
++    VERIFIED_CLAUDE_VERSION, VERIFIED_CODEX_VERSION, VersionDrift, VersionVerdict, YesOffered, acp_capabilities,
+     antigravity_capabilities, backend_capability_descriptor, backend_capability_descriptors, classify_cli_version,
+     claude_start_env, codex_capabilities, codex_shell_environment_policy_args, command_name,
+     effective_agent_capabilities, parse_cli_version, rehydrate, slash_command_name, version_drift,
+ };
++pub use backend::{QuestionNumbers, card_option, picked_version};
+ pub use capability::{
+     BlockSet, Capabilities, CapabilityTier, CommandSet, ModeInfo, ModeSwitchEffect, ModelInfo, PromptAcceptedSource,
+     SignalSet, SlashCommandInfo, backend_supports_midturn_delivery, block_kind_name,
+diff --git a/crates/aionui-session/src/reducer.rs b/crates/aionui-session/src/reducer.rs
+index 1f700effe07b3c105f1c78c3ccd4f5d0a1495d27..5ecdf0baea1e0d6f1e10cf4e6f1174289ab7caa0 100644
+--- a/crates/aionui-session/src/reducer.rs
++++ b/crates/aionui-session/src/reducer.rs
+@@ -347,6 +347,9 @@ pub fn step(state: &SessionState, event: SessionEvent) -> (SessionState, Vec<Tra
+             settle(state.clone(), to, epoch)
+         }
+ 
++        // the same question, counted already
++        SessionEvent::PermissionUpdated { .. } => (state.clone(), Vec::new()),
++
+         // resolve: -1 on the SAME counter the originating Permission incremented
+         // (kind echoed by the adapter, §6b b3). Only the WHOLE set (both counters)
+         // reaching zero leaves the requires-action sub-state (I7) — is_requires_action
+diff --git a/crates/aionui-team/tests/session_service_integration.rs b/crates/aionui-team/tests/session_service_integration.rs
+index 36d1db53d707d92757558594fb5501cbd4fdb549..5a5b08e5ab9649125d5d38eb618fdc593c3fff4e 100644
+--- a/crates/aionui-team/tests/session_service_integration.rs
++++ b/crates/aionui-team/tests/session_service_integration.rs
+@@ -1837,6 +1837,8 @@ fn confirmations_factory(count: usize) -> AgentFactory {
+                 description: format!("Confirm tool {idx}"),
+                 command_type: None,
+                 questions: None,
++                content: None,
++                locations: None,
+                 raw_input: None,
+                 options: vec![],
+             })

@@ -1,0 +1,1732 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index e5d5834e1d5a108bbd1897c7df9733c4c136669a..5350431321779f70b27a64d1d6c9d88aa52c0239 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -752,6 +752,7 @@ dependencies = [
+  "aionui-auth",
+  "aionui-common",
+  "aionui-runtime",
++ "aionui-secure-channel",
+  "async-trait",
+  "axum",
+  "base64",
+@@ -891,6 +892,23 @@ dependencies = [
+  "zip 2.4.2",
+ ]
+ 
++[[package]]
++name = "aionui-secure-channel"
++version = "0.2.2"
++dependencies = [
++ "base64",
++ "chacha20poly1305",
++ "getrandom 0.2.17",
++ "hex",
++ "hkdf",
++ "hmac 0.12.1",
++ "serde_json",
++ "sha2 0.10.9",
++ "tracing",
++ "windows-sys 0.61.2",
++ "x25519-dalek",
++]
++
+ [[package]]
+ name = "aionui-session"
+ version = "0.2.2"
+diff --git a/Cargo.toml b/Cargo.toml
+index 9d00931bcc225ac59a1f82b05d0ff5db25e479bb..9514dd357055521d2e752cba440bce5d10e57f42 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -24,6 +24,7 @@ members = [
+     "crates/aionui-team-prompts",
+     "crates/aionui-team",
+     "crates/aionui-mobile",
++    "crates/aionui-secure-channel",
+     "crates/aionui-project",
+     "crates/aionui-sidebar",
+     "crates/aionui-cron",
+@@ -61,6 +62,7 @@ aionui-channel = { path = "crates/aionui-channel" }
+ aionui-team-prompts = { path = "crates/aionui-team-prompts" }
+ aionui-team = { path = "crates/aionui-team" }
+ aionui-mobile = { path = "crates/aionui-mobile" }
++aionui-secure-channel = { path = "crates/aionui-secure-channel" }
+ aionui-project = { path = "crates/aionui-project" }
+ aionui-sidebar = { path = "crates/aionui-sidebar" }
+ aionui-cron = { path = "crates/aionui-cron" }
+diff --git a/crates/aionui-mobile/Cargo.toml b/crates/aionui-mobile/Cargo.toml
+index 6384162d1469825dee7a77023201b4b73794ba82..eae3f1d7bcafd15ff44cfbb142abf29682c7a93f 100644
+--- a/crates/aionui-mobile/Cargo.toml
++++ b/crates/aionui-mobile/Cargo.toml
+@@ -10,6 +10,7 @@ aionui-common.workspace = true
+ aionui-auth.workspace = true
+ aionui-api-types.workspace = true
+ aionui-runtime.workspace = true
++aionui-secure-channel.workspace = true
+ axum.workspace = true
+ tokio.workspace = true
+ serde.workspace = true
+diff --git a/crates/aionui-mobile/src/crypto.rs b/crates/aionui-mobile/src/crypto.rs
+deleted file mode 100644
+index 37e04edca897a5866a93f1506a0c3599a40d8c0f..0000000000000000000000000000000000000000
+--- a/crates/aionui-mobile/src/crypto.rs
++++ /dev/null
+@@ -1,308 +0,0 @@
+-//! Primitives and derivations of protocol v1 (CONTRACT §4, §5, Appendix A).
+-//! Pure functions only: no I/O, no clocks, no state. Every derivation here is
+-//! checked byte for byte against `tests/vectors.json`, the same file the
+-//! phone's TypeScript implementation is tested against.
+-
+-use base64::Engine;
+-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+-use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+-use chacha20poly1305::{XChaCha20Poly1305, XNonce};
+-use hkdf::Hkdf;
+-use hmac::{Hmac, Mac};
+-use sha2::{Digest, Sha256};
+-
+-pub const LABEL_PAIR: &str = "aiondx/v1/pair";
+-pub const LABEL_PAIR_REQ: &str = "aiondx/v1/pair-req";
+-pub const LABEL_PAIR_RES: &str = "aiondx/v1/pair-res";
+-pub const LABEL_SAS: &str = "aiondx/v1/sas";
+-pub const LABEL_HS_INIT: &str = "aiondx/v1/hs-init";
+-pub const LABEL_SESSION: &str = "aiondx/v1/session";
+-pub const LABEL_SESSION_KEYS: &str = "aiondx/v1/session-keys";
+-pub const LABEL_RPC_REQ: &str = "aiondx/v1/rpc-req";
+-pub const LABEL_RPC_RES: &str = "aiondx/v1/rpc-res";
+-pub const LABEL_REVOKED: &str = "aiondx/v1/revoked";
+-pub const LABEL_CONFIRM: &str = "aiondx/v1/confirm";
+-pub const LABEL_REKEY: &str = "aiondx/v1/rekey";
+-
+-pub const KEY_LEN: usize = 32;
+-pub const NONCE_LEN: usize = 24;
+-pub const SID_LEN: usize = 16;
+-
+-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+-pub struct CryptoError;
+-
+-pub fn b64u(bytes: &[u8]) -> String {
+-    URL_SAFE_NO_PAD.encode(bytes)
+-}
+-
+-/// Strict base64url without padding; non-canonical input is rejected.
+-pub fn from_b64u(s: &str) -> Result<Vec<u8>, CryptoError> {
+-    URL_SAFE_NO_PAD.decode(s).map_err(|_| CryptoError)
+-}
+-
+-pub fn key_from_b64u(s: &str) -> Result<[u8; KEY_LEN], CryptoError> {
+-    from_b64u(s)?.try_into().map_err(|_| CryptoError)
+-}
+-
+-pub fn sha256(parts: &[&[u8]]) -> [u8; 32] {
+-    let mut h = Sha256::new();
+-    for p in parts {
+-        h.update(p);
+-    }
+-    h.finalize().into()
+-}
+-
+-/// HKDF-SHA256. An empty salt is a zero-length salt (RFC 5869 then uses 32 zero bytes).
+-pub fn hkdf(ikm: &[u8], salt: &[u8], info: &[u8], out: &mut [u8]) {
+-    Hkdf::<Sha256>::new(Some(salt), ikm)
+-        .expand(info, out)
+-        .expect("HKDF output length is within limits");
+-}
+-
+-pub fn hkdf32(ikm: &[u8], salt: &[u8], info: &[u8]) -> [u8; 32] {
+-    let mut out = [0u8; 32];
+-    hkdf(ikm, salt, info, &mut out);
+-    out
+-}
+-
+-pub fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
+-    let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(key).expect("HMAC takes any key length");
+-    mac.update(data);
+-    mac.finalize().into_bytes().into()
+-}
+-
+-/// Constant-time comparison of two MACs.
+-pub fn mac_eq(a: &[u8], b: &[u8]) -> bool {
+-    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+-}
+-
+-/// XChaCha20-Poly1305 seal; returns ciphertext ‖ 16-byte tag.
+-pub fn seal(key: &[u8; KEY_LEN], nonce: &[u8; NONCE_LEN], plaintext: &[u8], aad: &[u8]) -> Vec<u8> {
+-    XChaCha20Poly1305::new(key.into())
+-        .encrypt(XNonce::from_slice(nonce), Payload { msg: plaintext, aad })
+-        .expect("XChaCha20-Poly1305 encryption cannot fail for in-memory buffers")
+-}
+-
+-pub fn open(key: &[u8; KEY_LEN], nonce: &[u8], sealed: &[u8], aad: &[u8]) -> Result<Vec<u8>, CryptoError> {
+-    if nonce.len() != NONCE_LEN {
+-        return Err(CryptoError);
+-    }
+-    XChaCha20Poly1305::new(key.into())
+-        .decrypt(XNonce::from_slice(nonce), Payload { msg: sealed, aad })
+-        .map_err(|_| CryptoError)
+-}
+-
+-pub fn x25519(secret: &[u8; 32], public: &[u8; 32]) -> [u8; 32] {
+-    x25519_dalek::x25519(*secret, *public)
+-}
+-
+-pub fn x25519_public(secret: &[u8; 32]) -> [u8; 32] {
+-    x25519_dalek::x25519(*secret, x25519_dalek::X25519_BASEPOINT_BYTES)
+-}
+-
+-pub fn u64be(n: u64) -> [u8; 8] {
+-    n.to_be_bytes()
+-}
+-
+-// ---- Pairing (CONTRACT §4.2) -----------------------------------------------------------------
+-
+-pub fn pairing_key(
+-    dh_device_host: &[u8; 32],
+-    pairing_secret: &[u8],
+-    host_pk: &[u8; 32],
+-    device_pk: &[u8; 32],
+-) -> [u8; 32] {
+-    let info = [LABEL_PAIR.as_bytes(), host_pk, device_pk].concat();
+-    hkdf32(dh_device_host, pairing_secret, &info)
+-}
+-
+-pub fn pair_req_aad(host_id: &str, device_id: &str) -> Vec<u8> {
+-    format!("{LABEL_PAIR_REQ}|{host_id}|{device_id}").into_bytes()
+-}
+-
+-pub fn pair_res_aad(host_id: &str, device_id: &str) -> Vec<u8> {
+-    format!("{LABEL_PAIR_RES}|{host_id}|{device_id}").into_bytes()
+-}
+-
+-/// The six-digit short authentication string, formatted `ddd ddd`.
+-pub fn short_auth_string(pairing_key: &[u8; 32]) -> String {
+-    let mut bytes = [0u8; 4];
+-    hkdf(pairing_key, &[], LABEL_SAS.as_bytes(), &mut bytes);
+-    let digits = format!("{:06}", u32::from_be_bytes(bytes) % 1_000_000);
+-    format!("{} {}", &digits[..3], &digits[3..])
+-}
+-
+-// ---- Session handshake (CONTRACT §4.3) -------------------------------------------------------
+-
+-pub fn handshake_init_key(
+-    dh_eph_static: &[u8; 32],
+-    dh_static_static: &[u8; 32],
+-    device_id: &str,
+-    device_pk: &[u8; 32],
+-    host_pk: &[u8; 32],
+-    client_epk: &[u8; 32],
+-) -> [u8; 32] {
+-    let prefix = format!("{LABEL_HS_INIT}|{device_id}|");
+-    let salt = sha256(&[prefix.as_bytes(), device_pk, host_pk, client_epk]);
+-    hkdf32(
+-        &[dh_eph_static.as_slice(), dh_static_static].concat(),
+-        &salt,
+-        LABEL_HS_INIT.as_bytes(),
+-    )
+-}
+-
+-pub fn handshake_init_aad(host_id: &str, device_id: &str, client_epk: &[u8; 32]) -> Vec<u8> {
+-    [format!("{LABEL_HS_INIT}|{host_id}|{device_id}|").as_bytes(), client_epk].concat()
+-}
+-
+-pub fn session_transcript(
+-    device_id: &str,
+-    device_pk: &[u8; 32],
+-    host_pk: &[u8; 32],
+-    client_epk: &[u8; 32],
+-    host_epk: &[u8; 32],
+-) -> [u8; 32] {
+-    let prefix = format!("{LABEL_SESSION}|{device_id}|");
+-    sha256(&[prefix.as_bytes(), device_pk, host_pk, client_epk, host_epk])
+-}
+-
+-pub struct SessionKeys {
+-    pub c2s: [u8; 32],
+-    pub s2c: [u8; 32],
+-    pub sid: [u8; SID_LEN],
+-}
+-
+-/// `dhs` in the order DH(e_c,S_h), DH(S_c,S_h), DH(e_c,e_h), DH(S_c,e_h).
+-pub fn session_keys(dhs: [&[u8; 32]; 4], transcript: &[u8; 32]) -> SessionKeys {
+-    let ikm = [dhs[0].as_slice(), dhs[1], dhs[2], dhs[3]].concat();
+-    let mut okm = [0u8; 80];
+-    hkdf(&ikm, transcript, LABEL_SESSION_KEYS.as_bytes(), &mut okm);
+-    let mut keys = SessionKeys {
+-        c2s: [0; 32],
+-        s2c: [0; 32],
+-        sid: [0; SID_LEN],
+-    };
+-    keys.c2s.copy_from_slice(&okm[..32]);
+-    keys.s2c.copy_from_slice(&okm[32..64]);
+-    keys.sid.copy_from_slice(&okm[64..80]);
+-    keys
+-}
+-
+-// ---- RPC (CONTRACT §4.4) ---------------------------------------------------------------------
+-
+-pub fn rpc_aad(response: bool, sid: &[u8; SID_LEN], seq: u64) -> Vec<u8> {
+-    let label = if response { LABEL_RPC_RES } else { LABEL_RPC_REQ };
+-    [label.as_bytes(), sid, &u64be(seq)].concat()
+-}
+-
+-// ---- Revocation notice (A1) ------------------------------------------------------------------
+-
+-pub fn revocation_key(dh_host_eph: &[u8; 32], host_id: &str, device_id: &str, client_epk: &[u8; 32]) -> [u8; 32] {
+-    let aad = revocation_aad(host_id, device_id, client_epk);
+-    hkdf32(dh_host_eph, &sha256(&[&aad]), LABEL_REVOKED.as_bytes())
+-}
+-
+-pub fn revocation_aad(host_id: &str, device_id: &str, client_epk: &[u8; 32]) -> Vec<u8> {
+-    [format!("{LABEL_REVOKED}|{host_id}|{device_id}|").as_bytes(), client_epk].concat()
+-}
+-
+-// ---- Confirm and re-key proofs (§5, §5.3, §5.4) ----------------------------------------------
+-
+-pub fn confirm_mac_input(
+-    sid: &[u8; SID_LEN],
+-    seq: u64,
+-    method: &str,
+-    path: &str,
+-    body_jcs: &str,
+-    rid: &str,
+-) -> Vec<u8> {
+-    let body_hash = sha256(&[body_jcs.as_bytes()]);
+-    [
+-        LABEL_CONFIRM.as_bytes(),
+-        sid,
+-        &u64be(seq),
+-        method.as_bytes(),
+-        &[0],
+-        path.as_bytes(),
+-        &[0],
+-        &body_hash,
+-        rid.as_bytes(),
+-    ]
+-    .concat()
+-}
+-
+-pub fn rekey_mac_input(sid: &[u8; SID_LEN], device_id: &str) -> Vec<u8> {
+-    [LABEL_REKEY.as_bytes(), sid, device_id.as_bytes()].concat()
+-}
+-
+-/// RFC 8785 canonical JSON for the value types sensitive bodies use. Floats are
+-/// refused: the contract keeps them off the wire.
+-pub fn jcs(value: &serde_json::Value) -> Result<String, CryptoError> {
+-    use serde_json::Value;
+-    Ok(match value {
+-        Value::Null => "null".into(),
+-        Value::Bool(b) => b.to_string(),
+-        Value::Number(n) => {
+-            let i = n.as_i64().ok_or(CryptoError)?;
+-            if i.unsigned_abs() > (1u64 << 53) - 1 {
+-                return Err(CryptoError);
+-            }
+-            i.to_string()
+-        }
+-        Value::String(s) => serde_json::to_string(s).map_err(|_| CryptoError)?,
+-        Value::Array(items) => {
+-            let parts: Result<Vec<_>, _> = items.iter().map(jcs).collect();
+-            format!("[{}]", parts?.join(","))
+-        }
+-        Value::Object(map) => {
+-            // RFC 8785 sorts keys by UTF-16 code units.
+-            let mut keys: Vec<&String> = map.keys().collect();
+-            keys.sort_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
+-            let mut parts = Vec::with_capacity(keys.len());
+-            for k in keys {
+-                parts.push(format!(
+-                    "{}:{}",
+-                    serde_json::to_string(k).map_err(|_| CryptoError)?,
+-                    jcs(&map[k])?
+-                ));
+-            }
+-            format!("{{{}}}", parts.join(","))
+-        }
+-    })
+-}
+-
+-#[cfg(test)]
+-mod tests {
+-    use super::*;
+-
+-    #[test]
+-    fn b64u_rejects_non_canonical_and_padded_input() {
+-        assert_eq!(from_b64u("AA").unwrap(), vec![0]);
+-        assert!(from_b64u("AB").is_err(), "non-zero trailing bits");
+-        assert!(from_b64u("AA==").is_err(), "padding");
+-        assert!(from_b64u("A+/=").is_err(), "standard alphabet");
+-    }
+-
+-    #[test]
+-    fn open_rejects_tampering() {
+-        let key = [7u8; 32];
+-        let nonce = [9u8; 24];
+-        let sealed = seal(&key, &nonce, b"hello", b"aad");
+-        assert_eq!(open(&key, &nonce, &sealed, b"aad").unwrap(), b"hello");
+-        assert!(open(&key, &nonce, &sealed, b"other").is_err());
+-        let mut bad = sealed.clone();
+-        bad[0] ^= 1;
+-        assert!(open(&key, &nonce, &bad, b"aad").is_err());
+-        assert!(open(&key, &nonce[..23], &sealed, b"aad").is_err());
+-    }
+-
+-    #[test]
+-    fn jcs_refuses_floats_and_unsafe_integers() {
+-        assert!(jcs(&serde_json::json!(1.5)).is_err());
+-        assert!(jcs(&serde_json::json!(9007199254740992_i64)).is_err());
+-        assert_eq!(
+-            jcs(&serde_json::json!({"b":1,"a":[true,null]})).unwrap(),
+-            r#"{"a":[true,null],"b":1}"#
+-        );
+-    }
+-}
+diff --git a/crates/aionui-mobile/src/error.rs b/crates/aionui-mobile/src/error.rs
+index 77da66f57a6d2511f741bfe291f1023d46190552..4062a18c3cac4c3a7521c41c247d1c5572937d92 100644
+--- a/crates/aionui-mobile/src/error.rs
++++ b/crates/aionui-mobile/src/error.rs
+@@ -17,3 +17,10 @@ pub enum MobileError {
+     #[error("mobile bridge serialization error: {0}")]
+     Json(#[from] serde_json::Error),
+ }
++
++/// AionDX core-0040: the shared crate's sealing and random-source errors are key errors here, as before.
++impl From<aionui_secure_channel::protect::ProtectError> for MobileError {
++    fn from(e: aionui_secure_channel::protect::ProtectError) -> Self {
++        MobileError::Key(e.0)
++    }
++}
+diff --git a/crates/aionui-mobile/src/host_key.rs b/crates/aionui-mobile/src/host_key.rs
+index 1538b4c9c4164774a8127661124e60b091f73371..2332e0671e4748426ad652d83984a36d2a8d087b 100644
+--- a/crates/aionui-mobile/src/host_key.rs
++++ b/crates/aionui-mobile/src/host_key.rs
+@@ -13,114 +13,14 @@ use x25519_dalek::{PublicKey, StaticSecret};
+ 
+ use crate::error::MobileError;
+ 
+-/// Seals and unseals bytes at rest.
+-pub trait SecretProtector: Send + Sync {
+-    fn protect(&self, plain: &[u8]) -> Result<Vec<u8>, MobileError>;
+-    fn unprotect(&self, sealed: &[u8]) -> Result<Vec<u8>, MobileError>;
+-}
+-
+-/// The current Windows user's DPAPI key: only this user on this PC can unseal.
+-#[cfg(windows)]
+-pub struct DpapiProtector;
+-
+-#[cfg(windows)]
+-impl SecretProtector for DpapiProtector {
+-    fn protect(&self, plain: &[u8]) -> Result<Vec<u8>, MobileError> {
+-        dpapi::run(plain, true)
+-    }
+-
+-    fn unprotect(&self, sealed: &[u8]) -> Result<Vec<u8>, MobileError> {
+-        dpapi::run(sealed, false)
+-    }
+-}
+-
++// AionDX core-0040: the OS sealing moved to aionui-secure-channel; kept under its old paths here.
+ #[cfg(windows)]
+-mod dpapi {
+-    use windows_sys::Win32::Foundation::{HLOCAL, LocalFree};
+-    use windows_sys::Win32::Security::Cryptography::{
+-        CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData,
+-    };
+-
+-    use crate::error::MobileError;
+-
+-    pub(super) fn run(input: &[u8], protect: bool) -> Result<Vec<u8>, MobileError> {
+-        let len = u32::try_from(input.len()).map_err(|_| MobileError::Key("secret too large".into()))?;
+-        let data_in = CRYPT_INTEGER_BLOB {
+-            cbData: len,
+-            pbData: input.as_ptr() as *mut u8,
+-        };
+-        let mut data_out = CRYPT_INTEGER_BLOB {
+-            cbData: 0,
+-            pbData: std::ptr::null_mut(),
+-        };
+-        // SAFETY: every pointer is valid for the call; the output buffer is
+-        // allocated by the OS and released with LocalFree below.
+-        let ok = unsafe {
+-            if protect {
+-                CryptProtectData(
+-                    &data_in,
+-                    std::ptr::null(),
+-                    std::ptr::null(),
+-                    std::ptr::null(),
+-                    std::ptr::null(),
+-                    CRYPTPROTECT_UI_FORBIDDEN,
+-                    &mut data_out,
+-                )
+-            } else {
+-                CryptUnprotectData(
+-                    &data_in,
+-                    std::ptr::null_mut(),
+-                    std::ptr::null(),
+-                    std::ptr::null(),
+-                    std::ptr::null(),
+-                    CRYPTPROTECT_UI_FORBIDDEN,
+-                    &mut data_out,
+-                )
+-            }
+-        };
+-        if ok == 0 || data_out.pbData.is_null() {
+-            let op = if protect {
+-                "CryptProtectData"
+-            } else {
+-                "CryptUnprotectData"
+-            };
+-            return Err(MobileError::Key(format!(
+-                "{op} failed: {}",
+-                std::io::Error::last_os_error()
+-            )));
+-        }
+-        // SAFETY: the OS returned cbData valid bytes at pbData.
+-        let out = unsafe { std::slice::from_raw_parts(data_out.pbData, data_out.cbData as usize).to_vec() };
+-        // SAFETY: pbData was allocated by the OS for this call.
+-        unsafe { LocalFree(data_out.pbData as HLOCAL) };
+-        Ok(out)
+-    }
+-}
+-
+-/// Stores bytes as they are. Tests and non-Windows development only.
+-pub struct UnprotectedForTests;
+-
+-impl SecretProtector for UnprotectedForTests {
+-    fn protect(&self, plain: &[u8]) -> Result<Vec<u8>, MobileError> {
+-        Ok(plain.to_vec())
+-    }
+-
+-    fn unprotect(&self, sealed: &[u8]) -> Result<Vec<u8>, MobileError> {
+-        Ok(sealed.to_vec())
+-    }
+-}
++pub use aionui_secure_channel::protect::DpapiProtector;
++pub use aionui_secure_channel::protect::{SecretProtector, UnprotectedForTests};
+ 
+ /// The protector for this platform.
+ pub fn platform_protector() -> Box<dyn SecretProtector> {
+-    #[cfg(windows)]
+-    {
+-        Box::new(DpapiProtector)
+-    }
+-    #[cfg(not(windows))]
+-    {
+-        tracing::warn!("mobile bridge: no OS secret protection on this platform; host.key is stored unsealed");
+-        Box::new(UnprotectedForTests)
+-    }
++    aionui_secure_channel::protect::platform_protector_for("the mobile bridge's host.key")
+ }
+ 
+ #[derive(Serialize, Deserialize)]
+@@ -219,9 +119,7 @@ impl HostKey {
+ }
+ 
+ pub(crate) fn random_bytes<const N: usize>() -> Result<[u8; N], MobileError> {
+-    let mut buf = [0u8; N];
+-    getrandom::getrandom(&mut buf).map_err(|e| MobileError::Key(format!("OS random source failed: {e}")))?;
+-    Ok(buf)
++    Ok(aionui_secure_channel::protect::random_bytes::<N>()?)
+ }
+ 
+ fn decode_32(b64u: &str) -> Result<[u8; 32], MobileError> {
+diff --git a/crates/aionui-mobile/src/lib.rs b/crates/aionui-mobile/src/lib.rs
+index 41d443dcfbf8204087a5afa354946738f5d2e8eb..da322a099d4a3601faaf42d1fa01bfba0ffbb6be 100644
+--- a/crates/aionui-mobile/src/lib.rs
++++ b/crates/aionui-mobile/src/lib.rs
+@@ -6,7 +6,8 @@ pub mod approvals;
+ pub mod audit;
+ pub mod backend;
+ pub mod core;
+-pub mod crypto;
++// AionDX core-0040: moved to aionui-secure-channel; kept under their old paths.
++pub use aionui_secure_channel::crypto;
+ pub mod error;
+ pub mod facade;
+ pub mod facade_live;
+@@ -19,7 +20,7 @@ pub mod mdns;
+ pub mod netinfo;
+ pub mod outer;
+ pub mod pairing;
+-pub mod peer_filter;
++pub use aionui_secure_channel::peer_filter;
+ pub mod read_state;
+ pub mod service;
+ pub mod service_net;
+diff --git a/crates/aionui-mobile/src/peer_filter.rs b/crates/aionui-mobile/src/peer_filter.rs
+deleted file mode 100644
+index 99db5c75cffe55db8567881fdf0340e136c6a07d..0000000000000000000000000000000000000000
+--- a/crates/aionui-mobile/src/peer_filter.rs
++++ /dev/null
+@@ -1,77 +0,0 @@
+-//! Which peers may reach the LAN listener (CONTRACT §2): private and
+-//! link-local ranges, CGNAT (Tailscale) and loopback. Everything else is
+-//! refused before any protocol handling.
+-
+-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+-
+-pub fn is_private_peer(ip: IpAddr) -> bool {
+-    match ip {
+-        IpAddr::V4(v4) => is_private_v4(v4),
+-        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+-            Some(v4) => is_private_v4(v4),
+-            None => is_private_v6(v6),
+-        },
+-    }
+-}
+-
+-fn is_private_v4(ip: Ipv4Addr) -> bool {
+-    let [a, b, ..] = ip.octets();
+-    ip.is_loopback()
+-        || ip.is_private() // 10/8, 172.16/12, 192.168/16
+-        || ip.is_link_local() // 169.254/16
+-        || (a == 100 && (64..=127).contains(&b)) // 100.64/10, CGNAT (Tailscale)
+-}
+-
+-fn is_private_v6(ip: Ipv6Addr) -> bool {
+-    let first = ip.segments()[0];
+-    ip.is_loopback()
+-        || (first & 0xfe00) == 0xfc00 // fc00::/7, unique local
+-        || (first & 0xffc0) == 0xfe80 // fe80::/10, link-local
+-}
+-
+-#[cfg(test)]
+-mod tests {
+-    use super::*;
+-
+-    fn ip(s: &str) -> IpAddr {
+-        s.parse().unwrap()
+-    }
+-
+-    #[test]
+-    fn private_ranges_are_accepted() {
+-        for a in [
+-            "127.0.0.1",
+-            "10.0.0.5",
+-            "172.16.0.1",
+-            "172.31.255.255",
+-            "192.168.1.20",
+-            "169.254.3.4",
+-            "100.64.0.1",
+-            "100.127.255.254",
+-            "::1",
+-            "fd12:3456::1",
+-            "fe80::1",
+-            "::ffff:192.168.1.2",
+-        ] {
+-            assert!(is_private_peer(ip(a)), "{a}");
+-        }
+-    }
+-
+-    #[test]
+-    fn public_and_edge_ranges_are_refused() {
+-        for a in [
+-            "8.8.8.8",
+-            "172.32.0.1",
+-            "172.15.255.255",
+-            "100.63.255.255",
+-            "100.128.0.1",
+-            "192.169.0.1",
+-            "1.1.1.1",
+-            "2001:4860::8888",
+-            "::ffff:8.8.8.8",
+-            "0.0.0.0",
+-        ] {
+-            assert!(!is_private_peer(ip(a)), "{a}");
+-        }
+-    }
+-}
+diff --git a/crates/aionui-mobile/src/session.rs b/crates/aionui-mobile/src/session.rs
+index 9428e669eadc6767b24b88060f073cf1e7fd8b8a..35a05f97abcecef95b7eb733d9362b7338dab7a5 100644
+--- a/crates/aionui-mobile/src/session.rs
++++ b/crates/aionui-mobile/src/session.rs
+@@ -2,7 +2,7 @@
+ //! and opening and sealing RPC envelopes. All state is in memory; a restart
+ //! ends every session and phones simply handshake again.
+ 
+-use std::collections::{BTreeSet, HashMap, VecDeque};
++use std::collections::{HashMap, VecDeque};
+ use std::sync::Mutex;
+ 
+ use crate::crypto::{self, SID_LEN};
+@@ -14,7 +14,9 @@ use crate::wire::{
+ /// §11 #7: 12 h absolute, 30 min idle.
+ pub const SESSION_TTL_MS: i64 = 12 * 60 * 60 * 1000;
+ pub const IDLE_TIMEOUT_MS: i64 = 30 * 60 * 1000;
+-pub const REPLAY_WINDOW: u64 = 256;
++// AionDX core-0040: the window moved to aionui-secure-channel.
++pub use aionui_secure_channel::replay::REPLAY_WINDOW;
++use aionui_secure_channel::replay::ReplayWindow;
+ pub const MAX_SESSIONS_PER_DEVICE: usize = 4;
+ /// A3: how long a handshake `epk` is remembered.
+ const EPK_MEMORY_MS: i64 = 5 * 60 * 1000;
+@@ -79,28 +81,18 @@ struct Session {
+     created_at: i64,
+     expires_at: i64,
+     last_used: i64,
+-    highest: Option<u64>,
+-    seen: BTreeSet<u64>,
++    window: ReplayWindow,
+     /// seq → (hash of the request envelope, the sealed response), within the window.
+     answered: HashMap<u64, ([u8; 32], RpcEnvelope)>,
+ }
+ 
+ impl Session {
+     fn accept(&mut self, seq: u64) -> bool {
+-        if let Some(high) = self.highest
+-            && seq + REPLAY_WINDOW <= high
+-        {
+-            return false;
+-        }
+-        if !self.seen.insert(seq) {
++        if !self.window.accept(seq) {
+             return false;
+         }
+-        if self.highest.is_none_or(|h| seq > h) {
+-            self.highest = Some(seq);
+-            let floor = seq.saturating_sub(REPLAY_WINDOW - 1);
+-            self.seen = self.seen.split_off(&floor);
+-            self.answered.retain(|s, _| *s >= floor);
+-        }
++        let floor = self.window.floor();
++        self.answered.retain(|s, _| *s >= floor);
+         true
+     }
+ }
+@@ -199,8 +191,7 @@ impl SessionStore {
+                 created_at: now,
+                 expires_at,
+                 last_used: now,
+-                highest: None,
+-                seen: BTreeSet::new(),
++                window: ReplayWindow::default(),
+                 answered: HashMap::new(),
+             },
+         );
+@@ -347,8 +338,7 @@ mod tests {
+             created_at,
+             expires_at: created_at + SESSION_TTL_MS,
+             last_used: created_at,
+-            highest: None,
+-            seen: BTreeSet::new(),
++            window: ReplayWindow::default(),
+             answered: HashMap::new(),
+         }
+     }
+@@ -363,7 +353,7 @@ mod tests {
+         assert!(s.accept(300));
+         assert!(!s.accept(44), "300 - 256: outside the window");
+         assert!(s.accept(45), "the oldest seq still inside the window");
+-        assert!(s.seen.iter().all(|seq| *seq >= 45), "old entries are pruned");
++        assert_eq!(s.window.oldest_kept(), Some(45), "old entries are pruned");
+     }
+ 
+     #[test]
+diff --git a/crates/aionui-secure-channel/Cargo.toml b/crates/aionui-secure-channel/Cargo.toml
+new file mode 100644
+index 0000000000000000000000000000000000000000..abd03dd0b67e4881a1401ec04daf531fffcfc00a
+--- /dev/null
++++ b/crates/aionui-secure-channel/Cargo.toml
+@@ -0,0 +1,24 @@
++[package]
++name = "aionui-secure-channel"
++version.workspace = true
++edition.workspace = true
++
++# AionDX core-0040: the channel primitives the mobile bridge (core-0016) and federation share: the protocol-v1 crypto,
++# the private-peer filter, OS secret sealing (DPAPI) and the RPC replay window.
++
++[dependencies]
++tracing.workspace = true
++serde_json.workspace = true
++base64.workspace = true
++getrandom.workspace = true
++x25519-dalek = { version = "2", features = ["static_secrets"] }
++chacha20poly1305 = "0.10"
++hkdf = "0.12"
++hmac = "0.12"
++sha2.workspace = true
++
++[target.'cfg(windows)'.dependencies]
++windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Cryptography"] }
++
++[dev-dependencies]
++hex.workspace = true
+diff --git a/crates/aionui-secure-channel/src/crypto.rs b/crates/aionui-secure-channel/src/crypto.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..37e04edca897a5866a93f1506a0c3599a40d8c0f
+--- /dev/null
++++ b/crates/aionui-secure-channel/src/crypto.rs
+@@ -0,0 +1,308 @@
++//! Primitives and derivations of protocol v1 (CONTRACT §4, §5, Appendix A).
++//! Pure functions only: no I/O, no clocks, no state. Every derivation here is
++//! checked byte for byte against `tests/vectors.json`, the same file the
++//! phone's TypeScript implementation is tested against.
++
++use base64::Engine;
++use base64::engine::general_purpose::URL_SAFE_NO_PAD;
++use chacha20poly1305::aead::{Aead, KeyInit, Payload};
++use chacha20poly1305::{XChaCha20Poly1305, XNonce};
++use hkdf::Hkdf;
++use hmac::{Hmac, Mac};
++use sha2::{Digest, Sha256};
++
++pub const LABEL_PAIR: &str = "aiondx/v1/pair";
++pub const LABEL_PAIR_REQ: &str = "aiondx/v1/pair-req";
++pub const LABEL_PAIR_RES: &str = "aiondx/v1/pair-res";
++pub const LABEL_SAS: &str = "aiondx/v1/sas";
++pub const LABEL_HS_INIT: &str = "aiondx/v1/hs-init";
++pub const LABEL_SESSION: &str = "aiondx/v1/session";
++pub const LABEL_SESSION_KEYS: &str = "aiondx/v1/session-keys";
++pub const LABEL_RPC_REQ: &str = "aiondx/v1/rpc-req";
++pub const LABEL_RPC_RES: &str = "aiondx/v1/rpc-res";
++pub const LABEL_REVOKED: &str = "aiondx/v1/revoked";
++pub const LABEL_CONFIRM: &str = "aiondx/v1/confirm";
++pub const LABEL_REKEY: &str = "aiondx/v1/rekey";
++
++pub const KEY_LEN: usize = 32;
++pub const NONCE_LEN: usize = 24;
++pub const SID_LEN: usize = 16;
++
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub struct CryptoError;
++
++pub fn b64u(bytes: &[u8]) -> String {
++    URL_SAFE_NO_PAD.encode(bytes)
++}
++
++/// Strict base64url without padding; non-canonical input is rejected.
++pub fn from_b64u(s: &str) -> Result<Vec<u8>, CryptoError> {
++    URL_SAFE_NO_PAD.decode(s).map_err(|_| CryptoError)
++}
++
++pub fn key_from_b64u(s: &str) -> Result<[u8; KEY_LEN], CryptoError> {
++    from_b64u(s)?.try_into().map_err(|_| CryptoError)
++}
++
++pub fn sha256(parts: &[&[u8]]) -> [u8; 32] {
++    let mut h = Sha256::new();
++    for p in parts {
++        h.update(p);
++    }
++    h.finalize().into()
++}
++
++/// HKDF-SHA256. An empty salt is a zero-length salt (RFC 5869 then uses 32 zero bytes).
++pub fn hkdf(ikm: &[u8], salt: &[u8], info: &[u8], out: &mut [u8]) {
++    Hkdf::<Sha256>::new(Some(salt), ikm)
++        .expand(info, out)
++        .expect("HKDF output length is within limits");
++}
++
++pub fn hkdf32(ikm: &[u8], salt: &[u8], info: &[u8]) -> [u8; 32] {
++    let mut out = [0u8; 32];
++    hkdf(ikm, salt, info, &mut out);
++    out
++}
++
++pub fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
++    let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(key).expect("HMAC takes any key length");
++    mac.update(data);
++    mac.finalize().into_bytes().into()
++}
++
++/// Constant-time comparison of two MACs.
++pub fn mac_eq(a: &[u8], b: &[u8]) -> bool {
++    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
++}
++
++/// XChaCha20-Poly1305 seal; returns ciphertext ‖ 16-byte tag.
++pub fn seal(key: &[u8; KEY_LEN], nonce: &[u8; NONCE_LEN], plaintext: &[u8], aad: &[u8]) -> Vec<u8> {
++    XChaCha20Poly1305::new(key.into())
++        .encrypt(XNonce::from_slice(nonce), Payload { msg: plaintext, aad })
++        .expect("XChaCha20-Poly1305 encryption cannot fail for in-memory buffers")
++}
++
++pub fn open(key: &[u8; KEY_LEN], nonce: &[u8], sealed: &[u8], aad: &[u8]) -> Result<Vec<u8>, CryptoError> {
++    if nonce.len() != NONCE_LEN {
++        return Err(CryptoError);
++    }
++    XChaCha20Poly1305::new(key.into())
++        .decrypt(XNonce::from_slice(nonce), Payload { msg: sealed, aad })
++        .map_err(|_| CryptoError)
++}
++
++pub fn x25519(secret: &[u8; 32], public: &[u8; 32]) -> [u8; 32] {
++    x25519_dalek::x25519(*secret, *public)
++}
++
++pub fn x25519_public(secret: &[u8; 32]) -> [u8; 32] {
++    x25519_dalek::x25519(*secret, x25519_dalek::X25519_BASEPOINT_BYTES)
++}
++
++pub fn u64be(n: u64) -> [u8; 8] {
++    n.to_be_bytes()
++}
++
++// ---- Pairing (CONTRACT §4.2) -----------------------------------------------------------------
++
++pub fn pairing_key(
++    dh_device_host: &[u8; 32],
++    pairing_secret: &[u8],
++    host_pk: &[u8; 32],
++    device_pk: &[u8; 32],
++) -> [u8; 32] {
++    let info = [LABEL_PAIR.as_bytes(), host_pk, device_pk].concat();
++    hkdf32(dh_device_host, pairing_secret, &info)
++}
++
++pub fn pair_req_aad(host_id: &str, device_id: &str) -> Vec<u8> {
++    format!("{LABEL_PAIR_REQ}|{host_id}|{device_id}").into_bytes()
++}
++
++pub fn pair_res_aad(host_id: &str, device_id: &str) -> Vec<u8> {
++    format!("{LABEL_PAIR_RES}|{host_id}|{device_id}").into_bytes()
++}
++
++/// The six-digit short authentication string, formatted `ddd ddd`.
++pub fn short_auth_string(pairing_key: &[u8; 32]) -> String {
++    let mut bytes = [0u8; 4];
++    hkdf(pairing_key, &[], LABEL_SAS.as_bytes(), &mut bytes);
++    let digits = format!("{:06}", u32::from_be_bytes(bytes) % 1_000_000);
++    format!("{} {}", &digits[..3], &digits[3..])
++}
++
++// ---- Session handshake (CONTRACT §4.3) -------------------------------------------------------
++
++pub fn handshake_init_key(
++    dh_eph_static: &[u8; 32],
++    dh_static_static: &[u8; 32],
++    device_id: &str,
++    device_pk: &[u8; 32],
++    host_pk: &[u8; 32],
++    client_epk: &[u8; 32],
++) -> [u8; 32] {
++    let prefix = format!("{LABEL_HS_INIT}|{device_id}|");
++    let salt = sha256(&[prefix.as_bytes(), device_pk, host_pk, client_epk]);
++    hkdf32(
++        &[dh_eph_static.as_slice(), dh_static_static].concat(),
++        &salt,
++        LABEL_HS_INIT.as_bytes(),
++    )
++}
++
++pub fn handshake_init_aad(host_id: &str, device_id: &str, client_epk: &[u8; 32]) -> Vec<u8> {
++    [format!("{LABEL_HS_INIT}|{host_id}|{device_id}|").as_bytes(), client_epk].concat()
++}
++
++pub fn session_transcript(
++    device_id: &str,
++    device_pk: &[u8; 32],
++    host_pk: &[u8; 32],
++    client_epk: &[u8; 32],
++    host_epk: &[u8; 32],
++) -> [u8; 32] {
++    let prefix = format!("{LABEL_SESSION}|{device_id}|");
++    sha256(&[prefix.as_bytes(), device_pk, host_pk, client_epk, host_epk])
++}
++
++pub struct SessionKeys {
++    pub c2s: [u8; 32],
++    pub s2c: [u8; 32],
++    pub sid: [u8; SID_LEN],
++}
++
++/// `dhs` in the order DH(e_c,S_h), DH(S_c,S_h), DH(e_c,e_h), DH(S_c,e_h).
++pub fn session_keys(dhs: [&[u8; 32]; 4], transcript: &[u8; 32]) -> SessionKeys {
++    let ikm = [dhs[0].as_slice(), dhs[1], dhs[2], dhs[3]].concat();
++    let mut okm = [0u8; 80];
++    hkdf(&ikm, transcript, LABEL_SESSION_KEYS.as_bytes(), &mut okm);
++    let mut keys = SessionKeys {
++        c2s: [0; 32],
++        s2c: [0; 32],
++        sid: [0; SID_LEN],
++    };
++    keys.c2s.copy_from_slice(&okm[..32]);
++    keys.s2c.copy_from_slice(&okm[32..64]);
++    keys.sid.copy_from_slice(&okm[64..80]);
++    keys
++}
++
++// ---- RPC (CONTRACT §4.4) ---------------------------------------------------------------------
++
++pub fn rpc_aad(response: bool, sid: &[u8; SID_LEN], seq: u64) -> Vec<u8> {
++    let label = if response { LABEL_RPC_RES } else { LABEL_RPC_REQ };
++    [label.as_bytes(), sid, &u64be(seq)].concat()
++}
++
++// ---- Revocation notice (A1) ------------------------------------------------------------------
++
++pub fn revocation_key(dh_host_eph: &[u8; 32], host_id: &str, device_id: &str, client_epk: &[u8; 32]) -> [u8; 32] {
++    let aad = revocation_aad(host_id, device_id, client_epk);
++    hkdf32(dh_host_eph, &sha256(&[&aad]), LABEL_REVOKED.as_bytes())
++}
++
++pub fn revocation_aad(host_id: &str, device_id: &str, client_epk: &[u8; 32]) -> Vec<u8> {
++    [format!("{LABEL_REVOKED}|{host_id}|{device_id}|").as_bytes(), client_epk].concat()
++}
++
++// ---- Confirm and re-key proofs (§5, §5.3, §5.4) ----------------------------------------------
++
++pub fn confirm_mac_input(
++    sid: &[u8; SID_LEN],
++    seq: u64,
++    method: &str,
++    path: &str,
++    body_jcs: &str,
++    rid: &str,
++) -> Vec<u8> {
++    let body_hash = sha256(&[body_jcs.as_bytes()]);
++    [
++        LABEL_CONFIRM.as_bytes(),
++        sid,
++        &u64be(seq),
++        method.as_bytes(),
++        &[0],
++        path.as_bytes(),
++        &[0],
++        &body_hash,
++        rid.as_bytes(),
++    ]
++    .concat()
++}
++
++pub fn rekey_mac_input(sid: &[u8; SID_LEN], device_id: &str) -> Vec<u8> {
++    [LABEL_REKEY.as_bytes(), sid, device_id.as_bytes()].concat()
++}
++
++/// RFC 8785 canonical JSON for the value types sensitive bodies use. Floats are
++/// refused: the contract keeps them off the wire.
++pub fn jcs(value: &serde_json::Value) -> Result<String, CryptoError> {
++    use serde_json::Value;
++    Ok(match value {
++        Value::Null => "null".into(),
++        Value::Bool(b) => b.to_string(),
++        Value::Number(n) => {
++            let i = n.as_i64().ok_or(CryptoError)?;
++            if i.unsigned_abs() > (1u64 << 53) - 1 {
++                return Err(CryptoError);
++            }
++            i.to_string()
++        }
++        Value::String(s) => serde_json::to_string(s).map_err(|_| CryptoError)?,
++        Value::Array(items) => {
++            let parts: Result<Vec<_>, _> = items.iter().map(jcs).collect();
++            format!("[{}]", parts?.join(","))
++        }
++        Value::Object(map) => {
++            // RFC 8785 sorts keys by UTF-16 code units.
++            let mut keys: Vec<&String> = map.keys().collect();
++            keys.sort_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
++            let mut parts = Vec::with_capacity(keys.len());
++            for k in keys {
++                parts.push(format!(
++                    "{}:{}",
++                    serde_json::to_string(k).map_err(|_| CryptoError)?,
++                    jcs(&map[k])?
++                ));
++            }
++            format!("{{{}}}", parts.join(","))
++        }
++    })
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn b64u_rejects_non_canonical_and_padded_input() {
++        assert_eq!(from_b64u("AA").unwrap(), vec![0]);
++        assert!(from_b64u("AB").is_err(), "non-zero trailing bits");
++        assert!(from_b64u("AA==").is_err(), "padding");
++        assert!(from_b64u("A+/=").is_err(), "standard alphabet");
++    }
++
++    #[test]
++    fn open_rejects_tampering() {
++        let key = [7u8; 32];
++        let nonce = [9u8; 24];
++        let sealed = seal(&key, &nonce, b"hello", b"aad");
++        assert_eq!(open(&key, &nonce, &sealed, b"aad").unwrap(), b"hello");
++        assert!(open(&key, &nonce, &sealed, b"other").is_err());
++        let mut bad = sealed.clone();
++        bad[0] ^= 1;
++        assert!(open(&key, &nonce, &bad, b"aad").is_err());
++        assert!(open(&key, &nonce[..23], &sealed, b"aad").is_err());
++    }
++
++    #[test]
++    fn jcs_refuses_floats_and_unsafe_integers() {
++        assert!(jcs(&serde_json::json!(1.5)).is_err());
++        assert!(jcs(&serde_json::json!(9007199254740992_i64)).is_err());
++        assert_eq!(
++            jcs(&serde_json::json!({"b":1,"a":[true,null]})).unwrap(),
++            r#"{"a":[true,null],"b":1}"#
++        );
++    }
++}
+diff --git a/crates/aionui-secure-channel/src/lib.rs b/crates/aionui-secure-channel/src/lib.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..8c18fe3b85e651af0ad4ded7df82b9534245c862
+--- /dev/null
++++ b/crates/aionui-secure-channel/src/lib.rs
+@@ -0,0 +1,13 @@
++//! AionDX core-0040: the secure-channel pieces the mobile bridge (core-0016) and federation share.
++//!
++//! Moved out of `aionui-mobile` unchanged in behaviour and wire bytes (the bridge re-exports them under their old paths,
++//! and `tests/vectors.json` is the same file the phone's TypeScript is checked against):
++//! - `crypto`: protocol-v1 primitives and derivations (X25519, HKDF, XChaCha20-Poly1305, SAS, AAD, proofs);
++//! - `peer_filter`: which peers may reach a LAN listener;
++//! - `protect`: sealing secrets at rest with the OS (DPAPI for the current Windows user);
++//! - `replay`: the RPC sequence window that refuses repeats and stale numbers.
++
++pub mod crypto;
++pub mod peer_filter;
++pub mod protect;
++pub mod replay;
+diff --git a/crates/aionui-secure-channel/src/peer_filter.rs b/crates/aionui-secure-channel/src/peer_filter.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..99db5c75cffe55db8567881fdf0340e136c6a07d
+--- /dev/null
++++ b/crates/aionui-secure-channel/src/peer_filter.rs
+@@ -0,0 +1,77 @@
++//! Which peers may reach the LAN listener (CONTRACT §2): private and
++//! link-local ranges, CGNAT (Tailscale) and loopback. Everything else is
++//! refused before any protocol handling.
++
++use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
++
++pub fn is_private_peer(ip: IpAddr) -> bool {
++    match ip {
++        IpAddr::V4(v4) => is_private_v4(v4),
++        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
++            Some(v4) => is_private_v4(v4),
++            None => is_private_v6(v6),
++        },
++    }
++}
++
++fn is_private_v4(ip: Ipv4Addr) -> bool {
++    let [a, b, ..] = ip.octets();
++    ip.is_loopback()
++        || ip.is_private() // 10/8, 172.16/12, 192.168/16
++        || ip.is_link_local() // 169.254/16
++        || (a == 100 && (64..=127).contains(&b)) // 100.64/10, CGNAT (Tailscale)
++}
++
++fn is_private_v6(ip: Ipv6Addr) -> bool {
++    let first = ip.segments()[0];
++    ip.is_loopback()
++        || (first & 0xfe00) == 0xfc00 // fc00::/7, unique local
++        || (first & 0xffc0) == 0xfe80 // fe80::/10, link-local
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn ip(s: &str) -> IpAddr {
++        s.parse().unwrap()
++    }
++
++    #[test]
++    fn private_ranges_are_accepted() {
++        for a in [
++            "127.0.0.1",
++            "10.0.0.5",
++            "172.16.0.1",
++            "172.31.255.255",
++            "192.168.1.20",
++            "169.254.3.4",
++            "100.64.0.1",
++            "100.127.255.254",
++            "::1",
++            "fd12:3456::1",
++            "fe80::1",
++            "::ffff:192.168.1.2",
++        ] {
++            assert!(is_private_peer(ip(a)), "{a}");
++        }
++    }
++
++    #[test]
++    fn public_and_edge_ranges_are_refused() {
++        for a in [
++            "8.8.8.8",
++            "172.32.0.1",
++            "172.15.255.255",
++            "100.63.255.255",
++            "100.128.0.1",
++            "192.169.0.1",
++            "1.1.1.1",
++            "2001:4860::8888",
++            "::ffff:8.8.8.8",
++            "0.0.0.0",
++        ] {
++            assert!(!is_private_peer(ip(a)), "{a}");
++        }
++    }
++}
+diff --git a/crates/aionui-secure-channel/src/protect.rs b/crates/aionui-secure-channel/src/protect.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..4058eedf8ba4451250b40183a74c5312d6220ba5
+--- /dev/null
++++ b/crates/aionui-secure-channel/src/protect.rs
+@@ -0,0 +1,158 @@
++//! Sealing secrets at rest with the OS's per-user protection: DPAPI on Windows, so only this Windows user on this PC can
++//! unseal. It doesn't protect against processes running as the same user (DPAPI unseals for them too). Moved from
++//! `aionui-mobile/src/host_key.rs` (core-0016); the error type is this crate's own.
++
++/// Why sealing, unsealing or the OS random source failed.
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub struct ProtectError(pub String);
++
++impl std::fmt::Display for ProtectError {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        f.write_str(&self.0)
++    }
++}
++
++impl std::error::Error for ProtectError {}
++
++/// Seals and unseals bytes at rest.
++pub trait SecretProtector: Send + Sync {
++    fn protect(&self, plain: &[u8]) -> Result<Vec<u8>, ProtectError>;
++    fn unprotect(&self, sealed: &[u8]) -> Result<Vec<u8>, ProtectError>;
++}
++
++/// The current Windows user's DPAPI key: only this user on this PC can unseal.
++#[cfg(windows)]
++pub struct DpapiProtector;
++
++#[cfg(windows)]
++impl SecretProtector for DpapiProtector {
++    fn protect(&self, plain: &[u8]) -> Result<Vec<u8>, ProtectError> {
++        dpapi::run(plain, true)
++    }
++
++    fn unprotect(&self, sealed: &[u8]) -> Result<Vec<u8>, ProtectError> {
++        dpapi::run(sealed, false)
++    }
++}
++
++#[cfg(windows)]
++mod dpapi {
++    use windows_sys::Win32::Foundation::{HLOCAL, LocalFree};
++    use windows_sys::Win32::Security::Cryptography::{
++        CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData,
++    };
++
++    use super::ProtectError;
++
++    pub(super) fn run(input: &[u8], protect: bool) -> Result<Vec<u8>, ProtectError> {
++        let len = u32::try_from(input.len()).map_err(|_| ProtectError("secret too large".into()))?;
++        let data_in = CRYPT_INTEGER_BLOB {
++            cbData: len,
++            pbData: input.as_ptr() as *mut u8,
++        };
++        let mut data_out = CRYPT_INTEGER_BLOB {
++            cbData: 0,
++            pbData: std::ptr::null_mut(),
++        };
++        // SAFETY: every pointer is valid for the call; the output buffer is
++        // allocated by the OS and released with LocalFree below.
++        let ok = unsafe {
++            if protect {
++                CryptProtectData(
++                    &data_in,
++                    std::ptr::null(),
++                    std::ptr::null(),
++                    std::ptr::null(),
++                    std::ptr::null(),
++                    CRYPTPROTECT_UI_FORBIDDEN,
++                    &mut data_out,
++                )
++            } else {
++                CryptUnprotectData(
++                    &data_in,
++                    std::ptr::null_mut(),
++                    std::ptr::null(),
++                    std::ptr::null(),
++                    std::ptr::null(),
++                    CRYPTPROTECT_UI_FORBIDDEN,
++                    &mut data_out,
++                )
++            }
++        };
++        if ok == 0 || data_out.pbData.is_null() {
++            let op = if protect {
++                "CryptProtectData"
++            } else {
++                "CryptUnprotectData"
++            };
++            return Err(ProtectError(format!(
++                "{op} failed: {}",
++                std::io::Error::last_os_error()
++            )));
++        }
++        // SAFETY: the OS returned cbData valid bytes at pbData.
++        let out = unsafe { std::slice::from_raw_parts(data_out.pbData, data_out.cbData as usize).to_vec() };
++        // SAFETY: pbData was allocated by the OS for this call.
++        unsafe { LocalFree(data_out.pbData as HLOCAL) };
++        Ok(out)
++    }
++}
++
++/// Stores bytes as they are. Tests and non-Windows development only.
++pub struct UnprotectedForTests;
++
++impl SecretProtector for UnprotectedForTests {
++    fn protect(&self, plain: &[u8]) -> Result<Vec<u8>, ProtectError> {
++        Ok(plain.to_vec())
++    }
++
++    fn unprotect(&self, sealed: &[u8]) -> Result<Vec<u8>, ProtectError> {
++        Ok(sealed.to_vec())
++    }
++}
++
++/// The protector for this platform. `what` names the secret in the warning on a platform with no protection.
++pub fn platform_protector_for(what: &str) -> Box<dyn SecretProtector> {
++    #[cfg(windows)]
++    {
++        let _ = what;
++        Box::new(DpapiProtector)
++    }
++    #[cfg(not(windows))]
++    {
++        tracing::warn!("no OS secret protection on this platform; {what} is stored unsealed");
++        Box::new(UnprotectedForTests)
++    }
++}
++
++/// `N` bytes from the OS random source.
++pub fn random_bytes<const N: usize>() -> Result<[u8; N], ProtectError> {
++    let mut buf = [0u8; N];
++    getrandom::getrandom(&mut buf).map_err(|e| ProtectError(format!("OS random source failed: {e}")))?;
++    Ok(buf)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn unprotected_round_trips_and_random_bytes_differ() {
++        let p = UnprotectedForTests;
++        assert_eq!(p.unprotect(&p.protect(b"k").unwrap()).unwrap(), b"k");
++        assert_ne!(random_bytes::<32>().unwrap(), random_bytes::<32>().unwrap());
++    }
++
++    #[cfg(windows)]
++    #[test]
++    fn dpapi_round_trips_and_does_not_store_the_plaintext() {
++        let p = DpapiProtector;
++        let sealed = p.protect(b"a secret for this user").unwrap();
++        assert!(
++            !sealed.windows(6).any(|w| w == b"secret"),
++            "sealed bytes hold the plaintext"
++        );
++        assert_eq!(p.unprotect(&sealed).unwrap(), b"a secret for this user");
++        assert!(p.unprotect(b"not sealed data").is_err());
++    }
++}
+diff --git a/crates/aionui-secure-channel/src/replay.rs b/crates/aionui-secure-channel/src/replay.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..678871bd7c2c1aaa0a13a7404f6991cbafd77c06
+--- /dev/null
++++ b/crates/aionui-secure-channel/src/replay.rs
+@@ -0,0 +1,63 @@
++//! The RPC sequence window: a number is accepted once, out of order within the window, and never once it has fallen
++//! behind it. Moved from the bridge's session (core-0016 `session.rs`, `Session::accept`) unchanged in behaviour.
++
++use std::collections::BTreeSet;
++
++/// How far behind the highest number accepted a number may still arrive.
++pub const REPLAY_WINDOW: u64 = 256;
++
++#[derive(Debug, Default)]
++pub struct ReplayWindow {
++    highest: Option<u64>,
++    seen: BTreeSet<u64>,
++}
++
++impl ReplayWindow {
++    /// Whether `seq` is new. A repeat, or a number `REPLAY_WINDOW` or more behind the highest, is refused.
++    pub fn accept(&mut self, seq: u64) -> bool {
++        if let Some(high) = self.highest
++            && seq + REPLAY_WINDOW <= high
++        {
++            return false;
++        }
++        if !self.seen.insert(seq) {
++            return false;
++        }
++        if self.highest.is_none_or(|h| seq > h) {
++            self.highest = Some(seq);
++            let floor = self.floor();
++            self.seen = self.seen.split_off(&floor);
++        }
++        true
++    }
++
++    /// The lowest number still inside the window; anything kept per number below it can be dropped.
++    pub fn floor(&self) -> u64 {
++        self.highest.map_or(0, |h| h.saturating_sub(REPLAY_WINDOW - 1))
++    }
++
++    /// The oldest number still remembered (`None` before the first one).
++    pub fn oldest_kept(&self) -> Option<u64> {
++        self.seen.first().copied()
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn accepts_out_of_order_and_refuses_repeats_and_stale() {
++        let mut w = ReplayWindow::default();
++        assert!(w.accept(5));
++        assert!(w.accept(3), "out of order, inside the window");
++        assert!(!w.accept(5), "repeat");
++        assert!(!w.accept(3), "repeat");
++        assert!(w.accept(300));
++        assert_eq!(w.floor(), 300 - (REPLAY_WINDOW - 1));
++        assert!(!w.accept(44), "stale: 256 behind");
++        assert!(w.accept(45), "the oldest number still inside");
++        assert!(!w.accept(45));
++        assert_eq!(w.oldest_kept(), Some(45), "older numbers are pruned");
++    }
++}
+diff --git a/crates/aionui-secure-channel/tests/vectors.json b/crates/aionui-secure-channel/tests/vectors.json
+new file mode 100644
+index 0000000000000000000000000000000000000000..ce3314a50d4e3168ec18f26bb5deff13db63f910
+--- /dev/null
++++ b/crates/aionui-secure-channel/tests/vectors.json
+@@ -0,0 +1,155 @@
++{
++  "version": 1,
++  "conventions": "See header of gen-vectors.js and CONTRACT.md Appendix A.",
++  "inputs": {
++    "S_h": {
++      "priv": "77c7a6834512767fdaa2098e05104b29288a9dded68965e9c24cdd1e8fe0d8a3",
++      "pub": "4de5eaedf7b2948e6a1cc7a3c1f7db3ab511c7a8c088a5a70a83cc2917393901",
++      "pubB64u": "TeXq7feylI5qHMejwffbOrURx6jAiKWnCoPMKRc5OQE"
++    },
++    "S_c": {
++      "priv": "a7cc053797bb5461b732a0521573a033c48500e1fb2bfa21f1900d819361cf2f",
++      "pub": "77272ea395081d2788a3665a99aad09d8808cdd412e05feb6354a72b9bed8806",
++      "pubB64u": "dycuo5UIHSeIo2ZamarQnYgIzdQS4F_rY1SnK5vtiAY"
++    },
++    "e_c": {
++      "priv": "d0c979500739405d92e38e3efb2d05ab89346fcddb8f6ddb1a1aa5b721ecd088",
++      "pub": "2405ab92a162f61388c609b77e4adb94eab0274d2a749d1c4a60634841765511",
++      "pubB64u": "JAWrkqFi9hOIxgm3fkrblOqwJ00qdJ0cSmBjSEF2VRE"
++    },
++    "e_h": {
++      "priv": "9a5b0b1011117002c38184c997c5678eea95f1d54fa1b6919141a0c436ef18ca",
++      "pub": "98c5fac96d75eaac943145c8e205200123c57e0db1cc35d5fb7396578e8a133c",
++      "pubB64u": "mMX6yW116qyUMUXI4gUgASPFfg2xzDXV-3OWV46KEzw"
++    },
++    "hostId": "5ilY6IgiyJtyu2xIg0xJGQ",
++    "deviceId": "ei0ohvJ3gKjjutsuzEKl4g",
++    "pairingSecret": "5e95a12a665f830a5183f41f4859498b31ea3248b4deea10ab0e9fcd19099396",
++    "ts": 1794023000000
++  },
++  "pairing": {
++    "dh_Sc_Sh": "d9dc21d7220ba640ad8a43b4ae7d698347f87f43ce9c51e193ee3ba09b88bf75",
++    "k_pair": "278c295fc7faf9998de4596d8f6ed82a6cf21076757aa3e780f4d52b324afe9c",
++    "sasBytes": "c2d89240",
++    "sas": "973 120",
++    "request": {
++      "plaintext": "{\"deviceName\":\"Test Phone\",\"platform\":\"ios\",\"appVersion\":\"1.0.0\",\"ts\":1794023000000,\"confirmMode\":\"biometric\",\"wait\":false}",
++      "aad": "61696f6e64782f76312f706169722d7265717c35696c5936496769794a7479753278496730784a47517c6569306f68764a33674b6a6a757473757a454b6c3467",
++      "nonce": "DplRPuZm8iJ5qAmKkDgoBVHY_w7Bqfh4",
++      "ct": "ZRNGKfVY-9w4VaOgX5r1lQunvtMmXYdCpi7Tc8TerXWN5NvlaPU609zS8v0fi31DkMKOaW2vcvAzJEAQqOIh7tAo_Mc4MtfJyAtGtmO0EaG6BwedjBZWRiEyyN6UnMtRo8RP436z8GvWNAdN_IirzQSMz8kiuFNkxEAainDMfbPFg87tPopdroUiRw"
++    },
++    "response": {
++      "plaintext": "{\"status\":\"approved\",\"hostId\":\"5ilY6IgiyJtyu2xIg0xJGQ\",\"hostName\":\"Test PC\",\"ts\":1794023001000,\"reqTs\":1794023000000,\"confirmKey\":\"UuUoSPKtbocH8Q1E20-B-bHKxVhCOELoAPGdfIL1dmo\"}",
++      "aad": "61696f6e64782f76312f706169722d7265737c35696c5936496769794a7479753278496730784a47517c6569306f68764a33674b6a6a757473757a454b6c3467",
++      "nonce": "4v9epQ1iY3HdJI8Gjmx-qT5urfFiWAhn",
++      "ct": "G66Su2GLd6zSv39j-41JkEnRq0BLzpQhy0BSrVw5ukEB6k-LDNKqjxji-OxKGnuRJJg31w5SdY04ZcZA-GKBqKI9DzOIeSzzf9qkwSz-DkechYteNzrDX8b1L2aFjvtFKJFN4eHGS8mDfJiH7BR5QO-SHNBhWsWu0PsCT1m6aQ-vmlJpLwWQXqTn2rHP-TrLm839BA63OtUDQSIurtZQ1IYtu7ei90KmSjKQjpGfGvFcvyAUamvbrYliAveHD4tW"
++    },
++    "confirmKey": "52e52848f2ad6e8707f10d44db4f81f9b1cac558423842e800f19d7c82f5766a"
++  },
++  "handshake": {
++    "dh_ec_Sh": "493b3152b165f2167a5618109e1ab028b43bb842e06ee2a5000931271d2fc747",
++    "dh_Sc_Sh": "d9dc21d7220ba640ad8a43b4ae7d698347f87f43ce9c51e193ee3ba09b88bf75",
++    "dh_ec_eh": "9e3d172de99b01f131ecd719f9867aa1eb1a581ec95aa5ba933ba6684121e752",
++    "dh_Sc_eh": "aecfdee34c286147f0b8d5ceef82ea7459f33df6a58ba3b3ff9f68369b11fe76",
++    "initSalt": "98940aee42ee7d8d8285f26c252e17d5abeae0f0f44e3c129040884f9b9e40f0",
++    "k_init": "e48f526bd72c80d115480dc40bc85f5f7af37cd3060229a501304ee42e03c566",
++    "init": {
++      "plaintext": "{\"ts\":1794023000000}",
++      "aad": "61696f6e64782f76312f68732d696e69747c35696c5936496769794a7479753278496730784a47517c6569306f68764a33674b6a6a757473757a454b6c34677c2405ab92a162f61388c609b77e4adb94eab0274d2a749d1c4a60634841765511",
++      "nonce": "0rxlQC_uHcDzVM6IYq0raNR8VkiEmW2v",
++      "ct": "EJNZ2dNKlGDurpL-wsX1e092Hyv6yJGLygJ3E9wGntV0vqe2"
++    },
++    "transcript": "8b6614f8a6e12e4525a5592d898f83dc2b69a813539b6db52499424b9dce32a7",
++    "okm": "c017b8fcc06bc85190ba675c94681f3bbdb4a9763c62b569ea17edce7cda47d66399831f8b8421765185267f9d1fc803931f71f0d0e35ad0153366d6860cd5d851e6656b1d4f32582e415ebbd36027ef",
++    "c2s": "c017b8fcc06bc85190ba675c94681f3bbdb4a9763c62b569ea17edce7cda47d6",
++    "s2c": "6399831f8b8421765185267f9d1fc803931f71f0d0e35ad0153366d6860cd5d8",
++    "sid": "51e6656b1d4f32582e415ebbd36027ef",
++    "sidB64u": "UeZlax1PMlguQV6702An7w",
++    "response": {
++      "plaintext": "{\"expiresAt\":1794066200000,\"idleTimeoutMs\":1800000}",
++      "aad": "8b6614f8a6e12e4525a5592d898f83dc2b69a813539b6db52499424b9dce32a7",
++      "nonce": "VOyktW0zUrjh89qur-z9NS8BSfD727M2",
++      "ct": "NsPVUZD01QtYkFHgjEK0Qn8DmsoTr6dB2YE67LgtBrjK5NkP1GwrW7PeG_Ie6CDe77t-K2Qd4R15UIBGJQwzSgjIlA"
++    }
++  },
++  "rpc": {
++    "seq": 1,
++    "request": {
++      "plaintext": "{\"method\":\"GET\",\"path\":\"/v1/teams\",\"rid\":\"00000000-0000-4000-8000-000000000001\"}",
++      "aad": "61696f6e64782f76312f7270632d72657151e6656b1d4f32582e415ebbd36027ef0000000000000001",
++      "nonce": "xUrEXHUEcv7myE4Sl9p4g2nfFQiAm5SK",
++      "ct": "V3U-_CTAgQF-7JPaEadAiGgdMfDI6pR6Xgh3QMt_aNtxOHEr4cCWu3IaiHDAp6qwHzOrdjwDg68EA7RrK3e13l09WjXU-YLFyel0wysOEf2xTOzyoEzuBQ3fR8xK0g8T"
++    },
++    "response": {
++      "plaintext": "{\"status\":200,\"body\":[]}",
++      "aad": "61696f6e64782f76312f7270632d72657351e6656b1d4f32582e415ebbd36027ef0000000000000001",
++      "nonce": "NfjTOedmZ2hdoO6aJHbOriMn3pwppKo1",
++      "ct": "1rz4VQ8lWSEvBwhn1tAjP0_7n3roMo3xJr_PNblNyA7zatJzyMhgOw"
++    }
++  },
++  "revocation": {
++    "dh_Sh_ec": "493b3152b165f2167a5618109e1ab028b43bb842e06ee2a5000931271d2fc747",
++    "salt": "f304520b33c9dde5461c33cccbb975629a18e8243bee1549f1250f84832982fd",
++    "k_rev": "2047aa5dc2721875c86efcc55b524da53815cdd9eb753d067d3f717533030a2d",
++    "notice": {
++      "plaintext": "{\"deviceId\":\"ei0ohvJ3gKjjutsuzEKl4g\",\"ts\":1794023000000,\"reason\":\"revoked\"}",
++      "aad": "61696f6e64782f76312f7265766f6b65647c35696c5936496769794a7479753278496730784a47517c6569306f68764a33674b6a6a757473757a454b6c34677c2405ab92a162f61388c609b77e4adb94eab0274d2a749d1c4a60634841765511",
++      "nonce": "aUknd0b_sgbp-aOsWjhlSGb6QbiKQkFm",
++      "ct": "CH7iNgE6qqV6ySOZGa2juNqO99J0IL6E5xuew-83ZX92g3ZVMkSNwk2UjeknHOErOwjgDGJlYPdyvYZTvrkf3kycslW8TeoHsouWiHLxt8bllH3TgQwTF2-A4Q"
++    }
++  },
++  "confirm": [
++    {
++      "method": "POST",
++      "path": "/v1/approvals/YWJjZDEyMzQ6Y2FsbC0x/answer",
++      "rid": "00000000-0000-4000-8000-000000000002",
++      "seq": 7,
++      "body": {
++        "decision": "allow_once"
++      },
++      "jcs": "{\"decision\":\"allow_once\"}",
++      "jcsHex": "7b226465636973696f6e223a22616c6c6f775f6f6e6365227d",
++      "bodySha256": "ec61fad1ffee573da5294fa8129f8110d6b6fd5de21a7f2a86b0b78ac9330b70",
++      "macInput": "61696f6e64782f76312f636f6e6669726d51e6656b1d4f32582e415ebbd36027ef0000000000000007504f5354002f76312f617070726f76616c732f59574a6a5a4445794d7a513659324673624330782f616e7377657200ec61fad1ffee573da5294fa8129f8110d6b6fd5de21a7f2a86b0b78ac9330b7030303030303030302d303030302d343030302d383030302d303030303030303030303032",
++      "confirm": "Ft38sDQLFZ6y5lautY1dVAx7prxLWRVSVeNA3pOrul4"
++    },
++    {
++      "method": "POST",
++      "path": "/v1/teams/t1/agents",
++      "rid": "00000000-0000-4000-8000-000000000003",
++      "seq": 8,
++      "body": {
++        "name": "Reviewer é中",
++        "assistantId": "asst-1",
++        "model": null,
++        "flags": [
++          true,
++          2
++        ]
++      },
++      "jcs": "{\"assistantId\":\"asst-1\",\"flags\":[true,2],\"model\":null,\"name\":\"Reviewer é中\"}",
++      "jcsHex": "7b22617373697374616e744964223a22617373742d31222c22666c616773223a5b747275652c325d2c226d6f64656c223a6e756c6c2c226e616d65223a22526576696577657220c3a9e4b8ad227d",
++      "bodySha256": "65a12c76fdc06b72fc1ab9d2e3922629bfc079ec96a8d07c2336b4ff9796edb5",
++      "macInput": "61696f6e64782f76312f636f6e6669726d51e6656b1d4f32582e415ebbd36027ef0000000000000008504f5354002f76312f7465616d732f74312f6167656e74730065a12c76fdc06b72fc1ab9d2e3922629bfc079ec96a8d07c2336b4ff9796edb530303030303030302d303030302d343030302d383030302d303030303030303030303033",
++      "confirm": "-2De3meoCTcartmUP9w4Oit5uUf289VbTi72CAQ8IVg"
++    },
++    {
++      "method": "DELETE",
++      "path": "/v1/teams/t1/agents/slot-9",
++      "rid": "00000000-0000-4000-8000-000000000004",
++      "seq": 9,
++      "body": "(absent)",
++      "jcs": "null",
++      "jcsHex": "6e756c6c",
++      "bodySha256": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
++      "macInput": "61696f6e64782f76312f636f6e6669726d51e6656b1d4f32582e415ebbd36027ef000000000000000944454c455445002f76312f7465616d732f74312f6167656e74732f736c6f742d390074234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b30303030303030302d303030302d343030302d383030302d303030303030303030303034",
++      "confirm": "R-2llu3jRKSFtlytl2wpRUMpzu0jMhlV9HWOod4CWzs"
++    }
++  ],
++  "rekey": {
++    "rekeySecret": "dbb09977c924936433bdca4079150972f78d217092c2b9faa50ce2fa49a01c17",
++    "rekeySecretB64u": "27CZd8kkk2QzvcpAeRUJcveNIXCSwrn6pQzi-kmgHBc",
++    "macInput": "61696f6e64782f76312f72656b657951e6656b1d4f32582e415ebbd36027ef6569306f68764a33674b6a6a757473757a454b6c3467",
++    "proof": "wZNouRaVUApm4tri6v47vpQVAZiXkPQvGwg2Yhxk3M4"
++  }
++}
+diff --git a/crates/aionui-secure-channel/tests/vectors.rs b/crates/aionui-secure-channel/tests/vectors.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..ce05cabf224b6709f80f7902aded3e748c47f205
+--- /dev/null
++++ b/crates/aionui-secure-channel/tests/vectors.rs
+@@ -0,0 +1,163 @@
++//! Byte-for-byte check of protocol v1 against the shared test vectors
++//! (`vectors.json`, generated by AionDX's docs/mobile-bridge/vectors/gen-vectors.js;
++//! the phone's TypeScript suite runs against the same file).
++
++use aionui_secure_channel::crypto::*;
++use serde_json::Value;
++
++fn vectors() -> Value {
++    serde_json::from_str(include_str!("vectors.json")).unwrap()
++}
++
++fn h(v: &Value) -> Vec<u8> {
++    hex::decode(v.as_str().unwrap()).unwrap()
++}
++
++fn h32(v: &Value) -> [u8; 32] {
++    h(v).try_into().unwrap()
++}
++
++fn s(v: &Value) -> &str {
++    v.as_str().unwrap()
++}
++
++fn check_box(key: &[u8; 32], bx: &Value) {
++    let nonce: [u8; 24] = from_b64u(s(&bx["nonce"])).unwrap().try_into().unwrap();
++    let aad = h(&bx["aad"]);
++    let ct = from_b64u(s(&bx["ct"])).unwrap();
++    assert_eq!(seal(key, &nonce, s(&bx["plaintext"]).as_bytes(), &aad), ct, "seal");
++    assert_eq!(
++        open(key, &nonce, &ct, &aad).unwrap(),
++        s(&bx["plaintext"]).as_bytes(),
++        "open"
++    );
++}
++
++#[test]
++fn keys_derive_from_the_fixed_private_keys() {
++    let v = vectors();
++    for k in ["S_h", "S_c", "e_c", "e_h"] {
++        let key = &v["inputs"][k];
++        assert_eq!(x25519_public(&h32(&key["priv"])).to_vec(), h(&key["pub"]), "{k}");
++        assert_eq!(b64u(&h(&key["pub"])), s(&key["pubB64u"]), "{k}");
++    }
++}
++
++#[test]
++fn pairing_vectors() {
++    let v = vectors();
++    let i = &v["inputs"];
++    let p = &v["pairing"];
++    let (sh, sc) = (h32(&i["S_h"]["priv"]), h32(&i["S_c"]["priv"]));
++    let (sh_pub, sc_pub) = (h32(&i["S_h"]["pub"]), h32(&i["S_c"]["pub"]));
++    let dh = x25519(&sc, &sh_pub);
++    assert_eq!(dh, x25519(&sh, &sc_pub));
++    assert_eq!(dh, h32(&p["dh_Sc_Sh"]));
++    let k_pair = pairing_key(&dh, &h(&i["pairingSecret"]), &sh_pub, &sc_pub);
++    assert_eq!(k_pair, h32(&p["k_pair"]));
++    assert_eq!(short_auth_string(&k_pair), s(&p["sas"]));
++    let (host_id, device_id) = (s(&i["hostId"]), s(&i["deviceId"]));
++    assert_eq!(pair_req_aad(host_id, device_id), h(&p["request"]["aad"]));
++    assert_eq!(pair_res_aad(host_id, device_id), h(&p["response"]["aad"]));
++    check_box(&k_pair, &p["request"]);
++    check_box(&k_pair, &p["response"]);
++}
++
++#[test]
++fn handshake_and_rpc_vectors() {
++    let v = vectors();
++    let i = &v["inputs"];
++    let hs = &v["handshake"];
++    let (host_id, device_id) = (s(&i["hostId"]), s(&i["deviceId"]));
++    let (sh, sc, ec, eh) = (
++        h32(&i["S_h"]["priv"]),
++        h32(&i["S_c"]["priv"]),
++        h32(&i["e_c"]["priv"]),
++        h32(&i["e_h"]["priv"]),
++    );
++    let (sh_pub, sc_pub, ec_pub, eh_pub) = (
++        h32(&i["S_h"]["pub"]),
++        h32(&i["S_c"]["pub"]),
++        h32(&i["e_c"]["pub"]),
++        h32(&i["e_h"]["pub"]),
++    );
++
++    // The host derives everything from its own secrets plus the phone's public keys.
++    let d1 = x25519(&sh, &ec_pub);
++    let d2 = x25519(&sh, &sc_pub);
++    let d3 = x25519(&eh, &ec_pub);
++    let d4 = x25519(&eh, &sc_pub);
++    assert_eq!(d1, x25519(&ec, &sh_pub));
++    assert_eq!(d4, x25519(&sc, &eh_pub));
++    assert_eq!(d1, h32(&hs["dh_ec_Sh"]));
++    assert_eq!(d2, h32(&hs["dh_Sc_Sh"]));
++    assert_eq!(d3, h32(&hs["dh_ec_eh"]));
++    assert_eq!(d4, h32(&hs["dh_Sc_eh"]));
++
++    let k_init = handshake_init_key(&d1, &d2, device_id, &sc_pub, &sh_pub, &ec_pub);
++    assert_eq!(k_init, h32(&hs["k_init"]));
++    assert_eq!(handshake_init_aad(host_id, device_id, &ec_pub), h(&hs["init"]["aad"]));
++    check_box(&k_init, &hs["init"]);
++
++    let t = session_transcript(device_id, &sc_pub, &sh_pub, &ec_pub, &eh_pub);
++    assert_eq!(t, h32(&hs["transcript"]));
++    let keys = session_keys([&d1, &d2, &d3, &d4], &t);
++    assert_eq!(keys.c2s, h32(&hs["c2s"]));
++    assert_eq!(keys.s2c, h32(&hs["s2c"]));
++    assert_eq!(keys.sid.to_vec(), h(&hs["sid"]));
++    assert_eq!(b64u(&keys.sid), s(&hs["sidB64u"]));
++    check_box(&keys.s2c, &hs["response"]);
++
++    let rpc = &v["rpc"];
++    let seq = rpc["seq"].as_u64().unwrap();
++    assert_eq!(rpc_aad(false, &keys.sid, seq), h(&rpc["request"]["aad"]));
++    assert_eq!(rpc_aad(true, &keys.sid, seq), h(&rpc["response"]["aad"]));
++    check_box(&keys.c2s, &rpc["request"]);
++    check_box(&keys.s2c, &rpc["response"]);
++}
++
++#[test]
++fn revocation_vector() {
++    let v = vectors();
++    let i = &v["inputs"];
++    let r = &v["revocation"];
++    let (host_id, device_id) = (s(&i["hostId"]), s(&i["deviceId"]));
++    let ec_pub = h32(&i["e_c"]["pub"]);
++    let dh = x25519(&h32(&i["S_h"]["priv"]), &ec_pub);
++    assert_eq!(dh, h32(&r["dh_Sh_ec"]));
++    let k_rev = revocation_key(&dh, host_id, device_id, &ec_pub);
++    assert_eq!(k_rev, h32(&r["k_rev"]));
++    assert_eq!(revocation_aad(host_id, device_id, &ec_pub), h(&r["notice"]["aad"]));
++    check_box(&k_rev, &r["notice"]);
++}
++
++#[test]
++fn confirm_and_rekey_vectors() {
++    let v = vectors();
++    let sid: [u8; 16] = h(&v["handshake"]["sid"]).try_into().unwrap();
++    let confirm_key = h(&v["pairing"]["confirmKey"]);
++    for c in v["confirm"].as_array().unwrap() {
++        let body = if c["body"] == "(absent)" {
++            Value::Null
++        } else {
++            c["body"].clone()
++        };
++        let canon = jcs(&body).unwrap();
++        assert_eq!(canon, s(&c["jcs"]));
++        assert_eq!(sha256(&[canon.as_bytes()]).to_vec(), h(&c["bodySha256"]));
++        let input = confirm_mac_input(
++            &sid,
++            c["seq"].as_u64().unwrap(),
++            s(&c["method"]),
++            s(&c["path"]),
++            &canon,
++            s(&c["rid"]),
++        );
++        assert_eq!(input, h(&c["macInput"]));
++        assert_eq!(b64u(&hmac_sha256(&confirm_key, &input)), s(&c["confirm"]));
++    }
++    let rk = &v["rekey"];
++    let input = rekey_mac_input(&sid, s(&v["inputs"]["deviceId"]));
++    assert_eq!(input, h(&rk["macInput"]));
++    assert_eq!(b64u(&hmac_sha256(&h(&rk["rekeySecret"]), &input)), s(&rk["proof"]));
++}

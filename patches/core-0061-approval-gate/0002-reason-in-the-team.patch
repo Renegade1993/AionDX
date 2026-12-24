@@ -1,0 +1,218 @@
+diff --git a/crates/aionui-team/src/lib.rs b/crates/aionui-team/src/lib.rs
+index c694ed42e546a27e30ded967c7fd508f8ce54144..af7ac71e7636cf259c6a2f98322a754ce7c56e8a 100644
+--- a/crates/aionui-team/src/lib.rs
++++ b/crates/aionui-team/src/lib.rs
+@@ -19,6 +19,7 @@ pub mod ports;
+ pub mod prompt_dump;
+ pub mod prompts;
+ pub mod provisioning;
++mod refused_modes;
+ pub mod remote_mail;
+ pub mod routes;
+ pub mod runtime_tools;
+diff --git a/crates/aionui-team/src/refused_modes.rs b/crates/aionui-team/src/refused_modes.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..faf3b300eba9c8c543cf6f44c96aa22424c05bca
+--- /dev/null
++++ b/crates/aionui-team/src/refused_modes.rs
+@@ -0,0 +1,88 @@
++//! AionDX core-0061: what the user reads about members that didn't take their team's new mode.
++
++use aionui_ai_agent::NO_APPROVAL_HOOK;
++
++use crate::error::TeamError;
++
++/// Why this member can't ask for approval in its folder, as its own chat says it. `None` for any other refusal: those texts can come from
++/// the agent, so they only go to the log.
++fn missing_hook(error: &TeamError) -> Option<String> {
++    let TeamError::InvalidRequest(text) = error else {
++        return None;
++    };
++    let reason = text.strip_prefix("Bad request: ").unwrap_or(text);
++    reason.starts_with(NO_APPROVAL_HOOK).then(|| reason.to_owned())
++}
++
++/// The members that refused, in the order they did. Those with the same reason are named together, as they mostly share the folder.
++#[derive(Default)]
++pub(crate) struct RefusedModes<'a> {
++    for_the_hook: Vec<(String, Vec<&'a str>)>,
++    others: Vec<&'a str>,
++}
++
++impl<'a> RefusedModes<'a> {
++    pub(crate) fn add(&mut self, member: &'a str, error: &TeamError) {
++        let Some(reason) = missing_hook(error) else {
++            self.others.push(member);
++            return;
++        };
++        match self.for_the_hook.iter_mut().find(|(known, _)| *known == reason) {
++            Some((_, members)) => members.push(member),
++            None => self.for_the_hook.push((reason, vec![member])),
++        }
++    }
++
++    pub(crate) fn sentences(&self) -> Vec<String> {
++        let mut sentences = Vec::new();
++        if !self.others.is_empty() {
++            sentences.push(format!(
++                "These members didn't take the new mode and stay in their old one, also when they start again: {}. Pick the team's mode again, or \
++                 remove a member that still doesn't take it from the team.",
++                self.others.join(", ")
++            ));
++        }
++        // Picking the mode again is of no use before the folder is put right, which the reason ends with.
++        for (reason, members) in &self.for_the_hook {
++            sentences.push(format!(
++                "Still in the old mode, also after a new start: {}. {reason} After that, pick the team's mode again.",
++                members.join(", ")
++            ));
++        }
++        sentences
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn refusal(text: &str) -> TeamError {
++        TeamError::InvalidRequest(text.to_owned())
++    }
++
++    #[test]
++    fn a_missing_hook_is_explained_and_any_other_refusal_only_named() {
++        let lint = format!("{NO_APPROVAL_HOOK} other hooks are switched on in .agents/hooks.json: \"lint\".");
++        let mut refused = RefusedModes::default();
++        assert!(refused.sentences().is_empty());
++        refused.add("Anna", &refusal(&format!("Bad request: {lint}")));
++        refused.add("Claude Code", &refusal("Bad request: token abc isn't valid"));
++        refused.add("Ben", &refusal(&lint));
++        // The agent's own words don't count, even with ours in them.
++        refused.add("Codex", &refusal(&format!("Bad request: it said {lint}")));
++        refused.add("Gone", &TeamError::AgentNotFound(lint.clone()));
++
++        assert_eq!(
++            refused.sentences(),
++            [
++                "These members didn't take the new mode and stay in their old one, also when they start again: Claude Code, Codex, Gone. Pick the \
++                 team's mode again, or remove a member that still doesn't take it from the team."
++                    .to_owned(),
++                format!(
++                    "Still in the old mode, also after a new start: Anna, Ben. {lint} After that, pick the team's mode again."
++                ),
++            ]
++        );
++    }
++}
+diff --git a/crates/aionui-team/src/service.rs b/crates/aionui-team/src/service.rs
+index c68cb3cb1e79883c00fd3b56520d29afdda31c23..67f603583329949eab851139152c937fefc4de4a 100644
+--- a/crates/aionui-team/src/service.rs
++++ b/crates/aionui-team/src/service.rs
+@@ -3951,7 +3951,7 @@ impl TeamSessionService {
+             .filter(|agent| !agent.is_proxy())
+             .partition(|agent| self.task_manager.get_task(&agent.conversation_id).is_some());
+         let mut not_saved = Vec::new();
+-        let mut refused = Vec::new();
++        let mut refused = crate::refused_modes::RefusedModes::default();
+         let mut only_for_now = Vec::new();
+         let mut kept = Vec::new();
+         for agent in stopped.into_iter().chain(running) {
+@@ -3971,7 +3971,7 @@ impl TeamSessionService {
+                 Ok(modes) => modes,
+                 Err(e) => {
+                     warn!(team_id, slot_id = %agent.slot_id, error = %e, "can't tell which mode this member should get; it stays as it is");
+-                    refused.push(agent.name.as_str());
++                    refused.add(agent.name.as_str(), &e);
+                     switch.done_with(&agent.conversation_id);
+                     continue;
+                 }
+@@ -3984,7 +3984,7 @@ impl TeamSessionService {
+             let chosen = provisioner
+                 .choose_mode(agent, &word, keeps_its_own, &self.task_manager)
+                 .await;
+-            let (members, error) = match chosen {
++            let error = match chosen {
+                 Ok(()) => {
+                     if differs {
+                         kept.push(agent.name.as_str());
+@@ -3992,7 +3992,10 @@ impl TeamSessionService {
+                     switch.done_with(&agent.conversation_id);
+                     continue;
+                 }
+-                Err(ModeNotChosen::Refused(error)) => (&mut refused, error),
++                Err(ModeNotChosen::Refused(error)) => {
++                    refused.add(agent.name.as_str(), &error);
++                    error
++                }
+                 Err(ModeNotChosen::NotSaved(error)) => {
+                     // A member whose chat was deleted has nothing that could start in the old one.
+                     let chat = self
+@@ -4002,11 +4005,14 @@ impl TeamSessionService {
+                         switch.done_with(&agent.conversation_id);
+                         continue;
+                     }
+-                    (&mut not_saved, error)
++                    not_saved.push(agent.name.as_str());
++                    error
++                }
++                Err(ModeNotChosen::OnlyForNow(error)) => {
++                    only_for_now.push(agent.name.as_str());
++                    error
+                 }
+-                Err(ModeNotChosen::OnlyForNow(error)) => (&mut only_for_now, error),
+             };
+-            members.push(agent.name.as_str());
+             warn!(
+                 team_id,
+                 slot_id = %agent.slot_id,
+@@ -4018,14 +4024,7 @@ impl TeamSessionService {
+         }
+ 
+         // AionDX core-0052: a member that keeps working in its old mode is named. The others and the team have the new one.
+-        let mut problems = Vec::new();
+-        if !refused.is_empty() {
+-            problems.push(format!(
+-                "These members didn't take the new mode and stay in their old one, also when they start again: {}. Pick the team's mode again, or \
+-                 remove a member that still doesn't take it from the team.",
+-                refused.join(", ")
+-            ));
+-        }
++        let mut problems = refused.sentences();
+         if !not_saved.is_empty() {
+             problems.push(format!(
+                 "The mode couldn't be saved for {}, so they stay in their old one.",
+@@ -5299,6 +5298,34 @@ mod tests {
+         assert_eq!(conv_repo.get_extra(&lead.conversation_id).unwrap(), before);
+     }
+ 
++    /// core-0061: an Antigravity member that can't ask in its folder. Its own chat isn't open then, so the team's window gives the reason.
++    #[tokio::test]
++    async fn a_mode_switch_says_why_a_member_cant_ask_for_approval() {
++        let task_manager = Arc::new(MutableTaskManager::new());
++        let (svc, _repo, _task_manager, _conv_repo, _broadcaster) =
++            setup_with_factory_metadata_team_repo_conversation_repo_broadcaster_and_task_manager(task_manager.clone());
++        let created = svc
++            .create_team("user-test", two_agent_team_request("Hook"))
++            .await
++            .unwrap();
++        let (lead, worker) = (&created.assistants[0], &created.assistants[1]);
++        let reason = format!("{} no reason.", aionui_ai_agent::NO_APPROVAL_HOOK);
++        for (member, refusal) in [(lead, reason.as_str()), (worker, "not now")] {
++            let refuses = ModeSettingAgent::rejects_mode(&member.conversation_id, refusal).expecting("default", &[]);
++            let refuses = AgentInstance::Mock(Arc::new(refuses));
++            task_manager
++                .tasks
++                .lock()
++                .unwrap()
++                .insert(member.conversation_id.clone(), refuses);
++        }
++        let error = svc.set_session_mode("user-test", &created.id, "default").await;
++        let error = error.unwrap_err().to_string();
++        assert!(error.contains(&format!("new start: {}. {reason} After", lead.name)), "{error}");
++        assert!(error.contains(&format!("start again: {}. Pick", worker.name)), "{error}");
++        assert!(!error.contains("not now"), "{error}");
++    }
++
+     /// core-0052: the window is reloaded while a member thinks about the team's mode. The switch goes on for all of them.
+     #[tokio::test]
+     async fn a_mode_switch_nobody_waits_for_goes_on_to_its_end() {

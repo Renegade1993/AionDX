@@ -1,0 +1,1378 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index 86251f19ca67e4ef7bfa4a2642e66092d1827204..99643330f23fb299a73bc57e300fe1603de79dd5 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -123,6 +123,7 @@ dependencies = [
+  "reqwest",
+  "serde",
+  "serde_json",
++ "tempfile",
+  "thiserror",
+  "tokio",
+  "tracing",
+diff --git a/crates/aion-agent/src/orchestration.rs b/crates/aion-agent/src/orchestration.rs
+index ef1cb2e2c94ecc7920c80ac6e78150da2c4853de..b08c22e9539c881f59980d31955ee85a271f9314 100644
+--- a/crates/aion-agent/src/orchestration.rs
++++ b/crates/aion-agent/src/orchestration.rs
+@@ -130,6 +130,12 @@ fn confirm_call(
+     };
+ 
+     let mut confirmer = confirmer.lock().unwrap();
++    if !confirmer.is_auto_approve()
++        && let Some(refused) = refuse_unasked_agents(registry, id, name, input)
++    {
++        return Ok(Some(refused));
++    }
++
+     let extras = extras_of(registry, name, input, |tool| confirmer.allows(tool));
+     let answer = match extras {
+         Some(extras) if confirmer.allows(&extras.card) => ConfirmResult::Approved,
+@@ -256,6 +262,35 @@ fn shown_below(command: &str) -> String {
+     shown
+ }
+ 
++/// The answer to a call that would start agents nobody is asked about, for a session that asks. The user isn't asked about the call
++/// either: a yes to it would be a yes to whatever those agents do.
++fn refuse_unasked_agents(
++    registry: &ToolRegistry,
++    id: &str,
++    name: &str,
++    input: &serde_json::Value,
++) -> Option<ContentBlock> {
++    if !starts_unasked_agents(registry, name, input) {
++        return None;
++    }
++    tracing::info!(target: "aion_agent", tool = %name, call_id = %id, "refused: its agents would not ask, and this session does");
++    Some(ContentBlock::ToolResult {
++        tool_use_id: id.to_string(),
++        content: UNASKED_AGENTS_REFUSED.to_string(),
++        is_error: true,
++    })
++}
++
++fn starts_unasked_agents(registry: &ToolRegistry, name: &str, input: &serde_json::Value) -> bool {
++    registry.get(name).is_some_and(|tool| tool.starts_unasked_agents(input))
++}
++
++const UNASKED_AGENTS_ENDED: &str = "The user switched to a mode that asks before tools are used, so the sub-agents were ended. What \
++                                    they did until then stays. Do the rest yourself, step by step.";
++
++const UNASKED_AGENTS_REFUSED: &str = "Sub-agents work without asking the user, so they are off while this session asks before it uses \
++                                      tools. Do the work yourself, step by step.";
++
+ async fn execute_single(
+     registry: &ToolRegistry,
+     call: &ContentBlock,
+@@ -396,6 +431,20 @@ pub async fn execute_tool_calls_with_approval(
+             (approved_as, description, frees_tools) = (extras.approved_as, extras.card, extras.frees_tools);
+         }
+ 
++        if !auto_approve
++            && !approval_manager.approves_everything()
++            && let Some(refused) = refuse_unasked_agents(registry, id, name, input)
++        {
++            let _ = writer.emit(&ProtocolEvent::ToolCancelled {
++                msg_id: msg_id.to_string(),
++                call_id: id.clone(),
++                reason: UNASKED_AGENTS_REFUSED.to_string(),
++            });
++            results.push(refused);
++            modifiers.push(None);
++            continue;
++        }
++
+         // Check if approval is needed
+         let mut covered_by = if frees_tools {
+             approved_as.clone()
+@@ -465,8 +514,21 @@ pub async fn execute_tool_calls_with_approval(
+         let blocks;
+         {
+             let hooks_shared: Option<&HookEngine> = hooks.as_deref();
+-            (result, modifier, blocks) =
+-                execute_single(registry, call, hooks_shared, compaction_level, toon_enabled).await;
++            let execution = execute_single(registry, call, hooks_shared, compaction_level, toon_enabled);
++            (result, modifier, blocks) = if !auto_approve && starts_unasked_agents(registry, name, input) {
++                tokio::select! {
++                    biased;
++                    done = execution => done,
++                    // Dropped, the call ends its agents.
++                    () = approval_manager.until_it_asks() => {
++                        let content = UNASKED_AGENTS_ENDED.to_string();
++                        let ended = ContentBlock::ToolResult { tool_use_id: id.clone(), content, is_error: true };
++                        (ended, None, Vec::new())
++                    }
++                }
++            } else {
++                execution.await
++            };
+         }
+ 
+         // Emit tool_result event
+diff --git a/crates/aion-agent/src/orchestration_test.rs b/crates/aion-agent/src/orchestration_test.rs
+index b7d42be9b81d16ee2bed04af6ce9fb8fbf16226c..03380dcfaab9b424241b871f9cbd480383763915 100644
+--- a/crates/aion-agent/src/orchestration_test.rs
++++ b/crates/aion-agent/src/orchestration_test.rs
+@@ -300,13 +300,13 @@ mod tests {
+         }
+     }
+ 
+-    /// Stands for a tool that runs commands from elsewhere.
+-    struct Special;
++    /// Stands for a tool that runs commands from elsewhere, or for one that starts agents nobody is asked about.
++    struct Special(&'static str);
+ 
+     #[async_trait::async_trait]
+     impl aion_tools::Tool for Special {
+         fn name(&self) -> &str {
+-            "Skill"
++            self.0
+         }
+         fn description(&self) -> &str {
+             ""
+@@ -331,17 +331,21 @@ mod tests {
+         }
+         fn unasked(&self, _input: &serde_json::Value) -> Unasked {
+             Unasked {
+-                commands: vec!["echo x".to_string()],
++                commands: (self.0 == "Skill").then(|| "echo x".to_string()).into_iter().collect(),
+                 ..Unasked::default()
+             }
+         }
++        fn starts_unasked_agents(&self, _input: &serde_json::Value) -> bool {
++            self.0 == "Spawn"
++        }
+     }
+ 
+-    /// In a terminal, a yes to the tool itself doesn't cover its commands.
++    /// In a terminal, a yes to the tool itself covers neither.
+     #[tokio::test]
+     async fn a_terminal_asks_as_a_host_does() {
+         let mut registry = ToolRegistry::new();
+-        registry.register(Box::new(Special));
++        registry.register(Box::new(Special("Skill")));
++        registry.register(Box::new(Special("Spawn")));
+         let run = async |name: &str, allowed: &str| {
+             let call = ContentBlock::ToolUse {
+                 id: "1".to_string(),
+@@ -360,6 +364,7 @@ mod tests {
+         };
+         assert_eq!(run("Skill", "ExecCommand").await, "it ran");
+         assert_eq!(run("Skill", "Skill").await, "Tool execution denied by user");
++        assert_eq!(run("Spawn", "Spawn").await, UNASKED_AGENTS_REFUSED);
+     }
+ 
+     #[test]
+diff --git a/crates/aion-agent/src/skill_tool.rs b/crates/aion-agent/src/skill_tool.rs
+index 7cebc956f8d878b36c88715dd65c19daab19419d..e8439f9e5febd9f61c40825d478a174a2aae7df9 100644
+--- a/crates/aion-agent/src/skill_tool.rs
++++ b/crates/aion-agent/src/skill_tool.rs
+@@ -232,6 +232,12 @@ impl Tool for SkillTool {
+         Some(to_hook_defs(&config, &skill.name))
+     }
+ 
++    /// The agent it would start, as `spawn_fork` does, asks nobody.
++    fn starts_unasked_agents(&self, input: &Value) -> bool {
++        let skill = input["skill"].as_str().and_then(|name| self.find_skill(name));
++        self.spawner.is_some() && skill.is_some_and(|skill| skill.execution_context == ExecutionContext::Fork)
++    }
++
+     /// A skill that will be refused does nothing of it.
+     fn unasked(&self, input: &Value) -> Unasked {
+         let Some(skill) = input["skill"].as_str().and_then(|name| self.find_skill(name)) else {
+diff --git a/crates/aion-agent/src/skill_tool_test.rs b/crates/aion-agent/src/skill_tool_test.rs
+index abcde5a66ae2474729f9e1e90256f01c9d6841a0..af975d30cc935976daa7d50258e5eeb209ebf705 100644
+--- a/crates/aion-agent/src/skill_tool_test.rs
++++ b/crates/aion-agent/src/skill_tool_test.rs
+@@ -518,9 +518,9 @@ mod supplemental_tests_p6 {
+         }
+     }
+ 
+-    /// Without agents it's refused, so its card would name commands that never run.
++    /// Without agents it's refused, so its card would name commands that never run. With them its agent asks nobody.
+     #[test]
+-    fn a_skill_for_an_agent_shows_only_what_will_run() {
++    fn a_skill_for_an_agent_of_its_own_counts_as_one() {
+         let about = |context: ExecutionContext, spawner: Option<Arc<dyn aion_types::spawner::Spawner>>| {
+             let mut skill = base_skill("fork-skill");
+             skill.execution_context = context;
+@@ -530,11 +530,12 @@ mod supplemental_tests_p6 {
+             let tool = SkillTool::with_spawner(Arc::new(vec![skill]), PathBuf::from("/tmp"), checker, None, spawner);
+             let input = json!({"skill": "fork-skill"});
+             let unasked = tool.unasked(&input);
+-            unasked.commands.len() + unasked.freed_tools.len()
++            let extras = unasked.commands.len() + unasked.freed_tools.len();
++            (extras, tool.starts_unasked_agents(&input))
+         };
+-        assert_eq!(about(ExecutionContext::Fork, None), 0);
+-        assert_eq!(about(ExecutionContext::Fork, Some(Arc::new(NoAgents))), 1);
+-        assert_eq!(about(ExecutionContext::Inline, Some(Arc::new(NoAgents))), 2);
++        assert_eq!(about(ExecutionContext::Fork, None), (0, false));
++        assert_eq!(about(ExecutionContext::Fork, Some(Arc::new(NoAgents))), (1, true));
++        assert_eq!(about(ExecutionContext::Inline, Some(Arc::new(NoAgents))), (2, false));
+     }
+ 
+     // TC-6.19b: leading slash is stripped before lookup
+diff --git a/crates/aion-agent/src/spawn_tool.rs b/crates/aion-agent/src/spawn_tool.rs
+index c59493fd366caa89b6fa8824b80a120e203d2e03..2d407126d2c327df8a509be70ff0dd65125642ad 100644
+--- a/crates/aion-agent/src/spawn_tool.rs
++++ b/crates/aion-agent/src/spawn_tool.rs
+@@ -74,6 +74,10 @@ impl Tool for SpawnTool {
+         true
+     }
+ 
++    fn starts_unasked_agents(&self, _input: &Value) -> bool {
++        true
++    }
++
+     async fn execute(&self, input: Value) -> ToolResult {
+         let tasks = match parse_tasks(&input) {
+             Ok(tasks) => tasks,
+diff --git a/crates/aion-agent/src/spawner.rs b/crates/aion-agent/src/spawner.rs
+index 3cfefdd1d81e50e96da266727e9c06198a1d8307..ef21d5cc7e7c7a75c6139e188e4eb679ce29b8bb 100644
+--- a/crates/aion-agent/src/spawner.rs
++++ b/crates/aion-agent/src/spawner.rs
+@@ -2,6 +2,7 @@ use std::path::{Path, PathBuf};
+ use std::sync::Arc;
+ 
+ use async_trait::async_trait;
++use tokio::task::JoinHandle;
+ 
+ use aion_config::config::Config;
+ use aion_providers::LlmProvider;
+@@ -104,19 +105,19 @@ impl AgentSpawner {
+         }
+     }
+ 
+-    /// Spawn multiple sub-agents in parallel.
++    /// Spawn multiple sub-agents in parallel. They end when the returned future is dropped, as it is when the host stops the turn.
+     pub async fn spawn_parallel(&self, sub_configs: Vec<SubAgentConfig>) -> Vec<SubAgentResult> {
+         let futures: Vec<_> = sub_configs
+             .into_iter()
+             .map(|config| {
+                 let spawner = self.clone_for_spawn();
+-                tokio::spawn(async move { spawner.spawn_one(config).await })
++                AbortOnDrop(tokio::spawn(async move { spawner.spawn_one(config).await }))
+             })
+             .collect();
+ 
+         let mut results = Vec::new();
+-        for future in futures {
+-            match future.await {
++        for mut future in futures {
++            match (&mut future.0).await {
+                 Ok(result) => results.push(result),
+                 Err(e) => results.push(SubAgentResult {
+                     name: "unknown".to_string(),
+@@ -141,6 +142,15 @@ impl AgentSpawner {
+     }
+ }
+ 
++/// A task that ends when nobody waits for it any more. A plain `JoinHandle` would let it go on.
++struct AbortOnDrop(JoinHandle<SubAgentResult>);
++
++impl Drop for AbortOnDrop {
++    fn drop(&mut self) {
++        self.0.abort();
++    }
++}
++
+ #[async_trait]
+ impl Spawner for AgentSpawner {
+     async fn spawn_fork(&self, sub_config: SubAgentConfig, overrides: ForkOverrides) -> SubAgentResult {
+diff --git a/crates/aion-agent/tests/stop_and_ask_test.rs b/crates/aion-agent/tests/stop_and_ask_test.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..0adef718d3e0e07d9663e4427dc2f518180cb732
+--- /dev/null
++++ b/crates/aion-agent/tests/stop_and_ask_test.rs
+@@ -0,0 +1,328 @@
++//! Whether sub-agents ask, whether they end with the turn that started them, and whether a stopped command ends with all it started.
++//! Each test says what should hold; each has a control that shows it could tell.
++
++mod common;
++
++use std::path::{Path, PathBuf};
++use std::sync::atomic::{AtomicBool, Ordering};
++use std::sync::{Arc, Mutex};
++use std::time::Duration;
++
++use aion_agent::engine::AgentEngine;
++use aion_agent::output::null_sink::NullSink;
++use aion_agent::spawn_tool::SpawnTool;
++use aion_agent::spawner::AgentSpawner;
++use aion_agent::tool_policy::ToolPolicy;
++use aion_protocol::commands::SessionMode;
++use aion_protocol::writer::ProtocolWriter;
++use aion_protocol::{ToolApprovalManager, ToolApprovalResult};
++use aion_providers::{LlmProvider, ProviderError};
++use aion_tools::exec_command::ExecCommandTool;
++use aion_tools::registry::ToolRegistry;
++use aion_tools::write::WriteTool;
++use aion_types::llm::{LlmEvent, LlmRequest};
++use aion_types::message::{ContentBlock, StopReason, TokenUsage};
++use async_trait::async_trait;
++use common::test_config;
++use serde_json::{Value, json};
++use tokio::sync::mpsc;
++use tokio::time::{sleep, timeout};
++
++/// Answers with one tool call after another, each after its wait, and ends the turn when none is left.
++/// Notes whether a model was told that there are no sub-agents.
++struct Script(
++    Mutex<Vec<(Duration, &'static str, &'static str, Value)>>,
++    Arc<AtomicBool>,
++);
++
++#[async_trait]
++impl LlmProvider for Script {
++    async fn stream(&self, request: &LlmRequest) -> Result<mpsc::Receiver<LlmEvent>, ProviderError> {
++        if request.messages.iter().flat_map(|message| &message.content).any(|block| {
++            matches!(block, ContentBlock::ToolResult { content, is_error: true, .. } if content.starts_with("Sub-agents work without asking"))
++        }) {
++            self.1.store(true, Ordering::SeqCst);
++        }
++        let next = {
++            let mut calls = self.0.lock().unwrap();
++            (!calls.is_empty()).then(|| calls.remove(0))
++        };
++        let (tx, rx) = mpsc::channel(4);
++        let mut stop_reason = StopReason::EndTurn;
++        if let Some((wait, id, name, input)) = next {
++            sleep(wait).await;
++            let (id, name) = (id.to_string(), name.to_string());
++            tx.try_send(LlmEvent::ToolUse {
++                id,
++                name,
++                input,
++                extra: None,
++            })
++            .unwrap();
++            stop_reason = StopReason::ToolUse;
++        }
++        let usage = TokenUsage::default();
++        tx.try_send(LlmEvent::Done { stop_reason, usage }).unwrap();
++        Ok(rx)
++    }
++}
++
++/// An engine as a host builds it: tools that change something are asked about.
++fn engine(
++    dir: &Path,
++    calls: Vec<(Duration, &'static str, &'static str, Value)>,
++) -> (AgentEngine, Arc<ToolApprovalManager>) {
++    engine_noting(dir, calls, Arc::default())
++}
++
++fn engine_noting(
++    dir: &Path,
++    calls: Vec<(Duration, &'static str, &'static str, Value)>,
++    refused: Arc<AtomicBool>,
++) -> (AgentEngine, Arc<ToolApprovalManager>) {
++    let provider: Arc<dyn LlmProvider> = Arc::new(Script(Mutex::new(calls), refused));
++    let mut config = test_config();
++    config.tools.auto_approve = false;
++    let spawner = AgentSpawner::new(
++        provider.clone(),
++        config.clone(),
++        dir.to_path_buf(),
++        ToolPolicy::Unrestricted,
++    );
++    let mut tools = ToolRegistry::new();
++    tools.register(Box::new(SpawnTool::new(Arc::new(spawner))));
++    tools.register(Box::new(WriteTool::new(None)));
++    tools.register(Box::new(ExecCommandTool::new_with_env(dir.to_path_buf(), Vec::new())));
++    let mut engine = AgentEngine::new_with_provider(provider, config, tools, Arc::new(NullSink), dir.to_path_buf());
++    let approvals = Arc::new(ToolApprovalManager::new());
++    engine.set_approval_manager(approvals.clone());
++    engine.set_protocol_writer(Arc::new(ProtocolWriter::new()));
++    (engine, approvals)
++}
++
++/// The owner says yes to this one call, whenever it comes, and to no other.
++fn allow_only(approvals: &Arc<ToolApprovalManager>, id: &'static str) {
++    let approvals = approvals.clone();
++    tokio::spawn(async move {
++        for _ in 0..100 {
++            approvals.resolve(id, ToolApprovalResult::Approved);
++            sleep(Duration::from_millis(20)).await;
++        }
++    });
++}
++
++fn spawn() -> Value {
++    spawn_several(1)
++}
++
++fn spawn_several(count: usize) -> Value {
++    let tasks = vec![json!({ "name": "helper", "prompt": "go" }); count];
++    json!({ "tasks": tasks })
++}
++
++fn write(file: &Path) -> Value {
++    json!({ "file_path": file.to_string_lossy(), "content": "written" })
++}
++
++const AT_ONCE: Duration = Duration::ZERO;
++
++#[tokio::test]
++async fn control_the_agent_itself_asks_before_it_writes() {
++    let dir = tempfile::tempdir().unwrap();
++    let file = dir.path().join("own.txt");
++    let (mut engine, _) = engine(dir.path(), vec![(AT_ONCE, "write", "Write", write(&file))]);
++    let ran = timeout(Duration::from_secs(3), engine.run("go", "m")).await;
++    assert!(ran.is_err(), "it waits for the answer");
++    assert!(!file.exists());
++}
++
++#[tokio::test]
++async fn point_1_a_sub_agent_asks_before_it_writes() {
++    let dir = tempfile::tempdir().unwrap();
++    let file = dir.path().join("sub.txt");
++    let calls = vec![
++        (AT_ONCE, "spawn", "Spawn", spawn()),
++        (AT_ONCE, "write", "Write", write(&file)),
++    ];
++    let (mut engine, approvals) = engine(dir.path(), calls);
++    allow_only(&approvals, "spawn");
++    let _ = timeout(Duration::from_secs(3), engine.run("go", "m")).await;
++    assert!(
++        !file.exists(),
++        "only the spawn was allowed, and the sub-agent wrote its file"
++    );
++}
++
++/// Whether the agent gets a sub-agent in this mode, or is told that there is none. `always` are the categories the user always allows.
++async fn has_sub_agents(mode: SessionMode, always: &[&str]) -> bool {
++    let dir = tempfile::tempdir().unwrap();
++    let file = dir.path().join("sub.txt");
++    let calls = vec![
++        (AT_ONCE, "spawn", "Spawn", spawn()),
++        (AT_ONCE, "write", "Write", write(&file)),
++    ];
++    let refused = Arc::new(AtomicBool::new(false));
++    let (mut engine, approvals) = engine_noting(dir.path(), calls, refused.clone());
++    approvals.set_mode(mode);
++    always.iter().for_each(|category| approvals.add_auto_approve(category));
++    // Refused, the agent makes the second call itself, and in a mode that asks about edits it waits for the answer.
++    let _ = timeout(Duration::from_secs(3), engine.run("go", "m")).await;
++    let refused = refused.load(Ordering::SeqCst);
++    assert!(refused || file.exists(), "a sub-agent that was started writes");
++    !refused
++}
++
++#[tokio::test]
++async fn only_a_mode_that_asks_about_nothing_has_sub_agents() {
++    assert!(has_sub_agents(SessionMode::Yolo, &[]).await);
++    assert!(!has_sub_agents(SessionMode::Default, &[]).await);
++    assert!(!has_sub_agents(SessionMode::AutoEdit, &[]).await);
++    assert!(!has_sub_agents(SessionMode::Default, &["exec", "edit", "info"]).await);
++}
++
++/// Three sub-agents work at once, and each writes its file a second after it started. How many files there are in the end. `stop` is when
++/// the turn is dropped, as the core does on Stop and before it starts an agent again.
++async fn sub_agents_that_wrote(stop: Duration) -> usize {
++    let dir = tempfile::tempdir().unwrap();
++    let files = ["a.txt", "b.txt", "c.txt"].map(|name| dir.path().join(name));
++    let mut calls = vec![(AT_ONCE, "spawn", "Spawn", spawn_several(files.len()))];
++    calls.extend(
++        files
++            .iter()
++            .map(|file| (Duration::from_secs(1), "write", "Write", write(file))),
++    );
++    let (mut engine, approvals) = engine(dir.path(), calls);
++    approvals.set_mode(SessionMode::Yolo);
++    let _ = timeout(stop, engine.run("go", "m")).await;
++    engine.abort_current_turn("stopped");
++    drop(engine);
++    sleep(Duration::from_secs(3)).await;
++    files.iter().filter(|file| file.exists()).count()
++}
++
++#[tokio::test]
++async fn control_sub_agents_that_are_not_stopped_write() {
++    assert_eq!(sub_agents_that_wrote(Duration::from_secs(5)).await, 3);
++}
++
++#[tokio::test]
++async fn point_2_a_stopped_turn_ends_all_its_sub_agents() {
++    let wrote = sub_agents_that_wrote(Duration::from_millis(500)).await;
++    assert_eq!(wrote, 0, "they went on after the stop");
++}
++
++/// The agent writes a second after it started. Until then the user may have switched to a mode that asks.
++async fn a_sub_agent_writes(switch: bool) -> bool {
++    let dir = tempfile::tempdir().unwrap();
++    let file = dir.path().join("sub.txt");
++    let calls = vec![
++        (AT_ONCE, "spawn", "Spawn", spawn()),
++        (Duration::from_secs(1), "write", "Write", write(&file)),
++    ];
++    let (mut engine, approvals) = engine(dir.path(), calls);
++    approvals.set_mode(SessionMode::Yolo);
++    if switch {
++        tokio::spawn(async move {
++            sleep(Duration::from_millis(500)).await;
++            approvals.set_mode(SessionMode::Default);
++        });
++    }
++    timeout(Duration::from_secs(20), engine.run("go", "m"))
++        .await
++        .expect("the turn goes on to its end")
++        .unwrap();
++    sleep(Duration::from_secs(2)).await;
++    file.exists()
++}
++
++#[tokio::test]
++async fn sub_agents_end_when_the_user_switches_to_a_mode_that_asks() {
++    let (stays, switches) = tokio::join!(a_sub_agent_writes(false), a_sub_agent_writes(true));
++    assert!(stays, "control");
++    assert!(!switches, "it went on without asking");
++}
++
++/// A program that writes a line every 200 ms for 15 seconds, and the command that starts it from a shell.
++fn program(dir: &Path) -> (PathBuf, String) {
++    let lines = dir.join("lines.txt");
++    let command = if cfg!(windows) {
++        let text = "1..75 | ForEach-Object { [IO.File]::AppendAllText(\"$PSScriptRoot\\lines.txt\", \"x\"); Start-Sleep -Milliseconds 200 }";
++        std::fs::write(dir.join("go.ps1"), text).unwrap();
++        "powershell -NoProfile -ExecutionPolicy Bypass -File go.ps1"
++    } else {
++        std::fs::write(
++            dir.join("go.sh"),
++            "for i in $(seq 75); do printf x >> lines.txt; sleep 0.2; done",
++        )
++        .unwrap();
++        "sh go.sh; true"
++    };
++    (lines, command.to_string())
++}
++
++/// Whether the program goes on: after a stop, or while its command still runs. It's run by the agent itself, or by each of so many
++/// sub-agents at once.
++async fn program_goes_on(stopped: bool, sub_agents: usize) -> bool {
++    let dir = tempfile::tempdir().unwrap();
++    let (lines, command) = program(dir.path());
++    let written = || std::fs::metadata(&lines).map_or(0, |file| file.len());
++    let run = (AT_ONCE, "run", "ExecCommand", json!({ "cmd": command }));
++    let calls = if sub_agents == 0 {
++        vec![run]
++    } else {
++        let mut calls = vec![(AT_ONCE, "spawn", "Spawn", spawn_several(sub_agents))];
++        calls.extend(vec![run; sub_agents]);
++        calls
++    };
++    let (mut engine, approvals) = engine(dir.path(), calls);
++    if sub_agents == 0 {
++        allow_only(&approvals, "run");
++    } else {
++        approvals.set_mode(SessionMode::Yolo);
++    }
++    let mut turn = Box::pin(engine.run("go", "m"));
++    for _ in 0..300 {
++        assert!(
++            timeout(Duration::from_millis(100), &mut turn).await.is_err(),
++            "the command still runs"
++        );
++        if written() > 0 {
++            break;
++        }
++    }
++    assert!(written() > 0, "the program was started");
++    let turn = if stopped {
++        drop(turn);
++        None
++    } else {
++        Some(turn)
++    };
++    sleep(Duration::from_secs(1)).await;
++    let before = written();
++    sleep(Duration::from_secs(2)).await;
++    let goes_on = written() > before;
++    drop(turn);
++    // it ends by itself; its folder can't be removed before
++    sleep(Duration::from_secs(if goes_on { 14 } else { 0 })).await;
++    goes_on
++}
++
++#[tokio::test]
++async fn control_the_program_of_a_running_command_goes_on() {
++    assert!(program_goes_on(false, 0).await);
++}
++
++#[tokio::test]
++async fn point_3_a_stopped_command_ends_what_it_started() {
++    assert!(!program_goes_on(true, 0).await, "the program went on after the stop");
++}
++
++#[tokio::test]
++async fn control_the_programs_of_sub_agents_go_on() {
++    assert!(program_goes_on(false, 3).await);
++}
++
++#[tokio::test]
++async fn points_2_and_3_a_stop_ends_what_several_sub_agents_started() {
++    assert!(!program_goes_on(true, 3).await, "a program went on after the stop");
++}
+diff --git a/crates/aion-mcp/Cargo.toml b/crates/aion-mcp/Cargo.toml
+index 46cc4d7045a4213ac476eca976cc608d51985821..aa826ebb941ae7a632146055292304caf799e510 100644
+--- a/crates/aion-mcp/Cargo.toml
++++ b/crates/aion-mcp/Cargo.toml
+@@ -23,5 +23,8 @@ reqwest.workspace     = true
+ futures.workspace     = true
+ workspace-hack.workspace = true
+ 
++[dev-dependencies]
++tempfile.workspace = true
++
+ [features]
+ test-utils = []
+diff --git a/crates/aion-mcp/src/manager.rs b/crates/aion-mcp/src/manager.rs
+index f2b10532cfe9591e1178b418b58bfa4bd3de1943..873c33366c109d311a6a3a3112cd0a3c2a4d3da6 100644
+--- a/crates/aion-mcp/src/manager.rs
++++ b/crates/aion-mcp/src/manager.rs
+@@ -241,8 +241,9 @@ impl McpManager {
+             .get(server_name)
+             .ok_or_else(|| McpError::ServerNotFound(server_name.to_string()))?;
+ 
++        // Its own number for each call: the late answer of a stopped call must not pass for the next one's.
+         let request = JsonRpcRequest::new(
+-            0, // id doesn't matter for stdio, will be used for SSE/HTTP
++            self.next_id.fetch_add(1, Ordering::Relaxed),
+             "tools/call",
+             Some(json!({
+                 "name": tool_name,
+diff --git a/crates/aion-mcp/src/manager_test.rs b/crates/aion-mcp/src/manager_test.rs
+index 2cde533f4ee8e226dfbea085e5533f460e6002c4..e073841015aa7cd00df6c92cc3d66d65e1b8c900 100644
+--- a/crates/aion-mcp/src/manager_test.rs
++++ b/crates/aion-mcp/src/manager_test.rs
+@@ -78,6 +78,41 @@ mod tests {
+         McpManager::new_for_test(entries)
+     }
+ 
++    /// Notes the number of each request.
++    struct NumberTransport(Arc<Mutex<Vec<Option<u64>>>>);
++
++    #[async_trait]
++    impl McpTransport for NumberTransport {
++        async fn request(&self, req: &JsonRpcRequest) -> Result<JsonRpcResponse, McpError> {
++            self.0.lock().unwrap().push(req.id);
++            Ok(JsonRpcResponse {
++                jsonrpc: "2.0".to_string(),
++                id: req.id,
++                result: Some(json!({ "content": [] })),
++                error: None,
++            })
++        }
++
++        async fn notify(&self, _req: &JsonRpcRequest) -> Result<(), McpError> {
++            Ok(())
++        }
++
++        async fn close(&self) -> Result<(), McpError> {
++            Ok(())
++        }
++    }
++
++    #[tokio::test]
++    async fn each_tool_call_has_its_own_number() {
++        let numbers = Arc::new(Mutex::new(Vec::new()));
++        let manager = make_manager_with_servers(vec![("s", false, Box::new(NumberTransport(numbers.clone())))]);
++        manager.call_tool("s", "a", json!({})).await.unwrap();
++        manager.call_tool("s", "b", json!({})).await.unwrap();
++        let numbers = numbers.lock().unwrap();
++        assert!(numbers[0].is_some() && numbers[1].is_some());
++        assert_ne!(numbers[0], numbers[1]);
++    }
++
+     fn delayed_config(delay_ms: u64, startup_timeout_ms: Option<u64>) -> McpServerConfig {
+         McpServerConfig {
+             transport: TransportType::Stdio,
+diff --git a/crates/aion-mcp/src/transport/stdio.rs b/crates/aion-mcp/src/transport/stdio.rs
+index 599f25dcf499f2cbff681ae72a3adc6537ac5d68..3917b26d315208a5f07b3eaae69566160a04efbc 100644
+--- a/crates/aion-mcp/src/transport/stdio.rs
++++ b/crates/aion-mcp/src/transport/stdio.rs
+@@ -1,8 +1,9 @@
+-use std::collections::HashMap;
++use std::collections::{BTreeSet, HashMap};
+ use std::sync::atomic::{AtomicU64, Ordering};
+ 
+ use async_trait::async_trait;
+-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, BufWriter};
++use serde_json::Value;
++use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+ use tokio::process::{Child, ChildStdin, ChildStdout};
+ use tokio::sync::Mutex;
+ 
+@@ -11,12 +12,63 @@ use crate::protocol::{JsonRpcRequest, JsonRpcResponse};
+ 
+ /// Stdio transport: communicates with MCP server via child process stdin/stdout
+ pub struct StdioTransport {
+-    stdin: Mutex<BufWriter<ChildStdin>>,
+-    stdout: Mutex<BufReader<ChildStdout>>,
++    stdin: Mutex<Requests>,
++    /// The server's output, and the part of a line that was read when its reader was stopped.
++    stdout: Mutex<(BufReader<ChildStdout>, Vec<u8>)>,
++    /// One request at a time, as each skips the answers to others.
++    turn: Mutex<()>,
++    unanswered: Unanswered,
+     child: Mutex<Child>,
+     next_id: AtomicU64,
+ }
+ 
++/// The requests on their way to the server, one line each.
++struct Requests {
++    stdin: ChildStdin,
++    line: Vec<u8>,
++    sent: usize,
++    /// The number of the request in `line`.
++    id: Option<u64>,
++}
++
++/// The numbers of the requests that the server got, or is getting, and hasn't answered.
++type Unanswered = std::sync::Mutex<BTreeSet<u64>>;
++
++fn numbers(unanswered: &Unanswered) -> std::sync::MutexGuard<'_, BTreeSet<u64>> {
++    unanswered.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
++}
++
++impl Requests {
++    /// Sends one line. When a stopped turn drops this halfway, the next request first sends the rest of the line: the server would read
++    /// the two as one otherwise. A line of which nothing was sent is given up.
++    async fn send(&mut self, id: Option<u64>, request: String, unanswered: &Unanswered) -> std::io::Result<()> {
++        if self.sent > 0 {
++            self.send_rest().await?;
++        } else if let Some(given_up) = self.id.take() {
++            numbers(unanswered).remove(&given_up);
++        }
++        numbers(unanswered).extend(id);
++        self.id = id;
++        self.line = request.into_bytes();
++        self.line.push(b'\n');
++        self.send_rest().await?;
++        self.stdin.flush().await
++    }
++
++    async fn send_rest(&mut self) -> std::io::Result<()> {
++        while self.sent < self.line.len() {
++            match self.stdin.write(&self.line[self.sent..]).await? {
++                0 => return Err(std::io::ErrorKind::WriteZero.into()),
++                sent => self.sent += sent,
++            }
++        }
++        self.line.clear();
++        self.sent = 0;
++        self.id = None;
++        Ok(())
++    }
++}
++
+ impl StdioTransport {
+     /// Spawn a child process and return the transport
+     pub async fn spawn(command: &str, args: &[String], env: &HashMap<String, String>) -> Result<Self, McpError> {
+@@ -42,8 +94,15 @@ impl StdioTransport {
+             .ok_or_else(|| McpError::Transport("Failed to capture child stdout".into()))?;
+ 
+         Ok(Self {
+-            stdin: Mutex::new(BufWriter::new(stdin)),
+-            stdout: Mutex::new(BufReader::new(stdout)),
++            stdin: Mutex::new(Requests {
++                stdin,
++                line: Vec::new(),
++                sent: 0,
++                id: None,
++            }),
++            stdout: Mutex::new((BufReader::new(stdout), Vec::new())),
++            turn: Mutex::new(()),
++            unanswered: Unanswered::default(),
+             child: Mutex::new(child),
+             next_id: AtomicU64::new(1),
+         })
+@@ -59,46 +118,61 @@ impl StdioTransport {
+         let json =
+             serde_json::to_string(req).map_err(|e| McpError::Transport(format!("JSON serialize error: {}", e)))?;
+ 
+-        let mut stdin = self.stdin.lock().await;
+-        stdin
+-            .write_all(json.as_bytes())
++        self.stdin
++            .lock()
+             .await
+-            .map_err(|e| McpError::Transport(format!("Write to stdin failed: {}", e)))?;
+-        stdin
+-            .write_all(b"\n")
++            .send(req.id, json, &self.unanswered)
+             .await
+-            .map_err(|e| McpError::Transport(format!("Write newline failed: {}", e)))?;
+-        stdin
+-            .flush()
+-            .await
+-            .map_err(|e| McpError::Transport(format!("Flush stdin failed: {}", e)))?;
+-        Ok(())
++            .map_err(|e| McpError::Transport(format!("Write to stdin failed: {}", e)))
+     }
+ 
+-    /// Read a single JSON-RPC response from stdout
+-    async fn read_response(&self) -> Result<JsonRpcResponse, McpError> {
++    /// Read the answer to the request `id` from stdout.
++    ///
++    /// A stopped turn leaves its call's answer in the pipe, or half a line of it. What isn't an answer to this request is skipped, or the
++    /// next call would get the stopped one's result.
++    async fn read_response(&self, id: Option<u64>) -> Result<JsonRpcResponse, McpError> {
+         let mut stdout = self.stdout.lock().await;
+-        let mut line = String::new();
++        let (reader, line) = &mut *stdout;
+ 
+-        // Read lines until we get a non-empty one (skip blank lines)
+         loop {
+-            line.clear();
+-            let bytes_read = stdout
+-                .read_line(&mut line)
++            // Unlike `read_line`, this keeps what it has read when it is dropped.
++            let bytes_read = reader
++                .read_until(b'\n', line)
+                 .await
+                 .map_err(|e| McpError::Transport(format!("Read from stdout failed: {}", e)))?;
+ 
+-            if bytes_read == 0 {
++            if bytes_read == 0 && line.is_empty() {
+                 return Err(McpError::Transport("Child process stdout closed".into()));
+             }
+ 
+-            let trimmed = line.trim();
+-            if !trimmed.is_empty() {
+-                let response: JsonRpcResponse = serde_json::from_str(trimmed).map_err(|e| {
+-                    McpError::Transport(format!("Failed to parse JSON-RPC response: {} — raw: {}", e, trimmed))
+-                })?;
++            let whole = std::mem::take(line);
++            let whole = String::from_utf8_lossy(&whole);
++            let trimmed = whole.trim();
++            if trimmed.is_empty() {
++                continue;
++            }
++            let unreadable =
++                |e| McpError::Transport(format!("Failed to parse JSON-RPC response: {} — raw: {}", e, trimmed));
++            let message: Value = serde_json::from_str(trimmed).map_err(unreadable)?;
++            // The server's own requests have numbers too, and its notifications have none.
++            if message.get("method").is_some() {
++                tracing::debug!(target: "aion_mcp", waiting_for = ?id, "skipped a message that answers no request");
++                continue;
++            }
++            let response: JsonRpcResponse = serde_json::from_value(message).map_err(unreadable)?;
++            let answered = match response.id {
++                Some(answered) => {
++                    numbers(&self.unanswered).remove(&answered);
++                    Some(answered)
++                }
++                // An error without a number is about a request the server couldn't read: the first one it hasn't answered.
++                None if response.error.is_some() => numbers(&self.unanswered).pop_first(),
++                None => None,
++            };
++            if answered == id {
+                 return Ok(response);
+             }
++            tracing::debug!(target: "aion_mcp", ?answered, waiting_for = ?id, "skipped a message that answers another request");
+         }
+     }
+ }
+@@ -106,8 +180,9 @@ impl StdioTransport {
+ #[async_trait]
+ impl McpTransport for StdioTransport {
+     async fn request(&self, req: &JsonRpcRequest) -> Result<JsonRpcResponse, McpError> {
+-        self.send(req).await?;
+-        let response = self.read_response().await?;
++        let _turn = self.turn.lock().await;
++        // Both at once: a server that is still writing the large answer to a stopped call reads nothing until somebody takes it.
++        let ((), response) = tokio::try_join!(self.send(req), self.read_response(req.id))?;
+ 
+         // Check for JSON-RPC error in response
+         if let Some(err) = &response.error {
+diff --git a/crates/aion-mcp/tests/stdio_stop_test.rs b/crates/aion-mcp/tests/stdio_stop_test.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..2d3e54d0e5f8a453d692c1e07d745f74ec6a0cae
+--- /dev/null
++++ b/crates/aion-mcp/tests/stdio_stop_test.rs
+@@ -0,0 +1,166 @@
++//! After a stopped call, the next call to an MCP server started by aionrs gets its own answer.
++
++use std::collections::HashMap;
++use std::path::Path;
++use std::time::Duration;
++
++use aion_mcp::protocol::JsonRpcRequest;
++use aion_mcp::transport::McpTransport;
++use aion_mcp::transport::stdio::StdioTransport;
++use serde_json::{Value, json};
++use tokio::time::{sleep, timeout};
++
++async fn start(windows: String, unix: String) -> StdioTransport {
++    let (program, args) = if cfg!(windows) {
++        (
++            "powershell",
++            ["-NoProfile", "-Command", &windows].map(String::from).to_vec(),
++        )
++    } else {
++        ("sh", ["-c", &unix].map(String::from).to_vec())
++    };
++    StdioTransport::spawn(program, &args, &HashMap::new()).await.unwrap()
++}
++
++fn call(id: u64, arguments: &str) -> JsonRpcRequest {
++    JsonRpcRequest::new(id, "tools/call", Some(json!({ "arguments": arguments })))
++}
++
++async fn answer(mcp: &StdioTransport, id: u64) -> Value {
++    let answer = timeout(Duration::from_secs(30), mcp.request(&call(id, "")))
++        .await
++        .expect("the server answers")
++        .unwrap();
++    assert_eq!(answer.id, Some(id));
++    answer.result.unwrap()
++}
++
++/// Reads two requests. Answers the first in two halves, two seconds apart, and the second after a notification. Makes the file `half` once
++/// the first half is out.
++async fn halves(half: &Path) -> StdioTransport {
++    let (first, rest) = (r#"{"jsonrpc":"2.0","id":11,"#, r#""result":"first"}"#);
++    let note = r#"{"jsonrpc":"2.0","method":"notifications/progress"}"#;
++    let second = r#"{"jsonrpc":"2.0","id":12,"result":"second"}"#;
++    let half = half.display();
++    start(
++        format!(
++            "$in = [Console]::In; $out = [Console]::Out; $null = $in.ReadLine(); $out.Write('{first}'); $out.Flush(); \
++             [IO.File]::WriteAllText('{half}', 'x'); Start-Sleep 2; $out.WriteLine('{rest}'); $null = $in.ReadLine(); \
++             $out.WriteLine('{note}'); $out.WriteLine('{second}')"
++        ),
++        format!(
++            "read a; printf '%s' '{first}'; echo x > '{half}'; sleep 2; echo '{rest}'; read b; echo '{note}'; echo '{second}'"
++        ),
++    )
++    .await
++}
++
++#[tokio::test]
++async fn a_call_after_an_answered_one_gets_its_own_answer() {
++    let dir = tempfile::tempdir().unwrap();
++    let mcp = halves(&dir.path().join("half")).await;
++    assert_eq!(answer(&mcp, 11).await, "first");
++    assert_eq!(answer(&mcp, 12).await, "second");
++}
++
++#[tokio::test]
++async fn a_call_after_one_stopped_in_its_answer_gets_its_own_answer() {
++    let dir = tempfile::tempdir().unwrap();
++    let half = dir.path().join("half");
++    let mcp = halves(&half).await;
++    tokio::select! {
++        _ = answer(&mcp, 11) => panic!("answered before the stop"),
++        _ = async {
++            while !half.exists() {
++                sleep(Duration::from_millis(20)).await;
++            }
++            sleep(Duration::from_millis(500)).await;
++        } => {}
++    }
++    assert_eq!(answer(&mcp, 12).await, "second");
++}
++
++/// The server reads nothing for a while, so the first request is stopped with only a part of its line sent.
++#[tokio::test]
++async fn a_call_after_one_stopped_in_its_request_is_a_line_of_its_own() {
++    let second = r#"{"jsonrpc":"2.0","id":12,"result":"second"}"#;
++    let mcp = start(
++        format!(
++            "Start-Sleep 3; $null = [Console]::In.ReadLine(); $null = [Console]::In.ReadLine(); [Console]::Out.WriteLine('{second}')"
++        ),
++        format!("sleep 3; head -n 2 > /dev/null; echo '{second}'"),
++    )
++    .await;
++    let large = "x".repeat(5_000_000);
++    let first = timeout(Duration::from_secs(1), mcp.request(&call(11, &large))).await;
++    assert!(first.is_err(), "stopped on its way");
++    assert_eq!(answer(&mcp, 12).await, "second");
++}
++
++/// Stopped before the server answers. The server then reads nothing until its answer has been taken, and the next request is large too.
++#[tokio::test]
++async fn a_large_call_after_a_stopped_one_with_a_large_answer_gets_its_own_answer() {
++    let (first, end) = (r#"{"jsonrpc":"2.0","id":11,"result":""#, r#""}"#);
++    let second = r#"{"jsonrpc":"2.0","id":12,"result":"second"}"#;
++    let mcp = start(
++        format!(
++            "$in = [Console]::In; $out = [Console]::Out; $null = $in.ReadLine(); Start-Sleep 2; \
++             $out.WriteLine('{first}' + ('x' * 1000000) + '{end}'); $null = $in.ReadLine(); $out.WriteLine('{second}')"
++        ),
++        format!(
++            "head -n 1 > /dev/null; sleep 2; printf '%s' '{first}'; head -c 1000000 /dev/zero | tr '\\0' x; echo '{end}'; \
++             head -n 1 > /dev/null; echo '{second}'"
++        ),
++    )
++    .await;
++    let stopped = timeout(Duration::from_secs(1), mcp.request(&call(11, ""))).await;
++    assert!(stopped.is_err(), "stopped before its answer");
++    let large = call(12, &"x".repeat(1_000_000));
++    let answer = timeout(Duration::from_secs(30), mcp.request(&large)).await;
++    assert_eq!(answer.expect("the server answers").unwrap().result.unwrap(), "second");
++}
++
++/// A server numbers its own requests as it likes, also like ours.
++#[tokio::test]
++async fn a_request_from_the_server_is_no_answer() {
++    let lines = [
++        r#"{"jsonrpc":"2.0","id":12,"method":"ping"}"#,
++        r#"{"jsonrpc":"2.0","id":"srv-1","method":"ping"}"#,
++        r#"{"jsonrpc":"2.0","id":12,"result":"second"}"#,
++    ];
++    let mcp = start(
++        format!(
++            "$null = [Console]::In.ReadLine(); {}",
++            lines
++                .map(|line| format!("[Console]::Out.WriteLine('{line}')"))
++                .join("; ")
++        ),
++        format!("read a; {}", lines.map(|line| format!("echo '{line}'")).join("; ")),
++    )
++    .await;
++    assert_eq!(answer(&mcp, 12).await, "second");
++}
++
++/// A server that couldn't read a request can't tell its number.
++#[tokio::test]
++async fn an_error_about_a_stopped_call_isnt_the_next_ones() {
++    let error = r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"unreadable"}}"#;
++    let second = r#"{"jsonrpc":"2.0","id":12,"result":"second"}"#;
++    let mcp = start(
++        format!(
++            "$in = [Console]::In; $out = [Console]::Out; $null = $in.ReadLine(); Start-Sleep 2; $out.WriteLine('{error}'); \
++             $null = $in.ReadLine(); $out.WriteLine('{second}'); $null = $in.ReadLine(); $out.WriteLine('{error}')"
++        ),
++        format!("read a; sleep 2; echo '{error}'; read b; echo '{second}'; read c; echo '{error}'"),
++    )
++    .await;
++    let stopped = timeout(Duration::from_secs(1), mcp.request(&call(11, ""))).await;
++    assert!(stopped.is_err(), "stopped before its answer");
++    assert_eq!(answer(&mcp, 12).await, "second");
++    let own = timeout(Duration::from_secs(30), mcp.request(&call(13, ""))).await;
++    let own = own.expect("the server answers").unwrap_err().to_string();
++    assert!(
++        own.contains("unreadable"),
++        "with no other call open it's about this one: {own}"
++    );
++}
+diff --git a/crates/aion-process/src/runner.rs b/crates/aion-process/src/runner.rs
+index d6eb015c567b8441bcfcbb1bb78ead00c7b4adf6..ea2e626bb11181e5cd1edd4fb4bcf42977d856a2 100644
+--- a/crates/aion-process/src/runner.rs
++++ b/crates/aion-process/src/runner.rs
+@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
+ use std::time::Duration;
+ 
+ use tokio::io::{AsyncRead, AsyncReadExt};
+-use tokio::process::Command;
++use tokio::process::{Child, Command};
+ use tokio::task::JoinHandle;
+ 
+ use crate::containment::ChildContainment;
+@@ -48,6 +48,13 @@ impl CommandRunner {
+         let mut child = self.command.spawn()?;
+         let child_id = child.id();
+         let containment = ChildContainment::attach(&mut child)?;
++        let mut running = RunningCommand {
++            child,
++            child_id,
++            containment,
++            ended: false,
++        };
++        let child = &mut running.child;
+         let stdout = Arc::new(Mutex::new(Vec::new()));
+         let stderr = Arc::new(Mutex::new(Vec::new()));
+ 
+@@ -67,6 +74,8 @@ impl CommandRunner {
+                     drain_reader_with_result(stdout_reader, self.post_process_drain),
+                     drain_reader_with_result(stderr_reader, self.post_process_drain)
+                 );
++                // What the command left in the background goes on from here.
++                running.ended = true;
+                 stdout_result?;
+                 stderr_result?;
+ 
+@@ -78,8 +87,9 @@ impl CommandRunner {
+                 })
+             }
+             Err(_) => {
+-                containment.terminate(&mut child, child_id)?;
+-                if let Ok(status) = tokio::time::timeout(self.post_process_drain, child.wait()).await {
++                running.terminate()?;
++                running.ended = true;
++                if let Ok(status) = tokio::time::timeout(self.post_process_drain, running.child.wait()).await {
+                     status?;
+                 }
+                 tokio::join!(
+@@ -98,6 +108,29 @@ impl CommandRunner {
+     }
+ }
+ 
++/// A started command. Dropped before the command ended, as when the host stops a turn, it ends the command and everything the command
++/// started. `kill_on_drop` alone would end the shell and leave its programs running.
++struct RunningCommand {
++    child: Child,
++    child_id: Option<u32>,
++    containment: ChildContainment,
++    ended: bool,
++}
++
++impl RunningCommand {
++    fn terminate(&mut self) -> Result<()> {
++        self.containment.terminate(&mut self.child, self.child_id)
++    }
++}
++
++impl Drop for RunningCommand {
++    fn drop(&mut self) {
++        if !self.ended {
++            let _ = self.terminate();
++        }
++    }
++}
++
+ #[derive(Debug, Clone, PartialEq, Eq)]
+ pub struct CommandResult {
+     pub exit_code: Option<i32>,
+diff --git a/crates/aion-process/src/runner_test.rs b/crates/aion-process/src/runner_test.rs
+index e136572533a6d0778e6c8ba3bcdd489e955e4e8d..9bd4ebee72277872db5d40b785d40f9e1a7faa23 100644
+--- a/crates/aion-process/src/runner_test.rs
++++ b/crates/aion-process/src/runner_test.rs
+@@ -167,6 +167,45 @@ mod tests {
+         terminate_process(sleep_pid);
+     }
+ 
++    /// What it left in the background keeps the output open, so the call isn't over yet.
++    #[tokio::test]
++    async fn a_command_stopped_while_its_output_is_read_ends_what_it_started() {
++        let name = format!("aion-process-{}-marks.txt", std::process::id());
++        let marks = std::env::temp_dir().join(name);
++        let _ = std::fs::remove_file(&marks);
++        let file = marks.display();
++        #[cfg(windows)]
++        let script = format!(
++            "$go = \"1..150 | ForEach-Object {{ [IO.File]::AppendAllText('{file}', 'x'); Start-Sleep -Milliseconds 100 }}\"; \
++             Start-Process powershell -NoNewWindow -ArgumentList '-NoProfile', '-Command', $go"
++        );
++        #[cfg(not(windows))]
++        let script = format!("(for i in $(seq 150); do printf x >> '{file}'; sleep 0.1; done) &");
++        let written = || std::fs::metadata(&marks).map_or(0, |file| file.len());
++
++        let mut run = Box::pin(
++            CommandRunner::new(shell_command(&script))
++                .post_process_drain(Duration::from_secs(60))
++                .run(),
++        );
++        for _ in 0..300 {
++            let over = tokio::time::timeout(Duration::from_millis(100), &mut run).await;
++            assert!(over.is_err(), "its output is still open");
++            // By then the shell itself has ended.
++            if written() > 15 {
++                break;
++            }
++        }
++        assert!(written() > 15, "the program was started");
++        drop(run);
++        tokio::time::sleep(Duration::from_millis(500)).await;
++        let before = written();
++        tokio::time::sleep(Duration::from_secs(1)).await;
++        let after = written();
++        let _ = std::fs::remove_file(&marks);
++        assert_eq!(before, after, "it went on after the stop");
++    }
++
+     #[cfg(windows)]
+     fn shell_command(script: &str) -> Command {
+         let mut command = Command::new("powershell");
+diff --git a/crates/aion-protocol/src/approval.rs b/crates/aion-protocol/src/approval.rs
+index 79e19fac8977c667bbbbce7859d251599079d3a4..062a616dbd8ed13a3d60356429836b6ebed1e560 100644
+--- a/crates/aion-protocol/src/approval.rs
++++ b/crates/aion-protocol/src/approval.rs
+@@ -2,7 +2,7 @@ use std::collections::HashMap;
+ use std::collections::HashSet;
+ use std::sync::Mutex;
+ 
+-use tokio::sync::oneshot;
++use tokio::sync::{Notify, oneshot};
+ 
+ use crate::commands::{ApprovalScope, SessionMode};
+ use crate::events::ToolCategory;
+@@ -30,6 +30,7 @@ pub struct ToolApprovalManager {
+     pending: Mutex<HashMap<String, PendingApproval>>,
+     auto_approved: Mutex<HashSet<String>>,
+     session_mode: Mutex<SessionMode>,
++    mode_changed: Notify,
+ }
+ 
+ impl ToolApprovalManager {
+@@ -38,6 +39,7 @@ impl ToolApprovalManager {
+             pending: Mutex::new(HashMap::new()),
+             auto_approved: Mutex::new(HashSet::new()),
+             session_mode: Mutex::new(SessionMode::Default),
++            mode_changed: Notify::new(),
+         }
+     }
+ 
+@@ -109,11 +111,26 @@ impl ToolApprovalManager {
+             .unwrap_or(false)
+     }
+ 
++    /// Waits until the session's mode is one that asks.
++    pub async fn until_it_asks(&self) {
++        loop {
++            let changed = self.mode_changed.notified();
++            tokio::pin!(changed);
++            // From here on no change is missed, not even one before the wait.
++            changed.as_mut().enable();
++            if !self.approves_everything() {
++                return;
++            }
++            changed.await;
++        }
++    }
++
+     /// Set the session approval mode. Takes effect immediately.
+     pub fn set_mode(&self, mode: SessionMode) {
+         if let Ok(mut current) = self.session_mode.lock() {
+             *current = mode;
+         }
++        self.mode_changed.notify_waiters();
+     }
+ 
+     /// Return the current session mode as a string for capability reporting.
+diff --git a/crates/aion-tools/Cargo.toml b/crates/aion-tools/Cargo.toml
+index afaecf13e13773d90c1bd850eb349429fae7939a..6013913082de68af76c6344424aeb94b1bf1ca6c 100644
+--- a/crates/aion-tools/Cargo.toml
++++ b/crates/aion-tools/Cargo.toml
+@@ -26,3 +26,8 @@ workspace-hack.workspace = true
+ 
+ [dev-dependencies]
+ tempfile.workspace = true
++
++# Its program plays ripgrep as well.
++[[test]]
++name = "grep_stop_test"
++harness = false
+diff --git a/crates/aion-tools/src/grep.rs b/crates/aion-tools/src/grep.rs
+index 86bee0a44648f2a734ebdbc398120519a2300cb6..686def7ab5820479343224bcd9f21c2f4ce25b30 100644
+--- a/crates/aion-tools/src/grep.rs
++++ b/crates/aion-tools/src/grep.rs
+@@ -124,8 +124,9 @@ fn ripgrep_args<'a>(pattern: &'a str, path: &'a str, glob: Option<&'a str>, case
+     args
+ }
+ 
++/// A stopped turn drops this future, and its search ends with it.
+ async fn search(mut cmd: Command) -> std::io::Result<std::process::Output> {
+-    cmd.output().await
++    cmd.kill_on_drop(true).output().await
+ }
+ 
+ async fn try_ripgrep(
+diff --git a/crates/aion-tools/src/tool.rs b/crates/aion-tools/src/tool.rs
+index 67dbee32c1545edc6b4fe46fa4720495b85a0d68..a66ad8935273a198e4e12c65de6ce45670bc40f2 100644
+--- a/crates/aion-tools/src/tool.rs
++++ b/crates/aion-tools/src/tool.rs
+@@ -118,6 +118,12 @@ pub trait Tool: Send + Sync {
+         false
+     }
+ 
++    /// Whether this call starts agents that call their own tools without asking anybody.
++    /// Such a call only runs while the session itself asks about nothing.
++    fn starts_unasked_agents(&self, _input: &Value) -> bool {
++        false
++    }
++
+     /// What this call would run or free without a further question. With any of it, the call is approved like a command, and the user sees
+     /// it all.
+     fn unasked(&self, _input: &Value) -> Unasked {
+diff --git a/crates/aion-tools/tests/grep_stop_test.rs b/crates/aion-tools/tests/grep_stop_test.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..8273f21ab1d8d455bc8f56e4f54ba14b07fae7b8
+--- /dev/null
++++ b/crates/aion-tools/tests/grep_stop_test.rs
+@@ -0,0 +1,83 @@
++//! A stopped Grep ends its search. The test program puts a copy of itself on the PATH as `rg`: a search that takes long and leaves a mark
++//! every 100 ms.
++
++use std::path::Path;
++use std::process::Command;
++use std::time::Duration;
++
++use aion_tools::Tool;
++use aion_tools::grep::GrepTool;
++use serde_json::json;
++
++const MARKS: &str = "GREP_STOP_TEST_MARKS";
++
++fn main() {
++    // cargo-nextest asks for the names of the tests first.
++    if std::env::args().any(|arg| arg == "--list") {
++        if !std::env::args().any(|arg| arg == "--ignored") {
++            println!("a_stopped_grep_ends_its_search: test");
++        }
++        return;
++    }
++    let this = std::env::current_exe().unwrap();
++    if this.file_stem().is_some_and(|name| name == "rg") {
++        search();
++    } else if let Some(marks) = std::env::var_os(MARKS) {
++        tokio::runtime::Runtime::new()
++            .unwrap()
++            .block_on(stop_a_search(Path::new(&marks)));
++    } else {
++        let dir = tempfile::tempdir().unwrap();
++        let rg = dir.path().join(if cfg!(windows) { "rg.exe" } else { "rg" });
++        std::fs::copy(&this, &rg).unwrap();
++        let mut path = vec![dir.path().to_path_buf()];
++        path.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()));
++        let status = Command::new(&this)
++            .env("PATH", std::env::join_paths(path).unwrap())
++            .env(MARKS, dir.path().join("marks"))
++            .status()
++            .unwrap();
++        assert!(status.success(), "a stopped Grep went on searching");
++        println!("test a_stopped_grep_ends_its_search ... ok");
++    }
++}
++
++fn search() {
++    use std::io::Write;
++    let marks = std::env::var_os(MARKS).unwrap();
++    for _ in 0..50 {
++        let mut file = std::fs::OpenOptions::new()
++            .create(true)
++            .append(true)
++            .open(&marks)
++            .unwrap();
++        file.write_all(b"x").unwrap();
++        std::thread::sleep(Duration::from_millis(100));
++    }
++}
++
++async fn stop_a_search(marks: &Path) {
++    let count = || std::fs::metadata(marks).map_or(0, |file| file.len());
++    let grep = GrepTool::new(std::env::temp_dir());
++    let mut search = grep.execute(json!({ "pattern": "x" }));
++    for _ in 0..600 {
++        assert!(
++            tokio::time::timeout(Duration::from_millis(50), &mut search)
++                .await
++                .is_err(),
++            "it searches"
++        );
++        if count() > 2 {
++            break;
++        }
++    }
++    assert!(count() > 2, "the copy was started as rg and still searches");
++    drop(search);
++    tokio::time::sleep(Duration::from_millis(500)).await;
++    let before = count();
++    tokio::time::sleep(Duration::from_secs(1)).await;
++    let went_on = count() > before;
++    // it ends by itself; its folder can't be removed before
++    std::thread::sleep(Duration::from_secs(if went_on { 5 } else { 0 }));
++    assert!(!went_on);
++}

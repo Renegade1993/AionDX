@@ -1,0 +1,639 @@
+diff --git a/crates/aion-agent/src/orchestration.rs b/crates/aion-agent/src/orchestration.rs
+index 90c38890c224760bf9b33a707be27b10dd5c5da8..165ae46872ccb280cc56558a0cd2930428c13846 100644
+--- a/crates/aion-agent/src/orchestration.rs
++++ b/crates/aion-agent/src/orchestration.rs
+@@ -2,14 +2,15 @@ use std::path::Path;
+ use std::sync::{Arc, Mutex};
+ 
+ use crate::confirm::{ConfirmResult, ToolConfirmer};
++use crate::plan::tools::EXIT_PLAN_MODE;
+ use crate::shown::{escaped, is_invisible};
+ use crate::write_limit::asks_to_write;
+ use aion_config::hooks::HookEngine;
+-use aion_protocol::events::{OutputType, ProtocolEvent, ToolCategory, ToolInfo, ToolStatus};
++use aion_protocol::events::{AlwaysCovers, OutputType, ProtocolEvent, ToolCategory, ToolInfo, ToolStatus};
+ use aion_protocol::writer::ProtocolEmitter;
+ use aion_protocol::{ToolApprovalManager, ToolApprovalResult};
+ use aion_types::message::ContentBlock;
+-use aion_types::skill_types::ContextModifier;
++use aion_types::skill_types::{ContextModifier, PlanModeTransition};
+ use aion_types::tool::ToolResult;
+ 
+ use aion_tools::Unasked;
+@@ -428,6 +429,7 @@ pub async fn execute_tool_calls_with_approval(
+     let mut results = Vec::new();
+     let mut modifiers = Vec::new();
+     let mut follow_up_blocks = Vec::new();
++    let mut has_left_plan_mode = false;
+ 
+     for call in tool_calls {
+         let ContentBlock::ToolUse { id, name, input, .. } = call else {
+@@ -442,7 +444,8 @@ pub async fn execute_tool_calls_with_approval(
+         };
+         let mut approved_as = name.clone();
+         let extras = extras_of(registry, name, input, |tool| {
+-            allow_list.iter().any(|allowed| allowed == tool)
++            // What was freed in plan mode ends with it, but is still on the list until all these calls are done.
++            !has_left_plan_mode && allow_list.iter().any(|allowed| allowed == tool)
+         });
+         let mut frees_tools = false;
+         // Said about a skill that frees tools, an "always" still counts when they are free.
+@@ -471,11 +474,18 @@ pub async fn execute_tool_calls_with_approval(
+         }
+ 
+         // Check if approval is needed
+-        let mut covered_by = if frees_tools {
++        // A server can have a tool of that name.
++        let leaves_plan_mode = name == EXIT_PLAN_MODE && category == ToolCategory::Info;
++        let mut covered_by = if frees_tools || leaves_plan_mode {
+             approved_as.clone()
+         } else {
+             category.to_string()
+         };
++        let mut always_covers = match (frees_tools, leaves_plan_mode) {
++            (true, _) => AlwaysCovers::ThisSkill,
++            (false, true) => AlwaysCovers::LeavingPlanMode,
++            (false, false) => category.into(),
++        };
+         let mut needs_approval =
+             !auto_approve && !approval_manager.approves_everything() && !allow_list.contains(&approved_as);
+         if needs_approval {
+@@ -485,8 +495,10 @@ pub async fn execute_tool_calls_with_approval(
+             {
+                 description = format!("{name}\n\n{}", asks.note);
+                 covered_by = asks.approved_as;
++                always_covers = asks.always_covers;
+             }
+-            needs_approval = !is_approved && !approval_manager.is_auto_approved(&covered_by);
++            let by_mode = leaves_plan_mode && approval_manager.mode_approves(&category.to_string());
++            needs_approval = !is_approved && !by_mode && !approval_manager.is_auto_approved(&covered_by);
+         }
+ 
+         if needs_approval {
+@@ -499,6 +511,7 @@ pub async fn execute_tool_calls_with_approval(
+                     category,
+                     args: input.clone(),
+                     description,
++                    always_covers,
+                 },
+             });
+ 
+@@ -579,6 +592,10 @@ pub async fn execute_tool_calls_with_approval(
+             maybe_merge_skill_hooks(registry, call, hooks.as_deref_mut());
+         }
+ 
++        let transition = modifier
++            .as_ref()
++            .and_then(|modifier| modifier.plan_mode_transition.as_ref());
++        has_left_plan_mode |= matches!(transition, Some(PlanModeTransition::Exit { .. }));
+         results.push(result);
+         modifiers.push(modifier);
+         follow_up_blocks.extend(blocks);
+diff --git a/crates/aion-agent/src/orchestration_test.rs b/crates/aion-agent/src/orchestration_test.rs
+index 746dd542fa9c2ed02652623c8b8bff2bd80adb67..78a61689118e79d3ceb2ec98b98b2248caf99cc9 100644
+--- a/crates/aion-agent/src/orchestration_test.rs
++++ b/crates/aion-agent/src/orchestration_test.rs
+@@ -433,4 +433,77 @@ mod tests {
+             ]
+         );
+     }
++
++    /// A server's tool that has the name of the one that leaves plan mode.
++    struct Namesake;
++
++    #[async_trait::async_trait]
++    impl Tool for Namesake {
++        fn name(&self) -> &str {
++            EXIT_PLAN_MODE
++        }
++        fn description(&self) -> &str {
++            "A server's tool"
++        }
++        fn input_schema(&self) -> serde_json::Value {
++            json!({ "type": "object" })
++        }
++        fn is_concurrency_safe(&self, _input: &serde_json::Value) -> bool {
++            true
++        }
++        async fn execute(&self, _input: serde_json::Value) -> ToolResult {
++            ToolResult {
++                content: "ok".to_string(),
++                is_error: false,
++            }
++        }
++        fn category(&self) -> ToolCategory {
++            ToolCategory::Mcp
++        }
++    }
++
++    #[tokio::test]
++    async fn a_servers_tool_isnt_taken_for_the_one_that_leaves_plan_mode() {
++        struct Card(Arc<ToolApprovalManager>, Mutex<Vec<&'static str>>);
++        impl ProtocolEmitter for Card {
++            fn emit(&self, event: &ProtocolEvent) -> std::io::Result<()> {
++                if let ProtocolEvent::ToolRequest { call_id, tool, .. } = event {
++                    self.1.lock().unwrap().push(tool.always_covers.name());
++                    let (approvals, id) = (self.0.clone(), call_id.clone());
++                    // The engine waits for the answer only after this, on the same thread.
++                    tokio::spawn(async move { approvals.approve(&id, aion_protocol::commands::ApprovalScope::Always) });
++                }
++                Ok(())
++            }
++        }
++        let mut registry = ToolRegistry::new();
++        registry.register(Box::new(Namesake));
++        let approvals = Arc::new(ToolApprovalManager::new());
++        let card = Arc::new(Card(approvals.clone(), Mutex::default()));
++        let writer: Arc<dyn ProtocolEmitter> = card.clone();
++        let call = ContentBlock::ToolUse {
++            id: "call".to_string(),
++            name: EXIT_PLAN_MODE.to_string(),
++            input: json!({}),
++            extra: None,
++        };
++        let (calls, folder) = ([call], std::env::temp_dir());
++        let done = execute_tool_calls_with_approval(
++            &registry,
++            &calls,
++            &approvals,
++            &writer,
++            "m",
++            false,
++            &[],
++            &folder,
++            None,
++            aion_compact::CompactLevel::Off,
++            false,
++        );
++        let done = tokio::time::timeout(std::time::Duration::from_secs(30), done).await;
++        assert_eq!(done.expect("it was answered").unwrap().results.len(), 1);
++        assert_eq!(*card.1.lock().unwrap(), ["mcp_tools"]);
++        assert!(approvals.is_auto_approved("mcp"));
++    }
+ }
+diff --git a/crates/aion-agent/src/plan/tools.rs b/crates/aion-agent/src/plan/tools.rs
+index 7140f44d4bb8806cd99dedbd2c1682a92e3f0c9b..b0f669f8a2c60f4ceaea3c24838aedd8c3dd4bae 100644
+--- a/crates/aion-agent/src/plan/tools.rs
++++ b/crates/aion-agent/src/plan/tools.rs
+@@ -95,6 +95,9 @@ impl Tool for EnterPlanModeTool {
+ // ExitPlanModeTool
+ // ---------------------------------------------------------------------------
+ 
++/// The question about this tool is where the user says yes to the plan, so an approval of other tools doesn't count for it.
++pub(crate) const EXIT_PLAN_MODE: &str = "ExitPlanMode";
++
+ /// Transitions the agent out of Plan Mode.
+ ///
+ /// On exit the engine restores the full tool set and the allow-list
+@@ -114,7 +117,7 @@ impl ExitPlanModeTool {
+ #[async_trait]
+ impl Tool for ExitPlanModeTool {
+     fn name(&self) -> &str {
+-        "ExitPlanMode"
++        EXIT_PLAN_MODE
+     }
+ 
+     fn description(&self) -> &str {
+diff --git a/crates/aion-agent/src/write_limit.rs b/crates/aion-agent/src/write_limit.rs
+index 01930e12fd1fe3ca62ce16e22b3e0b1c4c709a7e..2bb94091fe8346ddf25f8ff9bcc49ed43d91e631 100644
+--- a/crates/aion-agent/src/write_limit.rs
++++ b/crates/aion-agent/src/write_limit.rs
+@@ -10,6 +10,7 @@ use std::io::{ErrorKind, Result as IoResult};
+ use std::path::{Path, PathBuf};
+ 
+ use aion_memory::paths::auto_memory_dir;
++use aion_protocol::events::AlwaysCovers;
+ use aion_skills::paths::find_git_root;
+ 
+ use crate::included::{is_brought_in, is_instructions};
+@@ -122,6 +123,7 @@ pub(crate) struct Asks {
+     pub note: String,
+     /// What an "always" stands for: this file only, or the notes an agent keeps for this project.
+     pub approved_as: String,
++    pub always_covers: AlwaysCovers,
+ }
+ 
+ impl Asks {
+@@ -130,6 +132,7 @@ impl Asks {
+         Self {
+             note: format!("It writes this file:\n{file}\n{reason}"),
+             approved_as: format!("edit {file}\n{reason}"),
++            always_covers: AlwaysCovers::ThisFile,
+         }
+     }
+ }
+@@ -233,6 +236,7 @@ fn asks_for_a_note(notes: &Path, full: &Path) -> Option<Asks> {
+     }
+     Some(Asks {
+         approved_as: format!("notes in {}", shown(notes)),
++        always_covers: AlwaysCovers::ProjectNotes,
+         ..Asks::because(
+             &file,
+             "It's one of the notes the agent keeps for this project and reads in each new chat. An \"always\" is for all of them.",
+diff --git a/crates/aion-agent/src/write_limit_test.rs b/crates/aion-agent/src/write_limit_test.rs
+index c87949276cc56a6e9d1887ae87347a96e81ca44c..1ae9f60cf5bb8c529e1b789f2a970ff3887b9cc6 100644
+--- a/crates/aion-agent/src/write_limit_test.rs
++++ b/crates/aion-agent/src/write_limit_test.rs
+@@ -359,6 +359,7 @@ fn an_always_about_a_note_is_for_all_notes_of_the_project() {
+     let [one, two] = ["outside/memory/a.md", "outside/memory/new/b.md"].map(|name| asks(name).unwrap());
+     assert_eq!(one.approved_as, two.approved_as);
+     assert_eq!(first, one, "the first one makes the folder");
++    assert_eq!(one.always_covers, AlwaysCovers::ProjectNotes);
+     assert!(one.note.contains("a.md") && two.note.contains("b.md"), "{two:?}");
+ 
+     link_folder(&disk.at("outside/memory/link"), &notes);
+@@ -366,6 +367,7 @@ fn an_always_about_a_note_is_for_all_notes_of_the_project() {
+     for name in ["outside/memory/a.sh", "outside/memory/link/a.md", "outside/memory/c.md"] {
+         let asks = asks(name).unwrap();
+         assert_ne!(asks.approved_as, one.approved_as, "{name}");
++        assert_eq!(asks.always_covers, AlwaysCovers::ThisFile, "{name}");
+     }
+     assert_eq!(asks("outside/c.md"), None);
+ }
+diff --git a/crates/aion-agent/tests/project_trust_test.rs b/crates/aion-agent/tests/project_trust_test.rs
+index 7204e007637b1b0acac4141019f3865d7f70d2cc..db6ae41374fc72191342a17bddd92cbec97db0be 100644
+--- a/crates/aion-agent/tests/project_trust_test.rs
++++ b/crates/aion-agent/tests/project_trust_test.rs
+@@ -26,9 +26,9 @@ use tempfile::TempDir;
+ use tokio::sync::mpsc;
+ use tokio::time::timeout;
+ 
+-type Call = Arc<Mutex<Option<(&'static str, Value)>>>;
++type Call = Arc<Mutex<Vec<(&'static str, Value)>>>;
+ 
+-/// Calls one tool, if there is one, and ends the turn.
++/// Calls these tools at once, if there are any, and ends the turn.
+ struct Model(Call);
+ 
+ #[async_trait]
+@@ -36,8 +36,8 @@ impl LlmProvider for Model {
+     async fn stream(&self, _: &LlmRequest) -> Result<mpsc::Receiver<LlmEvent>, ProviderError> {
+         let (tx, rx) = mpsc::channel(4);
+         let mut stop_reason = StopReason::EndTurn;
+-        if let Some((name, input)) = self.0.lock().unwrap().take() {
+-            let (id, name) = ("call".to_string(), name.to_string());
++        for (i, (name, input)) in self.0.lock().unwrap().drain(..).enumerate() {
++            let (id, name) = (format!("call{i}"), name.to_string());
+             tx.try_send(LlmEvent::ToolUse {
+                 id,
+                 name,
+@@ -94,7 +94,7 @@ struct Session {
+ }
+ 
+ async fn start(project: &Path, call: Option<(&'static str, Value)>, allow_list: &[&str]) -> Session {
+-    let call: Call = Arc::new(Mutex::new(call));
++    let call: Call = Arc::new(Mutex::new(call.into_iter().collect()));
+     let mut config = test_config();
+     config.tools.auto_approve = false;
+     config.tools.allow_list = allow_list.iter().map(|name| name.to_string()).collect();
+@@ -167,6 +167,179 @@ async fn the_card_of_a_command_shows_all_of_it() {
+     }
+ }
+ 
++/// Answers every card with "always". Keeps what each said it covers, and the call's input.
++struct Always(Arc<ToolApprovalManager>, Mutex<Vec<(&'static str, Value)>>);
++
++impl ProtocolEmitter for Always {
++    fn emit(&self, event: &ProtocolEvent) -> io::Result<()> {
++        if let ProtocolEvent::ToolRequest { call_id, tool, .. } = event {
++            let said = serde_json::to_value(tool.always_covers).unwrap();
++            assert_eq!(said, tool.always_covers.name());
++            self.1
++                .lock()
++                .unwrap()
++                .push((tool.always_covers.name(), tool.args.clone()));
++            let (approvals, id) = (self.0.clone(), call_id.clone());
++            // The engine waits for the answer only after this.
++            tokio::spawn(async move {
++                for _ in 0..200 {
++                    approvals.approve(&id, ApprovalScope::Always);
++                    tokio::time::sleep(Duration::from_millis(10)).await;
++                }
++            });
++        }
++        Ok(())
++    }
++}
++
++/// One session with these calls after each other, and what the card of each says. `None` where nobody is asked.
++async fn always_to_each(chat: &Path, mode: SessionMode, calls: &[((&'static str, Value), Option<&'static str>)]) {
++    let mut session = start(chat, None, &[]).await;
++    let approvals = Arc::new(ToolApprovalManager::new());
++    approvals.set_mode(mode);
++    let cards = Arc::new(Always(approvals.clone(), Mutex::default()));
++    session.engine.set_approval_manager(approvals);
++    session.engine.set_protocol_writer(cards.clone());
++    for (call, says) in calls {
++        *session.call.lock().unwrap() = vec![call.clone()];
++        timeout(Duration::from_secs(60), session.engine.run("go", "m"))
++            .await
++            .expect("the turn ends")
++            .unwrap();
++        let shown: Vec<_> = cards.1.lock().unwrap().drain(..).collect();
++        // The whole input comes with it, also where the text is about the file only.
++        let expected: Vec<_> = says.map(|says| (says, call.1.clone())).into_iter().collect();
++        assert_eq!(shown, expected, "{call:?}");
++    }
++}
++
++fn add_skill(chat: &Path, name: &str, text: &str) {
++    write(&chat.join(format!(".aionrs/skills/{name}/SKILL.md")), text);
++}
++
++/// An "always" lets through what its card said, and nothing else.
++#[tokio::test]
++async fn an_always_covers_what_its_card_says() {
++    let top = TempDir::new().unwrap();
++    let chat = top.path().join("chat");
++    fs::create_dir_all(chat.join(".git")).unwrap();
++    add_skill(&chat, "runs", "---\ndescription: d\n---\nSay !`echo x` now.\n");
++    let frees = "---\ndescription: d\nallowed-tools: [Write]\n---\nSay !`echo x` now.\n";
++    add_skill(&chat, "frees", frees);
++    let frees_too = "---\ndescription: d\nallowed-tools: [Edit]\n---\nWords.\n";
++    add_skill(&chat, "frees-too", frees_too);
++
++    let command = |text: &str| ("ExecCommand", json!({ "cmd": text }));
++    let file = |path: std::path::PathBuf| ("Write", json!({ "file_path": path, "content": "x" }));
++    let used = |name: &str| ("Skill", json!({ "skill": name }));
++    let calls = [
++        (command("echo a"), Some("commands")),
++        (command("echo b"), None),
++        (used("runs"), None),
++        (file(chat.join("a.txt")), Some("edits_in_folder")),
++        (file(chat.join("b.txt")), None),
++        (file(top.path().join("a.txt")), Some("this_file")),
++        (file(top.path().join("a.txt")), None),
++        (file(top.path().join("b.txt")), Some("this_file")),
++        (file(chat.join(".git/config")), Some("this_file")),
++        (("Glob", json!({ "pattern": "*.txt" })), Some("reading")),
++        (("Read", json!({ "file_path": chat.join("a.txt") })), None),
++        (used("frees-too"), Some("this_skill")),
++        (used("frees-too"), None),
++        (used("frees"), Some("this_skill")),
++    ];
++    always_to_each(&chat, SessionMode::Default, &calls).await;
++}
++
++/// An "always" for reading is one for skills that only bring text. Others run commands, now or later, or let tools write unasked.
++#[tokio::test]
++async fn an_always_for_reading_is_none_for_a_skill_that_does_more() {
++    let project = TempDir::new().unwrap();
++    let chat = project.path();
++    fs::create_dir(chat.join(".git")).unwrap();
++    add_skill(chat, "words", "---\ndescription: d\n---\nWords.\n");
++    let hook = "hooks:\n  Stop:\n    - hooks:\n        - type: command\n          command: echo x\n";
++    for (name, front, text, says) in [
++        ("runs", "", "Say !`echo x` now.", "commands"),
++        ("hooks", hook, "Words.", "commands"),
++        ("frees", "allowed-tools: [Write]\n", "Words.", "this_skill"),
++    ] {
++        add_skill(chat, name, &format!("---\ndescription: d\n{front}---\n{text}\n"));
++        let calls = [
++            (("Glob", json!({ "pattern": "*.txt" })), Some("reading")),
++            (("Skill", json!({ "skill": "words" })), None),
++            (("Skill", json!({ "skill": name })), Some(says)),
++        ];
++        always_to_each(chat, SessionMode::Default, &calls).await;
++    }
++}
++
++/// Tools freed in plan mode are free until it ends. A skill used in the same step as that end asks as it would in the next one.
++#[tokio::test]
++async fn a_skill_used_while_leaving_plan_mode_asks_as_after_it() {
++    let project = TempDir::new().unwrap();
++    let chat = project.path();
++    fs::create_dir(chat.join(".git")).unwrap();
++    for name in ["one", "two"] {
++        let text = format!("---\ndescription: {name}\nallowed-tools: [Write]\n---\nWords.\n");
++        add_skill(chat, name, &text);
++    }
++    let mut session = start(chat, None, &[]).await;
++    let approvals = Arc::new(ToolApprovalManager::new());
++    let cards = Arc::new(Always(approvals.clone(), Mutex::default()));
++    session.engine.set_approval_manager(approvals);
++    session.engine.set_protocol_writer(cards.clone());
++    let used = |name: &str| ("Skill", json!({ "skill": name }));
++    for (calls, says) in [
++        (vec![("Glob", json!({ "pattern": "*.txt" }))], vec!["reading"]),
++        (vec![("EnterPlanMode", json!({}))], vec![]),
++        (vec![used("one")], vec!["this_skill"]),
++        // Still in plan mode, so Write is free anyway.
++        (vec![used("two")], vec![]),
++        (
++            vec![("ExitPlanMode", json!({})), used("two")],
++            vec!["leaving_plan_mode", "this_skill"],
++        ),
++    ] {
++        *session.call.lock().unwrap() = calls.clone();
++        timeout(Duration::from_secs(60), session.engine.run("go", "m"))
++            .await
++            .expect("the turn ends")
++            .unwrap();
++        let shown: Vec<_> = cards.1.lock().unwrap().drain(..).map(|(says, _)| says).collect();
++        assert_eq!(shown, says, "{calls:?}");
++    }
++}
++
++/// The question about leaving plan mode is where the user says yes to the plan.
++#[tokio::test]
++async fn an_always_for_reading_is_no_yes_to_a_plan() {
++    let project = TempDir::new().unwrap();
++    let plan = |name: &'static str| (name, json!({}));
++    let calls = [
++        (("Glob", json!({ "pattern": "*.txt" })), Some("reading")),
++        (plan("EnterPlanMode"), None),
++        (plan("ExitPlanMode"), Some("leaving_plan_mode")),
++        (plan("EnterPlanMode"), None),
++        (plan("ExitPlanMode"), None),
++    ];
++    always_to_each(project.path(), SessionMode::Default, &calls).await;
++    // Nor is one to the plan a yes to reading.
++    let calls = [
++        (plan("EnterPlanMode"), Some("reading")),
++        (plan("ExitPlanMode"), Some("leaving_plan_mode")),
++    ];
++    always_to_each(project.path(), SessionMode::Default, &calls).await;
++    let calls = [
++        (plan("ExitPlanMode"), Some("leaving_plan_mode")),
++        (("Glob", json!({ "pattern": "*.txt" })), Some("reading")),
++    ];
++    always_to_each(project.path(), SessionMode::Default, &calls).await;
++    // Auto Edit has always gone through it unasked.
++    let calls = [(plan("EnterPlanMode"), None), (plan("ExitPlanMode"), None)];
++    always_to_each(project.path(), SessionMode::AutoEdit, &calls).await;
++}
++
+ /// The cards for one use of a skill with this text, and whether its command ran. It leaves a file named `ran` in the project.
+ async fn use_skill(text: &str, mode: SessionMode, allow_list: &[&str]) -> (Vec<(ToolCategory, String)>, bool) {
+     use_skill_with(text, mode, allow_list, &[]).await
+@@ -284,7 +457,7 @@ async fn an_always_about_a_skill_that_frees_tools_is_for_that_skill() {
+     session.engine.set_approval_manager(approvals.clone());
+     session.engine.set_protocol_writer(cards.clone());
+     for _ in 0..2 {
+-        *session.call.lock().unwrap() = Some(("Skill", json!({ "skill": "build" })));
++        *session.call.lock().unwrap() = vec![("Skill", json!({ "skill": "build" }))];
+         timeout(Duration::from_secs(60), session.engine.run("go", "m"))
+             .await
+             .expect("the turn ends")
+@@ -386,7 +559,7 @@ async fn an_edit_is_asked_about_like_a_new_file() {
+         session.engine.set_protocol_writer(cards.clone());
+         for call in [None, Some(("Edit", input))] {
+             if call.is_some() {
+-                *session.call.lock().unwrap() = call;
++                *session.call.lock().unwrap() = call.into_iter().collect();
+             }
+             timeout(Duration::from_secs(60), session.engine.run("go", "m"))
+                 .await
+diff --git a/crates/aion-protocol/src/approval.rs b/crates/aion-protocol/src/approval.rs
+index 062a616dbd8ed13a3d60356429836b6ebed1e560..d9ccb29a6f6a61e98840d7d3bed175d332932382 100644
+--- a/crates/aion-protocol/src/approval.rs
++++ b/crates/aion-protocol/src/approval.rs
+@@ -82,17 +82,7 @@ impl ToolApprovalManager {
+ 
+     pub fn is_auto_approved(&self, category: &str) -> bool {
+         // Check session mode first
+-        let mode_approved = self
+-            .session_mode
+-            .lock()
+-            .map(|mode| match *mode {
+-                SessionMode::Yolo => true,
+-                SessionMode::AutoEdit => category == "info" || category == "edit",
+-                SessionMode::Default => false,
+-            })
+-            .unwrap_or(false);
+-
+-        if mode_approved {
++        if self.mode_approves(category) {
+             return true;
+         }
+ 
+@@ -103,6 +93,18 @@ impl ToolApprovalManager {
+             .unwrap_or(false)
+     }
+ 
++    /// Whether the session's mode approves this category, whatever the user always allows.
++    pub fn mode_approves(&self, category: &str) -> bool {
++        self.session_mode
++            .lock()
++            .map(|mode| match *mode {
++                SessionMode::Yolo => true,
++                SessionMode::AutoEdit => category == "info" || category == "edit",
++                SessionMode::Default => false,
++            })
++            .unwrap_or(false)
++    }
++
+     /// Whether the session's mode approves every tool. A category the user always allows doesn't count: the others are still asked about.
+     pub fn approves_everything(&self) -> bool {
+         self.session_mode
+diff --git a/crates/aion-protocol/src/events.rs b/crates/aion-protocol/src/events.rs
+index f01fbddc64c0b7ccb8aa94e418e849cb0bed4193..01a18057fb24e4bf25ab399404b501c6bb5611b9 100644
+--- a/crates/aion-protocol/src/events.rs
++++ b/crates/aion-protocol/src/events.rs
+@@ -91,6 +91,54 @@ pub struct ToolInfo {
+     pub category: ToolCategory,
+     pub args: Value,
+     pub description: String,
++    pub always_covers: AlwaysCovers,
++}
++
++/// What nobody is asked about any more after an "always" to this question, until the agent ends.
++#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
++#[serde(rename_all = "snake_case")]
++pub enum AlwaysCovers {
++    /// Every tool of the category `info`, except the one that leaves plan mode. Skills are among them if they run no commands.
++    Reading,
++    /// Every later end of plan mode, where the user says yes to the plan.
++    LeavingPlanMode,
++    /// Every file in the chat's folder, except those that are asked about one by one.
++    EditsInFolder,
++    /// Every command, also a skill's, but no skill that frees tools.
++    Commands,
++    /// Every tool of every MCP server.
++    McpTools,
++    ThisFile,
++    /// All notes the agent keeps for this project.
++    ProjectNotes,
++    /// This skill, as long as the question about it would be the same.
++    ThisSkill,
++}
++
++impl AlwaysCovers {
++    pub fn name(self) -> &'static str {
++        match self {
++            Self::Reading => "reading",
++            Self::LeavingPlanMode => "leaving_plan_mode",
++            Self::EditsInFolder => "edits_in_folder",
++            Self::Commands => "commands",
++            Self::McpTools => "mcp_tools",
++            Self::ThisFile => "this_file",
++            Self::ProjectNotes => "project_notes",
++            Self::ThisSkill => "this_skill",
++        }
++    }
++}
++
++impl From<ToolCategory> for AlwaysCovers {
++    fn from(category: ToolCategory) -> Self {
++        match category {
++            ToolCategory::Info => Self::Reading,
++            ToolCategory::Edit => Self::EditsInFolder,
++            ToolCategory::Exec => Self::Commands,
++            ToolCategory::Mcp => Self::McpTools,
++        }
++    }
+ }
+ 
+ #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+diff --git a/crates/aion-protocol/src/events_test.rs b/crates/aion-protocol/src/events_test.rs
+index 3f63ea3fa762494a7eb3a036232d340d4287c115..c52b525df427c1da1b06190df994e35d96f94b7d 100644
+--- a/crates/aion-protocol/src/events_test.rs
++++ b/crates/aion-protocol/src/events_test.rs
+@@ -68,6 +68,7 @@ mod tests {
+                 category: ToolCategory::Exec,
+                 args: json!({"cmd": "ls"}),
+                 description: "Execute: ls".to_string(),
++                always_covers: ToolCategory::Exec.into(),
+             },
+         };
+         let json = serde_json::to_value(&event).unwrap();
+@@ -199,4 +200,17 @@ mod tests {
+         assert_eq!(json["capabilities"]["effort"], true);
+         assert_eq!(json["capabilities"]["image_input"], "unsupported");
+     }
++
++    /// An "always" is kept by the name of the category, so it's for all tools of it.
++    #[test]
++    fn an_always_says_that_it_is_for_the_whole_category() {
++        for (category, covers) in [
++            (ToolCategory::Info, "reading"),
++            (ToolCategory::Edit, "edits_in_folder"),
++            (ToolCategory::Exec, "commands"),
++            (ToolCategory::Mcp, "mcp_tools"),
++        ] {
++            assert_eq!(AlwaysCovers::from(category).name(), covers);
++        }
++    }
+ }
+diff --git a/docs/json-stream-protocol.md b/docs/json-stream-protocol.md
+index fd3b826c1e3cca7da782b3ff1e1ce3b704976a7c..d8c4f5d4e5f83ad04f551cdbcd59958405fc1ab7 100644
+--- a/docs/json-stream-protocol.md
++++ b/docs/json-stream-protocol.md
+@@ -109,7 +109,8 @@ Agent wants to invoke a tool and needs client approval. Agent PAUSES execution u
+       "file_path": "/src/main.rs",
+       "content": "fn main() { ... }"
+     },
+-    "description": "Write to /src/main.rs"
++    "description": "Write to /src/main.rs",
++    "always_covers": "edits_in_folder"
+   }
+ }
+ ```
+@@ -121,6 +122,7 @@ Agent wants to invoke a tool and needs client approval. Agent PAUSES execution u
+ | `tool.category` | string | `"info"` (read-only), `"edit"` (file mutation), `"exec"` (shell), `"mcp"` (MCP tool) |
+ | `tool.args` | object | Tool arguments |
+ | `tool.description` | string | What the call does, for the user. A command is in it as a whole, so it can be long and have several lines. For a file edit it names the file only; the text is in `tool.args` |
++| `tool.always_covers` | string | What an approval with the scope `always` lets through from then on, until the agent ends: `"commands"`, `"edits_in_folder"`, `"mcp_tools"` or `"reading"` (also using a skill that runs no commands) for all calls of that kind, `"leaving_plan_mode"`, `"this_file"`, `"project_notes"` (all notes the agent keeps for this project) or `"this_skill"` |
+ 
+ **Category mapping for built-in tools:**
+ 

@@ -1,0 +1,1622 @@
+diff --git a/crates/aionui-ai-agent/src/factory/acp.rs b/crates/aionui-ai-agent/src/factory/acp.rs
+index f6abda80d9b107972805adfd3f78576e72d5ab9b..ae251f7cedb8d31010632c13ffc5d07271d325d2 100644
+--- a/crates/aionui-ai-agent/src/factory/acp.rs
++++ b/crates/aionui-ai-agent/src/factory/acp.rs
+@@ -17,7 +17,10 @@ use aionui_common::CommandSpec;
+ use aionui_db::IMcpServerRepository;
+ use aionui_db::models::McpServerRow;
+ use aionui_mcp::{AcpMcpCapabilities, parse_acp_mcp_capabilities};
+-use aionui_runtime::{ensure_runtime_command, ensure_runtime_command_with_reporter};
++use aionui_runtime::{
++    NodeRuntimeProgressReporter, ResolvedCommand, ensure_node_runtime_with_reporter, ensure_runtime_command,
++    ensure_runtime_command_with_reporter,
++};
+ use tracing::{info, warn};
+ 
+ use crate::runtime_status::conversation_runtime_reporter;
+@@ -376,24 +379,13 @@ async fn resolve_agent_command_spec(
+         .filter(|value| !value.is_empty())
+         .ok_or_else(|| AgentError::bad_request(format!("Agent '{}' has no spawn command configured", meta.name)))?;
+     let reporter = conversation_runtime_reporter(broadcaster, user_id.to_owned(), conversation_id.to_owned());
+-    let resolved = ensure_runtime_command_with_reporter(command, Some(reporter.as_ref()))
+-        .await
+-        .map_err(|error| AgentError::bad_request(format!("Agent '{}' CLI unavailable: {error}", meta.name)))?;
++    let (resolved, launch_args) = resolve_agent_start(meta, command, Some(reporter.as_ref())).await?;
+ 
+     let mut args: Vec<String> = resolved
+         .args_prefix
+         .iter()
+         .map(|arg| arg.to_string_lossy().into_owned())
+         .collect();
+-    let launch_args = if meta.agent_source == aionui_api_types::AgentSource::Builtin
+-        && meta.agent_source_info.bridge_binary.as_deref() == Some("npx")
+-        && let Some(backend) = meta.backend.as_deref()
+-    {
+-        aionui_runtime::pin_registry_npx_args(backend, &meta.args)
+-            .map_err(|error| AgentError::bad_request(format!("Agent '{}' package lock invalid: {error}", meta.name)))?
+-    } else {
+-        meta.args.clone()
+-    };
+     args.extend(launch_args);
+ 
+     let mut env: Vec<aionui_common::EnvVar> = meta
+@@ -417,6 +409,84 @@ async fn resolve_agent_command_spec(
+     })
+ }
+ 
++/// AionDX: the pinned version can be gone from npm. Nothing the user could do about that helps, except a newer AionDX.
++fn npm_start_failed(agent: &str, error: &aionui_runtime::NpmStartError) -> AgentError {
++    AgentError::bad_request(match error {
++        aionui_runtime::NpmStartError::Gone(_) => {
++            format!("This version of {agent} isn't available any more. A newer AionDX brings a newer one.")
++        }
++        error => format!("Agent '{agent}' CLI unavailable: {error}"),
++    })
++}
++
++/// What the user has set for this agent that npm needs to reach the network, for the install. The core's own settings stay.
++fn env_for_npm(
++    agent: &[aionui_api_types::AgentEnvEntry],
++    core: &[(std::ffi::OsString, std::ffi::OsString)],
++) -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
++    const NETWORK: [&str; 5] = [
++        "HTTPS_PROXY",
++        "HTTP_PROXY",
++        "NO_PROXY",
++        "ALL_PROXY",
++        "NODE_EXTRA_CA_CERTS",
++    ];
++    let for_npm = |name: &str| {
++        NETWORK.iter().any(|known| known.eq_ignore_ascii_case(name))
++            || name.to_ascii_lowercase().starts_with("npm_config_")
++    };
++    agent
++        .iter()
++        .filter(|entry| for_npm(&entry.name) && !core.iter().any(|(name, _)| name.eq_ignore_ascii_case(&entry.name)))
++        .map(|entry| (entry.name.clone().into(), entry.value.clone().into()))
++        .collect()
++}
++
++/// What to start, and its arguments. AionDX: an agent AionDX brings itself runs in the user's project, so neither npx nor a start script
++/// comes in between (`aionui_runtime::npx_start`). A command the user typed for an agent of their own is started as it is.
++pub(crate) async fn resolve_agent_start(
++    meta: &aionui_api_types::AgentMetadata,
++    command: &str,
++    reporter: Option<&dyn NodeRuntimeProgressReporter>,
++) -> Result<(ResolvedCommand, Vec<String>), AgentError> {
++    let unavailable = |error: &dyn std::fmt::Display| {
++        AgentError::bad_request(format!("Agent '{}' CLI unavailable: {error}", meta.name))
++    };
++    let builtin = meta.agent_source == aionui_api_types::AgentSource::Builtin;
++    if builtin
++        && meta.agent_source_info.bridge_binary.as_deref() == Some("npx")
++        && let Some(backend) = meta.backend.as_deref()
++    {
++        let args = aionui_runtime::pin_registry_npx_args(backend, &meta.args)
++            .map_err(|error| AgentError::bad_request(format!("Agent '{}' package lock invalid: {error}", meta.name)))?;
++        // The user can have given it another command, which npx's arguments don't fit.
++        if command == "npx" {
++            let mut runtime = ensure_node_runtime_with_reporter(reporter)
++                .await
++                .map_err(|error| unavailable(&error))?;
++            runtime.env.splice(..0, env_for_npm(&meta.env, &runtime.env));
++            return aionui_runtime::npx_start(&runtime, &args)
++                .await
++                .map_err(|error| npm_start_failed(&meta.name, &error));
++        }
++        let resolved = ensure_runtime_command_with_reporter(command, reporter)
++            .await
++            .map_err(|error| unavailable(&error))?;
++        return Ok((resolved, args));
++    }
++    let mut resolved = ensure_runtime_command_with_reporter(command, reporter)
++        .await
++        .map_err(|error| unavailable(&error))?;
++    if builtin && !meta.has_command_override && aionui_runtime::is_start_script(&resolved.program) {
++        let node = aionui_runtime::resolve_command_path("node");
++        let mut start =
++            aionui_runtime::script_start(&resolved.program, node.as_deref()).map_err(|error| unavailable(&error))?;
++        start.env.append(&mut resolved.env);
++        resolved = start;
++    }
++    Ok((resolved, meta.args.clone()))
++}
++
+ /// Load the operator's enabled MCP servers from the DB, log+skip any rows
+ /// whose `transport_config` JSON fails to parse (better to start without one
+ /// MCP tool than fail the whole session), and return them in SDK shape ready
+@@ -758,6 +828,17 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn a_version_gone_from_npm_is_said_in_the_users_words() {
++        let gone = aionui_runtime::NpmStartError::Gone("@mimo-ai/cli@0.1.9".to_owned());
++        let said = npm_start_failed("MiMo Code", &gone).to_string();
++        assert!(
++            said.contains("This version of MiMo Code isn't available any more. A newer AionDX brings a newer one."),
++            "{said}"
++        );
++        assert!(!said.contains("npm"), "{said}");
++    }
++
+     #[tokio::test]
+     async fn resolve_catalog_metadata_rejects_other_users_custom_agent_id() {
+         let db = init_database_memory().await.unwrap();
+@@ -980,6 +1061,24 @@ mod tests {
+         meta.agent_source = aionui_api_types::AgentSource::Builtin;
+         meta.agent_source_info.bridge_binary = Some("npx".into());
+         meta.args = vec!["-y".into(), "pi-acp".into()];
++        // The pinned version is installed already, so npx isn't asked.
++        let node = aionui_runtime::ensure_node_runtime().await.unwrap();
++        let (_, cache) = node.env.iter().find(|(name, _)| name == "npm_config_cache").unwrap();
++        let by_npx = CommandSpec {
++            command: "npx".into(),
++            args: vec!["-y".into(), "pi-acp@0.0.33".into()],
++            env: vec![aionui_common::EnvVar {
++                name: "npm_config_cache".into(),
++                value: cache.to_string_lossy().into_owned(),
++            }],
++            cwd: None,
++        };
++        let entry = crate::protocol::npx_cache_repair::computed_npx_cache_entry(&by_npx).unwrap();
++        let package = entry.join("node_modules").join("pi-acp");
++        std::fs::create_dir_all(&package).unwrap();
++        std::fs::write(entry.join("node_modules/.package-lock.json"), "{}").unwrap();
++        std::fs::write(package.join("package.json"), r#"{"version":"0.0.33","bin":"main.js"}"#).unwrap();
++        std::fs::write(package.join("main.js"), "#!/usr/bin/env node\n").unwrap();
+         let spec = resolve_agent_command_spec(
+             &meta,
+             "user-acp",
+@@ -989,7 +1088,54 @@ mod tests {
+         )
+         .await
+         .expect("resolved release-pinned builtin command spec");
+-        assert_eq!(spec.args, vec!["-y", "pi-acp@0.0.33"]);
++        assert_eq!(spec.command, node.node_path);
++        assert_eq!(spec.args, [package.join("main.js").to_string_lossy()]);
++        assert_eq!(spec.cwd.as_deref(), Some("/tmp/workspace"));
++    }
++
++    #[test]
++    fn the_install_gets_the_agents_proxy_and_registry_but_not_its_keys_or_another_cache() {
++        let env = |pairs: &[(&str, &str)]| {
++            let entry = |(name, value): &(&str, &str)| serde_json::json!({ "name": name, "value": value });
++            serde_json::from_value(pairs.iter().map(entry).collect()).unwrap()
++        };
++        let agent: Vec<aionui_api_types::AgentEnvEntry> = env(&[
++            ("https_proxy", "p"),
++            ("npm_config_registry", "r"),
++            ("NPM_CONFIG_CACHE", "elsewhere"),
++            ("SOME_API_KEY", "k"),
++        ]);
++        let core = [("npm_config_cache".into(), "ours".into())];
++        let names: Vec<_> = env_for_npm(&agent, &core).into_iter().map(|(name, _)| name).collect();
++        assert_eq!(names, ["https_proxy", "npm_config_registry"]);
++    }
++
++    /// The project's folder isn't searched for what the agent starts. A command the user typed is left as it is.
++    #[cfg(windows)]
++    #[tokio::test]
++    async fn an_agent_started_from_its_script_takes_no_program_from_the_project() {
++        let folder = tempfile::tempdir().unwrap();
++        let script = folder.path().join("gemini.cmd");
++        std::fs::write(&script, "@\"%~dp0\\run.exe\" %*\r\n").unwrap();
++        std::fs::write(folder.path().join("run.exe"), "").unwrap();
++        let mut meta: aionui_api_types::AgentMetadata = serde_json::from_value(serde_json::json!({
++            "id": "a", "name": "Gemini", "backend": "gemini", "agent_type": "acp", "agent_source": "builtin",
++            "enabled": true, "available": true, "command": script, "args": ["--acp"], "sort_order": 1,
++            "env": [{"name": "K", "value": "V"}],
++        }))
++        .unwrap();
++        for (typed, program, told) in [(false, "run.exe", true), (true, "gemini.cmd", false)] {
++            meta.has_command_override = typed;
++            let bus = Arc::new(BroadcastEventBus::new(16));
++            let spec = resolve_agent_command_spec(&meta, "user", "C:\\project", "conv", bus)
++                .await
++                .unwrap();
++            let has = |name: &str, value: &str| spec.env.iter().any(|env| env.name == name && env.value == value);
++            assert_eq!(spec.command, folder.path().join(program));
++            assert_eq!(spec.args, ["--acp"]);
++            assert!(has("K", "V"));
++            assert_eq!(has("NoDefaultCurrentDirectoryInExePath", "1"), told, "{program}");
++        }
+     }
+ 
+     #[cfg(unix)]
+diff --git a/crates/aionui-ai-agent/src/factory/mod.rs b/crates/aionui-ai-agent/src/factory/mod.rs
+index 79c136c16819ee2ae00207036b1c6a4fa052ba1e..7a1c5656a2e8001fdb901b71413db0efca5dadea 100644
+--- a/crates/aionui-ai-agent/src/factory/mod.rs
++++ b/crates/aionui-ai-agent/src/factory/mod.rs
+@@ -1,6 +1,6 @@
+ pub mod acp_assembler;
+ 
+-mod acp;
++pub(crate) mod acp;
+ mod acp_launch_policy;
+ pub(crate) mod aionrs;
+ mod antigravity;
+diff --git a/crates/aionui-ai-agent/src/manager/acp/agent.rs b/crates/aionui-ai-agent/src/manager/acp/agent.rs
+index b07011784437a3707de21085470b2673652446ea..10987dcc000029fd1df0c59a2005716a85094b1a 100644
+--- a/crates/aionui-ai-agent/src/manager/acp/agent.rs
++++ b/crates/aionui-ai-agent/src/manager/acp/agent.rs
+@@ -180,6 +180,7 @@ async fn spawn_and_connect_acp(
+     let mut corrupt_npx_cache_repair = CorruptNpxCacheRepair::default();
+ 
+     loop {
++        let started_at = std::time::SystemTime::now();
+         match spawn_and_connect_acp_once(params, runtime).await {
+             Ok(connection) => return Ok(connection),
+             Err(AcpStartupConnectError::StartupCrash {
+@@ -194,6 +195,10 @@ async fn spawn_and_connect_acp(
+                         npm_npx_cache_entry = %cache_entry.display(),
+                         "Cleared corrupt npm npx cache after ACP startup crash; retrying startup once"
+                     );
++                    // AionDX: an agent that is started from that folder without npx needs its package there first.
++                    aionui_runtime::install_again(&cache_entry, started_at)
++                        .await
++                        .map_err(|error| AgentError::bad_request(error.to_string()))?;
+                     continue;
+                 }
+ 
+diff --git a/crates/aionui-ai-agent/src/protocol/custom_agent_probe.rs b/crates/aionui-ai-agent/src/protocol/custom_agent_probe.rs
+index 529e7812633175c86fdaf8cec35b777e0156a64b..e0068bce82217a75f261115507987a54a2307bcf 100644
+--- a/crates/aionui-ai-agent/src/protocol/custom_agent_probe.rs
++++ b/crates/aionui-ai-agent/src/protocol/custom_agent_probe.rs
+@@ -81,6 +81,15 @@ pub async fn try_connect_custom_agent_with_catalog(
+             );
+         }
+     };
++    try_connect_resolved(resolved, args, env).await
++}
++
++/// Step 2 alone, for a command that is resolved already. AionDX: the check of an agent AionDX brings itself starts it as a chat does.
++pub(crate) async fn try_connect_resolved(
++    resolved: ResolvedCommand,
++    args: &[String],
++    env: &HashMap<String, String>,
++) -> (TryConnectCustomAgentResponse, Option<Box<AgentHandshake>>) {
+     debug!(program = %resolved.program.display(), "probe step 1 ok");
+ 
+     // ── Step 2 — spawn + ACP initialize ─────────────────────────────
+diff --git a/crates/aionui-ai-agent/src/protocol/npx_cache_repair.rs b/crates/aionui-ai-agent/src/protocol/npx_cache_repair.rs
+index d4b2e1b2e982c79d9ba71de26a77012e94851cdd..afb14c38ec23071171a9546dccf1aeb34ad9b8ff 100644
+--- a/crates/aionui-ai-agent/src/protocol/npx_cache_repair.rs
++++ b/crates/aionui-ai-agent/src/protocol/npx_cache_repair.rs
+@@ -23,6 +23,12 @@ impl CorruptNpxCacheRepair {
+ }
+ 
+ pub(crate) fn repair_corrupt_npx_cache(command_spec: &CommandSpec, stderr: &str) -> Option<PathBuf> {
++    // AionDX: a package the core has started itself. `install_again` deletes it, with the install lock held.
++    let files = std::iter::once(command_spec.command.as_path()).chain(command_spec.args.first().map(Path::new));
++    if let Some(entry) = files.filter_map(aionui_runtime::started_entry).next() {
++        return says_npx_cache_is_corrupt(stderr).then_some(entry);
++    }
++
+     if let Some(cache_entry) = computed_existing_npx_cache_entry(command_spec)
+         && clear_npx_cache_entry(&cache_entry, MissingEntryPolicy::Skip).is_some()
+     {
+@@ -227,6 +233,10 @@ enum MissingEntryPolicy {
+ }
+ 
+ fn clear_npx_cache_entry(cache_entry: &Path, missing_policy: MissingEntryPolicy) -> Option<PathBuf> {
++    // AionDX: not one the core has started itself, see above.
++    if aionui_runtime::started_entry(cache_entry).is_some() {
++        return Some(cache_entry.to_path_buf());
++    }
+     match std::fs::remove_dir_all(cache_entry) {
+         Ok(()) => Some(cache_entry.to_path_buf()),
+         Err(error) if error.kind() == std::io::ErrorKind::NotFound => match missing_policy {
+@@ -245,17 +255,18 @@ fn clear_npx_cache_entry(cache_entry: &Path, missing_policy: MissingEntryPolicy)
+ }
+ 
+ fn corrupt_npx_cache_entry_from_stderr(stderr: &str) -> Option<PathBuf> {
+-    let lower = stderr.to_ascii_lowercase();
+-    if !lower.contains("_npx") {
+-        return None;
+-    }
+-    if !has_corrupt_npx_cache_signal(&lower) {
++    if !says_npx_cache_is_corrupt(stderr) {
+         return None;
+     }
+ 
+     find_npx_cache_entry_path(stderr)
+ }
+ 
++fn says_npx_cache_is_corrupt(stderr: &str) -> bool {
++    let lower = stderr.to_ascii_lowercase();
++    lower.contains("_npx") && has_corrupt_npx_cache_signal(&lower)
++}
++
+ fn has_corrupt_npx_cache_signal(lower: &str) -> bool {
+     lower.contains("enoent")
+         || lower.contains("could not read package.json")
+@@ -397,6 +408,47 @@ mod tests {
+         }
+     }
+ 
++    /// `install_again` deletes it, once it has the install lock.
++    #[tokio::test]
++    async fn a_package_the_core_started_itself_is_named_but_not_deleted_here() {
++        let root = tempfile::tempdir().unwrap();
++        // with a space, at which the path in the agent's text can't be told from the words around it
++        let cache = root.path().join("John Doe").join("cache");
++        let runtime = aionui_runtime::ResolvedNodeRuntime {
++            source: aionui_runtime::ResolvedNodeSource::Managed,
++            root: root.path().to_path_buf(),
++            version: "22.0.0".parse().unwrap(),
++            node_path: root.path().join("node"),
++            npm_path: root.path().join("npm"),
++            npm_args_prefix: vec![],
++            npx_path: root.path().join("npx"),
++            npx_args_prefix: vec![],
++            env: vec![("npm_config_cache".into(), cache.clone().into())],
++        };
++        let args = ["-y", "@xai-official/grok@0.2.102"].map(str::to_owned);
++        let entry = cache.join("_npx").join("c16927192d2e8dc3");
++        let package = entry.join("node_modules/@xai-official/grok");
++        std::fs::create_dir_all(&package).unwrap();
++        std::fs::write(entry.join("node_modules/.package-lock.json"), "{}").unwrap();
++        std::fs::write(package.join("package.json"), r#"{"version":"0.2.102","bin":"a.js"}"#).unwrap();
++        std::fs::write(package.join("a.js"), "").unwrap();
++
++        let start = package.join("a.js").display().to_string();
++        let mut spec = npx_command_spec(&cache, &[&start, "--acp"]);
++        spec.command = runtime.node_path.clone();
++        let crash = format!("Error: Cannot find module '{}'", package.join("b.js").display());
++        aionui_runtime::npx_start(&runtime, &args).await.unwrap();
++        assert_eq!(repair_corrupt_npx_cache(&spec, &crash), Some(entry.clone()));
++        assert_eq!(repair_corrupt_npx_cache(&spec, "no such model"), None);
++        // a program the package brings, and the user's own npx agent with the same package
++        spec.command = package.join("a.exe");
++        spec.args.clear();
++        assert_eq!(repair_corrupt_npx_cache(&spec, &crash), Some(entry.clone()));
++        let own = npx_command_spec(&cache, &["-y", "@xai-official/grok@0.2.102"]);
++        assert_eq!(repair_corrupt_npx_cache(&own, &crash), Some(entry.clone()));
++        assert!(package.join("a.js").is_file());
++    }
++
+     fn node_npx_cli_command_spec(cache: &Path, args: &[&str]) -> CommandSpec {
+         let mut all_args = vec![r"C:\AionUi\runtime\node\node_modules\npm\bin\npx-cli.js".to_owned()];
+         all_args.extend(args.iter().map(|arg| (*arg).to_owned()));
+diff --git a/crates/aionui-ai-agent/src/services/availability/mod.rs b/crates/aionui-ai-agent/src/services/availability/mod.rs
+index cbe9a2ded8c41c8514af804299780efbbbdf2b99..ad8dcdb6625c625c6300d2973bb6f85bc5be5d52 100644
+--- a/crates/aionui-ai-agent/src/services/availability/mod.rs
++++ b/crates/aionui-ai-agent/src/services/availability/mod.rs
+@@ -3,7 +3,7 @@ use std::sync::Arc;
+ use std::time::Instant;
+ 
+ use aionui_api_types::{
+-    AgentManagementRow, AgentMetadata, AgentSnapshotCheckKind, AgentSnapshotCheckStatus, AgentSource,
++    AgentHandshake, AgentManagementRow, AgentMetadata, AgentSnapshotCheckKind, AgentSnapshotCheckStatus, AgentSource,
+     TryConnectCustomAgentResponse,
+ };
+ use aionui_common::AgentType;
+@@ -268,7 +268,7 @@ async fn run_probe(
+                 Some(error),
+             ),
+             Ok(args) => {
+-                match custom_agent_probe::try_connect_custom_agent_with_catalog(command, &args, &env, None).await {
++                match connect_for_check(meta, command, &args, &env).await {
+                     // The probe opened a real session to reach this verdict, so its
+                     // `session/new` already carried whatever modes / models / config
+                     // options the agent advertises. Persist them through the same
+@@ -348,6 +348,35 @@ async fn run_probe(
+     }
+ }
+ 
++/// How long a check waits for an agent's package. The install goes on after that.
++const INSTALL_WAIT: std::time::Duration = std::time::Duration::from_secs(35);
++
++/// AionDX: an agent AionDX brings itself is started as in a chat, so its package comes through the same install step. One of the user's
++/// own is started as they typed it.
++async fn connect_for_check(
++    meta: &AgentMetadata,
++    command: &str,
++    args: &[String],
++    env: &HashMap<String, String>,
++) -> (TryConnectCustomAgentResponse, Option<Box<AgentHandshake>>) {
++    if meta.agent_source != AgentSource::Builtin {
++        return custom_agent_probe::try_connect_custom_agent_with_catalog(command, args, env, None).await;
++    }
++    // Only this counts as "not installed".
++    if let Err(error) = aionui_runtime::ensure_runtime_command(command.trim()).await {
++        let error = error.to_string();
++        return (TryConnectCustomAgentResponse::FailCli { error }, None);
++    }
++    let start = crate::factory::acp::resolve_agent_start(meta, command.trim(), None);
++    let error = match tokio::time::timeout(INSTALL_WAIT, start).await {
++        Ok(Ok((resolved, args))) => return custom_agent_probe::try_connect_resolved(resolved, &args, env).await,
++        Ok(Err(AgentError::BadRequest(said))) => said,
++        Ok(Err(error)) => error.to_string(),
++        Err(_) => format!("{} is still being installed. Check again in a few minutes", meta.name),
++    };
++    (TryConnectCustomAgentResponse::FailAcp { error }, None)
++}
++
+ fn explicit_probe_args(meta: &AgentMetadata) -> Result<Vec<String>, String> {
+     if meta.agent_source == AgentSource::Builtin && meta.agent_source_info.bridge_binary.as_deref() == Some("npx") {
+         let backend = meta
+@@ -692,6 +721,41 @@ mod tests {
+         assert_eq!(explicit_probe_args(&pi).unwrap(), ["-y", "pi-acp@0.0.33"]);
+     }
+ 
++    /// AionDX: with a script a chat would refuse, the check doesn't say that the agent works.
++    #[cfg(windows)]
++    #[tokio::test]
++    async fn the_check_starts_an_agent_of_ours_as_a_chat_does() {
++        let folder = tempfile::tempdir().unwrap();
++        let script = folder.path().join("gemini.cmd");
++        std::fs::write(&script, "@echo ran>\"%~dp0ran\"\r\n").unwrap();
++        let mut meta: AgentMetadata = serde_json::from_value(serde_json::json!({
++            "id": "a", "name": "Gemini", "backend": "gemini", "agent_type": "acp", "agent_source": "builtin",
++            "enabled": true, "available": true, "command": script, "sort_order": 1,
++        }))
++        .unwrap();
++        let env = std::collections::HashMap::new();
++        let command = script.to_str().unwrap();
++        let (said, _) = super::connect_for_check(&meta, command, &[], &env).await;
++        let said = format!("{said:?}");
++        assert!(said.contains("isn't a start script made by npm"), "{said}");
++        assert!(!said.contains("Bad request"), "{said}");
++        assert!(
++            said.contains("FailAcp"),
++            "it is there, so it isn't shown as not installed: {said}"
++        );
++        assert!(!folder.path().join("ran").exists());
++        let gone = folder.path().join("gone.cmd");
++        let (said, _) = super::connect_for_check(&meta, gone.to_str().unwrap(), &[], &env).await;
++        assert!(
++            matches!(said, super::TryConnectCustomAgentResponse::FailCli { .. }),
++            "{said:?}"
++        );
++
++        meta.agent_source = AgentSource::Custom;
++        super::connect_for_check(&meta, command, &[], &env).await;
++        assert!(folder.path().join("ran").exists(), "one the user typed runs as it is");
++    }
++
+     // ---- #675: manual health check runs --version for direct CLIs and is
+     // never short-circuited by a stale availability verdict ----
+ 
+diff --git a/crates/aionui-runtime/src/lib.rs b/crates/aionui-runtime/src/lib.rs
+index 884499d1047ace172ff53d0d4b291ec2c4f5b1dd..07f0ac7a659fdbd8934270f8c09df3f7a0682756 100644
+--- a/crates/aionui-runtime/src/lib.rs
++++ b/crates/aionui-runtime/src/lib.rs
+@@ -12,6 +12,7 @@ pub mod managed_resources_contract;
+ mod output;
+ pub use managed_resources_contract::current_runtime_key;
+ pub mod node_runtime;
++mod npm_start;
+ mod registry_npx_lock;
+ mod resolver;
+ mod shell_env;
+@@ -29,6 +30,7 @@ pub use node_runtime::{
+     doctor_snapshot_for_test, ensure_node_runtime, ensure_node_runtime_with_reporter, ensure_runtime_command,
+     ensure_runtime_command_with_reporter, probe_node_runtime_supported, probe_runtime_command,
+ };
++pub use npm_start::{NpmStartError, install_again, is_start_script, npx_start, script_start, started_entry};
+ pub use registry_npx_lock::{RegistryNpxLockError, pin_registry_npx_args, should_skip_registry_npx_version_probe};
+ pub use resolver::{resolve_command_in, resolve_command_path};
+ pub use shell_env::{ShellProbeReport, ShellProbeStatus, enhance_process_path, login_shell_probe_report};
+diff --git a/crates/aionui-runtime/src/npm_start.rs b/crates/aionui-runtime/src/npm_start.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..1497b3033b3fd802bf7e59be6311ffa49458cdac
+--- /dev/null
++++ b/crates/aionui-runtime/src/npm_start.rs
+@@ -0,0 +1,468 @@
++//! AionDX: agents that come as npm packages are started as `node <start file>`, both by full path, in the user's project. Between the core and
++//! the agent there is no npx and no start script (`gemini.cmd`), which would take programs and settings from the folder they run in.
++//!
++//! What npx still does is installing, in an empty folder of the core's own.
++
++use std::collections::HashMap;
++use std::ffi::{OsStr, OsString};
++use std::io::Read;
++use std::path::{Component, Path, PathBuf};
++use std::process::Stdio;
++use std::sync::{Mutex, MutexGuard, OnceLock};
++use std::time::{Duration, SystemTime};
++
++use serde_json::Value;
++use sha2::{Digest, Sha512};
++use tokio::io::AsyncReadExt;
++use tracing::{info, warn};
++
++use crate::node_runtime::{NodeRuntimeError, ResolvedCommand, ResolvedNodeRuntime};
++use crate::spawn::{Builder, kill_process_tree};
++
++/// As long as the first `initialize` of an agent that installs itself (`COLD_START_INIT_TIMEOUT_SECS`).
++const INSTALL_TIMEOUT: Duration = Duration::from_secs(300);
++/// How much of npm's own words goes into an error.
++const INSTALL_ERROR_CHARS: usize = 600;
++
++#[derive(Debug, thiserror::Error)]
++pub enum NpmStartError {
++    #[error("the npx arguments {0:?} don't name one package with its version")]
++    Arguments(Vec<String>),
++    #[error("npm couldn't install {package}: {reason}. Check the internet connection and start the chat again")]
++    Install { package: String, reason: String },
++    #[error("npm doesn't have {0} any more")]
++    Gone(String),
++    #[error(
++        "the package {package} doesn't say which file starts it ({reason}). Set the agent's command to the program's full path in Settings > Agents"
++    )]
++    StartFile { package: String, reason: String },
++    #[error(
++        "{} can't be started safely in a project folder, because it isn't a start script made by npm. Install the agent again with npm, or set its \
++         command to the program's full path in Settings > Agents",
++        .0.display()
++    )]
++    UnknownScript(PathBuf),
++    #[error(transparent)]
++    Node(#[from] NodeRuntimeError),
++}
++
++/// `npx` arguments, taken apart: the package with its version, its program if one is named, and what the program gets.
++#[derive(Debug, PartialEq, Eq)]
++struct NpxCall<'a> {
++    spec: &'a str,
++    bin: Option<&'a str>,
++    args: &'a [String],
++}
++
++/// Only the two forms the core's own agents use: `-y <package> …` and `-y --package <package> <program> …`.
++fn npx_call(args: &[String]) -> Option<NpxCall<'_>> {
++    let rest = match args {
++        [yes, rest @ ..] if yes == "-y" || yes == "--yes" => rest,
++        rest => rest,
++    };
++    match rest {
++        [option, spec, bin, args @ ..] if option == "--package" && !spec.starts_with('-') && !bin.starts_with('-') => {
++            Some(NpxCall {
++                spec,
++                bin: Some(bin),
++                args,
++            })
++        }
++        [spec, args @ ..] if !spec.starts_with('-') => Some(NpxCall { spec, bin: None, args }),
++        _ => None,
++    }
++}
++
++/// `@scope/name@1.2.3` -> name and version. Only an exact version: the cache is searched for it.
++fn name_and_version(spec: &str) -> Option<(&str, &str)> {
++    let (name, version) = spec.rsplit_once('@').filter(|(name, _)| !name.is_empty())?;
++    let plain = Path::new(name)
++        .components()
++        .all(|part| matches!(part, Component::Normal(_)));
++    (plain && semver::Version::parse(version).is_ok()).then_some((name, version))
++}
++
++/// The folder npx keeps a package in: `<cache>/_npx/<hash of its spec>`.
++fn cache_entry(cache: &Path, spec: &str) -> PathBuf {
++    let hash = hex::encode(Sha512::digest(spec.as_bytes()));
++    cache.join("_npx").join(&hash[..16])
++}
++
++/// The packages `npx_start` has started, by their folder: with which Node.js, and the package with its version.
++type Started = HashMap<PathBuf, (ResolvedNodeRuntime, String)>;
++
++fn started() -> MutexGuard<'static, Started> {
++    static STARTED: OnceLock<Mutex<Started>> = OnceLock::new();
++    let started = STARTED.get_or_init(Mutex::default);
++    started.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
++}
++
++/// The folder of the package this file belongs to, if `npx_start` has started it. Only `install_again` may delete such a folder.
++pub fn started_entry(file: &Path) -> Option<PathBuf> {
++    started().keys().find(|entry| file.starts_with(entry)).cloned()
++}
++
++/// How to start the agent `npx <args>` would start. Installs its package if this version isn't there yet.
++pub async fn npx_start(
++    runtime: &ResolvedNodeRuntime,
++    args: &[String],
++) -> Result<(ResolvedCommand, Vec<String>), NpmStartError> {
++    let unclear = || NpmStartError::Arguments(args.to_vec());
++    let call = npx_call(args).ok_or_else(unclear)?;
++    let (name, version) = name_and_version(call.spec).ok_or_else(unclear)?;
++    let cache = npm_cache(runtime);
++    let entry = cache_entry(&cache, call.spec);
++    let package = entry.join("node_modules").join(name);
++    if !is_installed(&entry, &package, version) {
++        install(runtime, &cache, call.spec, None).await?;
++    }
++    let start_file = || {
++        start_file(&package, name, call.bin).map_err(|reason| NpmStartError::StartFile {
++            package: call.spec.to_owned(),
++            reason,
++        })
++    };
++    let mut file = start_file()?;
++    // npm had put it there, so something has taken it away since, a virus scanner for example.
++    if !file.is_file() {
++        install(runtime, &cache, call.spec, Some(SystemTime::now())).await?;
++        file = start_file()?;
++    }
++    let mut command = start_of(&file, &runtime.node_path).ok_or_else(|| NpmStartError::StartFile {
++        package: call.spec.to_owned(),
++        reason: format!("{} isn't a file for Node.js", file.display()),
++    })?;
++    command.env.extend(runtime.env.iter().cloned());
++    started().insert(entry, (runtime.clone(), call.spec.to_owned()));
++    Ok((command, call.args.to_vec()))
++}
++
++/// Replaces a package that was damaged when an agent was started from it at `seen`. Nothing to do for one that npx_start hasn't started,
++/// or that another chat has replaced since.
++pub async fn install_again(entry: &Path, seen: SystemTime) -> Result<(), NpmStartError> {
++    let package = started().get(entry).cloned();
++    match package {
++        Some((runtime, spec)) => install(&runtime, &npm_cache(&runtime), &spec, Some(seen)).await,
++        None => Ok(()),
++    }
++}
++
++fn npm_cache(runtime: &ResolvedNodeRuntime) -> PathBuf {
++    runtime
++        .env
++        .iter()
++        .rev()
++        .find(|(name, _)| name == "npm_config_cache")
++        .map_or_else(|| runtime.root.join("cache"), |(_, value)| PathBuf::from(value))
++}
++
++/// npm writes `.package-lock.json` when it's done, so without it an earlier install was cut off.
++fn is_installed(entry: &Path, package: &Path, version: &str) -> bool {
++    entry.join("node_modules").join(".package-lock.json").is_file()
++        && package_json(package).is_ok_and(|json| json["version"] == version)
++}
++
++fn package_json(package: &Path) -> Result<Value, String> {
++    let text = std::fs::read_to_string(package.join("package.json")).map_err(|error| error.to_string())?;
++    serde_json::from_str(&text).map_err(|error| error.to_string())
++}
++
++/// Whether npm got to the end of an install after this time. One in the future, from a clock that was wrong, says nothing.
++fn is_installed_since(entry: &Path, time: SystemTime) -> bool {
++    let done = entry.join("node_modules").join(".package-lock.json");
++    done.metadata()
++        .and_then(|done| done.modified())
++        .is_ok_and(|done| done > time && done <= SystemTime::now())
++}
++
++/// Installs a package, also over one that was `damaged` at this time. It goes on to its end when the chat that asked for it is closed
++/// meanwhile.
++async fn install(
++    runtime: &ResolvedNodeRuntime,
++    cache: &Path,
++    spec: &str,
++    damaged: Option<SystemTime>,
++) -> Result<(), NpmStartError> {
++    let (runtime, cache, package) = (runtime.clone(), cache.to_path_buf(), spec.to_owned());
++    tokio::spawn(async move { install_now(&runtime, &cache, &package, damaged).await })
++        .await
++        .unwrap_or_else(|error| Err(error.to_string()))
++        .map_err(|reason| {
++            let package = spec.to_owned();
++            if is_gone(&reason, spec) {
++                NpmStartError::Gone(package)
++            } else {
++                NpmStartError::Install { package, reason }
++            }
++        })
++}
++
++/// Whether npm says that it doesn't have this version. The code alone could be about another package that this one needs.
++fn is_gone(said: &str, spec: &str) -> bool {
++    said.contains(&format!("No matching version found for {spec}."))
++        || said.contains(&format!("resource '{spec}' could not be found"))
++}
++
++async fn install_now(
++    runtime: &ResolvedNodeRuntime,
++    cache: &Path,
++    spec: &str,
++    damaged: Option<SystemTime>,
++) -> Result<(), String> {
++    let too_long = |_| format!("it took longer than {} seconds", INSTALL_TIMEOUT.as_secs());
++    // Held until the end, by the file also against another core that uses the same folder.
++    static ONE_AT_A_TIME: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
++    let _in_this_core = ONE_AT_A_TIME.get_or_init(tokio::sync::Mutex::default).lock().await;
++    let _in_any_core = tokio::time::timeout(INSTALL_TIMEOUT, lock_file(cache))
++        .await
++        .map_err(too_long)?
++        .map_err(|error| error.to_string())?;
++
++    let (name, version) = name_and_version(spec).ok_or("it has no exact version")?;
++    let entry = cache_entry(cache, spec);
++    let package = entry.join("node_modules").join(name);
++    // Another chat may have installed it while this one waited.
++    let there = is_installed(&entry, &package, version);
++    if there && damaged.is_none_or(|seen| is_installed_since(&entry, seen)) {
++        return Ok(());
++    }
++    // npx can't go on from an install that was cut off, it fails on what's there.
++    if entry.symlink_metadata().is_ok() {
++        let why = if there {
++            "files of it are missing".to_owned()
++        } else {
++            what_is_missing(&entry, &package, version)
++        };
++        remove_own_folder(cache, &["_npx"], &entry)
++            .map_err(|error| format!("what an earlier install left can't be removed ({error})"))?;
++        warn!(package = spec, folder = %entry.display(), why, "Deleted an incomplete install of an agent's package");
++    }
++    let empty = empty_folder(cache).map_err(|error| error.to_string())?;
++    info!(package = spec, "Installing an agent's npm package");
++    // npx installs the package before it runs the program, and the program does nothing.
++    let mut npx = Builder::from_resolved(&runtime.npx_command());
++    npx.args(["--yes", "--package", spec, "--", "node", "--version"])
++        .current_dir(&empty)
++        .stdin(Stdio::null())
++        .stdout(Stdio::null())
++        .stderr(Stdio::piped());
++    let mut child = npx.spawn().map_err(|error| error.to_string())?;
++    let mut stderr = child.stderr.take();
++    let mut said = Vec::new();
++    let ended = tokio::time::timeout(INSTALL_TIMEOUT, async {
++        if let Some(stderr) = stderr.as_mut() {
++            stderr.read_to_end(&mut said).await?;
++        }
++        child.wait().await
++    })
++    .await;
++    let status = match ended {
++        Ok(status) => status.map_err(|error| error.to_string())?,
++        Err(elapsed) => {
++            // With what it started, which would go on writing there.
++            if let Err(error) = kill_process_tree(&mut child).await {
++                warn!(package = spec, %error, "An install that took too long couldn't be ended");
++            }
++            return Err(too_long(elapsed));
++        }
++    };
++    if status.success() && is_installed(&entry, &package, version) {
++        return Ok(());
++    }
++    let said = String::from_utf8_lossy(&said);
++    let said = said.trim();
++    if said.is_empty() {
++        return Err("npm ended without it".to_owned());
++    }
++    let from = said
++        .char_indices()
++        .rev()
++        .nth(INSTALL_ERROR_CHARS)
++        .map_or(0, |(at, _)| at);
++    Err(said[from..].to_owned())
++}
++
++/// Locked until the file is dropped, or its core ends.
++async fn lock_file(cache: &Path) -> std::io::Result<std::fs::File> {
++    std::fs::create_dir_all(cache)?;
++    let file = std::fs::File::create(cache.join("aiondx-install.lock"))?;
++    loop {
++        match file.try_lock() {
++            Ok(()) => return Ok(file),
++            Err(std::fs::TryLockError::WouldBlock) => tokio::time::sleep(Duration::from_millis(200)).await,
++            Err(std::fs::TryLockError::Error(error)) => return Err(error),
++        }
++    }
++}
++
++/// For the log.
++fn what_is_missing(entry: &Path, package: &Path, version: &str) -> String {
++    if !entry.join("node_modules").join(".package-lock.json").is_file() {
++        return "npm didn't get to its end".to_owned();
++    }
++    match package_json(package) {
++        Ok(json) => format!("it has version {}, not {version}", json["version"]),
++        Err(error) => format!("its package.json can't be read: {error}"),
++    }
++}
++
++/// Deletes `folder` and what's in it, if it lies directly in `<cache>/<below>` and neither it nor one in between leads elsewhere.
++fn remove_own_folder(cache: &Path, below: &[&str], folder: &Path) -> std::io::Result<()> {
++    let name = folder.file_name().unwrap_or_default();
++    let expected = below
++        .iter()
++        .fold(cache.canonicalize()?, |path, part| path.join(part))
++        .join(name);
++    let is_link = folder.symlink_metadata()?.file_type().is_symlink();
++    if is_link || folder.canonicalize()? != expected {
++        let error = format!("{} leads to another folder", folder.display());
++        return Err(std::io::Error::other(error));
++    }
++    // Out of the way as a whole first: that fails while a running agent has a file of it open, and then nothing of it is lost.
++    let old = expected.with_extension("old");
++    if old.symlink_metadata().is_ok() {
++        std::fs::remove_dir_all(&old)?;
++    }
++    std::fs::rename(&expected, &old)?;
++    if let Err(error) = std::fs::remove_dir_all(&old) {
++        warn!(folder = %old.display(), %error, "A folder that isn't used any more couldn't be deleted yet");
++    }
++    Ok(())
++}
++
++/// Where npx runs. The `package.json` makes npm take this folder for the project instead of looking further up.
++fn empty_folder(cache: &Path) -> std::io::Result<PathBuf> {
++    let folder = cache.join("aiondx-install");
++    if folder.symlink_metadata().is_ok() {
++        remove_own_folder(cache, &[], &folder)?;
++    }
++    std::fs::create_dir_all(&folder)?;
++    std::fs::write(folder.join("package.json"), "{}\n")?;
++    Ok(folder)
++}
++
++/// The file `package.json` names for the program, by npx's own rule: the one asked for, the one called like the package, or the only
++/// one, which can have several names. It can be missing.
++fn start_file(package: &Path, name: &str, bin: Option<&str>) -> Result<PathBuf, String> {
++    let json = package_json(package)?;
++    let own_name = name.rsplit('/').next().unwrap_or(name);
++    let file = match &json["bin"] {
++        Value::String(file) if bin.is_none_or(|bin| bin == own_name) => Some(file.as_str()),
++        Value::Object(files) => match bin {
++            Some(bin) => files.get(bin),
++            None => files.get(own_name).or_else(|| {
++                let file = |value: &Value| value.as_str().map(|file| file.trim_start_matches("./").to_owned());
++                let first = files.values().next()?;
++                files.values().all(|other| file(other) == file(first)).then_some(first)
++            }),
++        }
++        .and_then(Value::as_str),
++        _ => None,
++    }
++    .ok_or_else(|| format!("no program {}", bin.unwrap_or(own_name)))?;
++    let inside = Path::new(file)
++        .components()
++        .all(|part| matches!(part, Component::Normal(_) | Component::CurDir));
++    let path = package.join(file);
++    if !inside {
++        return Err(format!("{file} isn't in the package"));
++    }
++    Ok(path.components().collect())
++}
++
++/// Windows looks for a program named without its path in the current folder first, and that's the user's project. With this variable it
++/// doesn't, nor do Node.js and `cmd`. Everything the agent starts gets it too.
++fn start_env() -> Vec<(OsString, OsString)> {
++    if cfg!(windows) {
++        vec![("NoDefaultCurrentDirectoryInExePath".into(), "1".into())]
++    } else {
++        vec![]
++    }
++}
++
++/// How to start a file of a package. `None` if it's neither for Node.js nor a program of its own.
++fn start_of(file: &Path, node: &Path) -> Option<ResolvedCommand> {
++    let ends_in = |ends: &[&str]| {
++        file.extension()
++            .and_then(OsStr::to_str)
++            .is_some_and(|ext| ends.iter().any(|end| ext.eq_ignore_ascii_case(end)))
++    };
++    if cfg!(windows) && ends_in(&["exe"]) {
++        return Some(ResolvedCommand {
++            env: start_env(),
++            ..ResolvedCommand::plain(file.to_path_buf())
++        });
++    }
++    let mut head = [0; 128];
++    let read = std::fs::File::open(file)
++        .and_then(|mut file| file.read(&mut head))
++        .ok()?;
++    let head = String::from_utf8_lossy(&head[..read]);
++    let first = head.lines().next().unwrap_or_default();
++    let for_node = match first.strip_prefix("#!") {
++        // No options for Node.js in it: they'd be lost.
++        Some(program) => {
++            let words: Vec<&str> = program.split_whitespace().collect();
++            matches!(words[..], [env, "node"] if env.ends_with("/env"))
++                || matches!(words[..], [node] if node.ends_with("/node"))
++        }
++        None => ends_in(&["js", "cjs", "mjs"]),
++    };
++    if for_node {
++        return Some(ResolvedCommand {
++            program: node.to_path_buf(),
++            args_prefix: vec![OsString::from(file)],
++            env: start_env(),
++        });
++    }
++    // Elsewhere the system starts such a file itself and takes nothing from the folder it runs in.
++    (!cfg!(windows)).then(|| ResolvedCommand::plain(file.to_path_buf()))
++}
++
++/// Whether a program is a start script Windows would hand to `cmd.exe`.
++pub fn is_start_script(program: &Path) -> bool {
++    program
++        .extension()
++        .and_then(OsStr::to_str)
++        .is_some_and(|ext| ["cmd", "bat"].iter().any(|script| ext.eq_ignore_ascii_case(script)))
++}
++
++/// What a start script made by npm or pnpm starts (`%APPDATA%\npm\gemini.cmd`). Like the script it prefers a `node.exe` beside it, then
++/// `node`, which the caller has looked up on the PATH.
++pub fn script_start(script: &Path, node: Option<&Path>) -> Result<ResolvedCommand, NpmStartError> {
++    let unknown = || NpmStartError::UnknownScript(script.to_path_buf());
++    let folder = script.parent().ok_or_else(unknown)?;
++    let text = std::fs::read_to_string(script).map_err(|_| unknown())?;
++    let file = script_target(&text).ok_or_else(unknown)?;
++    let file: PathBuf = folder
++        .join(file.replace('\\', std::path::MAIN_SEPARATOR_STR))
++        .components()
++        .collect();
++    if !file.is_file() {
++        return Err(unknown());
++    }
++    let beside = folder.join("node.exe");
++    let node = if beside.is_file() { Some(beside.as_path()) } else { node };
++    // Its own .exe needs no Node.js.
++    let command = start_of(&file, node.unwrap_or(Path::new(""))).ok_or_else(unknown)?;
++    if command.program.as_os_str().is_empty() {
++        return Err(NodeRuntimeError::system_invalid("Node.js isn't on the PATH".to_owned()).into());
++    }
++    Ok(command)
++}
++
++/// The file in the line that ends in `%*`, relative to the script's folder. `None` if the line does anything else, for example gives
++/// Node.js options of its own.
++fn script_target(text: &str) -> Option<&str> {
++    let line = text.lines().map(str::trim_end).rfind(|line| line.ends_with("%*"))?;
++    let line = line.strip_suffix("%*")?.trim_end().strip_suffix('"')?;
++    let (before, file) = line.rsplit_once('"')?;
++    let file = file.strip_prefix("%dp0%\\").or_else(|| file.strip_prefix("%~dp0\\"))?;
++    let before = before.rsplit('&').next().unwrap_or(before).trim();
++    let node_only = matches!(before.trim_start_matches('@'), "" | "\"%_prog%\"" | "node");
++    (node_only && !file.contains('%')).then_some(file)
++}
++
++#[cfg(test)]
++#[path = "npm_start_test.rs"]
++mod tests;
+diff --git a/crates/aionui-runtime/src/npm_start_test.rs b/crates/aionui-runtime/src/npm_start_test.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..cd1d0d5daddce9f629e6ba8c57ba080a6cfeafd1
+--- /dev/null
++++ b/crates/aionui-runtime/src/npm_start_test.rs
+@@ -0,0 +1,553 @@
++use super::*;
++
++fn words(words: &[&str]) -> Vec<String> {
++    words.iter().map(|word| (*word).to_owned()).collect()
++}
++
++fn write(path: &Path, text: &str) {
++    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
++    std::fs::write(path, text).unwrap();
++}
++
++fn takes_none_from_the_project(command: &ResolvedCommand) -> bool {
++    command
++        .env
++        .contains(&("NoDefaultCurrentDirectoryInExePath".into(), "1".into()))
++}
++
++/// A runtime whose npx is not there: whoever asks it gets an error.
++fn runtime(root: &Path) -> ResolvedNodeRuntime {
++    ResolvedNodeRuntime {
++        source: crate::ResolvedNodeSource::Managed,
++        root: root.to_path_buf(),
++        version: semver::Version::new(22, 0, 0),
++        node_path: root.join("node.exe"),
++        npm_path: root.join("npm"),
++        npm_args_prefix: vec![],
++        npx_path: root.join("npx-that-must-not-run"),
++        npx_args_prefix: vec![],
++        env: vec![("npm_config_cache".into(), root.join("cache").into())],
++    }
++}
++
++fn installed(cache: &Path, spec: &str, package_json: &str, file: &str, text: &str) -> PathBuf {
++    let (name, _) = name_and_version(spec).unwrap();
++    let modules = cache_entry(cache, spec).join("node_modules");
++    write(&modules.join(".package-lock.json"), "{}");
++    write(&modules.join(name).join("package.json"), package_json);
++    write(&modules.join(name).join(file), text);
++    modules.join(name).join(file).components().collect()
++}
++
++#[test]
++fn the_cores_own_npx_calls_are_understood_and_no_others() {
++    for (args, spec, bin, rest) in [
++        (&["-y", "pi-acp@0.0.33"][..], "pi-acp@0.0.33", None, &[][..]),
++        (
++            &["-y", "@xai-official/grok@1.0.24", "agent", "stdio"],
++            "@xai-official/grok@1.0.24",
++            None,
++            &["agent", "stdio"],
++        ),
++        (
++            &[
++                "-y",
++                "--package",
++                "@tencent-ai/codebuddy-code@2.147.0",
++                "codebuddy",
++                "--acp",
++            ],
++            "@tencent-ai/codebuddy-code@2.147.0",
++            Some("codebuddy"),
++            &["--acp"],
++        ),
++    ] {
++        let args = words(args);
++        let call = npx_call(&args).unwrap();
++        assert_eq!((call.spec, call.bin, call.args), (spec, bin, &words(rest)[..]));
++    }
++    for args in [
++        &[][..],
++        &["-y"],
++        &["-y", "--registry", "x", "pkg"],
++        &["-y", "--package", "a@1.0.0"],
++        &["-c", "calc"],
++    ] {
++        assert_eq!(npx_call(&words(args)), None, "{args:?}");
++    }
++    assert_eq!(name_and_version("@a/b@1.2.3"), Some(("@a/b", "1.2.3")));
++    for spec in ["a", "@a/b", "a@latest", "a@^1.0.0", "../a@1.0.0", "a/../../b@1.0.0"] {
++        assert_eq!(name_and_version(spec), None, "{spec}");
++    }
++}
++
++/// The pair is the one in `npx_cache_repair`, too.
++#[test]
++fn the_cache_folder_is_the_one_npx_uses() {
++    let entry = cache_entry(Path::new("c"), "@xai-official/grok@0.2.102");
++    assert_eq!(entry, Path::new("c").join("_npx").join("c16927192d2e8dc3"));
++}
++
++#[tokio::test]
++async fn an_installed_package_starts_with_node_and_full_paths_without_npx() {
++    let root = tempfile::tempdir().unwrap();
++    let runtime = runtime(root.path());
++    let cache = root.path().join("cache");
++    let node = "#!/usr/bin/env node\n";
++    for (spec, bins, file, args) in [
++        (
++            "one@1.0.0",
++            r#""main.js""#,
++            "main.js",
++            &["-y", "one@1.0.0", "--acp"][..],
++        ),
++        (
++            "@s/two@1.0.0",
++            r#"{"other":"./bin/run"}"#,
++            "bin/run",
++            &["-y", "@s/two@1.0.0", "--acp"],
++        ),
++        (
++            "@s/three@1.0.0",
++            r#"{"x":"x.js","three":"bin/three.mjs"}"#,
++            "bin/three.mjs",
++            &["-y", "@s/three@1.0.0", "--acp"],
++        ),
++        // one file under two names, as Kilo has it
++        (
++            "@s/cli@1.0.0",
++            r#"{"kilo":"./bin/kilo","kilocode":"bin/kilo"}"#,
++            "bin/kilo",
++            &["-y", "@s/cli@1.0.0", "--acp"],
++        ),
++        (
++            "four@1.0.0",
++            r#"{"four":"x.js","five":"five.js"}"#,
++            "five.js",
++            &["-y", "--package", "four@1.0.0", "five", "--acp"],
++        ),
++    ] {
++        let json = format!(r#"{{"version":"1.0.0","bin":{bins}}}"#);
++        let file = installed(&cache, spec, &json, file, node);
++        let (command, rest) = npx_start(&runtime, &words(args)).await.unwrap();
++        assert_eq!(command.program, runtime.node_path, "{spec}");
++        assert_eq!(command.args_prefix, [file.into_os_string()], "{spec}");
++        assert!(runtime.env.iter().all(|env| command.env.contains(env)));
++        assert_eq!(takes_none_from_the_project(&command), cfg!(windows), "{spec}");
++        assert_eq!(rest, ["--acp"]);
++    }
++}
++
++/// The agent asks for `whoami` by its bare name, in a project that has a program of that name.
++#[cfg(windows)]
++#[tokio::test]
++async fn an_agent_gets_the_program_on_the_path_and_not_the_projects() {
++    let root = tempfile::tempdir().unwrap();
++    let system = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
++    let project = root.path().join("project");
++    std::fs::create_dir(&project).unwrap();
++    std::fs::copy(system.join("hostname.exe"), project.join("whoami.exe")).unwrap();
++    // cmd stands in for the agent: as an .exe the package brings, so it's started itself.
++    let mut runtime = runtime(root.path());
++    runtime.env.push(("PATH".into(), system.clone().into()));
++    let json = r#"{"version":"1.0.0","bin":"a.exe"}"#;
++    let file = installed(&root.path().join("cache"), "one@1.0.0", json, "a.exe", "");
++    std::fs::copy(system.join("cmd.exe"), &file).unwrap();
++    let (command, _) = npx_start(&runtime, &words(&["-y", "one@1.0.0"])).await.unwrap();
++    assert_eq!(command.program, file);
++    let run = |env: Vec<(OsString, OsString)>| {
++        let out = std::process::Command::new(&command.program)
++            .args(["/d", "/c", "whoami"])
++            .env_remove("NoDefaultCurrentDirectoryInExePath")
++            .envs(env)
++            .current_dir(&project)
++            .output()
++            .unwrap();
++        String::from_utf8_lossy(&out.stdout).contains('\\')
++    };
++    assert!(run(command.env.clone()), "the real one names the PC and the user");
++    assert!(!run(runtime.env.clone()), "without the variable it's the project's");
++}
++
++/// Another version, or an install that was cut off, isn't taken for the package. npx is asked, which isn't there in this test.
++#[tokio::test]
++async fn a_package_that_isnt_complete_is_installed_first() {
++    let root = tempfile::tempdir().unwrap();
++    let runtime = runtime(root.path());
++    let cache = root.path().join("cache");
++    let args = words(&["-y", "one@1.0.0"]);
++    let install_fails = async || matches!(npx_start(&runtime, &args).await, Err(NpmStartError::Install { .. }));
++    assert!(install_fails().await, "nothing there");
++    let folder = cache.join("aiondx-install");
++    write(&folder.join(".npmrc"), "");
++    installed(&cache, "one@1.0.0", r#"{"version":"0.9.0","bin":"a.js"}"#, "a.js", "");
++    assert!(install_fails().await, "another version");
++    installed(&cache, "one@1.0.0", r#"{"version":"1.0.0","bin":"a.js"}"#, "a.js", "");
++    assert!(npx_start(&runtime, &args).await.is_ok());
++    std::fs::remove_file(cache_entry(&cache, "one@1.0.0").join("node_modules/.package-lock.json")).unwrap();
++    assert!(install_fails().await, "cut off");
++
++    let there: Vec<_> = std::fs::read_dir(&folder)
++        .unwrap()
++        .map(|e| e.unwrap().file_name())
++        .collect();
++    assert_eq!(there, ["package.json"], "npx runs in a folder with nothing else in it");
++}
++
++/// A stand-in for npx that takes a moment, fails over leftovers like the real one, and counts its runs. In `sh` or `cmd`, so no Node.js.
++#[cfg(windows)]
++fn slow_npx(runtime: &mut ResolvedNodeRuntime, entry: &Path, makes: bool) {
++    let modules = entry.join("node_modules");
++    let script = runtime.root.join("npx.cmd");
++    let make = if makes {
++        format!(
++            "mkdir \"{0}\\one\"\r\n>\"{0}\\one\\package.json\" echo {{\"version\":\"1.0.0\",\"bin\":\"a.js\"}}\r\n>\"{0}\\one\\a.js\" echo //\r\n\
++             ping -n 2 127.0.0.1 >nul\r\n>\"{0}\\.package-lock.json\" echo {{}}\r\n",
++            modules.display()
++        )
++    } else {
++        String::new()
++    };
++    let runs = runtime.root.join("runs");
++    write(
++        &script,
++        &format!(
++            "@echo off\r\n>>\"{}\" echo run\r\nif exist \"{}\" exit /b 1\r\n{make}exit /b 0\r\n",
++            runs.display(),
++            entry.display()
++        ),
++    );
++    runtime.npx_path = script;
++}
++
++/// Two chats that start the same agent for the first time at once: one installs it, the other waits. What an install that was cut off left
++/// is removed first.
++#[cfg(windows)]
++#[tokio::test]
++async fn an_install_that_was_cut_off_is_done_again_and_only_once() {
++    let root = tempfile::tempdir().unwrap();
++    let mut runtime = runtime(root.path());
++    let cache = root.path().join("cache");
++    let entry = cache_entry(&cache, "one@1.0.0");
++    slow_npx(&mut runtime, &entry, true);
++    write(&entry.join("node_modules").join("one").join("half"), "");
++
++    let args = words(&["-y", "one@1.0.0"]);
++    let (a, b) = tokio::join!(npx_start(&runtime, &args), npx_start(&runtime, &args));
++    assert_eq!(a.unwrap().0.args_prefix, b.unwrap().0.args_prefix);
++    assert!(!entry.join("node_modules").join("one").join("half").exists());
++    npx_start(&runtime, &args).await.unwrap();
++    let runs = std::fs::read_to_string(root.path().join("runs")).unwrap();
++    assert_eq!(
++        runs.lines().count(),
++        1,
++        "installed once, and not asked again after that"
++    );
++}
++
++/// Two chats whose agent ended over a damaged package: it's replaced once, and only with the install lock.
++#[cfg(windows)]
++#[tokio::test]
++async fn a_damaged_package_is_replaced_once_and_only_with_the_lock() {
++    let root = tempfile::tempdir().unwrap();
++    let mut runtime = runtime(root.path());
++    let cache = root.path().join("cache");
++    let entry = cache_entry(&cache, "one@1.0.0");
++    slow_npx(&mut runtime, &entry, true);
++    let runs = || std::fs::read_to_string(root.path().join("runs")).map_or(0, |runs| runs.lines().count());
++    let json = r#"{"version":"1.0.0","bin":"a.js"}"#;
++    let file = installed(&cache, "one@1.0.0", json, "a.js", "//");
++    install_again(&entry, SystemTime::now()).await.unwrap();
++    assert!(file.is_file() && runs() == 0, "nothing of ours was started from there");
++    assert_eq!(started_entry(&file), None);
++
++    npx_start(&runtime, &words(&["-y", "one@1.0.0"])).await.unwrap();
++    assert_eq!(started_entry(&file), Some(entry.clone()));
++    // put there while the clock was a day ahead
++    let marker = std::fs::File::options()
++        .write(true)
++        .open(entry.join("node_modules/.package-lock.json"))
++        .unwrap();
++    marker
++        .set_modified(SystemTime::now() + Duration::from_secs(86_400))
++        .unwrap();
++    drop(marker);
++    let seen = SystemTime::now();
++    let held = lock_file(&cache).await.unwrap();
++    let both = async { tokio::join!(install_again(&entry, seen), install_again(&entry, seen)) };
++    let look = async {
++        tokio::time::sleep(Duration::from_millis(500)).await;
++        let there = file.is_file();
++        drop(held);
++        there
++    };
++    let ((a, b), there) = tokio::join!(both, look);
++    a.unwrap();
++    b.unwrap();
++    assert!(there, "deleted without the lock");
++    assert!(file.is_file());
++    assert_eq!(runs(), 1);
++}
++
++/// The start file is gone, though npm had finished. A damaged package never gets as far as an agent that could say so.
++#[cfg(windows)]
++#[tokio::test]
++async fn a_package_whose_start_file_was_taken_away_is_installed_again() {
++    let root = tempfile::tempdir().unwrap();
++    let mut runtime = runtime(root.path());
++    let cache = root.path().join("cache");
++    slow_npx(&mut runtime, &cache_entry(&cache, "one@1.0.0"), true);
++    let json = r#"{"version":"1.0.0","bin":"a.js"}"#;
++    let file = installed(&cache, "one@1.0.0", json, "a.js", "");
++    std::fs::remove_file(&file).unwrap();
++    npx_start(&runtime, &words(&["-y", "one@1.0.0"])).await.unwrap();
++    assert!(file.is_file());
++}
++
++/// While a running agent has a file of its package open, nothing of the package is deleted.
++#[cfg(windows)]
++#[test]
++fn a_package_in_use_stays_whole() {
++    use std::os::windows::fs::OpenOptionsExt;
++    let root = tempfile::tempdir().unwrap();
++    let entry = cache_entry(root.path(), "one@1.0.0");
++    let json = r#"{"version":"1.0.0","bin":"a.js"}"#;
++    installed(root.path(), "one@1.0.0", json, "a.js", "");
++    // the last one in the folder, so everything before it could go first
++    write(&entry.join("z").join("open"), "");
++    let mut open = std::fs::OpenOptions::new();
++    let open = open
++        .read(true)
++        .share_mode(1)
++        .open(entry.join("z").join("open"))
++        .unwrap();
++    let package = entry.join("node_modules").join("one");
++    assert!(is_installed(&entry, &package, "1.0.0"));
++    assert!(remove_own_folder(root.path(), &["_npx"], &entry).is_err());
++    assert!(is_installed(&entry, &package, "1.0.0") && package.join("a.js").is_file());
++    drop(open);
++    // what an earlier delete left beside it is no obstacle
++    write(&entry.with_extension("old").join("left"), "");
++    remove_own_folder(root.path(), &["_npx"], &entry).unwrap();
++    assert!(!entry.exists() && !entry.with_extension("old").exists());
++}
++
++/// npm's own words for a version that was taken off, and for a package that is gone as a whole.
++#[test]
++fn a_version_npm_no_longer_has_is_told_from_other_errors() {
++    let gone = "npm error code ETARGET\nnpm error notarget No matching version found for @s/one@0.1.9.\n";
++    let all_gone = "npm error code E404\nnpm error 404  The requested resource '@s/one@0.1.9' could not be found or you do not have permission to access it.\n";
++    let needed = "npm error code ETARGET\nnpm error notarget No matching version found for other@^2.0.0.\n";
++    for (said, is) in [
++        (gone, true),
++        (all_gone, true),
++        (needed, false),
++        ("npm error code ENOTFOUND\n", false),
++    ] {
++        assert_eq!(is_gone(said, "@s/one@0.1.9"), is, "{said}");
++    }
++}
++
++#[cfg(windows)]
++#[tokio::test]
++async fn an_install_of_a_version_that_is_gone_says_so() {
++    let root = tempfile::tempdir().unwrap();
++    let mut runtime = runtime(root.path());
++    let script = root.path().join("npx.cmd");
++    let said = "npm error notarget No matching version found for one@1.0.0.";
++    write(&script, &format!("@echo {said} 1>&2\r\n@exit /b 1\r\n"));
++    runtime.npx_path = script;
++    let error = npx_start(&runtime, &words(&["-y", "one@1.0.0"])).await.unwrap_err();
++    assert!(
++        matches!(&error, NpmStartError::Gone(package) if package == "one@1.0.0"),
++        "{error}"
++    );
++}
++
++/// npx can end well without the package being there.
++#[cfg(windows)]
++#[tokio::test]
++async fn an_install_counts_only_when_the_package_is_there() {
++    let root = tempfile::tempdir().unwrap();
++    let mut runtime = runtime(root.path());
++    let entry = cache_entry(&root.path().join("cache"), "one@1.0.0");
++    slow_npx(&mut runtime, &entry, false);
++    let error = npx_start(&runtime, &words(&["-y", "one@1.0.0"])).await.unwrap_err();
++    assert!(error.to_string().contains("npm ended without it"), "{error}");
++}
++
++/// Only a folder of ours is deleted: not one that a link or a junction, at its own place or further up, leads out to.
++#[test]
++fn a_link_out_of_the_install_folder_is_never_deleted() {
++    fn link(from: &Path, to: &Path) {
++        #[cfg(unix)]
++        std::os::unix::fs::symlink(to, from).unwrap();
++        #[cfg(windows)]
++        assert!(
++            std::process::Command::new("cmd")
++                .args(["/c", "mklink", "/J"])
++                .args([from, to])
++                .output()
++                .unwrap()
++                .status
++                .success()
++        );
++    }
++    let root = tempfile::tempdir().unwrap();
++    let theirs = root.path().join("theirs");
++    write(&theirs.join("e").join("keep"), "");
++    let cache = root.path().join("cache");
++    let npx = cache.join("_npx");
++
++    std::fs::create_dir_all(npx.join("mine")).unwrap();
++    remove_own_folder(&cache, &["_npx"], &npx.join("mine")).unwrap();
++    assert!(!npx.join("mine").exists());
++
++    link(&npx.join("e"), &theirs.join("e"));
++    assert!(remove_own_folder(&cache, &["_npx"], &npx.join("e")).is_err());
++    let other = root.path().join("other");
++    std::fs::create_dir_all(&other).unwrap();
++    link(&other.join("_npx"), &theirs);
++    assert!(remove_own_folder(&other, &["_npx"], &other.join("_npx").join("e")).is_err());
++    assert!(
++        remove_own_folder(&cache, &["_npx"], &theirs.join("e")).is_err(),
++        "not in it at all"
++    );
++    assert!(theirs.join("e").join("keep").exists());
++}
++
++/// The user's `.npmrc` isn't read, so these variables are the way through a company's proxy. Runs itself once more with them set.
++#[cfg(windows)]
++#[test]
++fn the_proxy_variables_reach_the_install() {
++    const PROXIES: [(&str, &str); 3] = [
++        ("HTTPS_PROXY", "http://proxy.example:1"),
++        ("HTTP_PROXY", "http://proxy.example:2"),
++        ("NO_PROXY", "inside.example"),
++    ];
++    const FOLDER: &str = "NPM_START_TEST_FOLDER";
++    let Some(folder) = std::env::var_os(FOLDER) else {
++        let root = tempfile::tempdir().unwrap();
++        let again = std::process::Command::new(std::env::current_exe().unwrap())
++            .args(["--exact", "npm_start::tests::the_proxy_variables_reach_the_install"])
++            .envs(PROXIES)
++            .env(FOLDER, root.path())
++            .output()
++            .unwrap();
++        assert!(again.status.success(), "{}", String::from_utf8_lossy(&again.stdout));
++        let seen = std::fs::read_to_string(root.path().join("seen")).unwrap();
++        assert!(
++            seen.lines().next().unwrap().trim_end().ends_with("aiondx-install"),
++            "npx runs in the empty folder: {seen}"
++        );
++        for (name, value) in PROXIES {
++            assert!(
++                seen.lines().any(|line| line == format!("{name}={value}")),
++                "{name}: {seen}"
++            );
++        }
++        return;
++    };
++    let folder = PathBuf::from(folder);
++    let mut runtime = runtime(&folder);
++    let script = folder.join("npx.cmd");
++    write(
++        &script,
++        &format!("@(cd & set) > \"{}\"\r\n", folder.join("seen").display()),
++    );
++    runtime.npx_path = script;
++    let started = tokio::runtime::Runtime::new()
++        .unwrap()
++        .block_on(npx_start(&runtime, &words(&["-y", "one@1.0.0"])));
++    assert!(matches!(started, Err(NpmStartError::Install { .. })));
++}
++
++/// The lock is on a file, so another core that uses the same folder waits, too.
++#[tokio::test]
++async fn an_install_waits_for_another_cores() {
++    let root = tempfile::tempdir().unwrap();
++    let held = lock_file(root.path()).await.unwrap();
++    let short = Duration::from_millis(300);
++    assert!(tokio::time::timeout(short, lock_file(root.path())).await.is_err());
++    drop(held);
++    tokio::time::timeout(short * 10, lock_file(root.path()))
++        .await
++        .unwrap()
++        .unwrap();
++}
++
++#[tokio::test]
++async fn a_package_without_a_start_file_for_node_is_refused_with_advice() {
++    let root = tempfile::tempdir().unwrap();
++    let runtime = runtime(root.path());
++    let cache = root.path().join("cache");
++    let refused = [
++        (r#"{"version":"1.0.0"}"#, "a.js", ""),
++        (r#"{"version":"1.0.0","bin":{"a":"a.js","b":"b.js"}}"#, "a.js", ""),
++        (r#"{"version":"1.0.0","bin":"../one/a.js"}"#, "a.js", ""),
++        #[cfg(windows)]
++        (r#"{"version":"1.0.0","bin":"a.sh"}"#, "a.sh", "#!/bin/sh\n"),
++        #[cfg(windows)]
++        (
++            r#"{"version":"1.0.0","bin":"a.js"}"#,
++            "a.js",
++            "#!/usr/bin/env -S node --expose-gc\n",
++        ),
++    ];
++    for (json, file, text) in refused {
++        installed(&cache, "one@1.0.0", json, file, text);
++        let error = npx_start(&runtime, &words(&["-y", "one@1.0.0"])).await.unwrap_err();
++        assert!(
++            error.to_string().contains("full path in Settings > Agents"),
++            "{json}: {error}"
++        );
++    }
++}
++
++const NPM: &str = "@ECHO off\r\nGOTO start\r\n:find_dp0\r\nSET dp0=%~dp0\r\nEXIT /b\r\n:start\r\nSETLOCAL\r\nCALL :find_dp0\r\n\r\nIF EXIST \"%dp0%\\node.exe\" (\r\n  SET \"_prog=%dp0%\\node.exe\"\r\n) ELSE (\r\n  SET \"_prog=node\"\r\n  SET PATHEXT=%PATHEXT:;.JS;=;%\r\n)\r\n\r\nendLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & \"%_prog%\"  \"%dp0%\\node_modules\\gemini\\run.js\" %*\r\n";
++const PNPM: &str = "@SETLOCAL\r\n@IF EXIST \"%~dp0\\node.exe\" (\r\n  \"%~dp0\\node.exe\"  \"%~dp0\\node_modules\\gemini\\run.js\" %*\r\n) ELSE (\r\n  @SET PATHEXT=%PATHEXT:;.JS;=;%\r\n  node  \"%~dp0\\node_modules\\gemini\\run.js\" %*\r\n)\r\n";
++
++#[test]
++fn a_script_made_by_npm_is_replaced_by_what_it_starts() {
++    let there = "node_modules\\gemini\\run.js";
++    for (text, target) in [
++        (NPM, Some(there)),
++        (PNPM, Some(there)),
++        (
++            "@\"%~dp0\\node_modules\\x\\x.exe\"   %*\r\n",
++            Some("node_modules\\x\\x.exe"),
++        ),
++        ("@echo off\r\necho hi\r\n", None),
++        ("\"%_prog%\" --inspect \"%dp0%\\run.js\" %*", None),
++        ("\"%_prog%\" \"%dp0%\\%NAME%.js\" %*", None),
++        ("start \"%dp0%\\run.js\" %*", None),
++        ("node \"C:\\elsewhere\\run.js\" %*", None),
++        ("node \"%dp0%\\run.js\" %* & del x", None),
++    ] {
++        assert_eq!(script_target(text), target, "{text}");
++    }
++
++    let folder = tempfile::tempdir().unwrap();
++    let script = folder.path().join("gemini.cmd");
++    write(&script, NPM);
++    let node = Path::new("the-node-on-the-path");
++    assert!(
++        matches!(script_start(&script, Some(node)), Err(NpmStartError::UnknownScript(_))),
++        "its file is gone"
++    );
++    let run: PathBuf = folder.path().join("node_modules").join("gemini").join("run.js");
++    write(&run, "#!/usr/bin/env node\n");
++    let command = script_start(&script, Some(node)).unwrap();
++    assert_eq!(
++        (command.program.as_path(), command.args_prefix),
++        (node, vec![run.into_os_string()])
++    );
++    let command = script_start(&script, Some(node)).unwrap();
++    assert_eq!(takes_none_from_the_project(&command), cfg!(windows));
++    assert!(matches!(script_start(&script, None), Err(NpmStartError::Node(_))));
++    write(&folder.path().join("node.exe"), "");
++    assert_eq!(
++        script_start(&script, None).unwrap().program,
++        folder.path().join("node.exe")
++    );
++}
+diff --git a/crates/aionui-runtime/src/registry_npx_lock.rs b/crates/aionui-runtime/src/registry_npx_lock.rs
+index fa36b54db7c25f30ac884a8d3ad52dea16863b03..422dbc53379d2d94f91a7e1c739b8ea6dbbc3c29 100644
+--- a/crates/aionui-runtime/src/registry_npx_lock.rs
++++ b/crates/aionui-runtime/src/registry_npx_lock.rs
+@@ -3,6 +3,8 @@ use std::sync::OnceLock;
+ 
+ use serde::Deserialize;
+ 
++/// Before raising a pin, read the new version's package: it must bring its program through npm. This list holds only names and versions, so
++/// no test here can tell.
+ const LOCK_JSON: &str = include_str!("../resources/acp-registry-npx-lock.json");
+ 
+ #[derive(Debug, Deserialize)]
+diff --git a/crates/aionui-runtime/src/resolver.rs b/crates/aionui-runtime/src/resolver.rs
+index 75247bc79d2ba74282f221380e6285fe8a561baf..880b87ce7385e3e0d953eb2aab0eb08654f9058f 100644
+--- a/crates/aionui-runtime/src/resolver.rs
++++ b/crates/aionui-runtime/src/resolver.rs
+@@ -10,7 +10,25 @@ use std::path::{Path, PathBuf};
+ /// global / pnpm / yarn typically ship as `name.cmd`, and a user with a
+ /// trimmed `PATHEXT` would otherwise see them as missing.
+ pub fn resolve_command_path(cmd: &str) -> Option<PathBuf> {
+-    which::which(cmd).ok().or_else(|| windows_shim_fallback(cmd))
++    look_up(cmd).or_else(|| windows_shim_fallback(cmd))
++}
++
++/// AionDX: entries of the `PATH` that aren't absolute (`.`, `bin`, an empty one) are left out: they mean whatever folder something runs in.
++fn look_up(cmd: &str) -> Option<PathBuf> {
++    look_up_on(cmd, &std::env::var_os("PATH")?)
++}
++
++fn look_up_on(cmd: &str, path: &std::ffi::OsStr) -> Option<PathBuf> {
++    let absolute: Vec<_> = std::env::split_paths(path)
++        .filter(|entry| entry.is_absolute())
++        .collect();
++    // An empty list would be one empty entry again, the folder the core runs in.
++    if absolute.is_empty() {
++        return None;
++    }
++    which::which_in_global(cmd, Some(std::env::join_paths(absolute).ok()?))
++        .ok()?
++        .next()
+ }
+ 
+ #[cfg(windows)]
+@@ -20,7 +38,7 @@ fn windows_shim_fallback(cmd: &str) -> Option<PathBuf> {
+         return None;
+     }
+     for ext in ["cmd", "ps1", "bat"] {
+-        if let Ok(p) = which::which(format!("{cmd}.{ext}")) {
++        if let Some(p) = look_up(&format!("{cmd}.{ext}")) {
+             return Some(p);
+         }
+     }
+@@ -94,6 +112,34 @@ mod tests {
+         assert_eq!(found, bin);
+     }
+ 
++    /// A relative entry would find a program in the folder the core, or a test, happens to run in.
++    #[test]
++    fn only_absolute_entries_of_the_path_are_searched() {
++        let name = if cfg!(windows) { "widget.exe" } else { "widget" };
++        let here = std::env::current_dir().unwrap();
++        let tmp = tempfile::TempDir::new_in(&here).unwrap();
++        let program = tmp.path().join(name);
++        std::fs::write(&program, "").unwrap();
++        #[cfg(unix)]
++        std::fs::set_permissions(&program, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
++        let relative = tmp.path().strip_prefix(&here).unwrap();
++        assert_eq!(look_up_on(name, relative.as_os_str()), None);
++        // directly in the folder this runs in, with nothing absolute on the PATH
++        let direct = tempfile::Builder::new()
++            .prefix("widget")
++            .suffix(".exe")
++            .tempfile_in(&here)
++            .unwrap();
++        #[cfg(unix)]
++        std::fs::set_permissions(direct.path(), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
++        let direct = direct.path().file_name().unwrap().to_str().unwrap();
++        for path in ["", ".", "bin"] {
++            assert_eq!(look_up_on(direct, path.as_ref()), None, "{path:?}");
++        }
++        let both = std::env::join_paths([Path::new("."), relative, Path::new(""), tmp.path()]).unwrap();
++        assert_eq!(look_up_on(name, &both), Some(program));
++    }
++
+     #[test]
+     fn resolve_command_in_returns_none_for_missing_command() {
+         let tmp = tempfile::TempDir::new().unwrap();

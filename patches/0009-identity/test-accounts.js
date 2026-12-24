@@ -41,6 +41,9 @@ const waitDone = async () => { for (let i = 0; i < 100; i++) { const p = await H
 
 (async () => {
   try {
+    // another provider in this PC's variables, in upper and lower case
+    Object.assign(process.env, { ANTHROPIC_BASE_URL: 'https://provider.example', anthropic_custom_headers: 'X-Key: k', ANTHROPIC_PROFILE: 'p', CLAUDE_CODE_USE_BEDROCK: '1' });
+    const named = (env) => Object.keys(env).filter((k) => /^(ANTHROPIC_|CLAUDE_CODE_USE_BEDROCK)/i.test(k));
     check('a name that is not a short word is refused before anything starts', (await H({ op: 'start', name: 'Work 2!' })).ok === false && spawned.length === 0);
     // full sign-in: the stand-in writes credentials with a renewal key and these scopes
     plan = (ch, env) => {
@@ -86,6 +89,8 @@ const waitDone = async () => { for (let i = 0; i < 100; i++) { const p = await H
     v = await H({ op: 'verify', name: 'calls', kind: 'token' });
     check('verify (token): a long-lived key for model calls, accepted by Claude Code when run with it', v.ok && v.kind === 'token' && v.key === 'long-lived key for model calls' &&
       JSON.stringify(v.scopes) === '["user:inference"]' && statusCalls[0].env.CLAUDE_CODE_OAUTH_TOKEN === TOKEN && !/sk-ant/.test(JSON.stringify(v)), JSON.stringify(v));
+    check('neither a sign-in nor the check of a key is given another provider that this PC\'s variables name', spawned.length > 1 && statusCalls.length > 0 && spawned.concat(statusCalls).every((x) => !named(x.env).length),
+      JSON.stringify(spawned.concat(statusCalls).map((x) => named(x.env))));
     r = await H({ op: 'save', name: 'calls', label: 'Calls only', kind: 'token', docs: true, domain: 'personal' });
     const cfg2 = JSON.parse(fs.readFileSync(path.join(router, 'claude-account-router.config.json'), 'utf8'));
     const reg2 = JSON.parse(fs.readFileSync(path.join(data, 'aiondx-projects.json'), 'utf8'));
@@ -109,6 +114,44 @@ const waitDone = async () => { for (let i = 0; i < 100; i++) { const p = await H
     check('a second sign-in while one runs is refused', (await H({ op: 'start', name: 'other', kind: 'full' })).ok === false);
     await H({ op: 'cancel' });
     check('cancel ends it', ((await waitDone()) || {}).state === 'failed');
+    // a start that waits for a cancelled one: Cancel ends it too, and of several waiting ones only the newest goes on
+    {
+      let begun = 0, held = null;
+      const slow = A.create({ home, routerDir: () => router, dataDir: () => data, findClaude: () => 'C:/fake/claude.exe', execFile: fakeExecFile, spawn: (e, a, op) => { begun++; return fakeSpawn(e, a, op); }, endTree: (c) => { held = c; } });
+      const S = (n) => slow.handle({ op: 'start', name: n, kind: 'full' });
+      plan = null;
+      await S('slow1'); await slow.handle({ op: 'cancel' });
+      const late = S('slow2'); await new Promise((r) => setTimeout(r, 20)); await slow.handle({ op: 'cancel' }); held.emit('exit', 1);
+      const one = await late, none = begun;
+      check('Cancel while a new start waits for the cancelled one: nothing is started', one.ok === false && one.canceled === true && none === 1, JSON.stringify([one, none]));
+      await S('slow3'); await slow.handle({ op: 'cancel' });
+      const older = S('slow4'); await new Promise((r) => setTimeout(r, 20)); const newer = S('slow5'); await new Promise((r) => setTimeout(r, 20)); held.emit('exit', 1);
+      const both = [await older, await newer];
+      check('of two starts that wait, the newer one goes on', both[0].canceled === true && both[1].ok === true && begun === 3, JSON.stringify([both, begun]));
+      await slow.handle({ op: 'cancel' }); held.emit('exit', 1);
+    }
+    if (process.platform === 'win32') {
+      // for real: a program that starts another that starts a third, and one of another name (as a browser would be), which has to stay
+      // (detached: Node would end the others with the first one by itself, which other programs don't)
+      const cp = require('child_process'), note = path.join(root, 'pids.txt'), third = 'setInterval(() => {}, 1000)';
+      const second = `const cp=require('child_process');const a=cp.spawn(process.execPath,['-e',${JSON.stringify(third)}],{stdio:'ignore',detached:true});const b=cp.spawn('ping',['-n','60','127.0.0.1'],{stdio:'ignore',detached:true,windowsHide:true});require('fs').writeFileSync(${JSON.stringify(note)},[process.pid,a.pid,b.pid].join());setInterval(()=>{},1000)`;
+      const first = `require('child_process').spawn(process.execPath,['-e',${JSON.stringify(second)}],{stdio:'ignore',detached:true});setInterval(()=>{},1000)`;
+      const real = A.create({ home, routerDir: () => router, dataDir: () => data, findClaude: () => process.execPath, spawn: (e, a, op) => { const c = cp.spawn(e, ['-e', first], op); setTimeout(() => c.stdout.emit('data', 'https://claude.ai/oauth/authorize?x=1\n'), 100); return c; } });
+      await real.handle({ op: 'start', name: 'work9', kind: 'full' });
+      for (let i = 0; i < 100 && !fs.existsSync(note); i++) await new Promise((r) => setTimeout(r, 100));
+      const pids = fs.readFileSync(note, 'utf8').split(',').map(Number), alive = (p) => { try { process.kill(p, 0); return true; } catch { return false; } };
+      const before = pids.map(alive).join();
+      await real.handle({ op: 'cancel' });
+      const again = await real.handle({ op: 'start', name: 'work9', kind: 'full' });   // waits for the cancelled one instead of refusing
+      const after = pids.map(alive).join();
+      check('cancel ends everything the sign-in started, not what it opened for the user, and a new one can start at once', before === 'true,true,true' && after === 'false,false,true' && again.ok === true, JSON.stringify([before, after, again]));
+      fs.rmSync(note, { force: true });
+      for (let i = 0; i < 100 && !fs.existsSync(note); i++) await new Promise((r) => setTimeout(r, 100));
+      await real.handle({ op: 'cancel' });
+      for (let i = 0; i < 60 && (await real.handle({ op: 'poll' })).state === 'running'; i++) await new Promise((r) => setTimeout(r, 250));
+      const rest = fs.existsSync(note) ? fs.readFileSync(note, 'utf8').split(',').map(Number) : [];
+      for (const p of [pids[2], rest[2]]) if (p && alive(p)) process.kill(p);   // the two pings of this test
+    }
 
     // status and remove (0.28.6 item 12): every account once, whether its sign-in still works, read from the saved file alone
     const cfgF = path.join(router, 'claude-account-router.config.json');

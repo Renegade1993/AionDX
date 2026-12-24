@@ -54,6 +54,36 @@ const listed = [
   { id: 'mcp-9', name: 'listed', enabled: false, builtin: false,
     transport: { type: 'stdio', command: process.execPath, args: [FIXTURE, 'stdio'], env: { FIXTURE_SECRET: 'from-aionui' } }, last_test_status: 'disconnected' },
 ];
+// As AionCore answers an agent (core-0049): no stored value, and a server that comes back like this keeps its own.
+const HIDDEN = '(hidden: only the user can see this)';
+const veil = (o) => Object.fromEntries(Object.keys(o || {}).map((k) => [k, HIDDEN]));
+const shown = (s) => ({ ...s, transport: { ...s.transport, args: (s.transport.args || []).map(() => HIDDEN), env: veil(s.transport.env) } });
+const coreCalls = [];
+/** What AionCore's POST /api/mcp/call does with a stdio server, for one request. */
+const coreCall = (s, tool, args) => new Promise((resolve) => {
+  const ch = spawn(s.transport.command, s.transport.args, { env: { ...baseEnv(), ...s.transport.env }, windowsHide: true });
+  children.push(ch);
+  const wait = new Map();
+  let buf = '', id = 0;
+  ch.stdout.on('data', (d) => {
+    buf += d;
+    const lines = buf.split('\n');
+    buf = lines.pop();
+    for (const l of lines) { let m = null; try { m = JSON.parse(l); } catch { continue; } if (wait.has(m.id)) wait.get(m.id)(m.result); }
+  });
+  const ask = (method, params) => new Promise((r) => { wait.set(++id, r); ch.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n'); });
+  (async () => {
+    const hello = await ask('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'core', version: '1' } });
+    const out = { server: s.name, server_info: hello.serverInfo };
+    if (tool) out.result = await ask('tools/call', { name: tool, arguments: args });
+    else {
+      const one = await ask('tools/list', {});
+      out.tools = [...one.tools, ...(await ask('tools/list', { cursor: one.nextCursor })).tools];
+    }
+    ch.stdin.end();
+    resolve(out);
+  })();
+});
 let seq = 10;
 const reply = (res, status, body) => { res.writeHead(status, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(body)); };
 api = http.createServer((req, res) => {
@@ -65,12 +95,21 @@ api = http.createServer((req, res) => {
     let m;
     if (req.method === 'GET' && url.pathname === '/api/teams') return reply(res, 200, { success: true, data: [] });
     if (req.method === 'GET' && (m = url.pathname.match(/^\/api\/conversations\/([^/]+)$/))) return reply(res, 200, { success: true, data: { id: m[1], name: 'Project chat' } });
-    if (url.pathname === '/api/mcp/servers' && req.method === 'GET') return reply(res, 200, { success: true, data: listed });
+    if (url.pathname === '/api/mcp/servers' && req.method === 'GET') return reply(res, 200, { success: true, data: listed.map(shown) });
     if (url.pathname === '/api/mcp/servers' && req.method === 'POST') {
       const b = JSON.parse(raw);
       const s = { id: 'mcp-' + (seq++), name: b.name, enabled: false, builtin: false, transport: b.transport, last_test_status: 'disconnected' };
       listed.push(s);
-      return reply(res, 200, { success: true, data: s });
+      return reply(res, 200, { success: true, data: shown(s) });
+    }
+    if (req.method === 'POST' && url.pathname === '/api/mcp/call') {
+      const b = JSON.parse(raw);
+      coreCalls.push(b);
+      const s = listed.find((x) => x.name === b.server);
+      if (b.tool === 'slow') return undefined;   // never answers
+      if (b.server === 'uionly') return reply(res, 422, { success: false, error: "uionly's settings name a value", code: 'MCP_VALUE_ELSEWHERE' });
+      coreCall(s, b.tool, b.arguments).then((data) => reply(res, 200, { success: true, data }));
+      return undefined;
     }
     if (req.method === 'POST' && (m = url.pathname.match(/^\/api\/mcp\/servers\/([^/]+)\/toggle$/))) {
       const s = listed.find((x) => x.id === m[1]);
@@ -364,12 +403,25 @@ const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { retu
     last.who === 'Project chat' && last.action === 'add' && last.name === 'chatfix to the AionDX MCP file' && last.note === 'for the project repo' && last.conv === 'convH', JSON.stringify(last));
   r = await run(['mcp', 'call', 'listed', 'env', '--param', 'name=FIXTURE_SECRET'], inChat());
   check("a server only in AionUi's list, switched OFF, is used with its own credentials", r.out.trim() === 'from-aionui', r.out);
+  check('AionCore makes that call: it gets the names and the arguments, nothing else', coreCalls.length === 2 &&
+    JSON.stringify(coreCalls) === JSON.stringify([{ server: 'listed' }, { server: 'listed', tool: 'env', arguments: { name: 'FIXTURE_SECRET' } }]), JSON.stringify(coreCalls));
+  r = await run(['mcp', 'call', 'LISTED', 'ADD', '--param', 'a=2', '--param', 'b=3'], inChat());
+  check("its schema still turns values into numbers, and names match whatever their case", r.out.trim() === '5' && coreCalls.slice(-1)[0].tool === 'add' && coreCalls.slice(-1)[0].arguments.a === 2, r.out);
+  r = await run(['mcp', 'call', 'listed', 'nothere'], inChat());
+  check('a tool it does not have is named with the ones there are', r.status === 1 && /listed has no tool named "nothere"\. Its tools: echo, add/.test(r.out + r.err), r.out + r.err);
+  r = await run(['mcp', 'tools', 'listed'], inChat());
+  check('its tools come through AionCore too, with the server\'s name', r.status === 0 && /^listed \(fixture 1\.0\.0\), from the Settings > Tools list: 11 tools\./.test(r.out), r.out);
+  r = await run(['mcp', 'call', 'listed', 'slow', '--timeout', '2'], inChat());
+  check('a call that takes too long ends with the time in its text', r.status === 1 && /did not answer \/api\/mcp\/call within 2 seconds/.test(r.out + r.err), r.out + r.err);
   r = await run(['mcp', 'list'], inChat());
   check("list shows AionUi's list too, ON and OFF", /the Settings > Tools list \(Settings > Tools\); a new chat gets the ones switched ON:/.test(r.out) && /listed: OFF/.test(r.out), r.out);
+  check('and says how many arguments are hidden, and the names of the variables', /listed: OFF, stdio .*node\.exe \(2 arguments, hidden\) \(env: FIXTURE_SECRET\); last check/i.test(r.out) && !/from-aionui/.test(r.out), r.out);
   r = await run(['mcp', 'add', '--aionui', '--name', 'uionly', '--command', 'x', '--no-test'], inChat());
   const uionly = listed.find((s) => s.name === 'uionly');
   check("--aionui adds to AionUi's list, switched OFF, since every new chat gets the ON ones", r.status === 0 && uionly && uionly.enabled === false &&
     /switched OFF: no chat gets it/.test(r.out), r.out);
+  r = await run(['mcp', 'tools', 'uionly'], inChat());
+  check('what AionCore refuses is told in its own words', r.status === 1 && /uionly \(the Settings > Tools list\): uionly's settings name a value/.test(r.out + r.err) && !/api\/mcp/.test(r.out + r.err), r.out + r.err);
   r = await run(['mcp', 'add', '--aionui', '--on', '--name', 'uion', '--command', 'x', '--no-test'], inChat());
   check('--aionui --on switches it on', r.status === 0 && listed.find((s) => s.name === 'uion').enabled === true && /switched it on: new chats get it/.test(r.out), r.out);
   r = await run(['mcp', 'status'], inChat());

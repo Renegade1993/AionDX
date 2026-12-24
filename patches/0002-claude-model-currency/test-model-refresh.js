@@ -16,7 +16,7 @@ const fake = path.join(root, 'fake-claude.js');
 // The stand-in answers initialize with FAKE_MODELS, and records the config folder and token it was given.
 fs.writeFileSync(fake, `
 const fs = require('fs');
-fs.appendFileSync(process.env.FAKE_LOG, JSON.stringify({ cfg: process.env.CLAUDE_CONFIG_DIR, tok: process.env.CLAUDE_CODE_OAUTH_TOKEN || null, aionui: process.env.AIONDX_CONVERSATION_ID || null }) + '\\n');
+fs.appendFileSync(process.env.FAKE_LOG, JSON.stringify({ cfg: process.env.CLAUDE_CONFIG_DIR, tok: process.env.CLAUDE_CODE_OAUTH_TOKEN || null, aionui: process.env.AIONDX_CONVERSATION_ID || null, base: process.env.ANTHROPIC_BASE_URL || null, auth: process.env.ANTHROPIC_AUTH_TOKEN || null, key: process.env.ANTHROPIC_API_KEY || null }) + '\\n');
 let buf = '';
 process.stdin.on('data', (d) => { buf += d; if (buf.indexOf('\\n') < 0) return; const req = JSON.parse(buf.split('\\n')[0]);
   process.stdout.write(JSON.stringify({ type: 'control_response', response: { subtype: 'success', request_id: req.request_id, response: { claude_code_version: '9.9.9', models: JSON.parse(process.env.FAKE_MODELS) } } }) + '\\n'); });
@@ -146,6 +146,29 @@ try {
   fs.writeFileSync(gcB, JSON.stringify(Object.assign({}, bodyB, { additionalModelOptionsAnsweredAt: Date.now() - 3600000 })));
   r = run(['--quick', '--no-update']);
   check('an offer answered within the day (a full sign-in) is left alone', JSON.parse(fs.readFileSync(gcB, 'utf8')).additionalModelOptionsCache.length === 1);
+  // whose address a sign-in may go to: a provider in AionDX's own environment, and agents whose own variables name one
+  {
+    const dp = new DatabaseSync(dbFile);
+    const acctP = path.join(root, 'acctP');
+    fs.mkdirSync(acctP);
+    const provider = JSON.stringify([{ name: 'ANTHROPIC_BASE_URL', value: 'https://agent-provider.example' }, { name: 'ANTHROPIC_API_KEY', value: 'agent-key' }, { name: 'CLAUDE_CONFIG_DIR', value: acctP }]);
+    dp.prepare('INSERT INTO agent_metadata VALUES (?,?,?,?,?,?,?,?,?,?)').run('r6', 'agentP', 'Claude P', 'claude', 1, provider, null, oldAm, oldCo, 1);
+    dp.close();
+    const saved = fs.readFileSync(cfgFile, 'utf8'), two = JSON.parse(saved);
+    two.accounts.agentP = two.accounts.agentB;   // an account tied to the agent that names a provider
+    fs.writeFileSync(cfgFile, JSON.stringify(two));
+    const asked = (extraArgs, vars) => { fs.writeFileSync(LOG, ''); run(extraArgs, vars); return fs.readFileSync(LOG, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)); };
+    for (const name of ['ANTHROPIC_BASE_URL', 'anthropic_base_url']) {
+      const all = asked(['--at-start'], { [name]: 'https://provider.example' });
+      const of = (d) => all.filter((s) => s.cfg === d);
+      check(name + ' in AionDX\'s environment reaches no account and no agent', of(acctA).length > 0 && all.some((s) => s.tok === 'tok-B') && all.every((s) => s.base !== 'https://provider.example' && s.auth === null), JSON.stringify(all));
+      check(name + ': an agent that names a provider is asked there with its own key, without the account tied to it', of(acctP).length === 1 && of(acctP)[0].base === 'https://agent-provider.example' && of(acctP)[0].key === 'agent-key' &&
+        all.every((s) => (s.base === null) || (s.cfg === acctP && s.tok === null)), JSON.stringify(all));
+    }
+    check('its folder gets no catalog', !fs.existsSync(path.join(acctP, 'aiondx-models.json')));
+    check('and a quick run doesn\'t start Claude for it every time', asked(['--quick', '--no-update']).length === 0);
+    fs.writeFileSync(cfgFile, saved);
+  }
   // the database's planner statistics (November 11th: a message lookup scanned the whole table without them)
   {
     const dd = new DatabaseSync(dbFile, { readOnly: true });

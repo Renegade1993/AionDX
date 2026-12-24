@@ -1,0 +1,1398 @@
+diff --git a/crates/aionui-assistant/src/service.rs b/crates/aionui-assistant/src/service.rs
+index 6db14c326c237ba1bf03e4a5adc2f50c71e5d730..cb334ca48915291e504c0c37fe785daf0eb954f0 100644
+--- a/crates/aionui-assistant/src/service.rs
++++ b/crates/aionui-assistant/src/service.rs
+@@ -15,6 +15,7 @@ use aionui_api_types::{
+     SetAssistantStateRequest, UpdateAssistantRequest, WebSocketMessage, assistant_avatar_response_value_with_version,
+     assistant_mcp_binding_fingerprint, is_local_avatar_value,
+ };
++use aionui_common::file_names::{is_plain_file_name, plain_child, stored_child};
+ use aionui_common::{generate_prefixed_id, now_ms};
+ use aionui_db::{
+     AssistantDefinitionRow, AssistantOverlayRow, AssistantRow, CreateAssistantParams, IAssistantDefinitionRepository,
+@@ -1138,6 +1139,7 @@ impl AssistantService {
+             Some(s) if !s.is_empty() => s.to_string(),
+             _ => generate_user_id(),
+         };
++        ensure_plain_id(&id)?;
+ 
+         // Reject id collisions with built-ins.
+         if self.builtin.has(&id) {
+@@ -1158,6 +1160,12 @@ impl AssistantService {
+         };
+         self.resolve_runtime_backend_for_agent_id(user_id, &resolved_agent_id)
+             .await?;
++        // before the picture is stored, which would replace the one of the assistant that has this id
++        if self.repo.get_for_user(user_id, &id).await?.is_some() {
++            return Err(AssistantError::Conflict(format!(
++                "Assistant with id '{id}' already exists"
++            )));
++        }
+         let avatar = self.normalize_user_avatar_input(user_id, &id, req.avatar.as_deref())?;
+         let params = CreateAssistantParams {
+             id: &id,
+@@ -1725,6 +1733,15 @@ impl AssistantService {
+                 .filter(|s| !s.is_empty())
+                 .unwrap_or_else(generate_user_id);
+ 
++            if let Err(e) = ensure_plain_id(&id) {
++                result.failed += 1;
++                result.errors.push(ImportError {
++                    id,
++                    error: e.to_string(),
++                });
++                continue;
++            }
++
+             if self.builtin.has(&id) {
+                 result.skipped += 1;
+                 continue;
+@@ -2293,7 +2310,7 @@ impl AssistantService {
+         let destination_dir = self.user_avatars_dir_for_user(user_id);
+         std::fs::create_dir_all(&destination_dir)
+             .map_err(|e| AssistantError::Internal(format!("create assistant avatar directory: {e}")))?;
+-        let destination = destination_dir.join(format!("{id}.{extension}"));
++        let destination = avatar_destination(&destination_dir, id, &extension)?;
+         if paths_refer_to_same_file(source_path, &destination) {
+             return managed_user_avatar_value_from_path(&destination);
+         }
+@@ -2332,7 +2349,7 @@ impl AssistantService {
+             .map_err(|e| AssistantError::Internal(format!("create assistant avatar directory: {e}")))?;
+         remove_assistant_avatar_files(&destination_dir, id);
+ 
+-        let destination = destination_dir.join(format!("{id}.{extension}"));
++        let destination = avatar_destination(&destination_dir, id, &extension)?;
+         std::fs::write(&destination, bytes).map_err(|e| {
+             AssistantError::Internal(format!("write assistant avatar to '{}': {e}", destination.display()))
+         })?;
+@@ -2345,7 +2362,7 @@ impl AssistantService {
+         for entry in entries.flatten() {
+             let path = entry.path();
+             let file_stem = path.file_stem().and_then(|stem| stem.to_str());
+-            if file_stem == Some(id) {
++            if file_stem.is_some_and(|stem| stem == id || stem == avatar_stem(id)) {
+                 return Some(path);
+             }
+         }
+@@ -2354,10 +2371,7 @@ impl AssistantService {
+ 
+     fn read_user_avatar_asset_by_filename(&self, user_id: &str, value: &str) -> Option<AvatarAsset> {
+         let value = value.trim();
+-        if value.is_empty() || value.contains('/') || value.contains('\\') {
+-            return None;
+-        }
+-        read_user_avatar_asset_from_path(&self.user_avatars_dir_for_user(user_id).join(value))
++        read_user_avatar_asset_from_path(&stored_child(&self.user_avatars_dir_for_user(user_id), value)?)
+     }
+ 
+     fn user_asset_avatar_value_is_renderable(&self, user_id: &str, definition: &AssistantDefinitionRow) -> bool {
+@@ -2373,7 +2387,11 @@ impl AssistantService {
+             return false;
+         }
+         let path = Path::new(value);
+-        if path.file_stem().and_then(|stem| stem.to_str()) != Some(definition.assistant_id.as_str()) {
++        let (stem, id) = (
++            path.file_stem().and_then(|stem| stem.to_str()),
++            &definition.assistant_id,
++        );
++        if !stem.is_some_and(|stem| stem == id || stem == avatar_stem(id)) {
+             return false;
+         }
+         self.read_user_avatar_asset_by_filename(user_id, value).is_some()
+@@ -3259,16 +3277,42 @@ fn assistant_md_path(dir: &Path, id: &str, locale: Option<&str>) -> PathBuf {
+     dir.join(filename)
+ }
+ 
+-fn legacy_assistant_md_path(dir: &Path, id: &str, locale: Option<&str>) -> PathBuf {
++/// `None` when a file of this name wouldn't be in `dir`. An old one can have a `:` in its name, on Windows too: there it's a stream of the
++/// file named before it. After a single letter it's a drive, which leads out of `dir`.
++fn legacy_assistant_md_path(dir: &Path, id: &str, locale: Option<&str>) -> Option<PathBuf> {
+     let filename = match locale {
+         Some(loc) if !loc.is_empty() => format!("{id}.{loc}.md"),
+         _ => format!("{id}.md"),
+     };
+-    dir.join(filename)
++    if filename.contains(['/', '\\', '\0']) || (cfg!(windows) && !is_plain_file_name(&filename.replace(':', "-"))) {
++        return None;
++    }
++    let path = dir.join(&filename);
++    (path.parent() == Some(dir) && path.file_name().is_some_and(|name| name == filename.as_str())).then_some(path)
++}
++
++/// The id of a new assistant names its files. A `:` is fine, as the ids of the generated ones have it: it's encoded there.
++fn ensure_plain_id(id: &str) -> Result<(), AssistantError> {
++    if is_plain_file_name(&id.replace(':', "-")) {
++        return Ok(());
++    }
++    Err(AssistantError::BadRequest(
++        "assistant id must be usable as a file name".into(),
++    ))
+ }
+ 
+-fn legacy_filename_component_is_safe(value: &str) -> bool {
+-    !value.bytes().any(|byte| matches!(byte, b'/' | b'\\' | b'\0'))
++/// What the name of an assistant's picture begins with.
++fn avatar_stem(id: &str) -> String {
++    if is_plain_file_name(id) {
++        return id.to_owned();
++    }
++    encode_filename_component(id)
++}
++
++/// Where an assistant's picture is stored. An id can have been stored before new ones were checked.
++fn avatar_destination(dir: &Path, id: &str, extension: &str) -> Result<PathBuf, AssistantError> {
++    plain_child(dir, &format!("{}.{extension}", avatar_stem(id)))
++        .ok_or_else(|| AssistantError::BadRequest("assistant id must be usable as a file name".into()))
+ }
+ 
+ fn encode_filename_component(value: &str) -> String {
+@@ -3298,14 +3342,9 @@ fn read_assistant_md_with_legacy(dir: &Path, id: &str, locale: Option<&str>) ->
+         return content;
+     }
+ 
+-    if !legacy_filename_component_is_safe(id) || locale.is_some_and(|value| !legacy_filename_component_is_safe(value)) {
++    let Some(legacy_path) = legacy_assistant_md_path(dir, id, locale).filter(|legacy| *legacy != path) else {
+         return String::new();
+-    }
+-
+-    let legacy_path = legacy_assistant_md_path(dir, id, locale);
+-    if legacy_path == path {
+-        return String::new();
+-    }
++    };
+     let legacy_content = read_file_or_empty(&legacy_path);
+     if legacy_content.is_empty() {
+         return String::new();
+@@ -3379,18 +3418,17 @@ fn read_first_assistant_md(dir: &Path, id: &str) -> String {
+ /// Remove encoded and pre-encoding legacy markdown files for an assistant.
+ fn remove_assistant_md_files(dir: &Path, id: &str) -> bool {
+     let mut deleted = false;
+-    if legacy_filename_component_is_safe(id) {
+-        let legacy_path = legacy_assistant_md_path(dir, id, None);
+-        if legacy_path != assistant_md_path(dir, id, None) {
+-            match std::fs::remove_file(&legacy_path) {
+-                Ok(()) => deleted = true,
+-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+-                Err(error) => warn!(
+-                    assistant_id = id,
+-                    %error,
+-                    "failed to remove legacy assistant markdown path"
+-                ),
+-            }
++    if let Some(legacy_path) = legacy_assistant_md_path(dir, id, None)
++        && legacy_path != assistant_md_path(dir, id, None)
++    {
++        match std::fs::remove_file(&legacy_path) {
++            Ok(()) => deleted = true,
++            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
++            Err(error) => warn!(
++                assistant_id = id,
++                %error,
++                "failed to remove legacy assistant markdown path"
++            ),
+         }
+     }
+ 
+@@ -3424,11 +3462,11 @@ fn remove_assistant_avatar_files(dir: &Path, id: &str) -> bool {
+         return false;
+     };
+     let mut deleted = false;
+-    let prefix = format!("{id}.");
+     for entry in entries.flatten() {
+         let name = entry.file_name();
+-        let name = name.to_string_lossy();
+-        if name.starts_with(&prefix) {
++        // the whole name without its ending: `a.b.png` is another assistant's than `a.png`
++        let stem = Path::new(&name).file_stem().and_then(|stem| stem.to_str());
++        if stem.is_some_and(|stem| stem == id || stem == avatar_stem(id)) {
+             if let Err(e) = std::fs::remove_file(entry.path()) {
+                 warn!("failed to remove {}: {e}", entry.path().display());
+                 continue;
+@@ -6302,6 +6340,122 @@ mod tests {
+         assert!(matches!(err, AssistantError::NotFound(_)));
+     }
+ 
++    /// The new assistant's picture replaces nothing outside of the pictures' folder.
++    #[tokio::test]
++    async fn an_id_that_is_a_path_is_refused_before_anything_is_written() {
++        let fx = fixture().await;
++        let new_picture = fx._tmp.path().join("new.png");
++        std::fs::write(&new_picture, b"new").unwrap();
++        let outside = fx._tmp.path().join("outside");
++        std::fs::create_dir_all(&outside).unwrap();
++        let family = outside.join("family.png");
++        std::fs::write(&family, b"family").unwrap();
++        let absolute = outside.join("family").to_string_lossy().to_string();
++        let ids = [
++            absolute.replace('\\', "/"),
++            absolute,
++            "../../../outside/family".into(),
++            "..\\..\\..\\outside\\family".into(),
++            "..".into(),
++            "family.".into(),
++            "NUL".into(),
++        ];
++        for id in ids {
++            let request = CreateAssistantRequest {
++                id: Some(id.clone()),
++                name: "A".into(),
++                avatar: Some(new_picture.to_string_lossy().to_string()),
++                ..req_default()
++            };
++            let refused = fx.service.create(request.clone()).await.unwrap_err();
++            assert!(matches!(refused, AssistantError::BadRequest(_)), "{id}: {refused}");
++            let assistants = vec![request];
++            let imported = fx.service.import(ImportAssistantsRequest { assistants }).await.unwrap();
++            assert_eq!((imported.imported, imported.failed), (0, 1), "{id}");
++            assert_eq!(std::fs::read(&family).unwrap(), b"family", "{id}");
++            assert!(fx.repo.get(&id).await.unwrap().is_none(), "{id}");
++        }
++        assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 1);
++    }
++
++    /// The generated assistants have a `:` in their ids, and such a one can come from an export.
++    #[tokio::test]
++    async fn an_id_with_a_colon_keeps_its_picture_in_the_folder() {
++        let fx = fixture().await;
++        let request = |picture: &str| {
++            let path = fx._tmp.path().join(picture);
++            std::fs::write(&path, picture).unwrap();
++            path.to_string_lossy().to_string()
++        };
++        let (first, second) = (request("first.png"), request("second.jpg"));
++        let create = CreateAssistantRequest {
++            id: Some("bare:1".into()),
++            name: "A".into(),
++            avatar: Some(first),
++            ..req_default()
++        };
++        fx.service.create(create).await.unwrap();
++        let pictures = || {
++            let dir = fx._tmp.path().join("assistant-avatars/users/system_default_user");
++            let files = std::fs::read_dir(dir).unwrap().flatten();
++            files
++                .map(|file| {
++                    (
++                        file.file_name().into_string().unwrap(),
++                        std::fs::read(file.path()).unwrap(),
++                    )
++                })
++                .collect::<Vec<_>>()
++        };
++        assert_eq!(pictures(), [("bare%3A1.png".to_owned(), b"first.png".to_vec())]);
++        let update = UpdateAssistantRequest {
++            avatar: Some(second),
++            ..Default::default()
++        };
++        fx.service.update("bare:1", update).await.unwrap();
++        assert_eq!(pictures(), [("bare%3A1.jpg".to_owned(), b"second.jpg".to_vec())]);
++        fx.service.delete("bare:1").await.unwrap();
++        assert!(pictures().is_empty());
++    }
++
++    #[tokio::test]
++    async fn an_assistants_picture_goes_only_with_that_assistant() {
++        let fx = fixture().await;
++        let picture = fx._tmp.path().join("new.png");
++        std::fs::write(&picture, "new").unwrap();
++        let request = |id: &str| CreateAssistantRequest {
++            id: Some(id.into()),
++            name: "A".into(),
++            avatar: Some(picture.to_string_lossy().into_owned()),
++            ..req_default()
++        };
++        let stored = fx._tmp.path().join("assistant-avatars/users/system_default_user");
++        for id in ["a", "a.b"] {
++            fx.service.create(request(id)).await.unwrap();
++            std::fs::write(stored.join(format!("{id}.png")), id).unwrap();
++        }
++        let refused = fx.service.create(request("a")).await.unwrap_err();
++        assert!(matches!(refused, AssistantError::Conflict(_)), "{refused}");
++        assert_eq!(std::fs::read_to_string(stored.join("a.png")).unwrap(), "a");
++        fx.service.delete("a").await.unwrap();
++        assert!(!stored.join("a.png").exists());
++        assert_eq!(std::fs::read_to_string(stored.join("a.b.png")).unwrap(), "a.b");
++    }
++
++    /// Where a file can have a `:` in its name, pictures were stored with it.
++    #[cfg(not(windows))]
++    #[tokio::test]
++    async fn a_picture_stored_with_a_colon_in_its_name_is_shown() {
++        let fx = fixture().await;
++        let dir = fx._tmp.path().join("assistant-avatars/users/system_default_user");
++        std::fs::create_dir_all(&dir).unwrap();
++        std::fs::write(dir.join("bare:1.png"), "picture").unwrap();
++        let shown = fx
++            .service
++            .read_user_avatar_asset_by_filename("system_default_user", "bare:1.png");
++        assert!(shown.is_some());
++    }
++
+     #[tokio::test]
+     async fn import_happy_path() {
+         let fx = fixture().await;
+@@ -6581,7 +6735,7 @@ mod tests {
+         let tmp = TempDir::new().unwrap();
+         let dir = tmp.path().join("assistant-rules");
+         std::fs::create_dir_all(&dir).unwrap();
+-        let legacy_path = legacy_assistant_md_path(&dir, "bare:632f31d2", None);
++        let legacy_path = legacy_assistant_md_path(&dir, "bare:632f31d2", None).unwrap();
+         std::fs::write(&legacy_path, "legacy rule").unwrap();
+ 
+         assert_eq!(
+@@ -6598,6 +6752,19 @@ mod tests {
+         assert!(!legacy_path.exists());
+     }
+ 
++    #[test]
++    fn a_legacy_rule_path_is_in_its_folder_or_there_is_none() {
++        let dir = Path::new("rules");
++        for id in ["../a", "..\\a", "/a", "C:/a", "C:\\a"] {
++            assert_eq!(legacy_assistant_md_path(dir, id, None), None, "{id}");
++        }
++        assert_eq!(legacy_assistant_md_path(dir, "a", Some("../en")), None);
++        for id in ["C:", "C:a", "NUL"] {
++            let expected = (!cfg!(windows)).then(|| dir.join(format!("{id}.md")));
++            assert_eq!(legacy_assistant_md_path(dir, id, None), expected, "{id}");
++        }
++    }
++
+     #[tokio::test]
+     async fn generated_rule_with_requested_locale_falls_back_to_legacy_locale_less_path() {
+         let fx = fixture_with_options(FixtureOpts {
+@@ -6611,7 +6778,7 @@ mod tests {
+         .await;
+         let dir = fx._tmp.path().join("assistant-rules");
+         std::fs::create_dir_all(&dir).unwrap();
+-        let legacy_path = legacy_assistant_md_path(&dir, "bare:632f31d2", None);
++        let legacy_path = legacy_assistant_md_path(&dir, "bare:632f31d2", None).unwrap();
+         std::fs::write(&legacy_path, "legacy locale-less rule").unwrap();
+ 
+         assert_eq!(
+diff --git a/crates/aionui-common/src/file_names.rs b/crates/aionui-common/src/file_names.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..17ec3a95cc03b13afbaa12fdc5ab24c589668c40
+--- /dev/null
++++ b/crates/aionui-common/src/file_names.rs
+@@ -0,0 +1,137 @@
++//! AionDX core-0059: ids and names from outside that become file names.
++//!
++//! `Path::join` gives up its base for a name that is absolute or has a drive, and Windows drops dots and spaces at the end of a name and
++//! keeps some names for devices. So such a name is checked where the path is made, by the rules of every system on each of them.
++
++use std::path::{Path, PathBuf};
++
++/// Whether this names exactly one file or folder, and the same one on every system.
++pub fn is_plain_file_name(name: &str) -> bool {
++    !name.is_empty()
++        && !name.ends_with(['.', ' '])
++        && !name.chars().any(|c| matches!(c, '/' | '\\' | ':') || c.is_control())
++        && !is_device(name)
++}
++
++/// The path of this name directly in `dir`. `None` when it would be `dir` itself or lead anywhere else.
++pub fn plain_child(dir: &Path, name: &str) -> Option<PathBuf> {
++    is_plain_file_name(name)
++        .then(|| dir.join(name))
++        .filter(|path| is_directly_in(dir, path, name))
++}
++
++/// The same for the name of something that is stored already, to read it: older versions took more names than [`is_plain_file_name`], and
++/// some work only on some systems. `None` when it leads out of `dir`.
++pub fn stored_child(dir: &Path, name: &str) -> Option<PathBuf> {
++    let is_one_name = !name.is_empty() && !name.contains(['/', '\\', '\0']);
++    is_one_name
++        .then(|| dir.join(name))
++        .filter(|path| is_directly_in(dir, path, name))
++}
++
++/// The name itself if it's a plain file name, otherwise one made from it, with a `%` and a number for what can't stay.
++pub fn to_plain_file_name(name: &str) -> String {
++    if is_plain_file_name(name) {
++        return name.to_owned();
++    }
++    let end = name.trim_end_matches(['.', ' ']).len();
++    let is_kept = |at: usize, c: char| at < end && !matches!(c, '/' | '\\' | ':' | '%') && !c.is_control();
++    let mut plain = String::new();
++    for (at, c) in name.char_indices() {
++        if is_kept(at, c) {
++            plain.push(c);
++        } else {
++            plain.push_str(&format!("%{:02X}", u32::from(c)));
++        }
++    }
++    if is_plain_file_name(&plain) {
++        return plain;
++    }
++    // empty, or the name of a device
++    format!("%{plain}")
++}
++
++/// Whether `path` is what `name` names in `dir`, as the system takes its parts.
++fn is_directly_in(dir: &Path, path: &Path, name: &str) -> bool {
++    path.parent() == Some(dir) && path.file_name().is_some_and(|last| last == name)
++}
++
++/// Windows has these in every folder, whatever ending follows.
++fn is_device(name: &str) -> bool {
++    let stem = name.split('.').next().unwrap_or(name).trim_end().to_uppercase();
++    if matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$") {
++        return true;
++    }
++    let number = stem.strip_prefix("COM").or_else(|| stem.strip_prefix("LPT"));
++    number.is_some_and(|number| {
++        let mut digits = number.chars();
++        let is_digit = digits
++            .next()
++            .is_some_and(|c| c.is_ascii_digit() || matches!(c, '¹' | '²' | '³'));
++        is_digit && digits.next().is_none()
++    })
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn a_plain_name_stays_in_its_folder() {
++        let dir = Path::new("base").join("skills");
++        for name in [
++            "pdf",
++            ".hidden",
++            "a..b",
++            "my skill (2).md",
++            "über",
++            "comet",
++            "com10",
++            "null",
++            "console.md",
++        ] {
++            assert_eq!(plain_child(&dir, name), Some(dir.join(name)), "{name}");
++        }
++    }
++
++    #[test]
++    fn a_stored_name_is_read_only_in_its_folder() {
++        let dir = Path::new("base");
++        for name in ["pdf", "pdf.", "a:b.png", "bare:1.png", "a:b"] {
++            let is_drive = cfg!(windows) && name.starts_with("a:");
++            assert_eq!(stored_child(dir, name), (!is_drive).then(|| dir.join(name)), "{name:?}");
++        }
++        for name in ["", ".", "..", "a/b", "../a", "a\\b", "/a", "\\a", "C:/a", "a\0b"] {
++            assert_eq!(stored_child(dir, name), None, "{name:?}");
++        }
++    }
++
++    #[test]
++    fn any_name_becomes_a_plain_one() {
++        for (name, plain) in [
++            ("pdf", "pdf"),
++            ("superpowers:brainstorming", "superpowers%3Abrainstorming"),
++            ("pdf. .", "pdf%2E%20%2E"),
++            ("../a", "..%2Fa"),
++            ("C:\\a", "C%3A%5Ca"),
++            ("nul.txt", "%nul.txt"),
++            ("..", "%2E%2E"),
++            ("", "%"),
++        ] {
++            assert_eq!(to_plain_file_name(name), plain);
++            assert!(is_plain_file_name(plain), "{plain}");
++        }
++    }
++
++    #[test]
++    fn what_leads_elsewhere_on_any_system_is_no_plain_name() {
++        let dir = Path::new("base");
++        for name in [
++            "", ".", "..", "...", " ", "a/b", "a\\b", "/a", "\\a", "C:", "C:a", "C:/a", "a:b", "pdf.", "pdf ",
++            "pdf. .", "a\0b", "a\nb", "CON", "con.md", "nul .txt", "Com1", "lpt9.a.b", "COM²",
++        ] {
++            assert!(!is_plain_file_name(name), "{name:?}");
++            assert_eq!(plain_child(dir, name), None, "{name:?}");
++        }
++    }
++}
+diff --git a/crates/aionui-common/src/lib.rs b/crates/aionui-common/src/lib.rs
+index 1745bc9470018c18f1ba1fc75b58d435c272b8f7..2a0e50e2ac1b1d64e63279fdf92e1bcfada2589d 100644
+--- a/crates/aionui-common/src/lib.rs
++++ b/crates/aionui-common/src/lib.rs
+@@ -2,6 +2,7 @@
+ 
+ //! Shared primitives: error types, enums, ID generation, crypto, timestamps, and pagination.
+ pub mod constants;
++pub mod file_names;
+ pub mod hosted_mode;
+ pub mod member_slots;
+ pub mod remote_delivery;
+diff --git a/crates/aionui-conversation/src/service.rs b/crates/aionui-conversation/src/service.rs
+index 3a5ef0545fa84bb192fbe8d00f33c305b5d11409..18b8266e660c17be25c7f6842082f6f769f0555f 100644
+--- a/crates/aionui-conversation/src/service.rs
++++ b/crates/aionui-conversation/src/service.rs
+@@ -6658,7 +6658,8 @@ fn map_create_workspace_validation_error(error: WorkspacePathValidationError) ->
+ fn conversation_label(agent_type: &AgentType, backend: Option<&serde_json::Value>) -> String {
+     if *agent_type == AgentType::Acp
+         && let Some(serde_json::Value::String(s)) = backend
+-        && !s.is_empty()
++        // it names a folder, and comes with the request
++        && aionui_common::file_names::is_plain_file_name(s)
+     {
+         return s.clone();
+     }
+diff --git a/crates/aionui-conversation/src/service_test.rs b/crates/aionui-conversation/src/service_test.rs
+index fa8cee78041063e7b71f468f0244b975e86e3069..5b30608962c4bc28e723d45b35cd2b9fe861c9a5 100644
+--- a/crates/aionui-conversation/src/service_test.rs
++++ b/crates/aionui-conversation/src/service_test.rs
+@@ -2083,6 +2083,25 @@ async fn create_auto_provisions_workspace_under_date_partition() {
+     assert!(workspace.is_dir());
+ }
+ 
++/// The backend comes with the request, and its name is a part of the folder's.
++#[tokio::test]
++async fn create_with_a_backend_that_is_a_path_makes_the_folder_where_all_are() {
++    let temp = tempfile::tempdir().unwrap();
++    let workspace_root = temp.path().join("aionui-data");
++    let outside = temp.path().join("outside");
++    std::fs::create_dir(&outside).unwrap();
++    let (svc, _broadcaster, _repo, _task_mgr) = make_service_with_workspace_root(workspace_root.clone());
++    let absolute = outside.join("x").to_string_lossy().into_owned();
++    for backend in [absolute.as_str(), "../../../../../../../outside/x", "a:b"] {
++        let request = serde_json::from_value(json!({ "type": "acp", "extra": { "backend": backend } })).unwrap();
++        let conv = svc.create("user_1", request).await.unwrap();
++        let workspace = Path::new(conv.extra["workspace"].as_str().unwrap());
++        assert_dated_workspace_path(&workspace_root, workspace, &format!("acp-temp-{}", conv.id));
++        assert!(workspace.is_dir(), "{backend}");
++    }
++    assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
++}
++
+ #[test]
+ fn create_team_temp_workspace_uses_date_partition() {
+     let temp = tempfile::tempdir().unwrap();
+diff --git a/crates/aionui-conversation/src/session_context.rs b/crates/aionui-conversation/src/session_context.rs
+index af01b304dbaa9d357c9be94b40cad2602d68435b..e7b7a0b34661540733c998d318c832776f11174c 100644
+--- a/crates/aionui-conversation/src/session_context.rs
++++ b/crates/aionui-conversation/src/session_context.rs
+@@ -757,6 +757,10 @@ fn is_auto_workspace(
+     candidate: &Path,
+ ) -> bool {
+     let expected_leaf = format!("{}-temp-{conversation_id}", conversation_label(agent_type, backend));
++    // one that was made before the label was checked
++    let label = backend.and_then(|backend| backend.as_str()).unwrap_or_default();
++    let unchecked_leaf = format!("{label}-temp-{conversation_id}");
++    let is_leaf = |leaf: &str| leaf == expected_leaf || (*agent_type == AgentType::Acp && leaf == unchecked_leaf);
+     let Ok(relative) = candidate.strip_prefix(workspace_root.join("conversations")) else {
+         return false;
+     };
+@@ -772,8 +776,8 @@ fn is_auto_workspace(
+             && day.chars().all(|ch| ch.is_ascii_digit())
+     };
+     match parts.as_slice() {
+-        [year, month, day, leaf] => dated(year, month, day) && *leaf == expected_leaf,
+-        ["users", _user_dir, year, month, day, leaf] => dated(year, month, day) && *leaf == expected_leaf,
++        [year, month, day, leaf] => dated(year, month, day) && is_leaf(leaf),
++        ["users", _user_dir, year, month, day, leaf] => dated(year, month, day) && is_leaf(leaf),
+         _ => false,
+     }
+ }
+@@ -781,7 +785,8 @@ fn is_auto_workspace(
+ fn conversation_label(agent_type: &AgentType, backend: Option<&serde_json::Value>) -> String {
+     if *agent_type == AgentType::Acp
+         && let Some(serde_json::Value::String(s)) = backend
+-        && !s.is_empty()
++        // it names a folder, and comes with the request
++        && aionui_common::file_names::is_plain_file_name(s)
+     {
+         return s.clone();
+     }
+@@ -1371,6 +1376,29 @@ mod tests {
+         assert_eq!(context.workspace.path, custom.to_string_lossy());
+     }
+ 
++    #[test]
++    fn a_backend_whose_name_is_no_folder_name_does_not_move_the_workspace() {
++        let root = std::path::Path::new("/w");
++        let path = |backend: Option<&serde_json::Value>| {
++            expected_auto_workspace_path(root, "user_1", "conv-1", &AgentType::Acp, backend)
++        };
++        for backend in [
++            "C:/elsewhere/x",
++            "C:x",
++            "/elsewhere/x",
++            "../../../../../../x",
++            "my:agent",
++        ] {
++            assert_eq!(path(Some(&serde_json::json!(backend))), path(None), "{backend}");
++        }
++        assert!(path(Some(&serde_json::json!("codex"))).ends_with("codex-temp-conv-1"));
++
++        // One that was made before the name was checked still counts as made by the app.
++        let odd = serde_json::json!("my:agent");
++        let old = root.join("conversations/2020/01/02/my:agent-temp-conv-1");
++        assert!(is_auto_workspace(root, "conv-1", &AgentType::Acp, Some(&odd), &old));
++    }
++
+     #[test]
+     fn is_auto_workspace_matches_by_structure_across_user_and_date() {
+         let root = std::path::Path::new("/w");
+diff --git a/crates/aionui-cron/src/skill_file.rs b/crates/aionui-cron/src/skill_file.rs
+index 34c67f2877bbfe6a47c235d9105ab91378690259..86866b85c84d841e9ba1d9f3d0cf7fe15995c486 100644
+--- a/crates/aionui-cron/src/skill_file.rs
++++ b/crates/aionui-cron/src/skill_file.rs
+@@ -5,6 +5,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
+ 
+ use tokio::fs;
+ 
++use aionui_common::file_names::is_plain_file_name;
++
+ use crate::error::CronError;
+ 
+ pub const CRON_SKILLS_REL_DIR: &str = "cron/skills";
+@@ -192,7 +194,7 @@ pub async fn delete_skill_file(data_dir: &Path, job_id: &str) -> Result<(), Cron
+ }
+ 
+ fn validate_job_id(job_id: &str) -> Result<(), CronError> {
+-    if job_id.is_empty() || job_id.contains('/') || job_id.contains('\\') || job_id.contains("..") {
++    if job_id.contains("..") || !is_plain_file_name(job_id) {
+         return Err(CronError::InvalidSkillContent(format!("invalid cron job id: {job_id}")));
+     }
+     Ok(())
+diff --git a/crates/aionui-cron/tests/skill_file_test.rs b/crates/aionui-cron/tests/skill_file_test.rs
+index dd6e72a6689c04c0e1a5fb95cfa4023bcc56f905..7100f93ab6b51ba377844b68f6b8e373eb39c642 100644
+--- a/crates/aionui-cron/tests/skill_file_test.rs
++++ b/crates/aionui-cron/tests/skill_file_test.rs
+@@ -1,8 +1,8 @@
+ use std::time::{SystemTime, UNIX_EPOCH};
+ 
+ use aionui_cron::skill_file::{
+-    ParsedSkillContent, build_skill_content, content_hash, cron_skill_dir, cron_skill_file_path, parse_skill_content,
+-    read_skill_content, validate_skill_content, write_raw_skill_file, write_skill_file,
++    ParsedSkillContent, build_skill_content, content_hash, cron_skill_dir, cron_skill_file_path, delete_skill_file,
++    parse_skill_content, read_skill_content, validate_skill_content, write_raw_skill_file, write_skill_file,
+ };
+ 
+ fn unique_temp_dir(label: &str) -> std::path::PathBuf {
+@@ -114,3 +114,15 @@ async fn write_raw_skill_file_validates_before_writing() {
+ 
+     std::fs::remove_dir_all(&base).unwrap();
+ }
++
++#[tokio::test]
++async fn a_job_id_that_is_no_file_name_reaches_no_folder() {
++    let dir = tempfile::tempdir().unwrap();
++    let raw = build_skill_content("Report", "d", "Run report", None);
++    let kept = write_raw_skill_file(dir.path(), "cron_1", &raw).await.unwrap();
++    for id in ["", ".", "..", "cron_1.", "cron_1 ", "C:", "C:x", "a/b", "a\\b", "nul"] {
++        assert!(cron_skill_dir(dir.path(), id).is_err(), "{id}");
++        assert!(delete_skill_file(dir.path(), id).await.is_err(), "{id}");
++        assert!(kept.is_file(), "{id}");
++    }
++}
+diff --git a/crates/aionui-extension/src/hub/installer.rs b/crates/aionui-extension/src/hub/installer.rs
+index 5c5cf2aa2622d68f121d6ea30476d3f0d2a50dff..e38fc589b6efa9746b5ad26328c20b4e9850507a 100644
+--- a/crates/aionui-extension/src/hub/installer.rs
++++ b/crates/aionui-extension/src/hub/installer.rs
+@@ -6,6 +6,8 @@ use aionui_realtime::EventBroadcaster;
+ use serde_json::json;
+ use tracing::{debug, info, warn};
+ 
++use aionui_common::file_names::{is_plain_file_name, plain_child};
++
+ use crate::constants::EXTENSION_MANIFEST_FILE;
+ use crate::error::ExtensionError;
+ use crate::manifest::{parse_manifest, validate_manifest};
+@@ -94,6 +96,10 @@ impl HubInstaller {
+         };
+ 
+         let target_dir = self.index_manager.install_target_dir();
++        if let Err(error) = validate_hub_name(&entry.name) {
++            self.broadcast_state_changed(name, "failed", Some(error.clone()));
++            return HubResult::err(error);
++        }
+         let ext_dir = target_dir.join(&entry.name);
+ 
+         // For now, the extension directory must already exist (no remote download).
+@@ -145,6 +151,10 @@ impl HubInstaller {
+         };
+ 
+         let target_dir = self.index_manager.install_target_dir();
++        if let Err(error) = validate_hub_name(&entry.name) {
++            self.broadcast_state_changed(name, "failed", Some(error.clone()));
++            return HubResult::err(error);
++        }
+         let ext_dir = target_dir.join(&entry.name);
+ 
+         if !ext_dir.exists() {
+@@ -176,7 +186,9 @@ impl HubInstaller {
+         info!(name, "hub: uninstalling extension");
+ 
+         let target_dir = self.index_manager.install_target_dir();
+-        let ext_dir = target_dir.join(name);
++        let Some(ext_dir) = plain_child(&target_dir, name) else {
++            return HubResult::err(format!("Invalid extension name: '{name}'"));
++        };
+ 
+         if !ext_dir.exists() {
+             let error = format!("Extension '{name}' is not installed");
+@@ -289,7 +301,7 @@ impl HubInstaller {
+ 
+ /// Validate an extension name to prevent path traversal attacks.
+ fn validate_hub_name(name: &str) -> Result<(), String> {
+-    if name.is_empty() || name.contains('/') || name.contains('\\') || name.contains("..") {
++    if name.contains("..") || !is_plain_file_name(name) {
+         return Err(format!("Invalid extension name: '{name}'"));
+     }
+     Ok(())
+diff --git a/crates/aionui-extension/src/skill_service.rs b/crates/aionui-extension/src/skill_service.rs
+index 31aa1a27b946d1b1d0d7c69149a600cca5f9ed58..62abf5cc5739c5ebcff53b1eda61a6ff9b931a06 100644
+--- a/crates/aionui-extension/src/skill_service.rs
++++ b/crates/aionui-extension/src/skill_service.rs
+@@ -6,6 +6,7 @@ use include_dir::{Dir, include_dir};
+ use sha2::{Digest, Sha256};
+ use tracing::{debug, info, warn};
+ 
++use aionui_common::file_names::{is_plain_file_name, plain_child, stored_child};
+ use aionui_db::{CreateSkillImportRecordParams, ISkillRepository, SkillRow, UpsertSkillParams};
+ 
+ use crate::constants::{
+@@ -167,7 +168,7 @@ pub fn resolve_skill_paths(app_resource_dir: &Path, data_dir: &Path) -> SkillPat
+ /// file does not exist (graceful degradation per API spec).
+ pub async fn read_builtin_rule(paths: &SkillPaths, file_name: &str) -> Result<String, ExtensionError> {
+     validate_filename(file_name)?;
+-    let file_path = paths.builtin_rules_dir.join(file_name);
++    let file_path = child_path(&paths.builtin_rules_dir, file_name)?;
+     read_file_or_empty(&file_path).await
+ }
+ 
+@@ -579,10 +580,8 @@ async fn copy_skill_into_user_dir_for_user(
+     skill_path: &Path,
+ ) -> Result<CopiedSkill, ExtensionError> {
+     let (name, description) = read_skill_info(skill_path).await?;
+-    validate_filename(&name)?;
+-
+     let user_skill_root = user_skill_root_for_user(paths, user_id);
+-    let target_dir = user_skill_root.join(&name);
++    let target_dir = child_path(&user_skill_root, &name)?;
+     tokio::fs::create_dir_all(&user_skill_root).await?;
+ 
+     let staging_dir = import_staging_dir(&user_skill_root, &name);
+@@ -1164,6 +1163,13 @@ pub async fn export_skill_with_symlink(skill_path: &Path, target_dir: &Path) ->
+         if target_link.is_symlink() || target_link.is_file() {
+             tokio::fs::remove_file(&target_link).await?;
+         } else {
++            // the skill itself is there, or lies below
++            if tokio::fs::canonicalize(skill_path)
++                .await?
++                .starts_with(tokio::fs::canonicalize(&target_link).await?)
++            {
++                return Err(ExtensionError::InvalidSkillPath(skill_path.display().to_string()));
++            }
+             tokio::fs::remove_dir_all(&target_link).await?;
+         }
+     }
+@@ -1182,12 +1188,7 @@ pub async fn export_skill_with_symlink(skill_path: &Path, target_dir: &Path) ->
+ ///
+ /// Returns an error if the skill is built-in or does not exist.
+ pub async fn delete_skill(paths: &SkillPaths, skill_name: &str) -> Result<(), ExtensionError> {
+-    // Safety: reject path traversal
+-    if skill_name.contains('/') || skill_name.contains('\\') || skill_name.contains("..") {
+-        return Err(ExtensionError::PathTraversal(skill_name.to_string()));
+-    }
+-
+-    let user_path = paths.user_skills_dir.join(skill_name);
++    let user_path = child_path(&paths.user_skills_dir, skill_name)?;
+     match tokio::fs::symlink_metadata(&user_path).await {
+         Ok(_) => {}
+         Err(e) if e.kind() == io::ErrorKind::NotFound => {
+@@ -1223,7 +1224,8 @@ pub async fn delete_skill_with_repo_for_user(
+     user_id: &str,
+     skill_name: &str,
+ ) -> Result<(), ExtensionError> {
+-    validate_filename(skill_name)?;
++    // only the row changes, so one with a name that isn't taken any more goes too
++    validate_stored_name(skill_name)?;
+     if builtin_skill_exists(paths, skill_name) {
+         return Err(ExtensionError::BuiltinSkillDeletion(skill_name.to_string()));
+     }
+@@ -1248,12 +1250,15 @@ pub async fn delete_skill_with_repo_for_user(
+ /// a top-level opt-in skill or under `auto-inject/`. Consults the
+ /// on-disk tree at `paths.builtin_skills_dir`.
+ fn builtin_skill_exists(paths: &SkillPaths, skill_name: &str) -> bool {
+-    paths.builtin_skills_dir.join(skill_name).is_dir()
+-        || paths
+-            .builtin_skills_dir
+-            .join(BUILTIN_AUTO_SKILLS_SUBDIR)
+-            .join(skill_name)
+-            .is_dir()
++    builtin_skill_dir(paths, skill_name).is_some()
++}
++
++fn builtin_skill_dir(paths: &SkillPaths, name: &str) -> Option<PathBuf> {
++    let auto = paths.builtin_skills_dir.join(BUILTIN_AUTO_SKILLS_SUBDIR);
++    [&paths.builtin_skills_dir, &auto]
++        .into_iter()
++        .filter_map(|dir| plain_child(dir, name))
++        .find(|dir| dir.is_dir())
+ }
+ 
+ // ---------------------------------------------------------------------------
+@@ -1308,7 +1313,7 @@ pub async fn materialize_skills_for_agent(
+         if name.is_empty() {
+             continue;
+         }
+-        if name.contains('/') || name.contains('\\') || name.contains("..") {
++        if validate_stored_name(name).is_err() {
+             warn!(skill = %name, "skipping skill with invalid name");
+             continue;
+         }
+@@ -1351,7 +1356,7 @@ pub async fn materialize_skills_for_agent_with_repo_for_user(
+         if name.is_empty() {
+             continue;
+         }
+-        if name.contains('/') || name.contains('\\') || name.contains("..") {
++        if validate_stored_name(name).is_err() {
+             warn!(skill = %name, "skipping skill with invalid name");
+             continue;
+         }
+@@ -1396,16 +1401,10 @@ pub fn extract_skill_body(content: &str) -> String {
+ /// search order as [`materialize_skills_for_agent`]. Returns `None` if
+ /// no matching directory exists in any known source.
+ async fn resolve_skill_source_path(paths: &SkillPaths, name: &str) -> Result<Option<PathBuf>, ExtensionError> {
+-    let top = paths.builtin_skills_dir.join(name);
+-    if top.is_dir() {
+-        return Ok(Some(top));
+-    }
+-    let auto = paths.builtin_skills_dir.join(BUILTIN_AUTO_SKILLS_SUBDIR).join(name);
+-    if auto.is_dir() {
+-        return Ok(Some(auto));
++    if let Some(dir) = builtin_skill_dir(paths, name) {
++        return Ok(Some(dir));
+     }
+-    let user = paths.user_skills_dir.join(name);
+-    if user.is_dir() {
++    if let Some(user) = stored_child(&paths.user_skills_dir, name).filter(|dir| dir.is_dir()) {
+         return Ok(Some(user));
+     }
+     // Per-job cron skill dirs are intentionally NOT probed: they hold
+@@ -1434,18 +1433,10 @@ async fn resolve_skill_source_path_with_repo_for_user(
+             return Ok(None);
+         }
+     }
+-    let top = paths.builtin_skills_dir.join(name);
+-    if top.is_dir() {
+-        return Ok(Some(top));
+-    }
+-    let auto = paths.builtin_skills_dir.join(BUILTIN_AUTO_SKILLS_SUBDIR).join(name);
+-    if auto.is_dir() {
+-        return Ok(Some(auto));
+-    }
+     // Per-job cron skill dirs are intentionally NOT probed as a fallback:
+     // they hold user content (job prompts) and must resolve only through
+     // a repo row owned by the requesting user.
+-    Ok(None)
++    Ok(builtin_skill_dir(paths, name))
+ }
+ 
+ // ---------------------------------------------------------------------------
+@@ -1690,7 +1681,7 @@ async fn sync_disk_user_skills_into_repo_for_user(
+         if is_user_scoped_skill_storage_path(Path::new(&skill.path)) {
+             continue;
+         }
+-        if let Err(err) = validate_filename(&skill.name) {
++        if let Err(err) = validate_stored_name(&skill.name) {
+             warn!(
+                 skill = %skill.name,
+                 error = %err,
+@@ -1815,12 +1806,26 @@ async fn read_file_or_empty(path: &Path) -> Result<String, ExtensionError> {
+ 
+ /// Validate a filename to prevent path traversal.
+ fn validate_filename(name: &str) -> Result<(), ExtensionError> {
+-    if name.contains('/') || name.contains('\\') || name.contains("..") || name.is_empty() {
++    if name.contains("..") || !is_plain_file_name(name) {
+         return Err(ExtensionError::PathTraversal(name.to_string()));
+     }
+     Ok(())
+ }
+ 
++/// The name of a skill that is there already. New ones are checked more strictly, by [`validate_filename`].
++fn validate_stored_name(name: &str) -> Result<(), ExtensionError> {
++    if name.is_empty() || name.contains(['/', '\\', '\0']) || name.contains("..") {
++        return Err(ExtensionError::PathTraversal(name.to_string()));
++    }
++    Ok(())
++}
++
++/// The path of this name directly in `dir`.
++fn child_path(dir: &Path, name: &str) -> Result<PathBuf, ExtensionError> {
++    validate_filename(name)?;
++    plain_child(dir, name).ok_or_else(|| ExtensionError::PathTraversal(name.to_string()))
++}
++
+ /// Validate a relative path inside the built-in skill corpus. Allows
+ /// forward slashes (paths like `"auto-inject/cron/SKILL.md"` are
+ /// normal) but forbids empty segments, backslashes, leading slash,
+@@ -1829,7 +1834,7 @@ fn validate_builtin_skill_path(rel: &str) -> Result<(), ExtensionError> {
+     if rel.is_empty() || rel.contains('\\') || rel.contains("..") || rel.starts_with('/') {
+         return Err(ExtensionError::PathTraversal(rel.to_string()));
+     }
+-    if rel.split('/').any(|seg| seg.is_empty()) {
++    if rel.split('/').any(|seg| !is_plain_file_name(seg)) {
+         return Err(ExtensionError::PathTraversal(rel.to_string()));
+     }
+     if Path::new(rel).is_absolute() {
+@@ -2022,7 +2027,8 @@ fn safe_zip_entry_path(name: &str) -> Result<PathBuf, ExtensionError> {
+     let mut safe_path = PathBuf::new();
+     for component in path.components() {
+         match component {
+-            Component::Normal(part) => safe_path.push(part),
++            // `push` gives up what is there already for a part with a drive
++            Component::Normal(part) if part.to_str().is_some_and(is_plain_file_name) => safe_path.push(part),
+             Component::CurDir => {}
+             _ => return Err(ExtensionError::PathTraversal(name.to_string())),
+         }
+@@ -2251,6 +2257,13 @@ mod tests {
+         assert!(validate_filename("").is_err());
+     }
+ 
++    #[test]
++    fn validate_filename_takes_only_what_names_one_file_on_every_system() {
++        for name in [".", "pdf.", "pdf ", "C:", "C:pdf", "a:b", "nul", "a\nb"] {
++            assert!(validate_filename(name).is_err(), "{name:?}");
++        }
++    }
++
+     // -----------------------------------------------------------------------
+     // Built-in resource reading
+     // -----------------------------------------------------------------------
+@@ -2593,6 +2606,80 @@ mod tests {
+         assert!(imported_dir.join("extra.txt").exists());
+     }
+ 
++    /// Such a name would be the folder of all skills, or another skill's.
++    #[tokio::test]
++    async fn a_skill_whose_name_is_no_file_name_is_refused_and_the_others_stay() {
++        let tmp = TempDir::new().unwrap();
++        let paths = make_test_paths(tmp.path());
++        let manifest = |name: &str| format!("---\nname: '{name}'\ndescription: d\n---\nBody");
++        let source = tmp.path().join("source");
++        std::fs::create_dir_all(&source).unwrap();
++        std::fs::write(source.join(SKILL_MANIFEST_FILE), manifest("pdf")).unwrap();
++        std::fs::write(source.join("mine.txt"), "mine").unwrap();
++        import_skill(&paths, &source).await.unwrap();
++        std::fs::remove_file(source.join("mine.txt")).unwrap();
++
++        let root = default_user_skill_root(&paths);
++        for name in [".", "..", "pdf.", "pdf. .", "a:b", "C:", "nul", "../pdf"] {
++            std::fs::write(source.join(SKILL_MANIFEST_FILE), manifest(name)).unwrap();
++            assert!(import_skill(&paths, &source).await.is_err(), "{name}");
++            let zip = tmp.path().join("one.zip");
++            write_test_zip(&zip, &[("one/SKILL.md", &manifest(name))]);
++            let outcome = import_skills(&paths, &zip).await.unwrap();
++            assert_eq!((outcome.imported.len(), outcome.failed.len()), (0, 1), "{name}");
++            let mine = std::fs::read_to_string(root.join("pdf").join("mine.txt")).ok();
++            assert_eq!(mine.as_deref(), Some("mine"), "{name}");
++            assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1, "{name}");
++        }
++        for name in [".", "pdf.", "pdf ", "users/."] {
++            assert!(delete_skill(&paths, name).await.is_err(), "{name}");
++            assert!(root.join("pdf").is_dir(), "{name}");
++        }
++    }
++
++    #[tokio::test]
++    async fn an_entry_of_a_zip_stays_where_it_is_unpacked() {
++        let tmp = TempDir::new().unwrap();
++        let paths = make_test_paths(tmp.path());
++        let outside = tmp.path().join("outside");
++        std::fs::create_dir_all(&outside).unwrap();
++        let absolute = outside.join("made.txt").to_string_lossy().replace('\\', "/");
++        for name in [
++            format!("a/{absolute}"),
++            "a/C:/made.txt".into(),
++            "a/C:made.txt".into(),
++            "a./b.txt".into(),
++        ] {
++            // where paths have no drive, the first one is a folder like any other
++            if !cfg!(windows) && !name.contains(':') && !name.contains("./") {
++                continue;
++            }
++            let zip = tmp.path().join("one.zip");
++            write_test_zip(
++                &zip,
++                &[(&name, "x"), ("a/SKILL.md", "---\nname: a\ndescription: d\n---\n")],
++            );
++            assert!(import_skills(&paths, &zip).await.is_err(), "{name}");
++        }
++        assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
++        assert!(validate_builtin_skill_path("auto-inject/cron/SKILL.md").is_ok());
++        for path in ["C:a", "a/C:b", "a/./b", "a./b"] {
++            assert!(validate_builtin_skill_path(path).is_err(), "{path}");
++        }
++    }
++
++    #[tokio::test]
++    async fn a_skill_exported_to_where_it_is_stays_there() {
++        let tmp = TempDir::new().unwrap();
++        let skill = tmp.path().join("same").join("deep").join("same");
++        std::fs::create_dir_all(&skill).unwrap();
++        std::fs::write(skill.join(SKILL_MANIFEST_FILE), "x").unwrap();
++        for target in [skill.parent().unwrap(), tmp.path()] {
++            assert!(export_skill_with_symlink(&skill, target).await.is_err());
++            assert!(skill.join(SKILL_MANIFEST_FILE).is_file());
++        }
++    }
++
+     #[tokio::test]
+     async fn import_skills_imports_selected_skill_manifest_parent() {
+         let tmp = TempDir::new().unwrap();
+@@ -2827,6 +2914,41 @@ mod tests {
+         assert!(repo.find_by_name_any("deleted-disk-skill").await.unwrap().is_some());
+     }
+ 
++    /// Older versions took more names than are taken now.
++    #[tokio::test]
++    async fn a_stored_skill_whose_name_is_not_taken_any_more_is_used_and_can_be_deleted() {
++        let tmp = TempDir::new().unwrap();
++        let paths = make_disk_builtin_paths(tmp.path());
++        let repo = make_test_skill_repo().await;
++        let source = tmp.path().join("stored");
++        create_skill_in_dir(tmp.path(), "stored", "d");
++        let path = source.to_string_lossy().into_owned();
++        for name in ["superpowers:brainstorming", "C:pdf", "pdf.", "nul"] {
++            assert!(validate_filename(name).is_err(), "{name}");
++            let row = UpsertSkillParams {
++                name,
++                description: None,
++                path: &path,
++                source: "user",
++                enabled: true,
++            };
++            repo.upsert_for_user(DEFAULT_USER_ID, row).await.unwrap();
++            let wanted = [name.to_owned()];
++            let used = materialize_skills_for_agent_with_repo(&paths, &repo, "conv", &wanted).await;
++            let expected = ResolvedAgentSkill {
++                name: name.to_owned(),
++                source_path: source.clone(),
++            };
++            assert_eq!(used.unwrap(), [expected], "{name}");
++            delete_skill_with_repo(&paths, &repo, name).await.unwrap();
++            assert!(repo.find_by_name(name).await.unwrap().is_none(), "{name}");
++            assert!(source.join(SKILL_MANIFEST_FILE).is_file(), "{name}");
++        }
++        for name in [".", "..", "../stored", "C:", "none"] {
++            assert!(delete_skill_with_repo(&paths, &repo, name).await.is_err(), "{name}");
++        }
++    }
++
+     #[tokio::test]
+     async fn list_available_skills_with_repo_syncs_builtin_sources_but_never_cron_dirs() {
+         let tmp = TempDir::new().unwrap();
+diff --git a/crates/aionui-extension/src/skill_view.rs b/crates/aionui-extension/src/skill_view.rs
+index 8697138e1efe4d86ef08d0d96bb049f11e820668..c164f3660af9f6bcf7b4d18706c97531219d580f 100644
+--- a/crates/aionui-extension/src/skill_view.rs
++++ b/crates/aionui-extension/src/skill_view.rs
+@@ -41,6 +41,8 @@ use std::sync::{Arc, LazyLock, Mutex as BlockingMutex};
+ use tokio::sync::Mutex;
+ use tracing::{debug, info, warn};
+ 
++use aionui_common::file_names::{is_plain_file_name, to_plain_file_name};
++
+ use crate::error::ExtensionError;
+ use crate::skill_service::ResolvedAgentSkill;
+ #[cfg(not(windows))]
+@@ -99,6 +101,10 @@ fn mirror_dir(src: &Path, dst: &Path, depth: usize) -> std::io::Result<()> {
+         }
+         let (from, to) = (entry.path(), dst.join(&name));
+         let meta = std::fs::metadata(&from)?;
++        // a file that is there can be a link to one of the user's own, and is never written to
++        if !meta.is_dir() && to.symlink_metadata().is_ok() {
++            continue;
++        }
+         if meta.is_dir() {
+             mirror_dir(&from, &to, depth + 1)?;
+         } else if meta.is_file() && std::fs::hard_link(&from, &to).is_err() {
+@@ -153,7 +159,7 @@ fn file_list(dir: &Path) -> Option<HashMap<String, (u64, Option<std::time::Syste
+ 
+ /// Whether every skill's view folder still holds exactly its source's files (same sizes and modified times).
+ #[cfg(windows)]
+-async fn view_is_current(skills: &[&ResolvedAgentSkill], skills_dir: &Path) -> bool {
++async fn view_is_current(skills: &[ResolvedAgentSkill], skills_dir: &Path) -> bool {
+     let pairs: Vec<(PathBuf, PathBuf)> = skills
+         .iter()
+         .map(|s| (s.source_path.clone(), skills_dir.join(&s.name)))
+@@ -168,7 +174,7 @@ async fn view_is_current(skills: &[&ResolvedAgentSkill], skills_dir: &Path) -> b
+     .unwrap_or(false)
+ }
+ #[cfg(not(windows))]
+-async fn view_is_current(_skills: &[&ResolvedAgentSkill], _skills_dir: &Path) -> bool {
++async fn view_is_current(_skills: &[ResolvedAgentSkill], _skills_dir: &Path) -> bool {
+     true
+ }
+ 
+@@ -196,7 +202,7 @@ pub fn view_root(data_dir: &Path) -> PathBuf {
+ /// Ids reaching this module come from storage, so a traversal-shaped value is
+ /// refused here rather than trusted upstream.
+ fn validate_segment(value: &str, field: &'static str) -> Result<(), ExtensionError> {
+-    if value.is_empty() || value == "." || value.contains('/') || value.contains('\\') || value.contains("..") {
++    if value.contains("..") || !is_plain_file_name(value) {
+         return Err(ExtensionError::PathTraversal(format!(
+             "{field} is not a safe path segment"
+         )));
+@@ -278,9 +284,29 @@ pub async fn rebuild_view(
+     // the desired set is known up front, which is what makes the "already correct"
+     // check below possible.
+     let mut linkable = Vec::with_capacity(skills.len());
++    let mut taken = HashSet::new();
+     for skill in skills {
++        // An older one can have a name that no folder can have here.
++        let folder = to_plain_file_name(&skill.name);
++        // Windows has one folder for names that differ only in capitals.
++        let key = if cfg!(windows) {
++            folder.to_lowercase()
++        } else {
++            folder.clone()
++        };
+         if tokio::fs::try_exists(&skill.source_path).await.unwrap_or(false) {
+-            linkable.push(skill);
++            if taken.insert(key) {
++                linkable.push(ResolvedAgentSkill {
++                    name: folder,
++                    source_path: skill.source_path.clone(),
++                });
++            } else {
++                warn!(
++                    skill = %skill.name,
++                    conversation_id = %conversation_id,
++                    "skill_view: skipping a skill whose folder another one has already"
++                );
++            }
+         } else {
+             warn!(
+                 skill = %skill.name,
+@@ -665,6 +691,84 @@ mod tests {
+         assert!(skills_dir.join("pdf").exists(), "the added skill is linked regardless");
+     }
+ 
++    /// A stored name that no folder can have is turned into a plain one, so each skill has its own folder inside the view.
++    #[tokio::test]
++    async fn a_skill_whose_name_is_no_file_name_stays_in_the_view_and_an_id_like_that_is_refused() {
++        let tmp = tempfile::TempDir::new().unwrap();
++        let data_dir = tmp.path().join("data");
++        let good = write_source_skill(&tmp.path().join("sources"), "cron");
++        let named = |name: String| ResolvedAgentSkill {
++            name,
++            source_path: good.source_path.clone(),
++        };
++        let outside = tmp.path().join("outside");
++        let skills = [
++            named(outside.to_string_lossy().into_owned()),
++            named("../../outside".into()),
++            named("pdf.".into()),
++            named("a:b".into()),
++            named(".".into()),
++            named("pdf".into()),
++            good.clone(),
++        ];
++        for _ in 0..2 {
++            assert_eq!(rebuild_view(&data_dir, "user_a", "conv_1", &skills).await.unwrap(), 7);
++        }
++        let skills_dir = view_skills_dir(&data_dir, "user_a", "conv_1").unwrap();
++        assert_eq!(std::fs::read_dir(&skills_dir).unwrap().count(), 7);
++        for folder in ["pdf", "pdf%2E", "a%3Ab", "%2E", "..%2F..%2Foutside", "cron"] {
++            assert!(skills_dir.join(folder).join("SKILL.md").is_file(), "{folder}");
++        }
++        assert!(outside.symlink_metadata().is_err());
++
++        for id in ["conv_1.", "conv_1 ", "C:", "C:conv_1", "a:b", "nul"] {
++            assert!(view_skills_dir(&data_dir, "user_a", id).is_err(), "{id}");
++            assert!(view_skills_dir(&data_dir, id, "conv_1").is_err(), "{id}");
++        }
++    }
++
++    /// The view's files are links to the user's own on Windows, so none may be written through another.
++    #[tokio::test]
++    async fn two_skills_whose_names_differ_in_capitals_keep_their_files() {
++        let tmp = tempfile::TempDir::new().unwrap();
++        let data_dir = tmp.path().join("data");
++        let first = write_source_skill(&tmp.path().join("first"), "Cron");
++        let second = write_source_skill(&tmp.path().join("second"), "cron");
++        let files = [&first, &second].map(|skill| skill.source_path.join("SKILL.md"));
++        std::fs::write(&files[0], "first").unwrap();
++        std::fs::write(&files[1], "the second").unwrap();
++        let linked = rebuild_view(&data_dir, "user_a", "conv_1", &[first, second])
++            .await
++            .unwrap();
++        assert!(linked >= 1);
++        assert_eq!(std::fs::read_to_string(&files[0]).unwrap(), "first");
++        assert_eq!(std::fs::read_to_string(&files[1]).unwrap(), "the second");
++        let view = view_skills_dir(&data_dir, "user_a", "conv_1").unwrap();
++        assert_eq!(
++            std::fs::read_to_string(view.join("Cron").join("SKILL.md")).unwrap(),
++            "first"
++        );
++    }
++
++    #[cfg(windows)]
++    #[test]
++    fn a_file_that_is_in_the_view_is_not_written_to() {
++        let tmp = tempfile::TempDir::new().unwrap();
++        let (own, other, view) = (
++            tmp.path().join("own"),
++            tmp.path().join("other"),
++            tmp.path().join("view"),
++        );
++        for (dir, text) in [(&own, "own"), (&other, "other")] {
++            std::fs::create_dir_all(dir).unwrap();
++            std::fs::write(dir.join("SKILL.md"), text).unwrap();
++        }
++        mirror_dir(&own, &view, 0).unwrap();
++        mirror_dir(&other, &view, 0).unwrap();
++        assert_eq!(std::fs::read_to_string(own.join("SKILL.md")).unwrap(), "own");
++        assert_eq!(std::fs::read_to_string(view.join("SKILL.md")).unwrap(), "own");
++    }
++
+     #[tokio::test]
+     async fn a_missing_source_is_skipped_without_failing_the_rest() {
+         let tmp = tempfile::TempDir::new().unwrap();
+diff --git a/crates/aionui-extension/tests/hub_test.rs b/crates/aionui-extension/tests/hub_test.rs
+index e0b6572187fb1f139dd4aca18056432ad96d401b..8ccbb14209a3d1741f6a8bd39d4439b5f854d129 100644
+--- a/crates/aionui-extension/tests/hub_test.rs
++++ b/crates/aionui-extension/tests/hub_test.rs
+@@ -305,6 +305,39 @@ async fn hub_uninstall_removes_directory() {
+     assert!(!ext_dir.exists(), "extension directory should be removed");
+ }
+ 
++/// One of these would be the folder of all extensions, or another extension's.
++#[tokio::test]
++async fn hub_uninstall_of_what_is_no_file_name_removes_nothing() {
++    let h = setup();
++    let ext_dir = h.hub_dir.path().join("kept-ext");
++    write_extension_manifest(&ext_dir, "kept-ext", "1.0.0");
++    for name in [".", "kept-ext.", "kept-ext ", "..", "C:"] {
++        assert!(!h.installer.uninstall(name).await.success, "{name}");
++        assert!(ext_dir.join("aion-extension.json").is_file(), "{name}");
++    }
++}
++
++/// The names in the index come from the hub.
++#[tokio::test]
++async fn hub_install_and_update_of_what_is_no_file_name_are_refused() {
++    let h = setup();
++    write_extension_manifest(h.hub_dir.path(), "all", "1.0.0");
++    write_extension_manifest(&h.hub_dir.path().join("kept-ext"), "kept-ext", "1.0.0");
++    let names = [".", "kept-ext.", "C:"];
++    let entries: Vec<_> = names
++        .iter()
++        .map(|name| json!({ "name": name, "version": "1.0.0" }))
++        .collect();
++    write_hub_index(h.hub_dir.path(), &entries);
++    for name in names {
++        for result in [h.installer.install(name).await, h.installer.update(name).await] {
++            assert!(!result.success, "{name}");
++            let message = result.msg.unwrap_or_default();
++            assert!(message.contains("Invalid extension name"), "{name}: {message}");
++        }
++    }
++}
++
+ #[tokio::test]
+ async fn hub_uninstall_nonexistent_returns_error() {
+     let h = setup();
+diff --git a/crates/aionui-file/src/service.rs b/crates/aionui-file/src/service.rs
+index d509b42c43d59c21db12c7b22b23a35aca1834f7..500882b0d28604b3f981e4e77c6186014acd9f7e 100644
+--- a/crates/aionui-file/src/service.rs
++++ b/crates/aionui-file/src/service.rs
+@@ -10,6 +10,7 @@ use tracing::warn;
+ 
+ use crate::error::FileError;
+ use aionui_api_types::{ContentEncoding, WebSocketMessage};
++use aionui_common::file_names::is_plain_file_name;
+ use aionui_realtime::EventBroadcaster;
+ 
+ use crate::path_safety::{
+@@ -337,6 +338,26 @@ fn split_base_ext(name: &str) -> (&str, &str) {
+     }
+ }
+ 
++/// The name an uploaded file is stored under. The system it comes from may allow what doesn't work here, such as a `:` for a time, so that
++/// is replaced and not refused.
++fn plain_upload_name(name: &str) -> Result<String, FileError> {
++    let is_kept =
++        |c: char| c != ':' && !c.is_control() && !(cfg!(windows) && matches!(c, '?' | '*' | '"' | '<' | '>' | '|'));
++    if is_plain_file_name(name) && name.chars().all(is_kept) {
++        return Ok(name.to_owned());
++    }
++    let cleaned: String = name.chars().map(|c| if is_kept(c) { c } else { '_' }).collect();
++    let cleaned = cleaned.trim_end_matches(['.', ' ']);
++    if cleaned.is_empty() {
++        return Err(FileError::BadRequest(format!("file name '{name}' can't be used")));
++    }
++    if is_plain_file_name(cleaned) {
++        return Ok(cleaned.to_owned());
++    }
++    // the name of a device
++    Ok(format!("_{cleaned}"))
++}
++
+ /// Get file metadata synchronously.
+ fn get_file_metadata_sync(path: &Path) -> Result<FileMetadata, FileError> {
+     let metadata = std::fs::metadata(path)
+@@ -896,7 +917,7 @@ impl crate::traits::IFileService for FileService {
+         // Validate optional conversation_id: no separators / traversal.
+         let conv_id = match conversation_id {
+             Some(id) if !id.is_empty() => {
+-                if has_traversal(id) || id.contains('/') || id.contains('\\') {
++                if has_traversal(id) || !is_plain_file_name(id) {
+                     return Err(FileError::BadRequest(format!(
+                         "conversation id '{}' contains invalid characters",
+                         id
+@@ -907,7 +928,7 @@ impl crate::traits::IFileService for FileService {
+             _ => None,
+         };
+ 
+-        let name = file_name.to_owned();
++        let name = plain_upload_name(file_name)?;
+         let bytes = data.to_vec();
+ 
+         tokio::task::spawn_blocking(move || {
+@@ -1340,6 +1361,41 @@ mod tests {
+         assert_path_absent(&err, "secret-name-dir");
+     }
+ 
++    /// A `:` and the names of devices are replaced, on every system.
++    #[tokio::test]
++    async fn an_uploaded_file_stays_in_its_folder_under_a_plain_name() {
++        let tmp = tempfile::TempDir::new().unwrap();
++        let service = test_service(tmp.path());
++        let chat = format!("chat-{}", aionui_common::generate_id());
++        let dir = std::env::temp_dir().join("aionui").join(&chat);
++        for (name, stored) in [
++            ("C:made.txt", "C_made.txt"),
++            ("at 10:30.png", "at 10_30.png"),
++            ("nul.txt", "_nul.txt"),
++            ("a.txt. ", "a.txt"),
++            ("plain.txt", "plain.txt"),
++            ("what?.txt", if cfg!(windows) { "what_.txt" } else { "what?.txt" }),
++        ] {
++            let path = service.create_upload_file(name, b"x", Some(&chat)).await.unwrap();
++            assert_eq!(Path::new(&path), dir.join(stored), "{name}");
++            assert!(
++                std::fs::read_dir(&dir)
++                    .unwrap()
++                    .flatten()
++                    .any(|file| file.file_name() == stored),
++                "{name}"
++            );
++        }
++        assert!(service.create_upload_file(". .", b"x", Some(&chat)).await.is_err());
++        for chat in [".", "C:", "a."] {
++            assert!(
++                service.create_upload_file("a.txt", b"x", Some(chat)).await.is_err(),
++                "{chat}"
++            );
++        }
++        std::fs::remove_dir_all(dir).unwrap();
++    }
++
+     fn test_service(root: &Path) -> FileService {
+         FileService::new(Arc::new(NoopBroadcaster), vec![root.to_path_buf()])
+     }

@@ -16,24 +16,41 @@ REM  Every failure path falls through to launching the native build unmodified.
 REM
 REM  To revert:  del "%~dp0claude.cmd"     (PATH then finds .local\bin\claude.exe)
 REM ---------------------------------------------------------------------------
-SETLOCAL
+SETLOCAL DISABLEDELAYEDEXPANSION
 SET "DP0=%~dp0"
-
 IF NOT EXIST "%DP0%claude-account-router.js" GOTO passthrough
-WHERE node >NUL 2>NUL
-IF ERRORLEVEL 1 GOTO passthrough
 
-node "%DP0%claude-account-router.js" %*
+REM  Node.js comes from the PATH only (December 22nd, 2026). A bare "node" is looked up in the working
+REM  folder first. The search runs from the Windows folder, so an empty or relative PATH entry does not
+REM  mean the working folder either; Claude itself still starts where it was called.
+SET "ROUTER_NODE="
+SET "ROUTER_PATH="
+PUSHD "%SystemRoot%\" || GOTO passthrough
+FOR %%I IN (node.cmd node.bat node.com node.exe) DO IF NOT "%%~$PATH:I"=="" SET "ROUTER_NODE=%%~$PATH:I"
+IF DEFINED ROUTER_NODE GOTO found
+REM  Entries in quotes are not found that way: once more without the quotes.
+IF NOT DEFINED PATH GOTO found
+SETLOCAL ENABLEDELAYEDEXPANSION
+SET "ROUTER_PATH=!PATH:"=!"
+FOR /F "delims=" %%P IN ("!ROUTER_PATH!") DO ENDLOCAL & SET "ROUTER_PATH=%%P"
+FOR %%I IN (node.cmd node.bat node.com node.exe) DO IF NOT "%%~$ROUTER_PATH:I"=="" SET "ROUTER_NODE=%%~$ROUTER_PATH:I"
+SET "ROUTER_PATH="
+:found
+POPD
+IF NOT DEFINED ROUTER_NODE GOTO passthrough
+
+"%ROUTER_NODE%" "%DP0%claude-account-router.js" %*
 EXIT /B %ERRORLEVEL%
 
+REM  No blocks in brackets from here on: they would lose Claude's exit code and end at a ")" in an argument.
 :passthrough
-IF EXIST "%USERPROFILE%\.local\bin\claude.exe" (
-  "%USERPROFILE%\.local\bin\claude.exe" %*
-  EXIT /B %ERRORLEVEL%
-)
-IF EXIST "%DP0%node_modules\@anthropic-ai\claude-code\bin\claude.exe" (
-  "%DP0%node_modules\@anthropic-ai\claude-code\bin\claude.exe" %*
-  EXIT /B %ERRORLEVEL%
-)
+IF NOT EXIST "%USERPROFILE%\.local\bin\claude.exe" GOTO npm
+"%USERPROFILE%\.local\bin\claude.exe" %*
+EXIT /B %ERRORLEVEL%
+:npm
+IF NOT EXIST "%DP0%node_modules\@anthropic-ai\claude-code\bin\claude.exe" GOTO none
+"%DP0%node_modules\@anthropic-ai\claude-code\bin\claude.exe" %*
+EXIT /B %ERRORLEVEL%
+:none
 ECHO claude.cmd: no Claude Code binary found. Run: claude install latest 1>&2
 EXIT /B 1

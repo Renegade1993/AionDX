@@ -1,7 +1,7 @@
 # core-0028: routes only a human may call (SG-0, Phase 0 of docs/sage/CONTRACT.md)
 
 Patch: `0001-human-only-routes.patch`. Applies after core-0027, before `tools\brand-names.js`. Target: AionCore v0.2.2.
-Approved by Nathan ("yes do it", relayed by the lead on 2026-11-13; Phase 0 of the sage contract, draft 2).
+Approved by the owner (2026-11-13; Phase 0 of the sage contract, draft 2).
 History: core-0019 in PR #4. It became core-0023 when 0.28.3 took core-0019..0022 (2026-11-18), then core-0024 when 0.28.5
 took core-0023 (2026-11-21), then core-0028 when 0.28.9 took core-0024..0027 (2026-12-14). See "0.28.3", "0.28.5" and "0.28.9"
 below.
@@ -16,18 +16,17 @@ Every agent subprocess holds a conversation runtime token that authenticates as 
 - change the password;
 - approve a bot pairing.
 
-It also inherited `AIONCORE_BOOTSTRAP_SECRET`: `aionui-runtime/src/agent_env.rs` `clean_agent_env` passes AionCore's
-whole environment minus six keys. That secret authenticates `/api/auth/internal/*` (create users, set passwords, rotate
-JWT secrets).
+It also inherited one of the core's own secrets.
 
 ## What it does
 
 - `aionui-auth/src/human_only.rs`: the policy, `refusal(method, path, body)`, a pure function with unit tests.
 - `aionui-auth/src/middleware.rs`: after a runtime token is verified, a human-only route gets `403 HUMAN_ONLY_ROUTE`.
   Session and Local callers never reach this check. The mobile bridge calls services directly, so it's unaffected.
-- `aionui-runtime/src/agent_env.rs`: `AIONCORE_BOOTSTRAP_SECRET` is removed from agent environments.
+- `aionui-runtime/src/agent_env.rs`: `AIONCORE_BOOTSTRAP_SECRET` is removed from the environment made for agents that speak
+  ACP. [Core-0048](../core-0048-agent-environment/PATCH.md) covers every child process.
 
-## D-4: the voice config (Nathan, 2026-11-15)
+## D-4: the voice config (the owner, 2026-11-15)
 
 `aiondx.voice.config` holds the ElevenLabs API key the voice feature uses (patch 0011 `aiondx-voice.js`). The renderer
 reads it through its session. The name stored in client settings is exactly `aiondx.voice.config`: the brand-names pass
@@ -160,7 +159,8 @@ Audit of core-0023:
   - D-4 `an_agent_never_sees_or_sets_the_voice_config_but_the_user_does`: an agent's read-all and its direct `?keys=`
     read both lack the key, and the secret appears nowhere in the body; its write is 403 while other keys are
     written; the session reads and writes the key.
-- `agent_env.rs` `the_bootstrap_secret_never_reaches_an_agent`.
+- `agent_env.rs` `the_bootstrap_secret_never_reaches_an_agent` (agents that speak ACP; core-0048 has the tests for every other
+  child process).
 - Results on 0.28.9: see "State".
 - Built and tested with `CARGO_BUILD_JOBS=6` and `--test-threads=4` (the lead's rule after a full-parallel build froze
   the PC). `tools/build-aioncore.ps1` has `-Jobs` (default 6).
@@ -203,7 +203,7 @@ and the series tree is re-verified.)
 - Clippy (`--no-deps -D warnings`) has nothing in our code.
 - Older tips are kept locally: `p0-human-routes-pre028` (11b5893), `p0-human-routes-028` (6abf224) and `p0-human-routes-0285`
   (14a9770).
-- Earlier: QA's live check of PR #4's core (on 0.27.x). Nathan (2026-11-15): providers / MCP / skills / cron /
+- Earlier: QA's live check of PR #4's core (on 0.27.x). The owner (2026-11-15): providers / MCP / skills / cron /
   assistants stay open to agents for now; D-4 yes.
 
 ## Caller audit
@@ -224,11 +224,12 @@ The renderer and the main process use a session, so they're unaffected.
 | `PUT /api/conversations/{id}/config-options/{opt}` | session options: the permission mode, model, effort | 0007 `member set` (team route) | **gated for `mode` / `session_mode` only** (F1) |
 | `PUT /api/teams/{id}/conversations/{cid}/config-options/{opt}` | same | 0007 `member set --effort/--mode` | **gated for `mode` / `session_mode` only** (F1) |
 | `POST /api/teams/{id}/session-mode` | a team's permission mode | none | **gated** |
-| `PATCH /api/conversations/{id}` | rename, pin, model, `extra` | the config CLI (rename) | **open; refused only when `extra` sets `session_mode` / `current_mode_id`** (0002's stream proxy reads these as the YOLO authority) |
+| `PATCH /api/conversations/{id}` | rename, pin, model, `extra` | the config CLI (rename) | **open; refused only when `extra` sets `session_mode` / `current_mode_id`** (0002's stream proxy reads these as the YOLO authority). Since [core-0052](../core-0052-member-mode/PATCH.md) an agent changes only `name`, `name_source` and `pinned` |
+| `POST /api/teams` | make a team | none (`aiondx team create` asks the window) | **gated since core-0052** |
 | `PATCH /api/settings` | language, notifications, `cross_session_message_enabled` | the config CLI (`config settings patch`) | **open; refused only for `cross_session_message_enabled`** |
 | `GET`/`PUT /api/settings/client` | the client key-value store | the config CLI, 0002, 0007, 0009 | open, except `aiondx.voice.config`: stripped from agent reads, agent writes 403 (D-4) |
 | `POST /api/auth/change-password`, `/api/webui/{change-password,change-username,reset-password,generate-qr-token}` | credentials | none | **gated** |
-| `/api/auth/internal/*` | user admin | none (bootstrap-secret auth) | **the secret is scrubbed from agent env** |
+| `/api/auth/internal/*` | user admin | none (bootstrap-secret auth) | **the secret is kept from ACP agents here, and from every child process since core-0048** |
 | `POST /api/channel/pairings/{approve,reject}`, `/channel/users/revoke`, `/channel/plugins/{enable,disable}` | letting outside users in | none | **gated** |
 | `POST /api/extensions/{permissions,risk-level}` | extension grants | none | **gated** |
 | `POST /api/conversations/{id}/runtime/hold` (0.28.3, core-0020) | stop and hold a chat's agent | none (the renderer's folder move, session) | **gated** (F3, the lead 2026-11-21) |
@@ -238,10 +239,29 @@ The renderer and the main process use a session, so they're unaffected.
 | `/api/mobile/admin/*` | bridge pairing, devices | — | already Session/Local only (core-0016) |
 | team lifecycle | — | — | already lead-only for runtime tokens (core-0015) |
 
-**Left open by Nathan's decision of 2026-11-15** (a shipped agent feature uses them):
-- `POST/PUT/DELETE /api/providers` (API keys) and `GET /api/providers` (reads them?);
-- `/api/mcp/servers*` (an MCP row is a command line that gets executed);
-- `/api/skills/import`, `/api/hub/*`, `/api/cron/jobs`, `/api/assistants*`.
+**What holds since [core-0049](../core-0049-agent-token-limits/PATCH.md):** an agent's token reaches only a list of routes, and every
+other one is the user's. "Configure AionDX for me" still works, within these limits:
 
-All are reachable through the aiondx-config skill and the loop tool. Gating them would break "configure AionDX for me".
-They're also code-execution or credential surfaces, so carve-outs need Nathan's call.
+- **Providers:** an agent can add and change them, but not delete one. It sees whether a key is set, not the key, and a changed address
+  needs a new key.
+- **MCP servers:** an agent sees them without their stored values. In a chat that asks the user first, it can't add or change a server that
+  is a program. The user is told of each change.
+- **Skills:** an import can't take the name of a built-in skill. In a chat that asks first, an agent can't delete skills or change where
+  they come from.
+- **Extensions hub:** the user's only.
+- **Scheduled jobs:** a job gets no more rights than the agent that makes it.
+- **Assistants:** an agent can add and change them. In a chat that asks first, it can't change one that a job in use runs with.
+
+## Second patch: the mode gate reads the decoded option id
+
+`0002-mode-gate-decoded-option.patch`, applied right after `0001-human-only-routes.patch`. The gate on `config-options/{opt}`
+now judges the same decoded option id that the handler uses, and both handlers check the option id again before they change a chat's
+or a member's permission mode.
+Tests: `aionui-app/tests/human_only_mode_option_e2e.rs`.
+
+## Third patch for the LAN beta
+
+`0003-federation-admin-gate.patch` applies after the decoded option check. It reserves the federation admin
+namespace for the desktop user. The middleware rejects a runtime token for every HTTP method, including
+routes added later. Verify with `the_federation_admin_namespace_is_human_only_for_every_method` in
+`aionui-auth` and the live human-only checks. Remove this patch only when removing the federation routes.

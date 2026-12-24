@@ -10,7 +10,9 @@
  * sits in between:
  *
  *   AionCore stdin  -> this proxy -> claude stdin     whole lines, byte for byte; AionDX's control
- *                                                      requests go in only between two lines
+ *                                                      requests go in only between two lines. The @
+ *                                                      signs of some messages are changed
+ *                                                      (withoutMentions below)
  *   claude stdout   -> this proxy -> AionCore stdout  byte for byte, except the answers to AionDX's
  *                                                      own requests (request_id "aiondx-..."), which
  *                                                      AionCore never asked for
@@ -530,15 +532,25 @@ function startUsage(opts, log) {
 // --permission-mode default and applies the chat's stored mode afterwards with a set_permission_mode request
 // (aiondx-session claude.rs); when that step is missed the process stays on default while AionUi still shows YOLO,
 // and even in bypassPermissions Claude asks (can_use_tool) for what its own safety checks flag, a dangerous rm for
-// one. Each of those stops the agent until the owner clicks. So a can_use_tool request on a chat whose STORED mode is
-// bypassPermissions is answered here, at once, with allow, and AionCore never sees it. The stored mode, read from the
-// AionUi database, is the authority, not the process's: a chat the owner switched to another mode in the pill is left alone.
-// A tool that needs the owner's own answer (AskUserQuestion, ExitPlanMode) is never answered here. Every answer is logged
+// one. Each of those stops the agent until the owner clicks. So a can_use_tool request on a chat whose mode is
+// bypassPermissions is answered here, at once, with allow, and AionCore never sees it.
+// Which mode counts (2026-12-22), the first one there is:
+//   1. what AionCore itself last set in this process (set_permission_mode on stdin): the owner's switch, newer than the database
+//   2. acp_session.session_config runtime.current_mode_id: where AionCore 0.2.2 keeps a chat's mode
+//   3. conversations.extra current_mode_id, then session_mode: the mode the chat was made with, and what older cores kept
+//   4. the mode the process was started in, when the database can be read and holds nothing (AionCore chose that mode)
+// 2 and 3 are read fresh for every approval and for the repair. When they can't be read, nothing is approved: the user is asked.
+// Until that day only 3 and 4 were read. A picker switch no longer changes 3, so a chat made in bypassPermissions and switched to
+// default was still answered here, and the repair below put Claude back into bypassPermissions, which AionCore then stored.
+// A tool that needs the owner's own answer (AskUserQuestion, ExitPlanMode) is never answered here, nor is a call that AionCore's own
+// hook has asked about because it works on another person's message (FOR_OTHERS). Every answer is logged
 // (what, which chat, why Claude asked) to %LOCALAPPDATA%\AionDX\logs\auto-approve.log, and so is every mode
 // change AionCore makes, which is how the next unexplained switch gets explained.
 const CANUSE = Buffer.from('"subtype":"can_use_tool"');
 const NEEDS_USER = new Set(['AskUserQuestion', 'ExitPlanMode']);
 const YOLO = 'bypassPermissions';
+// How the reason of such a question begins. The same text as ASKED_FOR_OTHERS in AionCore (aionui-common/src/others_work.rs, core-0050).
+const FOR_OTHERS = 'Asked because this is work on a message from';
 
 function maskSecrets(s) {
   return String(s).replace(/(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi, '$1<hidden>').replace(/\b(sk-ant-|ghp_|github_pat_|xox[bp]-|AKIA)[A-Za-z0-9_-]{6,}/g, '$1<hidden>')
@@ -551,7 +563,10 @@ function makeApprover(opts, log) {
   const pi = args.indexOf('--permission-mode');
   if (pi >= 0) runMode = String(args[pi + 1] || '');
   if (args.indexOf('--dangerously-skip-permissions') >= 0) runMode = YOLO;
-  let cache = { at: 0, v: null };
+  const launchMode = runMode;               // runMode follows every switch, the repair's too; this one never changes
+  let coreMode = null;                      // the last mode AionCore set in this process
+  let cache = { at: -Infinity, v: null };   // the last answer the database gave: for the log lines only
+  const clock = () => require('perf_hooks').performance.now();   // not the wall clock, which can be set back
   const logFile = opts.approveLog === undefined
     ? require('path').join(process.env.LOCALAPPDATA || require('os').tmpdir(), 'AionDX', 'logs', 'auto-approve.log') : opts.approveLog;
   const tag = String(opts.convId || '?').slice(0, 8);
@@ -564,27 +579,43 @@ function makeApprover(opts, log) {
       fs.appendFileSync(logFile, new Date().toISOString() + ' conv=' + tag + ' ' + line + '\n');
     } catch { /* logging never stops an agent */ }
   }
-  /** The mode AionUi stores for this chat (what the owner chose in the pill), cached for 1.5 s. */
-  function stored() {
-    if (!opts.database || !opts.convId) return null;
-    const now = Date.now();
-    if (now - cache.at < 1500) return cache.v;
-    let v = cache.v;
-    try {
-      const { DatabaseSync } = require('node:sqlite');
-      const db = new DatabaseSync(opts.database, { readOnly: true });
+  /** The mode stored for this chat, read now. Null: nothing is stored (or no chat is known: a launch outside AionDX). Undefined: it
+   *  can't be read. */
+  function read(tries) {
+    if (!opts.convId) return null;
+    if (!opts.database) return undefined;
+    for (let k = 0; k < tries; k++) {
       try {
-        const r = db.prepare("SELECT json_extract(extra,'$.current_mode_id') AS m, json_extract(extra,'$.session_mode') AS s FROM conversations WHERE id = ?").get(opts.convId);
-        v = r ? (r.m || r.s || null) : null;
-      } finally { db.close(); }
-    } catch { /* keep the last answer */ }
-    cache = { at: now, v };
-    return v;
+        const { DatabaseSync } = require('node:sqlite');
+        const db = new DatabaseSync(opts.database, { readOnly: true });
+        try {
+          db.exec('PRAGMA busy_timeout = 200');
+          const c = db.prepare("SELECT json_extract(extra,'$.current_mode_id') AS m, json_extract(extra,'$.session_mode') AS s FROM conversations WHERE id = ?").get(opts.convId);
+          let live = null;
+          try {
+            const a = db.prepare("SELECT json_extract(session_config,'$.runtime.current_mode_id') AS m FROM acp_session WHERE conversation_id = ?").get(opts.convId);
+            live = a && a.m;
+          } catch (e) { if (!/no such (table|column)/i.test(String(e && e.message))) throw e; }   // a database from before that table
+          cache = { at: clock(), v: live || (c && (c.m || c.s)) || null };
+          return cache.v;
+        } finally { db.close(); }
+      } catch { /* busy or unreadable: once more */ }
+    }
+    return undefined;
+  }
+  /** For a log line: an answer up to 1.5 s old will do. */
+  function logged() {
+    const v = clock() - cache.at < 1500 ? cache.v : read(1);
+    return v === undefined ? 'unreadable' : v;
+  }
+  /** The mode this chat is in (the order is at the top of this section); null when it can't be known. */
+  function current() {
+    if (coreMode) return coreMode;
+    const s = read(3);
+    return s === undefined ? null : (s || launchMode);
   }
   let repaired = false;
   return {
-    /** True when this chat is in YOLO mode as AionUi stores it (the process's own mode only when nothing is stored). */
-    yolo() { const s = stored(); return (s || runMode) === YOLO; },
     /** AionCore's lines to Claude: remember the process's mode, and log every change. */
     noteStdin(buf) {
       if (buf.indexOf('set_permission_mode') < 0) return;
@@ -594,8 +625,11 @@ function makeApprover(opts, log) {
         const r = j && j.request;
         if (!r || r.subtype !== 'set_permission_mode') continue;
         const m = String(r.mode || '');
-        note(`mode ${runMode || '?'} -> ${m} (set by ${/^aiondx-/.test(String(j.request_id || '')) ? 'AionDX' : 'AionCore'}; the chat stores ${stored() || 'nothing'})`);
+        const ours = /^aiondx-/.test(String(j.request_id || ''));
+        const from = runMode;
         runMode = m;
+        if (!ours) coreMode = m;   // before anything that could fail
+        note(`mode ${from || '?'} -> ${m} (set by ${ours ? 'AionDX' : 'AionCore'}; the chat stores ${logged() || 'nothing'})`);
       }
     },
     /** One can_use_tool line from Claude: the control_response to write back, or null when it is not ours to answer. */
@@ -604,23 +638,66 @@ function makeApprover(opts, log) {
       const req = j && j.request;
       if (!j || j.type !== 'control_request' || !req || req.subtype !== 'can_use_tool' || !j.request_id) return null;
       const tool = String(req.tool_name || '');
-      if (NEEDS_USER.has(tool) || !this.yolo()) return null;
+      if (NEEDS_USER.has(tool) || String(req.decision_reason || '').startsWith(FOR_OTHERS) || current() !== YOLO) return null;
       const input = req.input && typeof req.input === 'object' ? req.input : {};
       const what = input.command || input.file_path || input.path || input.url || input.pattern || JSON.stringify(input).slice(0, 80);
       const why = req.decision_reason || req.blocked_path || req.description || '';
-      note(`allow ${tool}: ${maskSecrets(String(what).replace(/\s+/g, ' ')).slice(0, 110)}${why ? ' [asked because: ' + maskSecrets(String(why).replace(/\s+/g, ' ')).slice(0, 90) + ']' : ''} (process mode ${runMode || '?'}, stored ${stored() || '-'})`);
+      note(`allow ${tool}: ${maskSecrets(String(what).replace(/\s+/g, ' ')).slice(0, 110)}${why ? ' [asked because: ' + maskSecrets(String(why).replace(/\s+/g, ' ')).slice(0, 90) + ']' : ''} (process mode ${runMode || '?'}, stored ${logged() || '-'})`);
       return { id: String(j.request_id), reply: { type: 'control_response', response: { subtype: 'success', request_id: j.request_id,
         response: { behavior: 'allow', updatedInput: input } } } };
     },
-    /** Once per process, when Claude is on another mode than the chat stores: set it right, so it stops asking. */
+    /** Once per process, when the chat stores YOLO, Claude was started in another mode and AionCore never set one: set it right, so it
+     *  stops asking. Once AionCore has set a mode, that one stays. */
     repairRequest() {
-      if (repaired || runMode === YOLO || stored() !== YOLO) return null;
+      if (repaired || coreMode || runMode === YOLO || read(3) !== YOLO) return null;
       repaired = true;
       note(`the process runs ${runMode || '?'} but the chat stores ${YOLO}: asking Claude to switch`);
       runMode = YOLO;
       return JSON.stringify({ type: 'control_request', request_id: 'aiondx-mode-1', request: { subtype: 'set_permission_mode', mode: YOLO } });
     },
   };
+}
+
+// ---------------------------------------------------------------------------
+// A message's text never makes Claude open a file (2026-12-22)
+// ---------------------------------------------------------------------------
+/*
+ * AionCore sets CLAUDE_CODE_DISABLE_FILE_MENTIONS for every chat, so a file named with @ in a message is not read before the agent has
+ * decided anything. Claude Code knows that variable since 2.1.299. For an older one, the @ gets a backslash in front, in the text of user
+ * messages only: Claude Code takes an @ for a mention only at the start or after a blank. The agent still sees the path. The @ of a mail
+ * address stays. Everything that isn't changed keeps its bytes.
+ *
+ * A Claude that knows the variable reads no file, but tells the agent that the user mentioned those files and that it should read them. That
+ * is wrong for another person's message. So a message that holds AionCore's marker for one is changed for every Claude, all of it: what the
+ * other person wrote stands after the marker's end. Any other message keeps its bytes there, as a backslash in pasted code could end up in a
+ * file.
+ */
+const REMOTE_MESSAGE = '[[AION_REMOTE_MESSAGE]]';   // aionui-common, constants.rs
+const MENTION = /(?<![\p{L}\p{N}._%+-])@/gu;
+function withoutMentions(buf, onlyRemote) {
+  if (buf.indexOf('@') < 0 && buf.indexOf('\\u0040') < 0) return buf;
+  const out = [];
+  for (let i = 0; i < buf.length;) {
+    const nl = buf.indexOf(10, i);
+    const end = nl < 0 ? buf.length : nl + 1;
+    out.push(lineWithoutMentions(buf.subarray(i, end), onlyRemote));
+    i = end;
+  }
+  return out.length === 1 ? out[0] : Buffer.concat(out);
+}
+function lineWithoutMentions(line, onlyRemote) {
+  let j;
+  try { j = JSON.parse(line.toString('utf8')); } catch { return line; }   // Claude can't read it either
+  const m = j && j.type === 'user' && j.message;
+  if (!m) return line;
+  const blocks = Array.isArray(m.content) ? m.content.filter((b) => b && typeof b.text === 'string') : [];
+  const texts = typeof m.content === 'string' ? [m.content] : blocks.map((b) => b.text);
+  if (onlyRemote && !texts.some((t) => t.includes(REMOTE_MESSAGE))) return line;
+  let changed = false;
+  const escaped = (t) => { const n = t.replace(MENTION, '\\@'); if (n !== t) changed = true; return n; };
+  if (typeof m.content === 'string') m.content = escaped(m.content);
+  else for (const b of blocks) b.text = escaped(b.text);
+  return changed ? Buffer.from(JSON.stringify(j) + (line[line.length - 1] === 10 ? '\n' : ''), 'utf8') : line;
 }
 
 function startProxy(opts) {
@@ -655,12 +732,20 @@ function startProxy(opts) {
     // ---- AionCore -> Claude: whole lines only, so an injected line never lands inside one of AionCore's
     let rest = [];
     let restLen = 0;
-    const inject = [];
+    let ended = false;     // AionCore closed its side: nothing more can be written to Claude
+    const inject = [];     // lines of our own for Claude, and permission requests ({ perm, id }), decided when their turn comes
+    // the launcher says so only for a Claude that knows the variable; without its word, the @ signs of every message are changed
+    const fromCore = (buf) => withoutMentions(buf, opts.knowsFileMentionSwitch === true);
     const toChild = (buf) => {
       if (!child.stdin.writable) return;
       if (!child.stdin.write(buf)) { input.pause(); child.stdin.once('drain', () => input.resume()); }
     };
-    const flushInject = () => { while (inject.length && restLen === 0) toChild(Buffer.from(inject.shift() + '\n', 'utf8')); };
+    const flushInject = () => {
+      while (inject.length && restLen === 0) {
+        const x = inject.shift();
+        if (typeof x === 'string') toChild(Buffer.from(x + '\n', 'utf8')); else if (!settle(x.perm)) toAionCore(x);
+      }
+    };
     input.on('data', (chunk) => {
       const nl = chunk.lastIndexOf(10);
       if (nl < 0) { rest.push(chunk); restLen += chunk.length; return; }
@@ -668,15 +753,21 @@ function startProxy(opts) {
       if (restLen) { rest.push(chunk.subarray(0, nl + 1)); whole = Buffer.concat(rest); }
       else whole = chunk.subarray(0, nl + 1);
       if (approver) { try { approver.noteStdin(whole); } catch { /* the pass-through never depends on the log */ } }
-      toChild(whole);
+      toChild(fromCore(whole));
       rest = []; restLen = 0;
       if (nl + 1 < chunk.length) { rest.push(chunk.subarray(nl + 1)); restLen = chunk.length - nl - 1; }
       flushInject();
     });
     input.on('end', () => {
-      if (restLen) toChild(Buffer.concat(rest));
+      if (restLen) {
+        // the last line came without its line end: it may be a mode switch, and a line of our own must not run into it
+        const last = Buffer.concat(inject.length ? rest.concat(Buffer.from('\n')) : rest);
+        if (approver) { try { approver.noteStdin(last); } catch { /* the pass-through never depends on the log */ } }
+        toChild(fromCore(last));
+      }
       rest = []; restLen = 0;
       flushInject();
+      ended = true;
       try { child.stdin.end(); } catch { /* already closed */ }
     });
     child.stdin.on('error', () => { /* Claude has gone; its exit ends this */ });
@@ -710,20 +801,37 @@ function startProxy(opts) {
         method: 'PUT', headers: Object.assign({ 'Content-Type': 'application/json' }, opts.apiHeaders), body: JSON.stringify(body),
       }).then((r) => { if (!r.ok) log('unsend result not saved: ' + r.status); }, (e) => log('unsend result not saved: ' + e.message));
     }
-    // A can_use_tool line of a YOLO chat is collected whole ('perm'), answered here and kept from AionCore; any
-    // other line of that kind goes on to AionCore unchanged. autoIds: requests answered here, whose later
-    // retraction (control_cancel_request) AionCore must not see either.
+    // A can_use_tool line is collected whole ('perm'). In a YOLO chat it is answered here and kept from AionCore; any other goes on to
+    // AionCore unchanged. autoIds: requests answered here, whose later retraction (control_cancel_request) AionCore must not see either.
     let swallowKind = 'ours';
     const autoIds = new Set();
-    function permLine(buf, out) {
+    /** Decides a permission request now, and answers it when the chat is in YOLO mode. False: it is AionCore's. */
+    function settle(buf) {
       let d = null;
-      try { d = approver ? approver.decide(buf) : null; } catch { d = null; }
-      if (!d) { out.push(buf); return; }
+      try { d = approver && !ended ? approver.decide(buf) : null; } catch { d = null; }
+      if (!d) return false;
       autoIds.add(d.id);
-      inject.push(JSON.stringify(d.reply));
+      toChild(Buffer.from(JSON.stringify(d.reply) + '\n', 'utf8'));
       const fix = approver.repairRequest();
-      if (fix) inject.push(fix);
-      flushInject();
+      if (fix) toChild(Buffer.from(fix + '\n', 'utf8'));
+      return true;
+    }
+    function permLine(buf, out) {
+      // A line from AionCore is only half here. It may be the switch away from YOLO, so nothing is decided before it is whole.
+      if (restLen) { let id = ''; try { id = String(JSON.parse(buf.toString('utf8')).request_id || ''); } catch { /* AionCore's */ } if (id) { inject.push({ perm: buf, id }); return; } }
+      if (!settle(buf)) out.push(buf);
+    }
+    // A request that waited goes to AionCore between two lines, never into one that is passing through in pieces.
+    const late = [];
+    const midLine = () => mode === 'pass' || mode === 'tee';
+    function toAionCore(x) { if (midLine()) late.push(x); else toOut(x.perm); }
+    /** Claude takes a request back. True when AionCore never saw it: answered here, or still waiting (then nobody has to answer it). */
+    function takenBack(buf) {
+      let j; try { j = JSON.parse(buf.toString('utf8')); } catch { return false; }
+      if (!j || j.type !== 'control_cancel_request' || !j.request_id) return false;
+      const id = String(j.request_id);
+      for (const q of [inject, late]) { const k = q.findIndex((x) => x.id === id); if (k >= 0) { q.splice(k, 1); return true; } }
+      return autoIds.has(id);
     }
     child.stdout.on('data', (chunk) => {
       let i = 0;
@@ -782,11 +890,11 @@ function startProxy(opts) {
         } else if (h.indexOf(CONTROL) >= 0) {   // an answer AionCore asked for: the one to `initialize` carries the model list
           swallowKind = 'names';
           if (complete) out.push(nameModels(h)); else { swallow = [h]; mode = 'swallow'; }
-        } else if (approver && h.indexOf(CANUSE) >= 0 && approver.yolo()) {
+        } else if (approver && h.indexOf(CANUSE) >= 0) {
           swallowKind = 'perm';
           if (complete) permLine(h, out); else { swallow = [h]; mode = 'swallow'; }
-        } else if (autoIds.size && h.indexOf('control_cancel_request') >= 0 && complete && [...autoIds].some((id) => h.indexOf(id) >= 0)) {
-          /* a retraction of a request answered here: AionCore never saw the request */
+        } else if (complete && h.indexOf('control_cancel_request') >= 0 && takenBack(h)) {
+          /* a retraction of a request AionCore never saw */
         } else if (teeing) {
           out.push(h);
           tee = [h]; teeLen = h.length;
@@ -796,6 +904,7 @@ function startProxy(opts) {
           mode = complete ? 'start' : 'pass';
         }
       }
+      if (late.length && !midLine()) out.push(...late.splice(0).map((x) => x.perm));
       if (out.length) toOut(out.length === 1 ? out[0] : Buffer.concat(out));
     });
 
@@ -837,6 +946,7 @@ function startProxy(opts) {
       if (timer) clearInterval(timer);
       usage.stop();
       if (tap) tap.close();
+      if (late.length) toOut(Buffer.concat(late.splice(0).map((x) => x.perm)));
       if (headLen) { toOut(Buffer.concat(head)); head = []; headLen = 0; }
       const done = () => resolve(code);
       // The cache record's last write goes out before the exit (bounded at 2 s by stop()).
@@ -892,4 +1002,4 @@ function nameModels(buf) {
   } catch { return buf; }
 }
 
-module.exports = { versionedNames, nameModels, isSideCall, usageModel, startProxy, isStreamSession, startTap, readUsage, watchStart, startCache };
+module.exports = { withoutMentions, versionedNames, nameModels, isSideCall, usageModel, startProxy, isStreamSession, startTap, readUsage, watchStart, startCache };

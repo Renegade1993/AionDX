@@ -44,6 +44,8 @@ ChatGPT plan, and so on). AionDX costs nothing, has no account of its own and se
 - Each column in a team (a lane) can have its own agent, model, effort and colour. Swap the agent in a lane and the one that takes over
   is given the lane's history, so it knows what was going on.
 - A single chat can become a team, and a team can go back to a single chat.
+- The [LAN beta](docs/federation/RELEASE-NOTES.md) lets you pair PCs on the same home network and choose which teams
+  can exchange messages, hand off tasks or share members. Pair a third PC with each of the first two.
 - More than one Claude account or ChatGPT account, each chat on the one you choose.
 
 ### Your work stays where you put it
@@ -65,7 +67,8 @@ ChatGPT plan, and so on). AionDX costs nothing, has no account of its own and se
 ### Privacy
 
 - No sign-in with anyone. AionUi's crash reports and usage analytics are switched off.
-- Apart from the AI companies you use (and ElevenLabs, if you turn voice on), AionDX contacts only GitHub, to look for its own updates.
+- AionDX contacts the AI providers you use, GitHub for updates and ElevenLabs if you choose that voice service.
+- Connections to other PCs are off by default. Each owner turns them on in Settings > Federation and chooses what to share.
 
 ## What you need
 

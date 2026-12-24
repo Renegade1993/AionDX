@@ -1,0 +1,415 @@
+diff --git a/crates/aionui-mobile/src/approvals.rs b/crates/aionui-mobile/src/approvals.rs
+index 99144a660ed42264ae0fb95b530f62a9db934e9b..dd3f860f935cbb994f121f1bb96aef73a1481aae 100644
+--- a/crates/aionui-mobile/src/approvals.rs
++++ b/crates/aionui-mobile/src/approvals.rs
+@@ -156,16 +156,15 @@ pub struct TrackedApproval {
+ }
+ 
+ impl TrackedApproval {
+-    /// How often Codex has changed the call, as its options say. 0 for a call that wasn't changed, and for every other agent.
++    /// Which version of the call this is, as the values of its options say. 0 for a call that didn't change.
+     fn change_number(&self) -> u64 {
+-        if self.origin.backend != BackendKind::CodexSession {
+-            return 0;
+-        }
+-        let options = self.option_values.iter().filter_map(Value::as_str);
+-        options
+-            .filter_map(|o| numbered(o).map(|(_, number)| number))
+-            .max()
+-            .unwrap_or(0)
++        let number = |value: &str| match self.origin.backend {
++            BackendKind::CodexSession => numbered(value).map(|(_, number)| number),
++            BackendKind::Acp => question_number(value),
++            _ => None,
++        };
++        let values = self.option_values.iter().filter_map(Value::as_str);
++        values.filter_map(number).max().unwrap_or(0)
+     }
+ 
+     /// The phone's list has an "Allow once" of its own for an approval with exactly one `allow_once` and one `reject_once`. If the call
+@@ -207,7 +206,7 @@ fn str_of(v: &Value, key: &str) -> Option<String> {
+ /// A text of an agent for the phone: what can't be seen, or turns the text around, is marked where it stands, like `[U+202E]`. The window's
+ /// card marks the same. Line breaks and tabs stay, but not a carriage return alone.
+ fn marked(text: &str) -> String {
+-    const HIDDEN: &str = r"[\p{Cf}\p{Default_Ignorable_Code_Point}\x00-\x08\x0B-\x1F\x7F-\x9F]";
++    const HIDDEN: &str = r"[\p{Cf}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}\x00-\x08\x0B-\x1F\x7F-\x9F]";
+     static IS_HIDDEN: LazyLock<Regex> = LazyLock::new(|| Regex::new(HIDDEN).expect("a valid pattern"));
+     static IS_PICTURE: LazyLock<Regex> =
+         LazyLock::new(|| Regex::new(r"\p{Extended_Pictographic}").expect("a valid pattern"));
+@@ -325,6 +324,18 @@ fn numbered(value: &str) -> Option<(&str, u64)> {
+     matches!(base, "allow" | "allow_always").then_some((base, number))
+ }
+ 
++/// When an ACP agent asks again about the same call, the core gives the allowing options values of its own, with the number of the question
++/// and of the option: `aiondx-answer:2:0`. Any option whose own id looks like that gets one too, from the first question on. Returns the
++/// question's number.
++fn question_number(value: &str) -> Option<u64> {
++    let (question, option) = value.strip_prefix("aiondx-answer:")?.split_once(':')?;
++    let is_number = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
++    question
++        .parse()
++        .ok()
++        .filter(|_| is_number(question) && is_number(option))
++}
++
+ /// A confirmation-form option's kind, from its value, for a form that doesn't say it.
+ fn kind_from_value(backend: BackendKind, value: &Value) -> OptionKind {
+     let value = value.as_str();
+@@ -879,6 +890,8 @@ impl ApprovalTracker {
+                 && now == known
+                 && (next.said.is_empty() || next.said == old.said)
+                 && !is_other(&next.approval.title, &old.approval.title)
++                && !is_other(&next.approval.command_type, &old.approval.command_type)
++                && !is_other(&next.approval.tool_name, &old.approval.tool_name)
+                 && (next.approval.questions.is_none() || next.approval.questions == old.approval.questions);
+             if is_repeat && old.approval.input.is_some() {
+                 let kept = old.approval.clone();
+@@ -1114,17 +1127,11 @@ fn checked_text(text: &str, what: &str) -> Result<String, AnswerError> {
+ fn confirm_data(backend: BackendKind, option: &ApprovalOption, value: &Value) -> Option<(Value, bool)> {
+     match backend {
+         BackendKind::Acp => Some((Value::String(option.option_id.clone()), false)),
+-        // The core takes an Allow for a changed call only with the change's number, so Codex gets it as it came.
+-        BackendKind::CodexSession if !option.kind.is_reject() => Some((value.clone(), false)),
+-        BackendKind::ClaudeSession | BackendKind::CodexSession => Some((
+-            match option.kind {
+-                OptionKind::AllowOnce => json!("allow"),
+-                OptionKind::AllowAlways => json!("allow_always"),
+-                OptionKind::RejectOnce | OptionKind::RejectAlways => json!("reject"),
+-                OptionKind::Other => value.clone(),
+-            },
+-            false,
+-        )),
++        // The core takes only an Allow that the card offered, and one for a changed call has a value of its own. So it goes back as it came.
++        BackendKind::ClaudeSession | BackendKind::CodexSession => Some(match option.kind.is_reject() {
++            true => (json!("reject"), false),
++            false => (value.clone(), false),
++        }),
+         // aionrs reads a bare string as `cancel`, i.e. deny: always an object.
+         BackendKind::Aionrs => Some(match option.kind {
+             OptionKind::AllowOnce => (json!({ "value": "proceed_once" }), false),
+@@ -1136,6 +1143,13 @@ fn confirm_data(backend: BackendKind, option: &ApprovalOption, value: &Value) ->
+     }
+ }
+ 
++/// Whether the call, as the core lists it now, still offers what is about to be sent. A list without options says nothing about that.
++pub fn is_offered(listed: &Value, sent: &Value) -> bool {
++    let sent = sent.get("value").unwrap_or(sent);
++    let options = listed["options"].as_array().filter(|options| !options.is_empty());
++    options.is_none_or(|options| options.iter().any(|option| option["value"] == *sent))
++}
++
+ fn pick_for_decision(options: &[ApprovalOption], decision: Decision) -> Result<usize, AnswerError> {
+     let with = |kind: OptionKind| {
+         options
+@@ -1547,9 +1561,9 @@ mod tests {
+             .0
+             .unwrap();
+         assert_eq!(t.list("u1", None), [new.clone()]);
+-        // whatever the phone gets, an answer still means the same
++        // whatever the phone gets, an Allow goes back as it came and a refusal is one
+         let kept = t.get(&new.approval_id).unwrap();
+-        assert_eq!(data_of(&map_answer(&kept, opt("ok1")).unwrap()).0, &json!("allow"));
++        assert_eq!(data_of(&map_answer(&kept, opt("ok1")).unwrap()).0, &json!("ok1"));
+         assert_eq!(data_of(&map_answer(&kept, opt("no1")).unwrap()).0, &json!("reject"));
+         let ids = |a: &Approval| a.options.iter().map(|o| o.option_id.clone()).collect::<Vec<_>>();
+         assert_eq!(ids(&new), ids(&kept.approval));
+@@ -1677,7 +1691,7 @@ mod tests {
+         );
+         assert_eq!(a.input.as_ref().unwrap()["description"], a.description);
+ 
+-        let a = sent("mcp__tracker__issue", json!({ "title": "A", "description": "B" }));
++        let a = sent("mcp__tracker__issue", json!({ "description": "B", "title": "A" }));
+         assert_eq!(
+             (a.input_summary.as_deref(), a.description.as_str()),
+             (Some("description: B\ntitle: A"), "")
+@@ -1865,6 +1879,39 @@ mod tests {
+         card["description"] = json!("Deletes all");
+         assert!(!page(&send_card(&card).0.unwrap()).page_allows);
+ 
++        // another tool under the same title
++        let t = ApprovalTracker::new();
++        let kind = |kind: &str, input: Value| {
++            let mut d = ask(input, "a.txt", Value::Null);
++            d["tool_call"]["kind"] = json!(kind);
++            d
++        };
++        send(&t, kind("read", input()));
++        assert_eq!(send(&t, kind("read", Value::Null)), (None, None));
++        let deletes = send(&t, kind("delete", Value::Null)).0.unwrap();
++        assert!(!page(&deletes).page_allows);
++        let t = ApprovalTracker::new();
++        let send_card = |action: &str, input: Value| {
++            let mut card = aionrs_confirmation("c1");
++            card["action"] = json!(action);
++            card["raw_input"] = input;
++            t.on_frame(frame(BackendKind::Aionrs, "acp_permission", card, 1)).0
++        };
++        assert!(page(&send_card("Read", input()).unwrap()).page_allows);
++        assert!(!page(&send_card("Delete", Value::Null).unwrap()).page_allows);
++        // and the same tool with another title
++        let t = ApprovalTracker::new();
++        let send_card = |title: &str, input: Value| {
++            let mut card = aionrs_confirmation("c1");
++            card["title"] = json!(title);
++            card["action"] = json!("Files");
++            card["raw_input"] = input;
++            t.on_frame(frame(BackendKind::Aionrs, "acp_permission", card, 1)).0
++        };
++        assert!(page(&send_card("Reads a.txt", input()).unwrap()).page_allows);
++        assert_eq!(send_card("Reads a.txt", Value::Null), None);
++        assert!(!page(&send_card("Deletes a.txt", Value::Null).unwrap()).page_allows);
++
+         // the same once more, also without a title
+         let t = ApprovalTracker::new();
+         let old = send(&t, first()).0.unwrap();
+@@ -1884,6 +1931,7 @@ mod tests {
+                 "a[U+200B]b[U+FEFF][U+00AD][U+E0041]",
+             ),
+             ("a\u{0}\u{1b}[2K\u{7f}\u{9f}", "a[U+0000][U+001B][2K[U+007F][U+009F]"),
++            ("a\u{2028}command: ls\u{2029}", "a[U+2028]command: ls[U+2029]"),
+             // a filler letter shows nothing either
+             ("a\u{3164}", "a[U+3164]"),
+             ("a\nb\r\nc\td", "a\nb\r\nc\td"),
+@@ -1933,6 +1981,14 @@ mod tests {
+         let shown = serde_json::to_string(&shown).unwrap();
+         assert!(!shown.contains(['\u{202E}', '\u{200B}']), "{shown}");
+ 
++        // no line of its own that looks like a field
++        let a = sent("Bash", json!({ "command": "ls", "note": "a\u{2028}command: rm" }));
++        assert!(
++            a.description.contains("\nnote: a[U+2028]command: rm"),
++            "{}",
++            a.description
++        );
++
+         // two fields that look the same then
+         let two = json!({ "command": "ls", "a[U+200B]": 1, "a\u{200B}": 2 });
+         let a = sent("Bash", two.clone());
+@@ -2083,6 +2139,15 @@ mod tests {
+         let third = send(codex_change(3, None)).0.unwrap();
+         assert_eq!(third.input, None);
+         assert!(!format!("{third:?}").contains("+ one"), "{third:?}");
++
++        // a Codex that was started again can begin with a later number
++        let t = ApprovalTracker::new();
++        let d = codex_change(2, Some("+ one"));
++        let first = t.on_frame(frame(BackendKind::CodexSession, "acp_permission", d, 100));
++        let first = t.get(&first.0.unwrap().approval_id).unwrap();
++        for option in ["allow@2", "allow_always@2"] {
++            assert_eq!(data_of(&map_answer(&first, opt(option)).unwrap()).0, &json!(option));
++        }
+     }
+ 
+     /// Codex counts its questions from the start again when it's started again.
+@@ -2192,6 +2257,55 @@ mod tests {
+         assert_eq!(t.list("u1", None), added);
+     }
+ 
++    /// The same for an ACP agent that asks again about the same call.
++    #[test]
++    fn a_later_question_of_an_acp_agent_is_taken_from_the_list() {
++        let t = ApprovalTracker::new();
++        let acp = origin(BackendKind::Acp);
++        let sent = frame(BackendKind::Acp, "acp_permission", acp_request("c1"), 1);
++        let first = t.on_frame(sent).0.unwrap().approval_id;
++        let listed = |value: &str, command: &str| {
++            let mut card = confirmation("c1", &[("Allow", value), ("Reject", "no1")]);
++            card["options"][0]["params"] = json!({ "kind": "allow_once" });
++            card["raw_input"] = json!({ "command": command });
++            [card]
++        };
++        // one the agent could have made up itself says nothing
++        for same in [
++            "ok1",
++            "aiondx-answer:2",
++            "aiondx-answer:x:0",
++            "aiondx-answer:2:",
++            "x:2:0",
++        ] {
++            assert_eq!(t.reconcile(&acp, &listed(same, "rm x"), 2), (vec![], vec![]), "{same}");
++        }
++        let (added, gone) = t.reconcile(&acp, &listed("aiondx-answer:2:0", "rm x"), 2);
++        assert_eq!(gone, [first]);
++        assert_eq!(added[0].input_summary.as_deref(), Some("rm x"));
++        let kept = t.get(&added[0].approval_id).unwrap();
++        let answer = map_answer(&kept, opt("aiondx-answer:2:0")).unwrap();
++        assert_eq!(data_of(&answer).0, &json!("aiondx-answer:2:0"));
++        // the core's own value for an id of the agent that looks like one, here a refusal's: still the first question
++        let mut d = acp_request("c2");
++        d["options"][2]["option_id"] = json!("aiondx-answer:1:2");
++        let kept = tracked(BackendKind::Acp, "acp_permission", d);
++        assert_eq!(
++            (kept.change_number(), kept.approval.options[2].kind),
++            (1, OptionKind::RejectOnce)
++        );
++        let answer = map_answer(&kept, opt("aiondx-answer:1:2")).unwrap();
++        assert_eq!(
++            (data_of(&answer).0, answer.sensitive),
++            (&json!("aiondx-answer:1:2"), false)
++        );
++
++        // a list from before
++        assert_eq!(t.reconcile(&acp, &listed("ok1", "ls"), 3), (vec![], vec![]));
++        let (third, _) = t.reconcile(&acp, &listed("aiondx-answer:10:1", "ls"), 3);
++        assert_eq!(third.len(), 1);
++    }
++
+     #[test]
+     fn only_codex_s_numbered_allows_are_read_as_such() {
+         let kind = |backend, value: &str| kind_from_value(backend, &json!(value));
+@@ -2659,6 +2773,20 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn what_the_core_lists_says_whether_an_answer_still_counts() {
++        let listed = confirmation("c", &[("A", "allow@3"), ("R", "reject")]);
++        assert!(is_offered(&listed, &json!("allow@3")));
++        assert!(!is_offered(&listed, &json!("allow@2")));
++        assert!(is_offered(
++            &aionrs_confirmation("c"),
++            &json!({ "value": "proceed_once" })
++        ));
++        assert!(!is_offered(&listed, &json!({ "value": "proceed_once" })));
++        assert!(is_offered(&confirmation("c", &[]), &json!("allow")));
++        assert!(is_offered(&json!({ "call_id": "c" }), &json!("allow")));
++    }
++
+     #[test]
+     fn rule2_acp_sends_the_option_id() {
+         let t = tracked(BackendKind::Acp, "acp_permission", acp_request("c"));
+diff --git a/crates/aionui-mobile/src/facade_live.rs b/crates/aionui-mobile/src/facade_live.rs
+index cde755f326fab44dadf8fd957b12978b542e5940..a5a236f85315f6ec6abf32eeea71b1577b8b53f7 100644
+--- a/crates/aionui-mobile/src/facade_live.rs
++++ b/crates/aionui-mobile/src/facade_live.rs
+@@ -11,8 +11,8 @@ use std::time::Duration;
+ use serde_json::{Value, json};
+ 
+ use crate::approvals::{
+-    AnswerError, AnswerInput, ApprovalOrigin, ApprovalTracker, BackendCall, Decision, MessageDelivery, PermissionFrame,
+-    QuestionAnswer, TrackedApproval, map_answer,
++    AnswerError, AnswerInput, ApprovalOrigin, ApprovalTracker, BackendCall, BackendKind, Decision, MessageDelivery,
++    PermissionFrame, QuestionAnswer, TrackedApproval, is_offered, map_answer,
+ };
+ use crate::backend::{BackendError, ConfirmCall};
+ use crate::core::InnerContext;
+@@ -653,12 +653,25 @@ impl Facade {
+             return denied;
+         }
+         // Still pending in AionCore? (It may have been answered on the PC a moment ago.)
+-        if let BackendCall::Confirm { call_id, .. } = &mapped.call
+-            && let Ok(listed) = self.backend.confirmations(user, &tracked.origin.conversation_id).await
+-            && !listed.iter().any(|c| c["call_id"] == call_id.as_str())
++        let conversation_id = &tracked.origin.conversation_id;
++        if let BackendCall::Confirm { call_id, data, .. } = &mapped.call
++            && let Ok(listed) = self.backend.confirmations(user, conversation_id).await
+         {
+-            self.resolved_elsewhere(user, &tracked).await;
+-            return already_resolved();
++            let Some(call) = listed.iter().find(|c| c["call_id"] == call_id.as_str()) else {
++                self.resolved_elsewhere(user, &tracked).await;
++                return already_resolved();
++            };
++            // The agent has changed the call since, and that didn't get here. So what the phone showed isn't what an answer would be for.
++            // Only an ACP agent's refusal has a value of its own; the core always takes the others.
++            let is_checked = mapped.sensitive || tracked.origin.backend == BackendKind::Acp;
++            if is_checked && !is_offered(call, data) {
++                if let Some(id) = self.live.approvals.take(approval_id) {
++                    self.approval_gone(user, conversation_id, id, Resolution::Cancelled)
++                        .await;
++                }
++                self.reconcile(user, conversation_id).await;
++                return already_resolved();
++            }
+         }
+         let native = mapped.delivery == Some(MessageDelivery::Native);
+         let result = match mapped.call.clone() {
+diff --git a/crates/aionui-mobile/tests/facade_routes.rs b/crates/aionui-mobile/tests/facade_routes.rs
+index 7bd4c50dacfebb23a3f07c2c7f7942ba7322db3e..67649e86aa80e7fadf0a3ca8a62e826b4daf27ca 100644
+--- a/crates/aionui-mobile/tests/facade_routes.rs
++++ b/crates/aionui-mobile/tests/facade_routes.rs
+@@ -851,6 +851,84 @@ fn acp_frame(call: &str) -> Value {
+     })
+ }
+ 
++/// The agent changed the call, and the bridge missed it.
++#[tokio::test]
++async fn an_allow_for_an_earlier_version_is_not_sent() {
++    let (fake, f) = facade();
++    let t0 = first_token(&f).await;
++    emit(&f, "message.stream", acp_frame("call-1")).await;
++    // not from the list: asking for that takes the newer one from the core
++    let old = added_since(&f, &t0).await;
++    let mut newer = listed("call-1");
++    newer["options"][0] = json!({ "label": "Allow", "value": "aiondx-answer:2:0", "params": { "kind": "allow_once" } });
++    newer["raw_input"] = json!({ "command": "rm x" });
++    *fake.pending.lock().unwrap() = vec![newer];
++    let answer = |id: String, option: &str| {
++        let (f, path, body) = (&f, format!("/v1/approvals/{id}/answer"), json!({ "optionId": option }));
++        async move { call(f, ConfirmCheck::Verified, "POST", &path, body).await.0 }
++    };
++    assert_eq!(
++        answer(old[0].clone(), "no2").await,
++        409,
++        "nor a refusal it no longer has"
++    );
++    let sent = || {
++        fake.calls()
++            .into_iter()
++            .filter(|c| c.starts_with("confirm "))
++            .collect::<Vec<_>>()
++    };
++    assert!(sent().is_empty());
++
++    // the phone has the newer one instead, and can allow that
++    let (_, changes) = changes_since(&f, &t0).await;
++    assert_eq!(of_kind(&changes, "approval_removed")[0]["approvalId"], old[0]);
++    let added = of_kind(&changes, "approval_added");
++    let new = &added.last().unwrap()["approval"];
++    assert_eq!(new["inputSummary"], "rm x");
++    assert_ne!(new["approvalId"], old[0]);
++    let id = new["approvalId"].as_str().unwrap().to_owned();
++    assert_eq!(answer(id, "aiondx-answer:2:0").await, 200);
++    assert_eq!(sent().len(), 1);
++    assert!(sent()[0].contains("aiondx-answer:2:0"), "{:?}", sent());
++}
++
++/// The same for Claude and Codex, whose refusal the core takes whatever the list says.
++#[tokio::test]
++async fn a_refusal_is_always_sent_to_claude_and_an_old_allow_is_not() {
++    let (fake, f) = facade();
++    *fake.kind.lock().unwrap() = Some(BackendKind::ClaudeSession);
++    let t0 = first_token(&f).await;
++    let mut lists = Vec::new();
++    for call in ["call-1", "call-2"] {
++        let mut frame = claude_frame(call);
++        frame["data"]["raw_input"] = json!({ "command": "ls" });
++        emit(&f, "message.stream", frame).await;
++        let mut newer = listed(call);
++        newer["options"][0]["value"] = json!("allow@2");
++        newer["raw_input"] = json!({ "command": "rm x" });
++        lists.push(newer);
++    }
++    let ids = added_since(&f, &t0).await;
++    *fake.pending.lock().unwrap() = lists;
++    assert_eq!(ids.len(), 2);
++    for (id, option, status) in [(&ids[0], "reject", 200), (&ids[1], "allow", 409)] {
++        let (path, body) = (format!("/v1/approvals/{id}/answer"), json!({ "optionId": option }));
++        let got = call(&f, ConfirmCheck::Verified, "POST", &path, body).await.0;
++        assert_eq!(got, status, "{option}");
++    }
++    let sent = fake.calls().into_iter().filter(|c| c.starts_with("confirm ")).count();
++    assert_eq!(sent, 1);
++}
++
++/// The ids of the approvals that the phone was told about.
++async fn added_since(f: &Facade, token: &str) -> Vec<String> {
++    let (_, changes) = changes_since(f, token).await;
++    let added = of_kind(&changes, "approval_added");
++    let id = |a: &Value| a["approval"]["approvalId"].as_str().unwrap().to_owned();
++    added.iter().map(|a| id(a)).collect()
++}
++
+ /// The same call as AionCore's `GET .../confirmations` lists it.
+ fn listed(call: &str) -> Value {
+     json!({ "id": format!("conf-{call}"), "call_id": call, "title": "Bash", "description": "", "command_type": "execute",

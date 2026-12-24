@@ -1,0 +1,173 @@
+diff --git a/crates/aionui-ai-agent/src/factory/mod.rs b/crates/aionui-ai-agent/src/factory/mod.rs
+index 7a1c5656a2e8001fdb901b71413db0efca5dadea..d8a25c44674628ffb213b536eabb73e5d53f3cd9 100644
+--- a/crates/aionui-ai-agent/src/factory/mod.rs
++++ b/crates/aionui-ai-agent/src/factory/mod.rs
+@@ -174,7 +174,9 @@ fn in_view(
+         return Vec::new();
+     };
+     let copy = |mut skill: aionui_session::SkillDirSpec| {
+-        skill.path = view.join(&skill.name).to_string_lossy().into_owned();
++        // the folder that `copy_into_view` gave it
++        let folder = aionui_common::file_names::to_plain_file_name(&skill.name);
++        skill.path = view.join(folder).to_string_lossy().into_owned();
+         skill
+     };
+     skill_dirs.into_iter().map(copy).collect()
+@@ -234,4 +236,32 @@ mod tests {
+             panic!("compile-time check only");
+         };
+     }
++
++    #[tokio::test]
++    async fn an_agent_is_pointed_at_the_folders_its_skills_were_copied_to() {
++        let dir = tempfile::tempdir().unwrap();
++        let source = dir.path().join("source");
++        std::fs::create_dir_all(&source).unwrap();
++        std::fs::write(source.join("SKILL.md"), "made up").unwrap();
++        let names = ["pdf", "a:b", "nul"];
++        let skills = names.map(|name| aionui_extension::ResolvedAgentSkill {
++            name: name.into(),
++            source_path: source.clone(),
++        });
++        let made = aionui_extension::skill_view::copy_into_view(dir.path(), "user", "chat", skills.into())
++            .await
++            .unwrap();
++        let view = aionui_extension::skill_view::view_skills_dir(dir.path(), "user", "chat").unwrap();
++        let there = names.map(|name| aionui_session::SkillDirSpec {
++            name: name.into(),
++            path: source.to_string_lossy().into_owned(),
++        });
++        let given = in_view(there.into(), view.to_str());
++        let given: Vec<_> = given
++            .iter()
++            .map(|s| (s.name.as_str(), PathBuf::from(&s.path)))
++            .collect();
++        let copied: Vec<_> = made.iter().map(|(s, to)| (s.name.as_str(), to.clone())).collect();
++        assert_eq!(given, copied);
++    }
+ }
+diff --git a/crates/aionui-app/tests/hosted_member_access_e2e.rs b/crates/aionui-app/tests/hosted_member_access_e2e.rs
+index 6ef8e869885454e9aee5f818ef54394a4b4fe064..c1e54901802d75e16ba056c4544e4534492743a4 100644
+--- a/crates/aionui-app/tests/hosted_member_access_e2e.rs
++++ b/crates/aionui-app/tests/hosted_member_access_e2e.rs
+@@ -1178,6 +1178,43 @@ async fn it_reads_only_the_skills_it_was_accepted_with() {
+     assert_eq!(reads().as_deref(), Some(OURS));
+ }
+ 
++/// Older versions took more names for a skill than now, and what was stored then keeps working.
++#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++async fn it_starts_with_an_older_skill_whose_name_is_not_taken_any_more() {
++    const TEXT: &str = "---\nname: old\ndescription: made up\n---\nLook it over.\n";
++    let pc = Pc::new().await;
++    let paths = &pc.services.skill_paths;
++    let made = pc.dir.path().join("made").join("old");
++    std::fs::create_dir_all(&made).unwrap();
++    std::fs::write(made.join("SKILL.md"), TEXT).unwrap();
++    let repo = pc.services.skill_repo.as_ref();
++    let done = aionui_extension::skill_service::import_skills_with_repo_for_user(paths, repo, OWNER, &made);
++    assert!(done.await.unwrap().failed.is_empty());
++    let pool = pc.services.database.pool();
++    for sql in [
++        "UPDATE skills SET name = 'a:b' WHERE name = 'old'",
++        "UPDATE assistant_definitions SET default_skills_mode = 'fixed', default_skill_ids = '[\"a:b\"]', \
++         custom_skill_names = '[\"a:b\"]' WHERE assistant_id = ?",
++    ] {
++        let query = sqlx::query(sql);
++        let query = if sql.contains('?') {
++            query.bind(ASSISTANT)
++        } else {
++            query
++        };
++        assert_eq!(query.execute(pool).await.unwrap().rows_affected(), 1, "{sql}");
++    }
++
++    let (member, _) = pc.accept_member().await;
++    let count = pc.starts.lock().unwrap().len() + 1;
++    pc.team.stop_session(OWNER, &member.team_id).await.unwrap();
++    pc.team.ensure_session(OWNER, &member.team_id).await.unwrap();
++    pc.last_start(count).await;
++    let view = aionui_extension::skill_view::view_skills_dir(&paths.data_dir, OWNER, &member.conversation_id).unwrap();
++    let copy = view.join("a%3Ab").join("SKILL.md");
++    assert_eq!(std::fs::read_to_string(copy).unwrap(), TEXT);
++}
++
+ /// Its owner chose none, so what counts is the one they were shown, whatever its assistant or its chat would have by now.
+ #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+ async fn it_keeps_the_default_model_its_owner_was_shown() {
+diff --git a/crates/aionui-extension/src/skill_service.rs b/crates/aionui-extension/src/skill_service.rs
+index 89ee853f4aa1164ff5abd73e7321e1c85c1439a0..4745afa7b4068cd3f00daddaa5d3ea33b2739628 100644
+--- a/crates/aionui-extension/src/skill_service.rs
++++ b/crates/aionui-extension/src/skill_service.rs
+@@ -1994,7 +1994,7 @@ fn validate_filename(name: &str) -> Result<(), ExtensionError> {
+ }
+ 
+ /// The name of a skill that is there already. New ones are checked more strictly, by [`validate_filename`].
+-fn validate_stored_name(name: &str) -> Result<(), ExtensionError> {
++pub(crate) fn validate_stored_name(name: &str) -> Result<(), ExtensionError> {
+     if name.is_empty() || name.contains(['/', '\\', '\0']) || name.contains("..") {
+         return Err(ExtensionError::PathTraversal(name.to_string()));
+     }
+diff --git a/crates/aionui-extension/src/skill_view.rs b/crates/aionui-extension/src/skill_view.rs
+index 994c88447a86e2ed84ea926322b3f6bb116522f2..a0bb635b035892f21b23ac882d2bdb6fb372d784 100644
+--- a/crates/aionui-extension/src/skill_view.rs
++++ b/crates/aionui-extension/src/skill_view.rs
+@@ -414,16 +414,15 @@ pub async fn copy_into_view(
+     let mut copies = Vec::with_capacity(skills.len());
+     let mut names = HashSet::new();
+     for skill in skills {
+-        validate_segment(&skill.name, "skill name")?;
+-        let name = match cfg!(windows) {
+-            true => skill.name.to_lowercase(),
+-            false => skill.name.clone(),
+-        };
+-        if !names.insert(name) {
+-            warn!(skill = %skill.name, conversation_id, "skill_view: left out, another skill's name differs only in capitals");
++        crate::skill_service::validate_stored_name(&skill.name)?;
++        // An older one can have a name that no folder can have here.
++        let folder = to_plain_file_name(&skill.name);
++        let to = view.join(SKILLS_SUBDIR).join(&folder);
++        let key = if cfg!(windows) { folder.to_lowercase() } else { folder };
++        if !names.insert(key) {
++            warn!(skill = %skill.name, conversation_id, "skill_view: left out, another skill has its folder already");
+             continue;
+         }
+-        let to = view.join(SKILLS_SUBDIR).join(&skill.name);
+         copies.push((skill, to));
+     }
+     let serialized = view_lock(user_id, conversation_id).lock_owned().await;
+@@ -1071,4 +1070,35 @@ mod tests {
+         assert!(copy_into_view(dir.path(), "user", "chat", vec![bad]).await.is_err());
+         assert!(made[0].1.exists(), "refused before anything goes");
+     }
++
++    #[tokio::test]
++    async fn an_older_skill_whose_name_no_folder_can_have_is_copied_too() {
++        let dir = tempfile::tempdir().unwrap();
++        let skill = |name: &str, source: &str| {
++            let source_path = dir.path().join("sources").join(source);
++            std::fs::create_dir_all(&source_path).unwrap();
++            std::fs::write(source_path.join("SKILL.md"), source).unwrap();
++            ResolvedAgentSkill {
++                name: name.into(),
++                source_path,
++            }
++        };
++        let skills = vec![
++            skill("a:b", "first"),
++            skill("a%3Ab", "second"),
++            skill("nul", "third"),
++            skill("pdf.", "fourth"),
++        ];
++        let made = copy_into_view(dir.path(), "user", "chat", skills).await.unwrap();
++        // it keeps its name, by which it's compared with what was accepted
++        let names: Vec<_> = made.iter().map(|(skill, _)| skill.name.as_str()).collect();
++        assert_eq!(names, ["a:b", "nul", "pdf."]);
++        let view = view_skills_dir(dir.path(), "user", "chat").unwrap();
++        let expected = [("a%3Ab", "first"), ("%nul", "third"), ("pdf%2E", "fourth")];
++        for ((_, to), (folder, text)) in made.iter().zip(expected) {
++            assert_eq!(to, &view.join(folder));
++            assert_eq!(std::fs::read_to_string(to.join("SKILL.md")).unwrap(), text);
++        }
++        assert_eq!(std::fs::read_dir(&view).unwrap().count(), 3);
++    }
+ }

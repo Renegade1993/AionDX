@@ -1,0 +1,31 @@
+diff --git a/crates/aionui-runtime/resources/acp-registry-npx-lock.json b/crates/aionui-runtime/resources/acp-registry-npx-lock.json
+index 9be1ba858026d565f3cfae01d415d70cae88a04e..c9c8736aa058c0e7df1356c0aac99dd71d0530a0 100644
+--- a/crates/aionui-runtime/resources/acp-registry-npx-lock.json
++++ b/crates/aionui-runtime/resources/acp-registry-npx-lock.json
+@@ -43,7 +43,7 @@
+     },
+     "mimo-code": {
+       "package": "@mimo-ai/cli",
+-      "version": "0.1.9"
++      "version": "0.1.15"
+     },
+     "nova": {
+       "registry_json_id": "nova",
+diff --git a/crates/aionui-runtime/src/registry_npx_lock.rs b/crates/aionui-runtime/src/registry_npx_lock.rs
+index e90ed18da362d805f95d57f1e909d632f67657d9..fa36b54db7c25f30ac884a8d3ad52dea16863b03 100644
+--- a/crates/aionui-runtime/src/registry_npx_lock.rs
++++ b/crates/aionui-runtime/src/registry_npx_lock.rs
+@@ -108,6 +108,13 @@ mod tests {
+         assert_eq!(args, ["-y", "pi-acp@0.0.33"]);
+     }
+ 
++    /// AionDX core-0054: npm no longer has the version pinned before, 0.1.9.
++    #[test]
++    fn mimo_code_is_pinned_to_a_version_npm_has() {
++        let args = pin_registry_npx_args("mimo-code", &strings(&["-y", "@mimo-ai/cli", "acp"])).unwrap();
++        assert_eq!(args, ["-y", "@mimo-ai/cli@0.1.15", "acp"]);
++    }
++
+     #[test]
+     fn pins_package_selected_with_package_flag() {
+         let args = pin_registry_npx_args(

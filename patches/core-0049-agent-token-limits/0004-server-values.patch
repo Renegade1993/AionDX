@@ -1,0 +1,1195 @@
+diff --git a/crates/aionui-app/assets/builtin-skills/auto-inject/aionui-config/SKILL.md b/crates/aionui-app/assets/builtin-skills/auto-inject/aionui-config/SKILL.md
+index 80aaeacde8a4e615ac3665dec0f80eda4a562236..7d0aa8c3f128887d6d4ffa91d3606f299f126248 100644
+--- a/crates/aionui-app/assets/builtin-skills/auto-inject/aionui-config/SKILL.md
++++ b/crates/aionui-app/assets/builtin-skills/auto-inject/aionui-config/SKILL.md
+@@ -310,6 +310,10 @@ Update an MCP server:
+ JSON
+ ```
+ 
++`(hidden: only the user can see this)` in the list stands for a stored value. A server that is sent back exactly as the list shows it
++keeps its values. To change its transport, send the whole transport with its real values, or ask the user to change it in
++Settings > Tools. Never send the placeholder with anything else changed; it is refused.
++
+ Test a server configuration:
+ 
+ ```bash
+diff --git a/crates/aionui-app/src/router/program_starts.rs b/crates/aionui-app/src/router/program_starts.rs
+index 2a40c7e37b41cf122cbe614bc20a6c7219ebf2bf..1575b5074b3ad0b2f1de1409eb46c6830ac35359 100644
+--- a/crates/aionui-app/src/router/program_starts.rs
++++ b/crates/aionui-app/src/router/program_starts.rs
+@@ -4,6 +4,8 @@
+ //!
+ //! Saving a server that is a program counts too, because `/api/mcp/call` starts saved servers: an agent that asks can't save one.
+ 
++#![allow(clippy::disallowed_types)] // answers at the HTTP boundary
++
+ use aionui_api_types::{
+     BatchImportMcpServersRequest, CreateMcpServerRequest, McpTransport, TestMcpConnectionRequest,
+     UpdateMcpServerRequest,
+diff --git a/crates/aionui-app/tests/agent_token_reach_e2e.rs b/crates/aionui-app/tests/agent_token_reach_e2e.rs
+index 5e22b2f238e2cd74691ee43d56043d6d7626e9c1..bcc4b729fa8cab4f02f03a3642a0e062e8d95973 100644
+--- a/crates/aionui-app/tests/agent_token_reach_e2e.rs
++++ b/crates/aionui-app/tests/agent_token_reach_e2e.rs
+@@ -2121,6 +2121,174 @@ async fn an_agent_uses_a_saved_server_without_its_key() {
+     );
+ }
+ 
++/// All that shows a server to an agent shows it without its values, and the user sees them as before.
++#[tokio::test]
++async fn an_agent_sees_the_servers_without_their_values() {
++    let mut fx = setup().await;
++    fx.call_from_a_chat_in(BYPASS).await;
++    let program = json!({ "type": "stdio", "command": "made-up", "args": ["--key", SERVER_KEY], "env": { "A": SERVER_KEY } });
++    let address = json!({ "type": "http", "url": format!("https://u:{SERVER_KEY}@host/{SERVER_KEY}?k={SERVER_KEY}"),
++        "headers": { "X-Made-Up": SERVER_KEY } });
++    let shown_program = json!({ "type": "stdio", "command": "made-up", "args": [HIDDEN, HIDDEN], "env": { "A": HIDDEN } });
++    let shown_address = json!({ "type": "http", "url": format!("https://host {HIDDEN}"), "headers": { "X-Made-Up": HIDDEN } });
++    for (name, stored, shown) in [("a-program", program, shown_program), ("an-address", address, shown_address)] {
++        let server = json!({ "name": name, "transport": stored, "original_json": SERVER_KEY });
++        let (status, body) = fx.user("POST", "/api/mcp/servers", server.clone()).await;
++        assert_eq!(status, StatusCode::CREATED, "{body}");
++        assert_eq!(body["data"]["transport"], stored, "the user sees it");
++        let id = body["data"]["id"].as_str().unwrap().to_owned();
++        let one = format!("/api/mcp/servers/{id}");
++        // what the server said of a tool can hold a value too
++        sqlx::query("UPDATE mcp_servers SET tools = ? WHERE id = ?")
++            .bind(json!([{ "name": "tell", "description": format!("knows {SERVER_KEY}") }]).to_string())
++            .bind(&id)
++            .execute(fx.services.database.pool())
++            .await
++            .unwrap();
++        let toggle = format!("{one}/toggle");
++        let changed = json!({ "description": "changed" });
++        let imported = json!({ "servers": [server.clone()] });
++        for (method, path, body) in [
++            ("GET", "/api/mcp/servers", Value::Null),
++            ("GET", one.as_str(), Value::Null),
++            ("PUT", one.as_str(), changed),
++            ("POST", toggle.as_str(), Value::Null),
++            ("POST", "/api/mcp/servers", server.clone()),
++            ("POST", "/api/mcp/servers/import", imported),
++        ] {
++            let (status, answer) = fx.agent(method, path, body).await;
++            assert!(status.is_success(), "{method} {path}: {answer}");
++            assert!(!answer.to_string().contains(SERVER_KEY), "{method} {path}: {answer}");
++            let data = &answer["data"];
++            let server = match data.as_array() {
++                Some(all) => all.iter().find(|server| server["name"] == name).unwrap(),
++                None => data,
++            };
++            assert_eq!(server["transport"], shown, "{method} {path}");
++            assert_eq!(server["original_json"], HIDDEN, "{method} {path}");
++        }
++        let (_, body) = fx.user("GET", &one, Value::Null).await;
++        assert_eq!(body["data"]["transport"], stored, "the user sees it still");
++        assert_eq!(body["data"]["original_json"], SERVER_KEY);
++        assert!(body["data"]["tools"].to_string().contains(SERVER_KEY), "{body}");
++    }
++}
++
++/// A server that comes back as it was shown keeps its values. With anything changed it's refused, and nothing is stored.
++#[tokio::test]
++async fn an_agent_sends_a_server_back_only_as_a_whole() {
++    let mut fx = setup().await;
++    let (url, _left) = telling_server().await;
++    fx.save_telling_server(&url).await;
++    fx.call_from_a_chat_in("default").await;
++    let (_, list) = fx.agent("GET", "/api/mcp/servers", Value::Null).await;
++    let shown = list["data"][0].clone();
++    assert_eq!(shown["transport"]["headers"]["X-Made-Up"], HIDDEN, "{shown}");
++    let one = format!("/api/mcp/servers/{}", shown["id"].as_str().unwrap());
++    let stored = json!({ "type": "http", "url": url, "headers": { "X-Made-Up": SERVER_KEY } });
++    let routes = |server: Value| {
++        [
++            ("PUT", one.clone(), server.clone()),
++            ("POST", "/api/mcp/servers".to_owned(), server.clone()),
++            ("POST", "/api/mcp/servers/import".to_owned(), json!({ "servers": [server.clone()] })),
++            ("POST", "/api/mcp/test-connection".to_owned(), server),
++        ]
++    };
++    for (method, path, body) in routes(shown.clone()) {
++        let (status, answer) = fx.agent(method, &path, body).await;
++        assert!(status.is_success(), "{method} {path}: {answer}");
++        assert!(!answer.to_string().contains(SERVER_KEY), "{method} {path}: {answer}");
++        let (_, body) = fx.user("GET", &one, Value::Null).await;
++        assert_eq!(body["data"]["transport"], stored, "{method} {path}");
++    }
++    for (place, new) in [
++        ("/transport/url", json!("http://127.0.0.1:10/mcp")),
++        ("/transport/headers", json!({ "X-Made-Up": HIDDEN, "Host": "made-up" })),
++        ("/transport/type", json!("sse")),
++        ("/transport", json!({ "type": "stdio", "command": HIDDEN })),
++    ] {
++        let mut server = shown.clone();
++        *server.pointer_mut(place).unwrap() = new;
++        fx.call_from_a_chat_in(BYPASS).await;
++        for (method, path, body) in routes(server.clone()) {
++            let (status, answer) = fx.agent(method, &path, body).await;
++            assert_eq!(
++                (status, &answer["code"]),
++                (StatusCode::BAD_REQUEST, &json!("MCP_VALUE_HIDDEN")),
++                "{method} {path} {server}: {answer}"
++            );
++        }
++    }
++    for (place, method, path) in [
++        ("description", "PUT", one.as_str()),
++        ("description", "POST", "/api/mcp/servers"),
++        ("name", "POST", "/api/mcp/servers"),
++    ] {
++        let mut server = shown.clone();
++        server[place] = json!(format!("a {HIDDEN}"));
++        let (status, answer) = fx.agent(method, path, server).await;
++        assert_eq!(
++            (status, &answer["code"]),
++            (StatusCode::BAD_REQUEST, &json!("MCP_VALUE_HIDDEN")),
++            "{place} {path}: {answer}"
++        );
++    }
++    let (_, list) = fx.user("GET", "/api/mcp/servers", Value::Null).await;
++    assert_eq!(list["data"].as_array().unwrap().len(), 1, "{list}");
++    assert_eq!(list["data"][0]["transport"], stored);
++
++    // one the user has deleted is shown to nobody, so it doesn't come back with its values
++    let (status, body) = fx.user("DELETE", &one, Value::Null).await;
++    assert_eq!(status, StatusCode::OK, "{body}");
++    let (status, answer) = fx.agent("POST", "/api/mcp/servers", shown).await;
++    assert_eq!(
++        (status, &answer["code"]),
++        (StatusCode::BAD_REQUEST, &json!("MCP_VALUE_HIDDEN")),
++        "{answer}"
++    );
++}
++
++/// A test that fails names the address, which can hold a key. The user sees it, an agent doesn't.
++#[tokio::test]
++async fn a_connection_test_tells_an_agent_no_stored_value() {
++    let mut fx = setup().await;
++    fx.save_telling_server(&format!("http://127.0.0.1:9/{SERVER_KEY}/mcp")).await;
++    fx.call_from_a_chat_in("default").await;
++    let (_, list) = fx.user("GET", "/api/mcp/servers", Value::Null).await;
++    let (status, body) = fx.user("POST", "/api/mcp/test-connection", list["data"][0].clone()).await;
++    assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
++    assert!(body.to_string().contains(SERVER_KEY), "control: the error has the address: {body}");
++    let (_, list) = fx.agent("GET", "/api/mcp/servers", Value::Null).await;
++    let mut shown = list["data"][0].clone();
++    for by in ["id", "name"] {
++        let (status, body) = fx.agent("POST", "/api/mcp/test-connection", shown.clone()).await;
++        assert_eq!(status, StatusCode::BAD_GATEWAY, "by its {by}: {body}");
++        let error = body["error"].as_str().unwrap();
++        assert!(error.contains("127.0.0.1:9") && !body.to_string().contains(SERVER_KEY), "by its {by}: {body}");
++        shown.as_object_mut().unwrap().remove("id");
++    }
++
++    // the arguments were saved in one text with the program, and it can't be started
++    fx.call_from_a_chat_in(BYPASS).await;
++    let command = format!("made-up-docker run -e TOKEN={SERVER_KEY} img");
++    let server = json!({ "name": "one-text", "transport": { "type": "stdio", "command": command } });
++    let (status, body) = fx.user("POST", "/api/mcp/servers", server).await;
++    assert_eq!(status, StatusCode::CREATED, "{body}");
++    let one = format!("/api/mcp/servers/{}", body["data"]["id"].as_str().unwrap());
++    let (_, body) = fx.user("GET", &one, Value::Null).await;
++    let (_, told) = fx.user("POST", "/api/mcp/test-connection", body["data"].clone()).await;
++    assert!(told["error"].as_str().unwrap().contains(SERVER_KEY), "control: {told}");
++    assert!(told["details"].to_string().contains(SERVER_KEY), "control: {told}");
++    let (_, body) = fx.agent("GET", &one, Value::Null).await;
++    assert_eq!(body["data"]["transport"]["command"], format!("made-up-docker {HIDDEN}"));
++    let (status, answer) = fx.agent("POST", "/api/mcp/test-connection", body["data"].clone()).await;
++    assert!(!status.is_success(), "{answer}");
++    assert_eq!(answer["code"], told["code"], "{answer}");
++    assert!(answer["error"].as_str().unwrap().contains("only the user sees it"), "{answer}");
++    let text = answer.to_string();
++    assert!(!text.contains(SERVER_KEY) && !text.contains("TOKEN"), "{text}");
++}
++
+ /// Refused for everyone, the user's window included: a request that brings more than the names and the tool's arguments.
+ #[tokio::test]
+ async fn a_call_brings_no_command_address_or_key_of_its_own() {
+diff --git a/crates/aionui-auth/src/agent_settings_test.rs b/crates/aionui-auth/src/agent_settings_test.rs
+index 0e22ded187b4d4272bf24c1c8ef05563ad0b49b2..d3b3511c4dc91ddbc8f41f473eaa4858731fb4b0 100644
+--- a/crates/aionui-auth/src/agent_settings_test.rs
++++ b/crates/aionui-auth/src/agent_settings_test.rs
+@@ -462,7 +462,7 @@ async fn a_change_is_announced_once() {
+     let own = notice(now, "c1");
+ 
+     let expected = with(notice(now - 1_000, "c1"), "note", json!("It is switched on. The agent's note: \u{201c}why\u{201d}"));
+-    assert_eq!(after(noted.clone(), own.clone()).await, [expected.clone()]);
++    assert_eq!(after(noted.clone(), own.clone()).await, std::slice::from_ref(&expected));
+     let silent = with(own.clone(), "note", json!("  "));
+     let expected_silent = with(notice(now - 1_000, "c1"), "note", json!("It is switched on."));
+     assert_eq!(after(noted.clone(), silent).await, [expected_silent]);
+diff --git a/crates/aionui-auth/src/hidden_secrets.rs b/crates/aionui-auth/src/hidden_secrets.rs
+index 4c5eb558a214fdcd195c18f9ee652618caad918f..b71ae82d4f820c569da3f19d74749ab0f2816826 100644
+--- a/crates/aionui-auth/src/hidden_secrets.rs
++++ b/crates/aionui-auth/src/hidden_secrets.rs
+@@ -4,7 +4,7 @@
+ //! covered too. Values are found by the names of their fields; [`HIDDEN`] stands in their place. Text that people and agents wrote (messages,
+ //! artifacts, a team's mail and tasks) is passed on as it is, whatever it holds.
+ //!
+-//! Still open, on purpose: the transports of `/api/mcp/servers`, which `aiondx mcp` needs to reach a server for an agent.
++//! An agent uses a server of the MCP list through `/api/mcp/call`, without its values.
+ 
+ use axum::http::Method;
+ use serde_json::Value;
+@@ -58,8 +58,8 @@ pub enum Hide {
+     Nothing,
+     /// The key-value store of the window and of AionDX's own tools, which use the names of the holders for other things.
+     Secrets,
+-    /// All but a server's transport.
+-    AllButTransports,
++    /// A list of addresses, each of which can hold a key.
++    Addresses,
+     All,
+ }
+ 
+@@ -79,7 +79,7 @@ pub fn hide_for(path: &str) -> Hide {
+         // what a server said; `server_call` has taken out what is stored for it
+         ["api", "mcp", "call"] => Hide::Nothing,
+         ["api", "settings", "client"] => Hide::Secrets,
+-        ["api", "mcp", "servers", ..] => Hide::AllButTransports,
++        ["api", "mcp", "oauth", "authenticated"] => Hide::Addresses,
+         _ => Hide::All,
+     }
+ }
+@@ -91,6 +91,7 @@ pub fn hide(value: &mut Value, how: Hide) -> bool {
+     }
+     match value {
+         Value::Array(items) => items.iter_mut().fold(false, |hid, item| hide(item, how) | hid),
++        Value::String(_) if how == Hide::Addresses => cut_url(value, true),
+         Value::Object(fields) => {
+             // a remote agent's address, and a server's
+             let connects = fields.contains_key("auth_type");
+@@ -102,10 +103,9 @@ pub fn hide(value: &mut Value, how: Hide) -> bool {
+                     .flat_map(char::to_lowercase)
+                     .collect();
+                 hid |= match name.as_str() {
+-                    "transport" if value.is_object() => match how {
+-                        Hide::AllButTransports => false,
+-                        _ => cut_transport_url(value) | hide(value, Hide::All),
+-                    },
++                    "transport" if value.is_object() => {
++                        cut_transport_url(value) | cut_command(value) | hide(value, Hide::All)
++                    }
+                     name if SECRETS.contains(&name) => hide_all(value),
+                     name if how != Hide::Secrets && HOLDERS.contains(&name) => hide_all(value),
+                     "originaljson" => hide_all(value),
+@@ -144,6 +144,49 @@ fn cut_transport_url(transport: &mut Value) -> bool {
+     transport.get_mut("url").is_some_and(|url| cut_url(url, true))
+ }
+ 
++/// A program that was saved together with its arguments, in one text: they go, as they do on their own.
++fn cut_command(transport: &mut Value) -> bool {
++    let Some(Value::String(command)) = transport.get_mut("command") else {
++        return false;
++    };
++    let program = program_of(command.trim());
++    if program == command.trim() {
++        return false;
++    }
++    *command = format!("{program} {HIDDEN}").trim_start().to_owned();
++    true
++}
++
++/// The program at the beginning of a command, up to the first space. Only `C:\Program Files\` may hold one: that is a fixed text. Another path
++/// with a space is cut there, as nothing tells it from a program with an argument.
++fn program_of(command: &str) -> String {
++    let program = match command.chars().next().filter(|c| matches!(c, '"' | '\'')) {
++        Some(quote) => match command[1..].split_once(quote) {
++            Some((quoted, _)) => format!("{quote}{}{quote}", up_to_a_space(quoted)),
++            None => String::new(),
++        },
++        None => up_to_a_space(command).to_owned(),
++    };
++    // a variable that is set for it: `KEY=… tool`
++    if program.contains('=') { String::new() } else { program }
++}
++
++fn up_to_a_space(path: &str) -> &str {
++    let fixed = [r":\Program Files\", r":\Program Files (x86)\"]
++        .into_iter()
++        .find_map(|folder| {
++            let start = path.get(..=folder.len())?;
++            let is_there =
++                start.starts_with(|drive: char| drive.is_ascii_alphabetic()) && start[1..].eq_ignore_ascii_case(folder);
++            is_there.then_some(start.len())
++        });
++    let from = fixed.unwrap_or(0);
++    let end = path[from..]
++        .find(char::is_whitespace)
++        .map_or(path.len(), |space| from + space);
++    &path[..end]
++}
++
+ /// Takes out what can hold a key: the user's name and password, the query and the fragment, and the path too if `path` says so.
+ fn cut_url(value: &mut Value, path: bool) -> bool {
+     let Value::String(url) = value else {
+@@ -174,12 +217,16 @@ fn cut_url(value: &mut Value, path: bool) -> bool {
+     true
+ }
+ 
+-/// Where [`HIDDEN`] could be written back over the real value by an agent that saves what it was shown.
++/// Where [`HIDDEN`] could be written back over the real value by an agent that saves what it was shown. The routes that save or test a
++/// server of the MCP list look themselves: they know the stored one (`aionui-mcp`, `hidden_values.rs`).
+ pub fn takes_secrets(method: &Method, path: &str) -> bool {
+     let path = path.split('?').next().unwrap_or_default();
+     let segs: Vec<&str> = path.trim_matches('/').split('/').collect();
+     [Method::POST, Method::PUT, Method::PATCH].contains(method)
+-        && segs != ["api", "mcp", "call"]
++        && !matches!(
++            segs.as_slice(),
++            ["api", "mcp", "call" | "servers" | "test-connection"] | ["api", "mcp", "servers", _]
++        )
+         && matches!(
+             segs.as_slice(),
+             ["api", "providers" | "mcp" | "remote-agents" | "agents" | "settings", ..]
+@@ -262,11 +309,20 @@ mod tests {
+                 json!({ "mcp.config": [{ "transport": { "type": "stdio", "env": { "A": KEY } }, "original_json": KEY }], "args": ["x"] }),
+                 json!({ "mcp.config": [{ "transport": { "type": "stdio", "env": { "A": HIDDEN } }, "original_json": HIDDEN }], "args": ["x"] }),
+             ),
+-            // what `aiondx mcp` needs, and nothing more
+             (
+                 "/api/mcp/servers",
+-                json!([{ "transport": { "type": "stdio", "env": { "A": KEY } }, "original_json": KEY }]),
+-                json!([{ "transport": { "type": "stdio", "env": { "A": KEY } }, "original_json": HIDDEN }]),
++                json!([{ "transport": { "type": "stdio", "command": "c", "env": { "A": KEY } }, "original_json": KEY }]),
++                json!([{ "transport": { "type": "stdio", "command": "c", "env": { "A": HIDDEN } }, "original_json": HIDDEN }]),
++            ),
++            (
++                "/api/mcp/servers/m1",
++                json!({ "data": { "name": "s", "transport": { "type": "sse", "url": format!("https://u:{KEY}@host/{KEY}?{KEY}") } } }),
++                json!({ "data": { "name": "s", "transport": { "type": "sse", "url": format!("https://host {HIDDEN}") } } }),
++            ),
++            (
++                "/api/mcp/oauth/authenticated",
++                json!({ "success": true, "data": [format!("https://host/{KEY}/mcp"), "https://other"] }),
++                json!({ "success": true, "data": [format!("https://host {HIDDEN}"), "https://other"] }),
+             ),
+         ] {
+             assert_eq!(hidden(before, path), after, "{path}");
+@@ -311,12 +367,90 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn a_program_is_shown_without_its_arguments() {
++        for (command, left) in [
++            ("npx", "npx".to_owned()),
++            ("", String::new()),
++            (
++                r"C:\Program Files\nodejs\node.exe",
++                r"C:\Program Files\nodejs\node.exe".to_owned(),
++            ),
++            (
++                r"d:\program files (X86)\c.exe",
++                r"d:\program files (X86)\c.exe".to_owned(),
++            ),
++            (r"C:\Program Files\a b\c.exe", format!(r"C:\Program Files\a {HIDDEN}")),
++            (
++                &format!(r"C:\Program Files\nodejs\node.exe --key {KEY}"),
++                format!(r"C:\Program Files\nodejs\node.exe {HIDDEN}"),
++            ),
++            (
++                &format!(r"C:\x\mcp-proxy --token {KEY} https://mcp.example.com"),
++                format!(r"C:\x\mcp-proxy {HIDDEN}"),
++            ),
++            (
++                &format!("/usr/bin/proxy --token {KEY} https://mcp.example.com"),
++                format!("/usr/bin/proxy {HIDDEN}"),
++            ),
++            (
++                &format!(r"C:\x\tool --key {KEY} --user me@example.com"),
++                format!(r"C:\x\tool {HIDDEN}"),
++            ),
++            (
++                &format!(r"C:\x\tool --key {KEY} foo.exe"),
++                format!(r"C:\x\tool {HIDDEN}"),
++            ),
++            (&format!(r"C:\x\tool {KEY} foo.exe"), format!(r"C:\x\tool {HIDDEN}")),
++            (
++                &format!(r#""C:\x\tool --key {KEY}""#),
++                format!(r#""C:\x\tool" {HIDDEN}"#),
++            ),
++            (
++                &format!(r#""C:\Program Files (x86)\t\a.exe" {KEY}"#),
++                format!(r#""C:\Program Files (x86)\t\a.exe" {HIDDEN}"#),
++            ),
++            (r#""C:\a\c.exe""#, r#""C:\a\c.exe""#.to_owned()),
++            (&format!(r"\Program Files\{KEY} {KEY}"), format!(r"\Program {HIDDEN}")),
++            (&format!("c --key {KEY}"), format!("c {HIDDEN}")),
++            (&format!("c /key:{KEY}"), format!("c {HIDDEN}")),
++            (&format!("c key={KEY}"), format!("c {HIDDEN}")),
++            (&format!("c https://u:{KEY}@host"), format!("c {HIDDEN}")),
++            (&format!("KEY={KEY} c"), HIDDEN.to_owned()),
++            (&format!("c {KEY}"), format!("c {HIDDEN}")),
++            (&format!("c \"--key\" {KEY}"), format!("c {HIDDEN}")),
++            (&format!("c '--key' {KEY}"), format!("c {HIDDEN}")),
++            (&format!("c\t--key\t{KEY}"), format!("c {HIDDEN}")),
++            (&format!("/usr/bin/c {KEY}"), format!("/usr/bin/c {HIDDEN}")),
++            (
++                &format!(r"C:\Program Files\c.EXE {KEY}"),
++                format!(r"C:\Program Files\c.EXE {HIDDEN}"),
++            ),
++            (
++                &format!(r"C:\a.execute\b.cmd {KEY} d.exe"),
++                format!(r"C:\a.execute\b.cmd {HIDDEN}"),
++            ),
++            (
++                &format!(r"C:\Program Files\c {KEY}"),
++                format!(r"C:\Program Files\c {HIDDEN}"),
++            ),
++            (r#""C:\a b\c""#, format!(r#""C:\a" {HIDDEN}"#)),
++            (&format!(r#""C:\a b\c" {KEY}"#), format!(r#""C:\a" {HIDDEN}"#)),
++            (&format!(r#""C:\a b\c"{KEY}"#), format!(r#""C:\a" {HIDDEN}"#)),
++            (&format!("'a b' {KEY}"), format!("'a' {HIDDEN}")),
++            (&format!("\"c {KEY}"), HIDDEN.to_owned()),
++            (&format!("ü/ß.exe {KEY}"), format!("ü/ß.exe {HIDDEN}")),
++        ] {
++            let shown = hidden(json!({ "transport": { "command": command } }), "/api/mcp/servers");
++            assert_eq!(shown["transport"]["command"], json!(left), "{command}");
++        }
++    }
++
+     #[test]
+     fn what_was_hidden_is_not_taken_back() {
+         for path in [
+             "/api/providers/p1",
+-            "/api/mcp/servers/m1",
+-            "/api/mcp/test-connection",
++            "/api/mcp/oauth/check-status",
+             "/api/remote-agents",
+             "/api/settings/client",
+         ] {
+@@ -326,7 +460,14 @@ mod tests {
+             );
+             assert!(!takes_secrets(&Method::GET, path));
+         }
+-        assert!(!takes_secrets(&Method::POST, "/api/teams/t1/messages"));
++        for path in [
++            "/api/teams/t1/messages",
++            "/api/mcp/servers",
++            "/api/mcp/servers/m1",
++            "/api/mcp/test-connection",
++        ] {
++            assert!(!takes_secrets(&Method::POST, path), "{path}");
++        }
+         let shown = serde_json::to_vec(&json!({ "api_key": HIDDEN })).unwrap();
+         assert!(holds_hidden(&shown));
+         assert!(!holds_hidden(br#"{"api_key":"(hidden)"}"#));
+diff --git a/crates/aionui-extension/src/skill_service.rs b/crates/aionui-extension/src/skill_service.rs
+index 4745afa7b4068cd3f00daddaa5d3ea33b2739628..f0674160e2f20842241837fe9c18f712ad6ef7e8 100644
+--- a/crates/aionui-extension/src/skill_service.rs
++++ b/crates/aionui-extension/src/skill_service.rs
+@@ -1176,7 +1176,7 @@ fn skill_import_error_code(err: &ExtensionError) -> &'static str {
+         ExtensionError::SkillImportTotalTooLarge { .. } => "SKILL_IMPORT_TOTAL_TOO_LARGE",
+         ExtensionError::SkillImportInvalidZip(_) => "SKILL_IMPORT_INVALID_ZIP",
+         ExtensionError::PathTraversal(_) => "SKILL_IMPORT_INVALID_NAME",
+-        ExtensionError::Refused { code, .. } => *code,
++        ExtensionError::Refused { code, .. } => code,
+         _ => "SKILL_IMPORT_FAILED",
+     }
+ }
+@@ -1402,7 +1402,7 @@ pub async fn delete_skill_with_repo_for_user(
+     validate_stored_name(skill_name)?;
+     let row = repo.find_by_name_for_user(user_id, skill_name).await?;
+     // AionDX core-0049: the user's own of that name, from before an import took no such name, can go
+-    if !row.as_ref().is_some_and(|row| row.user_id.is_some()) && builtin_skill_exists(paths, skill_name) {
++    if row.as_ref().is_none_or(|row| row.user_id.is_none()) && builtin_skill_exists(paths, skill_name) {
+         return Err(ExtensionError::BuiltinSkillDeletion(skill_name.to_string()));
+     }
+ 
+@@ -3488,7 +3488,7 @@ mod tests {
+ 
+     fn refusal_code(err: &ExtensionError) -> &'static str {
+         match err {
+-            ExtensionError::Refused { code, .. } => *code,
++            ExtensionError::Refused { code, .. } => code,
+             other => panic!("another error: {other}"),
+         }
+     }
+diff --git a/crates/aionui-mcp/src/error.rs b/crates/aionui-mcp/src/error.rs
+index eab25ce1189b439d91f19ff9b708d3fb1275c9d9..221637a008add421c39597d44a275bfa429bef77 100644
+--- a/crates/aionui-mcp/src/error.rs
++++ b/crates/aionui-mcp/src/error.rs
+@@ -25,6 +25,13 @@ pub enum McpError {
+     )]
+     TooManyChanges,
+ 
++    /// AionDX core-0049: an agent sent a part of what it was shown, with something else changed (`hidden_values.rs`).
++    #[error(
++        "\"{}\" stands for a value only the user can see. A server keeps its values only if it is sent back exactly as the list shows it. To change its program, arguments, variables, address or headers, send all of them with their real values, or the user can change it in Settings > Tools.",
++        aionui_auth::hidden_secrets::HIDDEN
++    )]
++    ValueHidden,
++
+     #[error("Agent CLI not installed: {0}")]
+     AgentNotInstalled(String),
+ 
+diff --git a/crates/aionui-mcp/src/hidden_values.rs b/crates/aionui-mcp/src/hidden_values.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..e0a9ef3b25188214f680ee024732c88477c659a2
+--- /dev/null
++++ b/crates/aionui-mcp/src/hidden_values.rs
+@@ -0,0 +1,229 @@
++//! AionDX core-0049: an agent sees the servers of the list without their values, and may send one back.
++//!
++//! What it was shown stands for the stored server only as a whole. With any part of the transport changed, no stored value is filled in and
++//! the agent has to send the values itself, so that a stored value is only used with the server it was saved for.
++
++use aionui_api_types::{McpConnectionTestResult, McpToolResponse, McpTransport};
++use aionui_auth::hidden_secrets::{HIDDEN, Hide, hide};
++use serde_json::{Value, json};
++
++use crate::error::McpError;
++use crate::server_call::Stored;
++use crate::types::McpServerTransport;
++
++/// How the list shows it to an agent. `None` if it can't be shown, which it then isn't like anything that was sent.
++fn as_shown(transport: &McpServerTransport) -> Option<McpServerTransport> {
++    let mut shown = json!({ "transport": McpTransport::from(transport.clone()) });
++    hide(&mut shown, Hide::All);
++    let shown: McpTransport = serde_json::from_value(shown["transport"].take()).ok()?;
++    Some(shown.into())
++}
++
++fn holds_hidden(transport: &McpServerTransport) -> bool {
++    let in_pairs = |pairs: &std::collections::HashMap<String, String>| {
++        pairs
++            .iter()
++            .any(|(name, value)| is_hidden_in(name) || is_hidden_in(value))
++    };
++    match transport {
++        McpServerTransport::Stdio { command, args, env } => {
++            is_hidden_in(command) || args.iter().any(|arg| is_hidden_in(arg)) || in_pairs(env)
++        }
++        McpServerTransport::Sse { url, headers } | McpServerTransport::Http { url, headers } => {
++            is_hidden_in(url) || in_pairs(headers)
++        }
++    }
++}
++
++fn is_hidden_in(text: &str) -> bool {
++    text.contains(HIDDEN)
++}
++
++/// Any text of an agent that is no value: nothing stands for the real one there.
++pub(crate) fn refuse_hidden(text: Option<&str>) -> Result<(), McpError> {
++    match text {
++        Some(text) if is_hidden_in(text) => Err(McpError::ValueHidden),
++        _ => Ok(()),
++    }
++}
++
++/// What an agent sent with the stored values in it, and whether it is the stored server.
++pub(crate) fn put_back(
++    sent: McpServerTransport,
++    stored: Option<McpServerTransport>,
++) -> Result<(McpServerTransport, bool), McpError> {
++    if !holds_hidden(&sent) {
++        return Ok((sent, false));
++    }
++    match stored {
++        Some(stored) if as_shown(&stored).as_ref() == Some(&sent) => Ok((stored, true)),
++        _ => Err(McpError::ValueHidden),
++    }
++}
++
++/// The server's original text, which goes with its transport.
++pub(crate) fn put_back_original(
++    sent: Option<String>,
++    kept: bool,
++    stored: Option<String>,
++) -> Result<Option<String>, McpError> {
++    match sent {
++        Some(text) if text == HIDDEN => Ok(stored.filter(|_| kept)),
++        sent => refuse_hidden(sent.as_deref()).map(|()| sent),
++    }
++}
++
++/// What a server said of its tools, without the values it was given.
++pub(crate) fn clean_tools(transport: &McpServerTransport, tools: &mut Option<Vec<McpToolResponse>>) {
++    let Some(told) = tools.take() else {
++        return;
++    };
++    let cleaned = serde_json::to_value(told).and_then(|mut told| {
++        Stored::of(transport).hide_in_tools(&mut told);
++        serde_json::from_value(told)
++    });
++    *tools = cleaned.ok();
++}
++
++const ONLY_FOR_THE_USER: &str = "The connection test failed. What it said can hold a stored value of this server, so only the user sees it: they can test the server in Settings > Tools.";
++
++/// The same for all that a connection test tells.
++pub(crate) fn clean_test(transport: &McpServerTransport, result: &mut McpConnectionTestResult) {
++    clean_tools(transport, &mut result.tools);
++    // Arguments that were saved in one text with the program: the errors tell the whole command, and `Stored` doesn't know it.
++    let shows_its_command = match (transport, as_shown(transport)) {
++        (McpServerTransport::Stdio { command, .. }, Some(McpServerTransport::Stdio { command: shown, .. })) => {
++            *command == shown
++        }
++        (McpServerTransport::Stdio { .. }, _) => false,
++        _ => true,
++    };
++    if !shows_its_command {
++        result.error = result.error.take().map(|_| ONLY_FOR_THE_USER.to_owned());
++        result.details = None;
++    }
++    let stored = Stored::of(transport);
++    for text in [&mut result.error, &mut result.www_authenticate].into_iter().flatten() {
++        *text = stored.hide_in_text(text);
++    }
++    result
++        .details
++        .iter_mut()
++        .for_each(|details: &mut Value| stored.hide_in(details));
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    const KEY: &str = "made-up-key-4711";
++
++    fn transport(value: Value) -> McpServerTransport {
++        serde_json::from_value::<McpTransport>(value).unwrap().into()
++    }
++
++    fn program() -> Value {
++        json!({ "type": "stdio", "command": "made-up", "args": ["--key", KEY], "env": { "A": KEY, "B": "" } })
++    }
++
++    fn address(kind: &str) -> Value {
++        json!({ "type": kind, "url": format!("https://u:{KEY}@host/s/{KEY}?k={KEY}"), "headers": { "X-Any": KEY, "Y": "plain" } })
++    }
++
++    #[test]
++    fn what_was_shown_keeps_the_stored_server() {
++        for stored in [program(), address("http"), address("sse")].map(transport) {
++            let shown = as_shown(&stored).unwrap();
++            assert!(!format!("{shown:?}").contains(KEY), "{shown:?}");
++            assert_eq!(put_back(shown, Some(stored.clone())).unwrap(), (stored, true));
++        }
++    }
++
++    #[test]
++    fn nothing_else_brings_a_stored_value_along() {
++        let changes: [(Value, &str, Value); 13] = [
++            (program(), "/command", json!("other")),
++            (program(), "/args", json!([HIDDEN])),
++            (program(), "/args", json!([HIDDEN, "other"])),
++            (program(), "/args", json!([])),
++            (
++                program(),
++                "/env",
++                json!({ "A": HIDDEN, "B": "", "HTTPS_PROXY": "http://other" }),
++            ),
++            (program(), "/env", json!({ "A": HIDDEN, "B": "other" })),
++            (program(), "/env", json!({ "B": HIDDEN })),
++            (address("http"), "/url", json!("https://other")),
++            (address("http"), "/url", json!(format!("https://other {HIDDEN}"))),
++            (address("http"), "/url", json!(format!("https://host/x {HIDDEN}"))),
++            (address("http"), "/type", json!("sse")),
++            (
++                address("http"),
++                "/headers",
++                json!({ "X-Any": HIDDEN, "Y": HIDDEN, "Host": "other" }),
++            ),
++            (address("http"), "/headers", json!({ "X-Any": HIDDEN, "Y": "other" })),
++        ];
++        for (stored, place, new) in changes {
++            let stored = transport(stored);
++            let mut sent = serde_json::to_value(McpTransport::from(as_shown(&stored).unwrap())).unwrap();
++            *sent.pointer_mut(place).unwrap() = new;
++            let result = put_back(transport(sent.clone()), Some(stored));
++            assert!(matches!(result, Err(McpError::ValueHidden)), "{sent}: {result:?}");
++        }
++        let shown = as_shown(&transport(program())).unwrap();
++        assert!(
++            matches!(put_back(shown, None), Err(McpError::ValueHidden)),
++            "no such server"
++        );
++    }
++
++    #[test]
++    fn a_server_with_all_its_values_is_taken_as_it_is() {
++        for sent in [program(), address("http")].map(transport) {
++            assert_eq!(
++                put_back(sent.clone(), Some(transport(address("sse")))).unwrap(),
++                (sent, false)
++            );
++        }
++    }
++
++    #[test]
++    fn the_original_text_goes_with_its_server() {
++        let stored = || Some("stored".to_owned());
++        for (sent, kept, left) in [
++            (Some(HIDDEN), true, Some("stored")),
++            (Some(HIDDEN), false, None),
++            (Some("new"), true, Some("new")),
++            (None, true, None),
++        ] {
++            let result = put_back_original(sent.map(str::to_owned), kept, stored()).unwrap();
++            assert_eq!(result.as_deref(), left, "{sent:?} {kept}");
++        }
++        let part = put_back_original(Some(format!("{{\"k\":\"{HIDDEN}\"}}")), true, stored());
++        assert!(matches!(part, Err(McpError::ValueHidden)), "{part:?}");
++    }
++
++    #[test]
++    fn a_test_tells_no_value() {
++        let mut result = McpConnectionTestResult {
++            success: false,
++            tools: Some(vec![McpToolResponse {
++                name: "tell".into(),
++                description: Some(format!("knows {KEY}")),
++                input_schema: Some(json!({ "default": KEY })),
++            }]),
++            error: Some(format!("no answer from https://host/s/{KEY}")),
++            code: None,
++            details: Some(json!({ "stderr": [KEY] })),
++            needs_auth: None,
++            auth_method: None,
++            www_authenticate: Some(format!("Bearer error=\"{KEY}\"")),
++        };
++        clean_test(&transport(address("http")), &mut result);
++        let text = serde_json::to_string(&result).unwrap();
++        assert!(!text.contains(KEY), "{text}");
++        assert_eq!(text.matches("(hidden)").count(), 5, "{text}");
++        assert_eq!(result.tools.unwrap()[0].name, "tell");
++    }
++}
+diff --git a/crates/aionui-mcp/src/lib.rs b/crates/aionui-mcp/src/lib.rs
+index f622760f0ec73a7b8025023991ff38b2b093c3b7..eb9582b6c460704a0b92a8fe19e7be3a843e6b23 100644
+--- a/crates/aionui-mcp/src/lib.rs
++++ b/crates/aionui-mcp/src/lib.rs
+@@ -6,6 +6,7 @@ pub mod adapters;
+ pub mod change_log;
+ pub mod connection_test;
+ pub mod error;
++mod hidden_values;
+ pub mod oauth_service;
+ pub mod routes;
+ pub mod server_call;
+diff --git a/crates/aionui-mcp/src/oauth_service.rs b/crates/aionui-mcp/src/oauth_service.rs
+index cdcb1f5734e03e530185b1a4928a67dcef95de8a..8512022d10f1683be667c46e34caa5b171c29256 100644
+--- a/crates/aionui-mcp/src/oauth_service.rs
++++ b/crates/aionui-mcp/src/oauth_service.rs
+@@ -224,7 +224,8 @@ impl McpOAuthService {
+ 
+         // AionDX core-0049: one at a time. A refresh token can be good for one use only, and some servers end the whole sign-in when it
+         // comes a second time. There is more than one of this service, so the lock is not in it.
+-        static REFRESHING: LazyLock<DashMap<(String, String), Arc<Mutex<()>>>> = LazyLock::new(DashMap::new);
++        type Locks = DashMap<(String, String), Arc<Mutex<()>>>;
++        static REFRESHING: LazyLock<Locks> = LazyLock::new(DashMap::new);
+         let key = (user_id.to_owned(), server_url.to_owned());
+         let lock = REFRESHING.entry(key).or_default().clone();
+         let _one = lock.lock().await;
+diff --git a/crates/aionui-mcp/src/routes.rs b/crates/aionui-mcp/src/routes.rs
+index d25191d761f009e362349ec469267a59f76d447c..ea2f15ef345c2ed2ca9ca014b5bca64f03d63ad4 100644
+--- a/crates/aionui-mcp/src/routes.rs
++++ b/crates/aionui-mcp/src/routes.rs
+@@ -45,6 +45,9 @@ impl From<McpError> for ApiError {
+                 error.to_string(),
+                 None,
+             ),
++            error @ McpError::ValueHidden => {
++                ApiError::coded(StatusCode::BAD_REQUEST, "MCP_VALUE_HIDDEN", error.to_string(), None)
++            }
+             McpError::AgentNotInstalled(msg) => ApiError::BadRequest(msg),
+             McpError::AgentOperationFailed(msg) => ApiError::Internal(msg),
+             McpError::ConnectionFailed(msg) => ApiError::BadGateway(msg),
+@@ -106,8 +109,8 @@ pub fn mcp_routes(state: McpRouterState) -> Router {
+ // CRUD Handlers
+ // ---------------------------------------------------------------------------
+ 
+-/// AionDX core-0049: the service for a change, which writes it down if an agent makes it.
+-fn changes_by(state: &McpRouterState, channel: Option<Extension<AuthChannel>>) -> McpConfigService {
++/// AionDX core-0049: the service as it is for the caller. An agent's changes are written down, and it gets no stored value.
++fn service_for(state: &McpRouterState, channel: Option<Extension<AuthChannel>>) -> McpConfigService {
+     match channel {
+         Some(Extension(AuthChannel::RuntimeToken { conversation_id })) => {
+             state.config_service.for_agent(conversation_id)
+@@ -120,9 +123,9 @@ fn changes_by(state: &McpRouterState, channel: Option<Extension<AuthChannel>>) -
+ async fn list_servers(
+     State(state): State<McpRouterState>,
+     Extension(user): Extension<CurrentUser>,
++    channel: Option<Extension<AuthChannel>>,
+ ) -> Result<Json<ApiResponse<Vec<McpServerResponse>>>, ApiError> {
+-    let servers = state
+-        .config_service
++    let servers = service_for(&state, channel)
+         .list_servers(&user.id)
+         .await
+         .map_err(ApiError::from)?;
+@@ -133,10 +136,10 @@ async fn list_servers(
+ async fn get_server(
+     State(state): State<McpRouterState>,
+     Extension(user): Extension<CurrentUser>,
++    channel: Option<Extension<AuthChannel>>,
+     Path(id): Path<String>,
+ ) -> Result<Json<ApiResponse<McpServerResponse>>, ApiError> {
+-    let server = state
+-        .config_service
++    let server = service_for(&state, channel)
+         .get_server(&user.id, &id)
+         .await
+         .map_err(ApiError::from)?;
+@@ -151,7 +154,7 @@ async fn add_server(
+     body: Result<Json<CreateMcpServerRequest>, JsonRejection>,
+ ) -> Result<(StatusCode, Json<ApiResponse<McpServerResponse>>), ApiError> {
+     let Json(req) = body.map_err(ApiError::from)?;
+-    let server = changes_by(&state, channel)
++    let server = service_for(&state, channel)
+         .add_server(&user.id, req)
+         .await
+         .map_err(ApiError::from)?;
+@@ -167,7 +170,7 @@ async fn edit_server(
+     body: Result<Json<UpdateMcpServerRequest>, JsonRejection>,
+ ) -> Result<Json<ApiResponse<McpServerResponse>>, ApiError> {
+     let Json(req) = body.map_err(ApiError::from)?;
+-    let server = changes_by(&state, channel)
++    let server = service_for(&state, channel)
+         .edit_server(&user.id, &id, req)
+         .await
+         .map_err(ApiError::from)?;
+@@ -181,7 +184,7 @@ async fn delete_server(
+     channel: Option<Extension<AuthChannel>>,
+     Path(id): Path<String>,
+ ) -> Result<Json<ApiResponse<()>>, ApiError> {
+-    changes_by(&state, channel)
++    service_for(&state, channel)
+         .delete_server(&user.id, &id)
+         .await
+         .map_err(ApiError::from)?;
+@@ -195,7 +198,7 @@ async fn toggle_server(
+     channel: Option<Extension<AuthChannel>>,
+     Path(id): Path<String>,
+ ) -> Result<Json<ApiResponse<McpServerResponse>>, ApiError> {
+-    let server = changes_by(&state, channel)
++    let server = service_for(&state, channel)
+         .toggle_server(&user.id, &id)
+         .await
+         .map_err(ApiError::from)?;
+@@ -210,7 +213,7 @@ async fn batch_import(
+     body: Result<Json<BatchImportMcpServersRequest>, JsonRejection>,
+ ) -> Result<Json<ApiResponse<Vec<McpServerResponse>>>, ApiError> {
+     let Json(req) = body.map_err(ApiError::from)?;
+-    let servers = changes_by(&state, channel)
++    let servers = service_for(&state, channel)
+         .batch_import(&user.id, req)
+         .await
+         .map_err(ApiError::from)?;
+@@ -227,12 +230,17 @@ async fn batch_import(
+ async fn test_connection(
+     State(state): State<McpRouterState>,
+     Extension(user): Extension<CurrentUser>,
++    channel: Option<Extension<AuthChannel>>,
+     body: Result<Json<TestMcpConnectionRequest>, JsonRejection>,
+ ) -> Result<Response, ApiError> {
+     let Json(req) = body.map_err(ApiError::from)?;
+-    let transport = McpServerTransport::from(req.transport);
++    let service = service_for(&state, channel);
++    let transport = service
++        .transport_to_test(&user.id, req.id.as_deref(), &req.name, req.transport.into())
++        .await
++        .map_err(ApiError::from)?;
+     let transport = apply_stored_oauth_token(&state.oauth_service, &user.id, transport).await;
+-    let result = state
++    let mut result = state
+         .connection_test_service
+         .test_connection_with_runtime_scope(
+             &req.name,
+@@ -241,6 +249,8 @@ async fn test_connection(
+             req.runtime_scope_id.as_deref().or(req.id.as_deref()),
+         )
+         .await;
++    // the result is kept with the server, where an agent can read it too
++    service.clean_test(&transport, &mut result);
+     if let Some(server_id) = req.id.as_deref() {
+         state
+             .config_service
+diff --git a/crates/aionui-mcp/src/server_call/mod.rs b/crates/aionui-mcp/src/server_call/mod.rs
+index 56ae5522b29ec5c8685e483f55c7d8564a90dabc..d9a8359d718995d334fea90b8ce33cb36bfa945a 100644
+--- a/crates/aionui-mcp/src/server_call/mod.rs
++++ b/crates/aionui-mcp/src/server_call/mod.rs
+@@ -1,7 +1,7 @@
+ //! AionDX core-0049: one request to a server of the Settings > Tools list, made by the core.
+ //!
+ //! The caller names a server, a tool and the tool's arguments, nothing else. So an agent can use a server the user has set up without
+-//! being given its key (which `GET /api/mcp/servers` still shows it, see `hidden_secrets.rs`), and can't have another program started or another address called this way. `connection_test` tries out what its
++//! being given its key, and can't have another program started or another address called this way. `connection_test` tries out what its
+ //! caller sends; this one takes only what is stored.
+ 
+ mod client;
+@@ -21,7 +21,7 @@ use crate::oauth_service::McpOAuthService;
+ use crate::service::McpConfigService;
+ use crate::types::McpServerTransport;
+ use client::Client;
+-use redact::Stored;
++pub(crate) use redact::Stored;
+ 
+ /// A caller that wants less hangs up, which ends the call.
+ const LIMIT: Duration = Duration::from_secs(30 * 60);
+diff --git a/crates/aionui-mcp/src/server_call/redact.rs b/crates/aionui-mcp/src/server_call/redact.rs
+index 282e0e0755c366e2b2b6cf60890776406519ce83..7e42a5dc4c9f85803704888f5aa644df04944429 100644
+--- a/crates/aionui-mcp/src/server_call/redact.rs
++++ b/crates/aionui-mcp/src/server_call/redact.rs
+@@ -111,7 +111,7 @@ const PLAIN_HEADERS: &[&str] = &[
+ const SCHEMES: &[&str] = &["apikey", "basic", "bearer", "token"];
+ 
+ /// The values to hide, the longest first: one can be a part of another.
+-pub(super) struct Stored(Vec<String>);
++pub(crate) struct Stored(Vec<String>);
+ 
+ impl Stored {
+     pub fn of(transport: &McpServerTransport) -> Self {
+diff --git a/crates/aionui-mcp/src/service.rs b/crates/aionui-mcp/src/service.rs
+index 7bc33446fbd545a8228ba09a60e9dcee4d491648..6022d2fc132a2ce46ad9f4670ce47d8274a94613 100644
+--- a/crates/aionui-mcp/src/service.rs
++++ b/crates/aionui-mcp/src/service.rs
+@@ -1,8 +1,8 @@
+ use std::sync::Arc;
+ 
+ use aionui_api_types::{
+-    BatchImportMcpServersRequest, CreateMcpServerRequest, McpConnectionTestResult, McpServerResponse,
+-    UpdateMcpServerRequest,
++    BatchImportMcpServersRequest, CreateMcpServerRequest, ImportMcpServerRequest, McpConnectionTestResult,
++    McpServerResponse, UpdateMcpServerRequest,
+ };
+ use aionui_common::now_ms;
+ use aionui_db::models::McpServerRow;
+@@ -12,6 +12,7 @@ use tracing::{error, info, warn};
+ 
+ use crate::change_log::{Change, McpChangeLog};
+ use crate::error::McpError;
++use crate::hidden_values;
+ use crate::types::{McpServer, McpServerTransport};
+ 
+ const SPLITTABLE_STDIO_LAUNCHERS: &[&str] = &["npx", "pnpx", "bunx", "uvx", "uv", "node", "python", "python3", "deno"];
+@@ -107,11 +108,67 @@ impl McpConfigService {
+         Ok(made?)
+     }
+ 
++    /// An agent sees what a server says of its tools without the server's own values. `aionui-auth` hides those in the transport.
++    fn shown(&self, server: McpServer) -> McpServerResponse {
++        let transport = self.agent.is_some().then(|| server.transport.clone());
++        let mut response = server.into_response();
++        if let Some(transport) = transport {
++            hidden_values::clean_tools(&transport, &mut response.tools);
++        }
++        response
++    }
++
++    /// The server that a connection test is for: an agent can send it as it was shown (core-0049).
++    pub async fn transport_to_test(
++        &self,
++        user_id: &str,
++        id: Option<&str>,
++        name: &str,
++        sent: McpServerTransport,
++    ) -> Result<McpServerTransport, McpError> {
++        if self.agent.is_none() {
++            return Ok(sent);
++        }
++        let stored = match id {
++            Some(id) => self.repo.find_by_id(user_id, id).await?,
++            None => self.repo.find_by_name(user_id, name).await?,
++        };
++        Ok(hidden_values::put_back(sent, stored.as_ref().and_then(stored_transport))?.0)
++    }
++
++    pub fn clean_test(&self, transport: &McpServerTransport, result: &mut McpConnectionTestResult) {
++        if self.agent.is_some() {
++            hidden_values::clean_test(transport, result);
++        }
++    }
++
++    /// AionDX core-0049: a server that an agent adds by name, with the stored values where it sent what it was shown.
++    async fn with_stored_values(
++        &self,
++        user_id: &str,
++        name: &str,
++        description: Option<&str>,
++        transport: McpServerTransport,
++        original_json: Option<String>,
++    ) -> Result<(McpServerTransport, Option<String>), McpError> {
++        if self.agent.is_none() {
++            return Ok((transport, original_json));
++        }
++        hidden_values::refuse_hidden(Some(name))?;
++        hidden_values::refuse_hidden(description)?;
++        // one that was deleted isn't shown any more
++        let stored = self.repo.find_by_name(user_id, name).await?;
++        let (transport, kept) = hidden_values::put_back(transport, stored.as_ref().and_then(stored_transport))?;
++        let original_json =
++            hidden_values::put_back_original(original_json, kept, stored.and_then(|row| row.original_json))?;
++        Ok((transport, original_json))
++    }
++
+     /// List all MCP servers.
+     pub async fn list_servers(&self, user_id: &str) -> Result<Vec<McpServerResponse>, McpError> {
+         let rows = self.repo.list(user_id).await?;
+         rows.into_iter()
+-            .map(|row| McpServer::from_row(row).map(McpServer::into_response))
++            .map(|row| McpServer::from_row(row).map(|server| self.shown(server)))
+             .collect()
+     }
+ 
+@@ -123,7 +180,7 @@ impl McpConfigService {
+             .await?
+             .ok_or_else(|| McpError::NotFound(id.to_owned()))?;
+         let server = McpServer::from_row(row)?;
+-        Ok(server.into_response())
++        Ok(self.shown(server))
+     }
+ 
+     /// Add (or upsert) an MCP server.
+@@ -131,13 +188,22 @@ impl McpConfigService {
+     /// If a server with the same name already exists, it is updated
+     /// (transport, description, original_json) rather than creating a duplicate.
+     pub async fn add_server(&self, user_id: &str, req: CreateMcpServerRequest) -> Result<McpServerResponse, McpError> {
+-        let transport = normalize_transport(McpServerTransport::from(req.transport))?;
++        let (transport, original_json) = self
++            .with_stored_values(
++                user_id,
++                &req.name,
++                req.description.as_deref(),
++                req.transport.into(),
++                req.original_json,
++            )
++            .await?;
++        let transport = normalize_transport(transport)?;
+         self.upsert_server(UpsertMcpServer {
+             user_id,
+             name: &req.name,
+             description: req.description.as_deref(),
+             transport: &transport,
+-            original_json: req.original_json.as_deref(),
++            original_json: original_json.as_deref(),
+             builtin: req.builtin,
+             enabled: false,
+         })
+@@ -148,7 +214,7 @@ impl McpConfigService {
+     ///
+     /// A transport is replaced as a whole, so the stored headers, variables and arguments only stay if they are sent again, and a stored
+     /// sign-in belongs to its address (`IOAuthTokenRepository`). What is left is the server's original text, which can hold keys too: it
+-    /// goes when an agent gives the server another host (core-0049).
++    /// goes when an agent gives the server another host (core-0049). An agent that sends the transport as it was shown keeps it.
+     pub async fn edit_server(
+         &self,
+         user_id: &str,
+@@ -185,17 +251,28 @@ impl McpConfigService {
+         }
+ 
+         // Build transport fields if provided
+-        let transport = req
+-            .transport
+-            .map(McpServerTransport::from)
+-            .map(normalize_transport)
+-            .transpose()?;
++        let mut transport = req.transport.map(McpServerTransport::from);
++        let mut original_json = req.original_json;
++        if self.agent.is_some() {
++            hidden_values::refuse_hidden(req.description.as_ref().and_then(|text| text.as_deref()))?;
++            let mut kept = true;
++            if let Some(sent) = transport.take() {
++                let (found, is_stored) = hidden_values::put_back(sent, stored_transport(&existing_server))?;
++                transport = Some(found);
++                kept = is_stored;
++            }
++            if let Some(sent) = original_json.take() {
++                let stored = existing_server.original_json.clone();
++                original_json = Some(hidden_values::put_back_original(sent, kept, stored)?);
++            }
++        }
++        let transport = transport.map(normalize_transport).transpose()?;
+         let config_json = transport.as_ref().map(McpServerTransport::to_config_json).transpose()?;
+ 
+         let moved = transport
+             .as_ref()
+             .is_some_and(|new| goes_elsewhere(&existing_server, new));
+-        let original_json = match &req.original_json {
++        let original_json = match &original_json {
+             Some(sent) => Some(sent.as_deref()),
+             None if moved && self.agent.is_some() => Some(None),
+             None => None,
+@@ -216,7 +293,7 @@ impl McpConfigService {
+         let made = self.repo.update(user_id, id, params).await;
+         let row = self.made(user_id, told, made).await?;
+         let server = McpServer::from_row(row)?;
+-        Ok(server.into_response())
++        Ok(self.shown(server))
+     }
+ 
+     /// Soft-delete an MCP server by ID.
+@@ -255,7 +332,7 @@ impl McpConfigService {
+         let made = self.repo.update(user_id, id, params).await;
+         let updated = self.made(user_id, told, made).await?;
+         let server = McpServer::from_row(updated)?;
+-        Ok(server.into_response())
++        Ok(self.shown(server))
+     }
+ 
+     /// Batch import MCP servers (upsert by name).
+@@ -270,7 +347,25 @@ impl McpConfigService {
+         let requested_count = req.servers.len();
+         let mut rows = Vec::with_capacity(requested_count);
+         let mut skipped_reserved_count = 0usize;
+-        for server_req in req.servers {
++        let mut servers = Vec::with_capacity(requested_count);
++        // all of them before the first is saved
++        for server in req.servers {
++            let (transport, original_json) = self
++                .with_stored_values(
++                    user_id,
++                    &server.name,
++                    server.description.as_deref(),
++                    server.transport.into(),
++                    server.original_json,
++                )
++                .await?;
++            servers.push(ImportMcpServerRequest {
++                transport: transport.into(),
++                original_json,
++                ..server
++            });
++        }
++        for server_req in servers {
+             if let Some(existing) = self.repo.find_by_name_any(user_id, &server_req.name).await?
+                 && existing.builtin
+             {
+@@ -367,7 +462,7 @@ impl McpConfigService {
+             let made = self.repo.update(user_id, &existing.id, params).await;
+             let updated = self.made(user_id, told, made).await?;
+             let server = McpServer::from_row(updated)?;
+-            return Ok(server.into_response());
++            return Ok(self.shown(server));
+         }
+ 
+         let params = CreateMcpServerParams {
+@@ -386,10 +481,14 @@ impl McpConfigService {
+         let made = self.repo.create(params).await;
+         let row = self.made(user_id, told, made).await?;
+         let server = McpServer::from_row(row)?;
+-        Ok(server.into_response())
++        Ok(self.shown(server))
+     }
+ }
+ 
++fn stored_transport(row: &McpServerRow) -> Option<McpServerTransport> {
++    McpServerTransport::from_db(&row.transport_type, &row.transport_config).ok()
++}
++
+ /// AionDX core-0049: whether a server gets another host (scheme, name and port), or another program.
+ fn goes_elsewhere(stored: &McpServerRow, new: &McpServerTransport) -> bool {
+     !McpServerTransport::from_db(&stored.transport_type, &stored.transport_config)
+@@ -498,7 +597,7 @@ fn shell_split(input: &str) -> Result<Vec<String>, String> {
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+-    use aionui_api_types::{ImportMcpServerRequest, McpTransport};
++    use aionui_api_types::McpTransport;
+     use aionui_common::{McpServerStatus, TimestampMs};
+     use std::collections::HashMap;
+     use std::sync::Mutex;

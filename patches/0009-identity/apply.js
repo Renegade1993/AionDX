@@ -161,6 +161,14 @@ function __aiondxIconFile(name) {
     require(path__namespace.join(__dirname, "..", "aiondx", "aiondx-menu.js")).install(require$$0$2);
   } catch {}
 })();
+/** What a page in AionDX's windows may load and where it may go: no file from another PC, and no foreign page in AionDX's own windows. The work
+ *  is aiondx-window-guard.js (patches/0009-identity). */
+const aiondxWindowGuard = (function __aiondxWindowGuard() {
+  try {
+    const ownPage = require("node:url").pathToFileURL(path__namespace.join(__dirname, "..", "renderer", "index.html")).href;
+    return require(path__namespace.join(__dirname, "..", "aiondx", "aiondx-window-guard.js")).install(require$$0$2, ownPage);
+  } catch (e) { console.error("[AionDX] the window guard could not start", e); return null; }
+})();
 /** Claude Docs inside AionDX (R-110): a Claude Doc link opens in a pane beside the chat, with its own remembered claude.ai sign-in.
  *  The work is aiondx-docs.js (patches/0009-identity); the renderer draws the pane's frame and asks through the preload's aiondxDocs. */
 (function __aiondxDocsPane() {
@@ -285,6 +293,8 @@ function __aiondxIconFile(name) {
     const cp = require("child_process");
     const SUB = { list: 1, install: 1, uninstall: 1, enable: 1, disable: 1, update: 1, details: 1, marketplace: 1 };
     const MARKET = { add: 1, list: 1, remove: 1, update: 1 };
+    // With 7,000 plugins on offer the list is over 4 MB. The limit only keeps a command that never stops from filling the memory.
+    const OUT_MAX = 64 * 1024 * 1024;
     const FLAGS = { "--json": 0, "--available": 0, "--scope": 1, "--config": 1, "--accept-command": 1, "--keep-data": 0, "--all": 0 };
     const findClaude = () => {
       const dirs = String(process.env.PATH || process.env.Path || "").split(path__namespace.delimiter).filter(Boolean);
@@ -331,11 +341,25 @@ function __aiondxIconFile(name) {
           try { child = cp.spawn(file, argv, { windowsHide: true, env, stdio: ["ignore", "pipe", "pipe"], windowsVerbatimArguments: viaCmd }); }
           catch (e) { resolve({ ok: false, error: String(e && e.message || e) }); return; }
           let out = "", err = "";
-          child.stdout.on("data", (d) => { if (out.length < 4000000) out += d; });
-          child.stderr.on("data", (d) => { if (err.length < 200000) err += d; });
           const timer = setTimeout(() => { try { child.kill(); } catch {} }, 180000);
-          child.on("error", (e) => { clearTimeout(timer); resolve({ ok: false, error: String(e && e.message || e) }); });
-          child.on("exit", (code) => { clearTimeout(timer); resolve({ ok: code === 0, code, out, err }); });
+          const done = (r) => { clearTimeout(timer); resolve(r); };
+          // a character can be split between two pieces
+          child.stdout.setEncoding("utf8");
+          child.stderr.setEncoding("utf8");
+          child.stdout.on("data", (d) => {
+            if (out.length + d.length > OUT_MAX) {
+              done({ ok: false, error: "Claude Code's answer is too long to show here." });
+              child.stdout.destroy();
+              try { child.kill(); } catch {}
+              return;
+            }
+            out += d;
+          });
+          child.stderr.on("data", (d) => { if (err.length < 200000) err += d; });
+          child.on("error", (e) => done({ ok: false, error: String(e && e.message || e) }));
+          // The end of a long answer can come after "exit". "close" waits for it, but never comes if something it started keeps running.
+          child.on("exit", (code) => setTimeout(() => done({ ok: code === 0, code, out, err }), 5000));
+          child.on("close", (code) => done({ ok: code === 0, code, out, err }));
         });
       } catch (e) { return { ok: false, error: String(e && e.message || e) }; }
     });
@@ -734,6 +758,12 @@ const EDITS = [
   ['notification icon', 'const iconPath = path.join(resourcesPath, "app.png");',
     'const iconPath = __aiondxIconFile("app.png") || path.join(resourcesPath, "app.png");', 1,
     /__aiondxIconFile\("app\.png"\) \|\|/],
+  // Permissions in the app's own session, and the core's address: aiondx-window-guard.js decides.
+  ['permissions', 'session.defaultSession.setPermissionRequestHandler((_webContents, _permission, callback) => {\n    callback(true);\n  });',
+    'session.defaultSession.setPermissionRequestHandler((wc, permission, callback, details) => {\n    callback(!!aiondxWindowGuard && aiondxWindowGuard.mayAsk(wc, permission, details));\n  });', 1,
+    /aiondxWindowGuard\.mayAsk\(/],
+  ['the core\'s address', 'async function installRendererCookie(port, token) {\n', 'async function installRendererCookie(port, token) {\n  if (aiondxWindowGuard) aiondxWindowGuard.coreIsAt(port);\n', 1,
+    /aiondxWindowGuard\.coreIsAt\(/],
 ];
 
 function count(hay, needle) { let n = 0, i = 0; while ((i = hay.indexOf(needle, i)) >= 0) { n++; i += needle.length; } return n; }
@@ -782,6 +812,29 @@ for (const [what, find, repl, done] of layoutEdits) {
   layout = typeof find === 'string' ? layout.split(find).join(repl) : layout.replace(find, repl);
   notes.push(what + ': 1 (' + path.basename(layoutFiles[0]) + ')');
 }
+
+// What a chat and the preview may do in the page. All of it is in the app's one big chunk; a missing or doubled anchor stops the build.
+const appFiles = fs.readdirSync(path.join(ext, 'out', 'renderer', 'assets')).filter((f) => /\.js$/.test(f))
+  .map((f) => path.join(ext, 'out', 'renderer', 'assets', f)).filter((f) => fs.readFileSync(f, 'utf8').includes('__WEBVIEW_HOST_NAVIGATE__'));
+if (appFiles.length !== 1) { console.error(`0009: expected one renderer file with the page viewer, found ${appFiles.length}. Nothing written.`); process.exit(1); }
+let appText = appFiles[0] === layoutFiles[0] ? layout : fs.readFileSync(appFiles[0], 'utf8');
+for (const [what, find, repl, done] of [
+  // a wave diagram's text isn't drawn: the block shows as code
+  ['wave blocks show as code', /if\(([\w$]+)==="wavedrom"\|\|\1==="wavejson"\)return [\w$]+\.createElement\([\w$]+,\{[^{}]*\}\);/g, '/*aiondx: wave blocks as code*/', /aiondx: wave blocks as code/],
+  // the viewer takes web addresses only; without a session of its own (the Office preview) a link opens in the system browser
+  ['links from the page viewer', 'we&&we[1]&&q(we[1]);return}', 'we&&/^https?:\\/\\//i.test(we[1])&&(o===void 0?window.open(we[1],"_blank","noopener,noreferrer"):q(we[1]));return}', /o===void 0\?window\.open\(we\[1\]/],
+  // a web page in a preview tab belongs to the built-in browser's session
+  ['web pages in a preview tab', /(=\(\{url:(\w+)\}\)=>[\w$]+\.createElement\([\w$]+,\{url:\2,)(showNavBar:!0,className:"bg-bg-1"\}\))/g, '$1partition:"persist:aiondx-browser",$3', /partition:"persist:aiondx-browser",showNavBar:!0,className:"bg-bg-1"\}\)/],
+  // the browser version's HTML preview: a frame that isn't part of the app's page
+  ['the HTML preview\'s frame', 'sandbox:"allow-scripts allow-same-origin allow-forms allow-popups allow-modals"', 'sandbox:"allow-scripts allow-forms allow-popups allow-modals"', /sandbox:"allow-scripts allow-forms allow-popups allow-modals"/],
+]) {
+  if (done.test(appText)) { notes.push(what + ': already done'); continue; }
+  const n = typeof find === 'string' ? count(appText, find) : (appText.match(find) || []).length;
+  if (n !== 1) { console.error(`0009: ${what}: expected 1 match, found ${n}. Nothing written.`); process.exit(1); }
+  appText = typeof find === 'string' ? appText.split(find).join(repl) : appText.replace(find, repl);
+  notes.push(what + ': 1');
+}
+if (appFiles[0] === layoutFiles[0]) layout = appText;
 
 // Renderer and PWA images.
 const assets = path.join(ext, 'out', 'renderer', 'assets');
@@ -981,6 +1034,7 @@ else {
 fs.writeFileSync(mainFile, main);
 fs.writeFileSync(preloadFile, preload);
 fs.writeFileSync(layoutFiles[0], layout);
+if (appFiles[0] !== layoutFiles[0]) fs.writeFileSync(appFiles[0], appText);
 // The AionDX themes, for the renderer's first-run setup on a machine that has never had them.
 const { THEMES } = require('./themes');
 fs.writeFileSync(path.join(ext, 'out', 'renderer', 'aiondx-themes.js'),
@@ -1033,6 +1087,8 @@ fs.copyFileSync(path.join(__dirname, 'aiondx-restart.js'), path.join(ext, 'out',
 notes.push('out/aiondx/aiondx-restart.js');
 fs.copyFileSync(path.join(__dirname, 'aiondx-menu.js'), path.join(ext, 'out', 'aiondx', 'aiondx-menu.js'));
 notes.push('out/aiondx/aiondx-menu.js');
+fs.copyFileSync(path.join(__dirname, 'aiondx-window-guard.js'), path.join(ext, 'out', 'aiondx', 'aiondx-window-guard.js'));
+notes.push('out/aiondx/aiondx-window-guard.js');
 fs.copyFileSync(path.join(__dirname, 'aiondx-docs.js'), path.join(ext, 'out', 'aiondx', 'aiondx-docs.js'));
 notes.push('out/aiondx/aiondx-docs.js');
 fs.copyFileSync(path.join(__dirname, 'aiondx-notices.js'), path.join(ext, 'out', 'aiondx', 'aiondx-notices.js'));
@@ -1084,4 +1140,6 @@ notes.push('out/renderer/aiondx-dxcharts.js');
     notes.push('index.html: aiondx-dxcharts.js');
   }
 }
+// Last, as it holds a hash of every script in the page itself: which scripts the page may run.
+notes.push('index.html: the script rule, ' + require('./script-rule').write(ext) + ' scripts in the page itself');
 for (const n of notes) console.log('0009: ' + n);

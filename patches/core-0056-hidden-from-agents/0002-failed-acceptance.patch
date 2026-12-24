@@ -1,0 +1,162 @@
+diff --git a/crates/aionui-app/tests/hosted_member_access_e2e.rs b/crates/aionui-app/tests/hosted_member_access_e2e.rs
+index 0ed832a7c24e6255b6caf65057e4f6ee5d774690..11f57c7aba23674ab80d7d0e1eb69f1ed351b65e 100644
+--- a/crates/aionui-app/tests/hosted_member_access_e2e.rs
++++ b/crates/aionui-app/tests/hosted_member_access_e2e.rs
+@@ -1451,6 +1451,70 @@ async fn without_its_mark_there_is_no_chat_and_no_member() {
+     assert_eq!(now, (1, 1, 1), "a second try works");
+ }
+ 
++/// Its owner is asked again then, and each new try would leave another chat in their list.
++#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++async fn a_chat_that_could_not_be_finished_does_not_stay() {
++    let pc = Pc::new().await;
++    let db = pc.services.database.pool();
++    let left = async || -> Vec<(&str, i64)> {
++        // not acp_session: deleting any chat leaves its row there
++        let mut left = Vec::new();
++        for table in [
++            "conversations",
++            "aiondx_hosted_chats",
++            "conversation_assistant_snapshots",
++            "teams",
++        ] {
++            let count = format!("SELECT COUNT(*) FROM {table}");
++            left.push((table, sqlx::query_scalar(&count).fetch_one(db).await.unwrap()));
++        }
++        left
++    };
++    // neither an ordinary chat nor another marked one is touched
++    let others = [pc.own_chat().await, pc.own_chat().await];
++    sqlx::query("INSERT INTO aiondx_hosted_chats (conversation_id) VALUES (?)")
++        .bind(&others[1])
++        .execute(db)
++        .await
++        .unwrap();
++    let before = left().await;
++
++    // the steps after the chat itself, in their order
++    for step in [
++        "conversation_assistant_snapshots",
++        "acp_session",
++        "assistant_preferences",
++    ] {
++        let stop = format!("CREATE TRIGGER broken BEFORE INSERT ON {step} BEGIN SELECT RAISE(ABORT, 'disk'); END");
++        sqlx::query(&stop).execute(db).await.unwrap();
++        for _ in 0..2 {
++            assert!(pc.try_accept_member().await.0.is_err(), "{step}");
++            assert_eq!(left().await, before, "{step}");
++        }
++        sqlx::query("DROP TRIGGER broken").execute(db).await.unwrap();
++    }
++
++    // its owner deletes it before the last step fails
++    for stop in [
++        "CREATE TRIGGER gone BEFORE INSERT ON acp_session BEGIN DELETE FROM conversations WHERE id = NEW.conversation_id; END",
++        "CREATE TRIGGER broken BEFORE INSERT ON assistant_preferences BEGIN SELECT RAISE(ABORT, 'disk'); END",
++    ] {
++        sqlx::query(stop).execute(db).await.unwrap();
++    }
++    assert!(pc.try_accept_member().await.0.is_err());
++    assert_eq!(left().await, before, "deleted meanwhile");
++    for start in ["DROP TRIGGER gone", "DROP TRIGGER broken"] {
++        sqlx::query(start).execute(db).await.unwrap();
++    }
++
++    for other in &others {
++        assert!(pc.has_chat(other).await);
++    }
++    pc.accept_member().await;
++    let made: Vec<_> = before.iter().map(|(table, rows)| (*table, rows + 1)).collect();
++    assert_eq!(left().await, made);
++}
++
+ /// What the other PC's team wrote is still in the chat, so its agent never gets this PC's credential, whatever becomes of the team.
+ #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+ async fn after_its_team_is_gone_the_chat_stays_without_a_credential() {
+diff --git a/crates/aionui-conversation/src/service.rs b/crates/aionui-conversation/src/service.rs
+index c2ac54f7db0a1e999c78970b701195b697d3436d..ac55b113358cfeb1f729f2324948d76a5e46c28d 100644
+--- a/crates/aionui-conversation/src/service.rs
++++ b/crates/aionui-conversation/src/service.rs
+@@ -1,7 +1,7 @@
+ use std::future::Future;
+ use std::path::{Path, PathBuf};
+ use std::pin::Pin;
+-use std::sync::Arc;
++use std::sync::{Arc, OnceLock};
+ 
+ use aionui_ai_agent::session_context::{AgentSessionContext, AgentSessionKind};
+ use aionui_ai_agent::types::{BuildTaskOptions, StoredSession};
+@@ -1139,17 +1139,26 @@ impl ConversationService {
+         user_id: &str,
+         req: CreateConversationRequest,
+     ) -> Result<ConversationResponse, ConversationError> {
+-        Ok(self.create_as(user_id, req, false, None).await?.0)
++        Ok(self.create_as(user_id, req, None, None).await?.0)
+     }
+ 
+     /// AionDX core-0056: a chat whose agent works for a team on another PC. It's marked from the start
+-    /// (`IConversationRepository::create_hosted`), as the agents of this PC may never come across it.
++    /// (`IConversationRepository::create_hosted`), as the agents of this PC may never come across it. If a later step fails,
++    /// the chat and its mark are removed again, as its owner is asked again and each new try makes another chat. A failure of that is only
++    /// logged; the chat then keeps its mark.
+     pub async fn create_hosted(
+         &self,
+         user_id: &str,
+         req: CreateConversationRequest,
+     ) -> Result<ConversationResponse, ConversationError> {
+-        Ok(self.create_as(user_id, req, true, None).await?.0)
++        let stored = OnceLock::new();
++        let created = self.create_as(user_id, req, Some(&stored), None).await;
++        if created.is_err()
++            && let Some(id) = stored.get()
++        {
++            self.drop_unfinished(user_id, id).await;
++        }
++        Ok(created?.0)
+     }
+ 
+     /// AionDX core-0049: `caller` is the chat whose agent makes the new one with its runtime token, `None` for the user and the
+@@ -1160,15 +1169,30 @@ impl ConversationService {
+         req: CreateConversationRequest,
+         caller: Option<&str>,
+     ) -> Result<(ConversationResponse, Option<String>), ConversationError> {
+-        self.create_as(user_id, req, false, caller).await
++        self.create_as(user_id, req, None, caller).await
++    }
++
++    async fn drop_unfinished(&self, user_id: &str, id: &str) {
++        let deleted = match self.delete(user_id, id).await {
++            // its owner was faster
++            Err(ConversationError::NotFound { .. } | ConversationError::NotFoundReason { .. }) => Ok(()),
++            other => other,
++        };
++        // only ever takes the mark of a chat that is gone
++        let forgotten = self.conversation_repo.forget_hosted(id).await;
++        if let Err(error) = deleted.and(forgotten.map_err(ConversationError::from)) {
++            warn!(conversation_id = %id, error = %ErrorChain(&error), "a hosted member's chat couldn't be finished, and the chat or its mark was left behind");
++        }
+     }
+ 
++    /// `hosted` is given for [`Self::create_hosted`] and gets the chat's id once this call has stored it. Before that a chat with this id
++    /// can only be another one.
+     #[tracing::instrument(skip_all, fields(user_id = %user_id, req_type = ?req.r#type))]
+     async fn create_as(
+         &self,
+         user_id: &str,
+         req: CreateConversationRequest,
+-        hosted: bool,
++        hosted: Option<&OnceLock<String>>,
+         caller: Option<&str>,
+     ) -> Result<(ConversationResponse, Option<String>), ConversationError> {
+         let id = generate_short_id();
+@@ -1637,8 +1661,9 @@ impl ConversationService {
+             name_source: None,
+         };
+ 
+-        if hosted {
++        if let Some(stored) = hosted {
+             self.conversation_repo.create_hosted(&row).await?;
++            stored.get_or_init(|| id.clone());
+         } else {
+             self.conversation_repo.create(&row).await?;
+         }

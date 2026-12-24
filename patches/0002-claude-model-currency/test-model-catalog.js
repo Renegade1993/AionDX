@@ -143,6 +143,14 @@ const opts = (dir, extra) => Object.assign({ configDir: dir, exe: process.execPa
   r = await refresh(opts(d11, { env: Object.assign({}, process.env, { FAKE_LOG: seen11, FAKE_MODELS: JSON.stringify(MODELS_A) }) }));
   check('the default layout: the cache beside the .claude folder is the one copied in', JSON.parse(fs.readFileSync(seen11, 'utf8')).cacheMarker === 'home11');
 
+  // another provider: no Claude is started, nothing is written
+  const d12 = newDir('acct12'), seen12 = path.join(root, 'start12.json');
+  const env12 = (more) => ({ env: Object.assign({}, process.env, { FAKE_LOG: seen12, FAKE_MODELS: JSON.stringify(MODELS_A), ANTHROPIC_BASE_URL: '' }, more) });
+  r = await refresh(opts(d12, env12({ ANTHROPIC_BASE_URL: 'https://provider.example', ANTHROPIC_API_KEY: 'provider-key' })));
+  check('with another provider named the folder is left as it is and no Claude is started', /another provider/.test(r.skipped) && !fs.existsSync(seen12) && !fs.readdirSync(d12).length, JSON.stringify(r));
+  r = await refresh(opts(d12, env12({ ANTHROPIC_API_KEY: 'a-key' })));
+  check('a key alone is left out and the folder refreshed, as ever', !r.skipped && fs.existsSync(seen12), JSON.stringify(r));
+
   fs.rmSync(root, { recursive: true, force: true });
   console.log(`\n${pass} passed, ${fail} failed`);
   process.exit(fail ? 1 : 0);

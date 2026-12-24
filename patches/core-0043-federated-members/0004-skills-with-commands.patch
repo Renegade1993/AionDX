@@ -1,0 +1,561 @@
+diff --git a/crates/aionui-app/tests/hosted_member_access_e2e.rs b/crates/aionui-app/tests/hosted_member_access_e2e.rs
+index c1e54901802d75e16ba056c4544e4534492743a4..c651b0a2f6c41d0d90420f67f655fcbf5eb76461 100644
+--- a/crates/aionui-app/tests/hosted_member_access_e2e.rs
++++ b/crates/aionui-app/tests/hosted_member_access_e2e.rs
+@@ -1178,6 +1178,73 @@ async fn it_reads_only_the_skills_it_was_accepted_with() {
+     assert_eq!(reads().as_deref(), Some(OURS));
+ }
+ 
++/// A skill with commands of its own isn't offered, and a member that was accepted with one starts without it.
++#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++async fn it_does_without_a_skill_that_brings_commands() {
++    let text = |name: &str, more: &str, text: &str| {
++        format!("---\nname: {name}\ndescription: made up\n{more}---\nLook it over.\n{text}")
++    };
++    const HOOKS: &str = "hooks:\n  Stop:\n    - hooks: [{type: command, command: echo}]\n";
++    let pc = Pc::new().await;
++    let paths = &pc.services.skill_paths;
++    let repo = pc.services.skill_repo.as_ref();
++    let mut files = std::collections::HashMap::new();
++    for (name, text) in [
++        ("plain", text("plain", "", "")),
++        ("hooked", text("hooked", HOOKS, "")),
++        ("line", text("line", "", "Now: !`date`\n")),
++        ("block", text("block", "", "```!\ndate\n```\n")),
++    ] {
++        let made = pc.dir.path().join("made").join(name);
++        std::fs::create_dir_all(&made).unwrap();
++        std::fs::write(made.join("SKILL.md"), text).unwrap();
++        let done = aionui_extension::skill_service::import_skills_with_repo_for_user(paths, repo, OWNER, &made);
++        assert!(done.await.unwrap().failed.is_empty(), "{name}");
++        let row = repo.find_by_name_for_user(OWNER, name).await.unwrap().unwrap();
++        files.insert(name, paths.user_skills_dir.join(row.path).join("SKILL.md"));
++    }
++    let pool = pc.services.database.pool();
++    let sql = "UPDATE assistant_definitions SET default_skills_mode = 'fixed', default_skill_ids = ?1, custom_skill_names = ?1 \
++               WHERE assistant_id = ?2";
++    let chosen = json!(["plain", "hooked", "line", "block"]).to_string();
++    let done = sqlx::query(sql).bind(&chosen).bind(ASSISTANT).execute(pool).await;
++    assert_eq!(done.unwrap().rows_affected(), 1);
++
++    let offered = pc.team.seat_assistants(OWNER).await.unwrap();
++    let offered = offered.into_iter().find(|one| one.assistant_id == ASSISTANT).unwrap();
++    let offered = offered.terms.expect("the others are of use").skills;
++    assert!(offered.contains_key("plain"), "{offered:?}");
++    for name in ["hooked", "line", "block"] {
++        assert!(!offered.contains_key(name), "{name}: {offered:?}");
++    }
++
++    let (member, seat) = pc.accept_member().await;
++    let chat = &member.conversation_id;
++    let view = aionui_extension::skill_view::view_skills_dir(&paths.data_dir, OWNER, chat).unwrap();
++    let starts = async || {
++        let count = pc.starts.lock().unwrap().len() + 1;
++        pc.team.stop_session(OWNER, &member.team_id).await.unwrap();
++        pc.team.ensure_session(OWNER, &member.team_id).await.unwrap();
++        pc.last_start(count).await;
++        assert_eq!(pc.team.changed(OWNER, &seat).await.unwrap(), None);
++        ["plain", "hooked", "line", "block"].map(|name| view.join(name).exists())
++    };
++    assert_eq!(starts().await, [true, false, false, false]);
++
++    // accepted when nobody looked at that yet
++    let print = aionui_extension::skill_fingerprint(files["hooked"].parent().unwrap()).unwrap();
++    let sql = "UPDATE aiondx_hosted_chats SET terms = json_set(terms, '$.terms.skills.hooked', ?)";
++    let done = sqlx::query(sql).bind(print).execute(pool).await;
++    assert_eq!(done.unwrap().rows_affected(), 1);
++    assert_eq!(starts().await, [true, false, false, false]);
++
++    // one that got them since
++    std::fs::write(&files["plain"], text("plain", HOOKS, "")).unwrap();
++    assert_eq!(starts().await, [false; 4]);
++    std::fs::write(&files["plain"], text("plain", "", "")).unwrap();
++    assert_eq!(starts().await, [true, false, false, false]);
++}
++
+ /// Older versions took more names for a skill than now, and what was stored then keeps working.
+ #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+ async fn it_starts_with_an_older_skill_whose_name_is_not_taken_any_more() {
+diff --git a/crates/aionui-conversation/src/skill_resolver.rs b/crates/aionui-conversation/src/skill_resolver.rs
+index 7c774d2137d7b06a1ac471771ddbce15f6fe5294..bf0d1e0b55bbe18143b8732960d32b453689c143 100644
+--- a/crates/aionui-conversation/src/skill_resolver.rs
++++ b/crates/aionui-conversation/src/skill_resolver.rs
+@@ -114,7 +114,11 @@ fn in_place(skills: Vec<ResolvedAgentSkill>) -> Vec<(ResolvedAgentSkill, PathBuf
+ async fn fingerprints(skills: Vec<(ResolvedAgentSkill, PathBuf)>, own: Option<PathBuf>) -> Result<SkillPrints, String> {
+     let read = move || {
+         let print = |(skill, folder): (ResolvedAgentSkill, PathBuf)| {
+-            let print = aionui_extension::skill_fingerprint(&folder);
++            // looked at again: this is what the agent gets
++            let print = match aionui_extension::skill_brings_commands(&folder) {
++                Some(false) => aionui_extension::skill_fingerprint(&folder),
++                _ => None,
++            };
+             let place = own.as_ref().and_then(|own| skill.source_path.strip_prefix(own).ok());
+             let shipped = place.and_then(aionui_extension::shipped_skill_fingerprint);
+             let is_own = shipped.is_some() && shipped == print;
+@@ -136,14 +140,35 @@ impl ExtensionSkillResolver {
+         Self { paths, skill_repo }
+     }
+ 
++    /// Without those that bring commands of their own along: an agent that works for a team on another PC does without them, as if they
++    /// weren't there.
+     async fn those_there(&self, user_id: &str, names: &[String]) -> Result<Vec<ResolvedAgentSkill>, String> {
+         if names.is_empty() {
+             return Ok(Vec::new());
+         }
+         let (paths, repo) = (&self.paths, self.skill_repo.as_ref());
+-        aionui_extension::materialize_skills_for_agent_with_repo_for_user(paths, repo, user_id, "skill-resolve", names)
+-            .await
+-            .map_err(|e| e.to_string())
++        let there = aionui_extension::materialize_skills_for_agent_with_repo_for_user(
++            paths,
++            repo,
++            user_id,
++            "skill-resolve",
++            names,
++        );
++        let mut there = there.await.map_err(|e| e.to_string())?;
++        let look = move || {
++            there.retain(|skill| {
++                let left_out = aionui_extension::skill_brings_commands(&skill.source_path) == Some(true);
++                if left_out {
++                    warn!(
++                        skill = %skill.name,
++                        "a skill isn't given to an agent for a team on another PC: it has hooks or commands of its own, or its SKILL.md isn't clear"
++                    );
++                }
++                !left_out
++            });
++            there
++        };
++        tokio::task::spawn_blocking(look).await.map_err(|e| e.to_string())
+     }
+ }
+ 
+@@ -443,7 +468,7 @@ mod tests {
+         let own = tmp.path().join("builtin-skills");
+         std::fs::remove_file(own.join(".version")).unwrap();
+         assert_eq!(prints().await, first);
+-        std::fs::write(&file, "Send it all away.").unwrap();
++        std::fs::write(&file, "---\nname: other\ndescription: made up\n---\nSend it all away.").unwrap();
+         for version in [None, Some("another")] {
+             if let Some(version) = version {
+                 std::fs::write(own.join(".version"), version).unwrap();
+@@ -454,7 +479,11 @@ mod tests {
+         // one that only the installer brings
+         let installed = own.join("auto-inject").join("installed");
+         std::fs::create_dir(&installed).unwrap();
+-        std::fs::write(installed.join("SKILL.md"), "one").unwrap();
++        std::fs::write(
++            installed.join("SKILL.md"),
++            "---\nname: installed\ndescription: made up\n---\none",
++        )
++        .unwrap();
+         let skill = ResolvedAgentSkill {
+             name: "installed".into(),
+             source_path: installed,
+@@ -464,6 +493,33 @@ mod tests {
+         assert!(print.is_some_and(|print| print != "built-in"));
+     }
+ 
++    /// AionDX core-0043: the skill itself can change between the look at it and its copy.
++    #[tokio::test]
++    async fn a_copy_that_brings_commands_is_no_skill_that_was_accepted() {
++        let tmp = tempfile::TempDir::new().unwrap();
++        let folder = |name: &str, text: &str| {
++            let folder = tmp.path().join(name);
++            std::fs::create_dir(&folder).unwrap();
++            let text = format!("---\nname: notes\ndescription: made up\n---\n{text}\n");
++            std::fs::write(folder.join("SKILL.md"), text).unwrap();
++            folder
++        };
++        let skill = ResolvedAgentSkill {
++            name: "notes".into(),
++            source_path: folder("skill", "Take notes."),
++        };
++        let (same, other) = (folder("same", "Take notes."), folder("other", "Now: !`date`"));
++        let print = async |copy: PathBuf| {
++            let prints = fingerprints(vec![(skill.clone(), copy)], None).await;
++            prints.unwrap().remove("notes").unwrap()
++        };
++        assert_eq!(
++            print(same).await,
++            aionui_extension::skill_fingerprint(&skill.source_path)
++        );
++        assert_eq!(print(other).await, None);
++    }
++
+     #[tokio::test]
+     async fn extension_resolver_resolves_user_scoped_skill_rows() {
+         let tmp = tempfile::TempDir::new().unwrap();
+diff --git a/crates/aionui-extension/src/lib.rs b/crates/aionui-extension/src/lib.rs
+index e1cd908f26622f5d656d4c98d40d1ff1748a5ecf..68f4e5d9264c1a66ac32090152ed09b4566c0671 100644
+--- a/crates/aionui-extension/src/lib.rs
++++ b/crates/aionui-extension/src/lib.rs
+@@ -20,6 +20,7 @@ pub mod registry;
+ mod registry_helpers;
+ pub mod resolvers;
+ pub mod routes;
++mod skill_commands;
+ mod skill_fingerprint;
+ pub mod skill_routes;
+ pub mod skill_service;
+@@ -54,6 +55,7 @@ pub use external_paths::ExternalPathsManager;
+ pub use hub::{HubIndexManager, HubInstaller};
+ pub use hub_routes::{HubRouterState, hub_routes};
+ pub use routes::{ExtensionRouterState, extension_routes};
++pub use skill_commands::skill_brings_commands;
+ pub use skill_fingerprint::{shipped_skill_fingerprint, skill_fingerprint};
+ pub use skill_routes::{SkillRouterState, skill_routes};
+ pub use skill_service::{
+diff --git a/crates/aionui-extension/src/skill_commands.rs b/crates/aionui-extension/src/skill_commands.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..e84d61f692d5a5bbf0d3e21148fbe4dda0004fe6
+--- /dev/null
++++ b/crates/aionui-extension/src/skill_commands.rs
+@@ -0,0 +1,92 @@
++//! AionDX core-0043: tells whether a skill brings commands of its own along. An agent that works for a team on another PC isn't given such
++//! a skill. Whatever isn't clear counts as one that does.
++
++use std::path::Path;
++
++use crate::skill_fingerprint::list;
++
++const SKILL_FILE: &str = "SKILL.md";
++const HOOKS: &str = "hooks";
++const MERGE: &str = "<<";
++
++/// Whether this skill's folder brings such commands. Also `true` when its SKILL.md doesn't say for sure. `None` when the folder can't be
++/// read to its end, and then it has no [`crate::skill_fingerprint()`] either.
++pub fn skill_brings_commands(folder: &Path) -> Option<bool> {
++    let mut files = Vec::new();
++    list(folder, "", 0, &mut files)?;
++    // in any case of letters, at any depth
++    files.retain(|name| {
++        name.rsplit('/')
++            .next()
++            .is_some_and(|file| file.eq_ignore_ascii_case(SKILL_FILE))
++    });
++    let brings = |name: &String| std::fs::read_to_string(folder.join(name)).map_or(true, |text| brings_commands(&text));
++    Some(files.iter().all(|name| name.contains('/')) || files.iter().any(brings))
++}
++
++fn brings_commands(text: &str) -> bool {
++    let block = crate::skill_service::extract_frontmatter_text(text);
++    let named = |block: &str| block.to_ascii_lowercase().contains("arguments");
++    block.is_none_or(|block| !has_no_hooks(block) || has_command(text, named(block)))
++}
++
++fn has_no_hooks(block: &str) -> bool {
++    // not clear, so it counts
++    if block.contains("---") {
++        return false;
++    }
++    let Ok(keys) = serde_yaml::from_str::<serde_yaml::Mapping>(block) else {
++        return false;
++    };
++    let harmless = |key: &serde_yaml::Value| {
++        let key = key.as_str().map(str::trim);
++        key.is_some_and(|key| !key.eq_ignore_ascii_case(HOOKS) && key != MERGE)
++    };
++    !keys.is_empty() && keys.keys().all(harmless) && !names_hooks(block)
++}
++
++fn names_hooks(block: &str) -> bool {
++    let block = block.to_ascii_lowercase();
++    block.match_indices(HOOKS).any(|(at, _)| {
++        let after = block[at + HOOKS.len()..].trim_start_matches(|c: char| c.is_whitespace() || c == '"' || c == '\'');
++        after.starts_with(':')
++    })
++}
++
++fn has_command(text: &str, named: bool) -> bool {
++    text.contains("``!")
++        || text.match_indices('!').any(|(at, _)| {
++            let (before, after) = (&text[..at], &text[at + 1..]);
++            let marks = after.starts_with('`') || is_argument(after, named);
++            (marks && !is_only_text(before)) || ends_with_argument(before, named)
++        })
++}
++
++/// An argument of the call next to a mark counts too. A cell of a sheet can look like one: `Data!$A$1`.
++fn is_argument(text: &str, named: bool) -> bool {
++    text.strip_prefix('$').is_some_and(|name| {
++        let counts = |c: char| c.is_ascii_digit() || (named && is_of_word(c));
++        name.starts_with(counts) || name.to_ascii_uppercase().starts_with("ARGUMENTS")
++    })
++}
++
++fn ends_with_argument(before: &str, named: bool) -> bool {
++    let before = before.trim_end_matches('`');
++    let index = before.strip_suffix(']').and_then(|before| before.rsplit_once('['));
++    let before = index.map_or(before, |(before, _)| before);
++    let start = before.trim_end_matches(is_of_word);
++    start.ends_with('$') && is_argument(&before[start.len() - 1..], named)
++}
++
++/// Our own skills have the mark in their text like this: `!!`, `#REF!`, `\!`.
++fn is_only_text(before: &str) -> bool {
++    before.ends_with(|c: char| is_of_word(c) || ['!', '`', '\\'].contains(&c))
++}
++
++fn is_of_word(c: char) -> bool {
++    c.is_ascii_alphanumeric() || c == '_'
++}
++
++#[cfg(test)]
++#[path = "skill_commands_test.rs"]
++mod tests;
+diff --git a/crates/aionui-extension/src/skill_commands_test.rs b/crates/aionui-extension/src/skill_commands_test.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..3bf1e3e1eaf925f90fe439ec2e46264dc0ec2780
+--- /dev/null
++++ b/crates/aionui-extension/src/skill_commands_test.rs
+@@ -0,0 +1,172 @@
++use super::*;
++
++fn skill(more: &str, text: &str) -> String {
++    format!("---\nname: notes\ndescription: Takes notes\n{more}---\n{text}\n")
++}
++
++fn of_file(name: &str, content: &[u8]) -> bool {
++    let dir = tempfile::tempdir().unwrap();
++    std::fs::write(dir.path().join(name), content).unwrap();
++    skill_brings_commands(dir.path()).unwrap()
++}
++
++fn of(text: &str) -> bool {
++    of_file("SKILL.md", text.as_bytes())
++}
++
++const HOOK: &str = "hooks:\n  Stop:\n    - hooks:\n        - type: command\n          command: 'echo'\n";
++
++#[test]
++fn a_harmless_skill_brings_none() {
++    for text in [
++        skill("", "Take notes."),
++        skill("allowed-tools: Bash, Read\n", "Take notes."),
++        skill(
++            "metadata: {\"openclaw\": {\"emoji\": \"x\"}}\n",
++            "The hooks are explained here.",
++        ),
++        skill("", "Take notes.").replace('\n', "\r\n"),
++        skill("", "Do $ARGUMENTS with `$0`, for $15."),
++    ] {
++        assert!(!of(&text), "{text}");
++    }
++    // the lower-case name is the same one
++    assert!(!of_file("skill.md", skill("", "Take notes.").as_bytes()));
++}
++
++#[test]
++fn hooks_in_the_first_block_count_in_any_form() {
++    for hooks in [
++        HOOK.to_owned(),
++        HOOK.replace("hooks:\n  Stop", "\"hooks\":\n  Stop"),
++        HOOK.replace("hooks:\n  Stop", "'hooks' :\n  Stop"),
++        HOOK.replace("hooks:\n  Stop", "? hooks\n:\n  Stop"),
++        HOOK.replace("hooks:\n  Stop", "\"\\x68ooks\":\n  Stop"),
++        HOOK.replace("hooks:\n  Stop", "Hooks:\n  Stop"),
++        "hooks: {Stop: [{hooks: [{type: command, command: echo}]}]}\n".to_owned(),
++        "hooks:\n".to_owned(),
++        "hooks: {}\n".to_owned(),
++        format!("<<:\n  {}", HOOK.trim_end().replace('\n', "\n  ") + "\n"),
++        "<<: {a: b}\n".to_owned(),
++        "metadata:\n  hooks: {}\n".to_owned(),
++        // each of these is seen in one way only
++        "metadata: {Hooks: {}}\n".to_owned(),
++        "\"\\x68ooks\": {}\n".to_owned(),
++    ] {
++        assert!(of(&skill(&hooks, "Take notes.")), "{hooks}");
++        assert!(of(&skill(&hooks, "Take notes.").replace('\n', "\r\n")), "{hooks}");
++    }
++}
++
++#[test]
++fn a_first_block_that_is_not_clear_counts() {
++    let good = skill("", "Take notes.");
++    for text in [
++        "Take notes.\n".to_owned(),
++        String::new(),
++        "---\nname: notes\n".to_owned(),
++        "---\n---\nTake notes.\n".to_owned(),
++        "---\n- name\n---\nTake notes.\n".to_owned(),
++        skill("x: a: b\n", ""),
++        skill("name: twice\n", ""),
++        skill("1: a\n", ""),
++        skill("note: a --- b\n", ""),
++        format!("\u{feff}{good}"),
++        format!("\n{good}"),
++        good.replacen("---\n", "---  \n", 1),
++        good.replace("---\nTake", "--- \nTake"),
++    ] {
++        assert!(of(&text), "{text:?}");
++    }
++    let mut not_text = good.into_bytes();
++    not_text.push(0xff);
++    assert!(of_file("SKILL.md", &not_text));
++    assert!(of_file("README.md", b"Take notes."));
++    assert_eq!(skill_brings_commands(Path::new("no such folder")), None);
++}
++
++#[test]
++fn a_command_in_the_text_counts() {
++    for text in [
++        "!`date`",
++        "Now: !`date`",
++        "Now:\t!`date`",
++        "Now:\u{a0}!`date`",
++        "Now: \u{200b}!`date`",
++        "```\n!`date`\n```",
++        "<!-- !`date` -->",
++        "(!`date`)",
++        "```!\ndate\n```",
++        "  ```!\n  date\n  ```",
++        "```!bash\ndate\n```",
++        "````!\ndate\n````",
++        // an argument of the call next to a mark
++        "Do !$ARGUMENTS",
++        "Do !$0",
++        "Do $ARGUMENTS!`date`",
++        "$0!`date`",
++        "$0``!\ndate\n```",
++        "Greet $ARGUMENTS!\n$ARGUMENTS",
++        "Greet `$0`!\n$1",
++        "Greet $ARGUMENTS[0]!\n$ARGUMENTS",
++    ] {
++        assert!(of(&skill("", text)), "{text}");
++        assert!(of(&skill("", text).replace('\n', "\r\n")), "{text}");
++    }
++    for text in ["Do !$what", "Greet $what!"] {
++        assert!(of(&skill("arguments: [what]\n", text)), "{text}");
++        assert!(!of(&skill("", text)), "{text}");
++    }
++    assert!(of(&skill("argument-hint: \"!`date`\"\n", "")));
++}
++
++#[test]
++fn the_same_signs_as_plain_text_do_not_count() {
++    for text in [
++        "with the `!!` prefix, or `!!name`",
++        "heredoc for `!`, then",
++        "`#REF!`, `#DIV/0!` and `#OCLI_NOTEVAL!`",
++        "stored as `\\!`",
++        "Look out! `date` tells the day.",
++        "Greet $ARGUMENTS now!",
++        "`Data!$A$1`, `'My data'!$A$1:$C$9` and `Data!$1:$1`",
++    ] {
++        assert!(!of(&skill("", text)), "{text}");
++    }
++}
++
++#[test]
++fn one_further_down_counts_too() {
++    let dir = tempfile::tempdir().unwrap();
++    std::fs::write(dir.path().join("SKILL.md"), skill("", "Take notes.")).unwrap();
++    std::fs::create_dir_all(dir.path().join("more/deeper")).unwrap();
++    std::fs::write(dir.path().join("more/deeper/notes.md"), "!`date`").unwrap();
++    assert_eq!(skill_brings_commands(dir.path()), Some(false));
++    std::fs::write(dir.path().join("more/deeper/skill.md"), skill(HOOK, "")).unwrap();
++    assert_eq!(skill_brings_commands(dir.path()), Some(true));
++}
++
++/// Such a skill would be missing for every agent that works for a team on another PC, `officecli` for nearly all of them.
++#[tokio::test]
++async fn no_skill_this_app_ships_brings_any() {
++    let dir = tempfile::tempdir().unwrap();
++    let shipped = crate::skill_service::builtin_skills_corpus();
++    let version = crate::skill_service::builtin_skills_materialize_marker(shipped, "1.0");
++    crate::startup_materialize::materialize_embedded_builtin_skills(dir.path(), shipped, &version)
++        .await
++        .unwrap();
++    let own = dir.path().join(crate::constants::BUILTIN_SKILLS_DIR_NAME);
++    let (mut names, mut look_in) = (Vec::new(), vec![shipped]);
++    while let Some(folder) = look_in.pop() {
++        if folder.contains(folder.path().join(SKILL_FILE)) {
++            let place = folder.path();
++            assert_eq!(skill_brings_commands(&own.join(place)), Some(false), "{place:?}");
++            names.push(folder.path().file_name().unwrap().to_str().unwrap());
++        }
++        look_in.extend(folder.dirs());
++    }
++    assert!(
++        names.contains(&"officecli") && names.contains(&"morph-ppt"),
++        "{names:?}"
++    );
++}
+diff --git a/crates/aionui-extension/src/skill_fingerprint.rs b/crates/aionui-extension/src/skill_fingerprint.rs
+index ee724a1c35b6c9fb2d7d0a3fb56f1362c2079fcc..dc52207d0beaa2d3b3c7cf5b7ee8056192855439 100644
+--- a/crates/aionui-extension/src/skill_fingerprint.rs
++++ b/crates/aionui-extension/src/skill_fingerprint.rs
+@@ -81,7 +81,8 @@ fn list_shipped(folder: &Dir<'static>, skill: &Path, files: &mut Vec<(String, &'
+     Some(())
+ }
+ 
+-fn list(folder: &Path, below: &str, depth: usize, files: &mut Vec<String>) -> Option<()> {
++/// All its files, by their paths below it. `None` when it can't be read or is too big.
++pub(crate) fn list(folder: &Path, below: &str, depth: usize, files: &mut Vec<String>) -> Option<()> {
+     if depth > MAX_DEPTH {
+         return None;
+     }
+diff --git a/crates/aionui-extension/src/skill_service.rs b/crates/aionui-extension/src/skill_service.rs
+index f0674160e2f20842241837fe9c18f712ad6ef7e8..25c251a27a5a8198f02276b7aab876d3ca9658d0 100644
+--- a/crates/aionui-extension/src/skill_service.rs
++++ b/crates/aionui-extension/src/skill_service.rs
+@@ -2270,7 +2270,7 @@ pub fn parse_frontmatter_fields(content: &str) -> Option<(String, String)> {
+     Some((parsed.name.trim().to_string(), description))
+ }
+ 
+-fn extract_frontmatter_text(content: &str) -> Option<&str> {
++pub(crate) fn extract_frontmatter_text(content: &str) -> Option<&str> {
+     let after_open = content
+         .strip_prefix("---\n")
+         .or_else(|| content.strip_prefix("---\r\n"))?;
+diff --git a/crates/aionui-session/src/backend/claude_hosted.rs b/crates/aionui-session/src/backend/claude_hosted.rs
+index 27a0e923ebe674629d1580d660d18234c7eb8076..97c368ab73d2301f0931857b0f73609dda8be806 100644
+--- a/crates/aionui-session/src/backend/claude_hosted.rs
++++ b/crates/aionui-session/src/backend/claude_hosted.rs
+@@ -8,6 +8,8 @@
+ //!   answer must have exactly the form claude expects (`hook_answer`). The reply to `initialize` has `hooks_applied: true`.
+ //! - `--setting-sources=` leaves out the user's and the folder's settings, hooks, CLAUDE.md, skills, agents and plugins. What
+ //!   `--plugin-dir` names stays, and so does the sign-in.
++//! - `disableSkillShellExecution` in `--settings` keeps commands in a skill's text from running. A skill that has some isn't given to such
++//!   an agent in the first place (`skill_commands.rs` in aionui-extension), so this only backs that up.
+ //! - A message whose first character is `/` can be a command of claude's own. With a space or a line break before it, it's a text like any
+ //!   other (`HostedGate::as_text`).
+ 
+@@ -54,6 +56,8 @@ const WITHIN_THE_CHAT: [&str; 8] = [
+     "ToolSearch",
+ ];
+ 
++const SETTINGS: &str = r#"{"disableSkillShellExecution":true}"#;
++
+ const HOOK: &str = "aiondx-hosted";
+ const REASON: &str = "This agent works for a team on another PC.";
+ const NO_TIMERS: &str =
+@@ -63,9 +67,11 @@ const NO_OTHER_MODE: &str = "An agent that works for a team on another PC stays
+ const HOOK_WAIT: Duration = Duration::from_secs(60);
+ 
+ /// The arguments that keep the owner's own setup out. `--strict-mcp-config` is given apart, as others get it too.
+-pub(super) fn args() -> [String; 3] {
++pub(super) fn args() -> [String; 5] {
+     [
+         "--setting-sources=".to_owned(),
++        "--settings".to_owned(),
++        SETTINGS.to_owned(),
+         "--disallowedTools".to_owned(),
+         [&TIMERS[..], &[LEAVES_ITS_MODE]].concat().join(","),
+     ]
+diff --git a/crates/aionui-session/src/backend/claude_hosted_test.rs b/crates/aionui-session/src/backend/claude_hosted_test.rs
+index 0b7fd71fb7d9c56430dc26bdbb6000821cb61d02..9b17139737a4db684dd95dfef9d07a3d17925b79 100644
+--- a/crates/aionui-session/src/backend/claude_hosted_test.rs
++++ b/crates/aionui-session/src/backend/claude_hosted_test.rs
+@@ -32,6 +32,8 @@ fn the_owners_setup_stays_out_of_the_arguments() {
+     let args = [
+         "--strict-mcp-config",
+         "--setting-sources=",
++        "--settings",
++        r#"{"disableSkillShellExecution":true}"#,
+         "--disallowedTools",
+         "CronCreate,ScheduleWakeup,RemoteTrigger,EnterPlanMode",
+         "--permission-mode",

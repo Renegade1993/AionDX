@@ -37,6 +37,34 @@ const FRESH_MS = 6 * 3600000;
 const RETRY_MS = 30 * 60000;
 const RUNNING_MS = 2 * 60000;
 
+// The launcher's rule for whose address a sign-in may go to, word for word as in claude-account-router.js, which runs as a program and can't be
+// loaded from here (test-account-address.js compares the two).
+const SIGN_IN_VARS = ['CLAUDE_CODE_OAUTH_TOKEN', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_API_KEY', 'ANTHROPIC_BASE_URL', 'ANTHROPIC_PROFILE', 'ANTHROPIC_FEDERATION_RULE_ID',
+  'CLAUDE_CODE_USE_BEDROCK', 'CLAUDE_CODE_USE_MANTLE', 'CLAUDE_CODE_USE_VERTEX', 'CLAUDE_CODE_USE_FOUNDRY', 'CLAUDE_CODE_USE_ANTHROPIC_AWS', 'CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD'];
+/** Claude's variables under one spelling: Windows finds a variable in upper or lower case, a plain copy of the environment doesn't. */
+function claudeName(name) { return process.platform === 'win32' && /^(ANTHROPIC|CLAUDE)_/i.test(name) ? name.toUpperCase() : name; }
+function claudeNames(vars) { const out = {}; for (const k of Object.keys(vars)) out[claudeName(k)] = vars[k]; return out; }
+/** Whether these variables send Claude to somebody else than Anthropic: another address, a cloud provider, or an Anthropic profile (its file
+ *  can hold an address). An account's sign-in must not go there. Anthropic's own address is no other one. Nor is an address on this PC, a
+ *  helper program that passes the account's sign-in on, unless the variables bring a key for it: then it is a provider like any other. */
+function otherProvider(vars) {
+  const set = (name) => String(vars[name] == null ? '' : vars[name]).trim();
+  if (SIGN_IN_VARS.some((n) => /^CLAUDE_CODE_USE_/.test(n) && set(n) && !/^(0|false|no|off)$/i.test(set(n)))) return true;
+  if (set('ANTHROPIC_PROFILE') || set('ANTHROPIC_FEDERATION_RULE_ID')) return true;
+  if (!set('ANTHROPIC_BASE_URL')) return false;
+  let u;
+  try { u = new URL(set('ANTHROPIC_BASE_URL')); } catch { return true; }
+  if (u.protocol === 'https:' && u.hostname === 'api.anthropic.com' && !u.port) return false;
+  if (/^https?:$/.test(u.protocol) && /^(localhost|127\.\d+\.\d+\.\d+|\[::1\])$/.test(u.hostname)) return !!(set('ANTHROPIC_AUTH_TOKEN') || set('ANTHROPIC_API_KEY'));
+  return true;
+}
+/** Takes out all that belongs to another provider: addresses, keys, headers, switches, and its model names, which Anthropic doesn't know. */
+function dropProvider(env) {
+  for (const k of Object.keys(env)) {
+    if (SIGN_IN_VARS.indexOf(k) >= 0 || /^(ANTHROPIC_.+|CLAUDE_CODE_SKIP_.+_AUTH|CLAUDE_CODE_SUBAGENT_MODEL(_FORCE)?)$/.test(k)) delete env[k];
+  }
+}
+
 /** The newest Claude Code the router would run: the native build, else claude on PATH. */
 function findExe() {
   const native = path.join(os.homedir(), '.local', 'bin', 'claude.exe');
@@ -122,6 +150,8 @@ function writeAtomic(file, text) {
  */
 async function refresh(opts) {
   const dir = opts.configDir;
+  const env = claudeNames(opts.env || process.env);
+  if (otherProvider(env)) return { skipped: 'left as it is: another provider is named' };   // its models aren't the account's, and the sign-in isn't for it
   const stampFile = path.join(dir, STAMP);
   const stamp = readJson(stampFile) || {};
   const now = Date.now();
@@ -150,7 +180,6 @@ async function refresh(opts) {
     const cacheAge = (() => { const c = readJson(cacheDst) || {}; const t = Date.parse(c.cachedGrowthBookFeaturesAt || '') || Number(c.cachedGrowthBookFeaturesAt) || 0; return t ? Date.now() - t : Infinity; })();
     const work = path.join(scratch, 'work');
     fs.mkdirSync(work, { recursive: true });
-    const env = Object.assign({}, opts.env || process.env);
     delete env.AIONDX_CONVERSATION_ID; delete env.ANTHROPIC_API_KEY;
     env.CLAUDE_CONFIG_DIR = cfgDir;
     env.CLAUDE_SECURESTORAGE_CONFIG_DIR = dir;
@@ -209,7 +238,7 @@ function removeScratch(dir) {
   return false;
 }
 
-module.exports = { refresh, buildList, familyOf, askClaude, removeScratch, STAMP };
+module.exports = { refresh, buildList, familyOf, askClaude, removeScratch, claudeName, claudeNames, otherProvider, dropProvider, STAMP };
 
 if (require.main === module) {
   const a = process.argv.slice(2);

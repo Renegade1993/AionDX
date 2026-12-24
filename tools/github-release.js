@@ -37,6 +37,18 @@ if (!args.includes('--allow-unpushed')) {
   if (head !== remote) { console.error('github-release: HEAD ' + head.slice(0, 7) + ' is not what origin/main has (' + remote.slice(0, 7) + '); push first.'); process.exit(3); }
 }
 
+// A number nobody has decided yet (NEXT in WHATS_NEW.release) or a missing date is never published, whatever the notes say; nor are notes that
+// still name it. No option skips this.
+{
+  const ui = fs.readFileSync(path.join(__dirname, '..', 'patches', '0001-renderer-dx', 'aiondx-ui.js'), 'utf8');
+  const m = /var WHATS_NEW = \{\s*(?:\/\/[^\n]*\n\s*)*release: '([^']*)', date: '([^']*)'/.exec(ui);
+  const inNotes = /\b\d+\.\d+\.NEXT\b/.exec(fs.readFileSync(notesFile, 'utf8'));
+  if (!m || !/^\d+\.\d+\.\d+$/.test(m[1]) || !/^\d{4}-\d{2}-\d{2}$/.test(m[2]) || inNotes) {
+    console.error('github-release: the release has no number or date yet. WHATS_NEW says ' + (m ? "release '" + m[1] + "', date '" + m[2] + "'" : 'nothing readable') + (inNotes ? '; the notes say ' + inNotes[0] : '') + '.');
+    process.exit(4);
+  }
+}
+
 // Every new feature gets its pop-up for every user, until they press Got it (a rule since November 13th, 2026). Each top-level bullet under
 // "## New" in the notes (its bold name) must be an item of WHATS_NEW in the renderer, and WHATS_NEW.release must be this version. A bullet
 // that starts "For agents" is for agents, not a control a user sees, and is skipped. --no-whats-new skips the check (a release with no

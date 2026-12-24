@@ -42,5 +42,8 @@ the GitHub sign-in that git already has on the PC (Git Credential Manager), and 
 
 ## Notes
 
+- Inno Setup can't read paths of 260 characters or more. If the repository lies in a deep folder, the installer step of
+  `build-release.ps1` stops with "The system cannot find the path specified". Copy the staged app to a short path, compare
+  the copy file by file with SHA-256, and compile from there with `StageDir` in `installer\generated.iss` pointing to it.
 - Keep build output, installers and anything under `vendor\` out of commits (`.gitignore` has them).
 - A release note says what changed for the user, in plain words, and what was not tested.

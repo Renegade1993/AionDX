@@ -1,0 +1,527 @@
+diff --git a/crates/aionui-ai-agent/tests/antigravity_gate_integration.rs b/crates/aionui-ai-agent/tests/antigravity_gate_integration.rs
+index 32d432639391d37e730913ae0efc8ff303c45e4a..5b4074d7a1fd8f31f498fd2b9f75dbdb5e5ad9c8 100644
+--- a/crates/aionui-ai-agent/tests/antigravity_gate_integration.rs
++++ b/crates/aionui-ai-agent/tests/antigravity_gate_integration.rs
+@@ -339,11 +339,11 @@ async fn after_a_restart_the_gate_is_checked_anew_and_the_agents_events_say_why(
+     let pc = pc(Some(ADDRESS)).await;
+     let before = pc.start("a", Some("default")).await.unwrap();
+     send(&before).await.unwrap();
+-    before.cancel().await.unwrap();
+-    drop(before);
++    pc.agents.kill_and_wait("a", None).await;
+     std::fs::write(pc.file(), r#"{"lint":{"enabled":true}}"#).unwrap();
+ 
+     let after = pc.start("a", Some("default")).await.unwrap();
++    assert!(!after.is_same(&before), "built anew");
+     let mut events = after.subscribe();
+     let error = send(&after).await.unwrap_err();
+     let told = async {
+diff --git a/crates/aionui-app/src/commands/cmd_antigravity_hook.rs b/crates/aionui-app/src/commands/cmd_antigravity_hook.rs
+index cb63c1a16f506cd95f20b7f5bd7e9d4d1f10e516..869171c9327592e80301ab2911e4e28ba550e16e 100644
+--- a/crates/aionui-app/src/commands/cmd_antigravity_hook.rs
++++ b/crates/aionui-app/src/commands/cmd_antigravity_hook.rs
+@@ -9,20 +9,25 @@
+ //! payload, timeout) answers `deny`. The alternative — defaulting to allow —
+ //! would let an unapproved tool run whenever the bridge is unhealthy.
+ 
+-use std::process::ExitCode;
+ use std::time::Duration;
+ 
+ use aionui_api_types::{AntigravityHookConfig, AntigravityHookInput, AntigravityHookOutput};
+-use tokio::io::{AsyncReadExt, AsyncWriteExt};
++use aionui_session::{AGY_HOOK_TIMEOUT, PERMISSION_ANSWER_DEADLINE};
++use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+ 
+ use crate::commands::core_client::core_client_builder;
+ 
+-/// agy's own headless timeout is `--print-timeout` (default 5m). Stay well
+-/// under it so a wedged bridge surfaces as a denial rather than a stalled turn.
+-const CALLBACK_TIMEOUT: Duration = Duration::from_secs(240);
++/// AionDX core-0061: the time for the whole answer, from the first byte read on. agy ignores a hook that takes longer than
++/// [`AGY_HOOK_TIMEOUT`] and runs the tool, so our `deny` has to be out before. An unanswered card is answered by the core earlier still.
++const ANSWER_LIMIT: Duration = Duration::from_secs(25);
++const _: () = assert!(
++    PERMISSION_ANSWER_DEADLINE.as_secs() < ANSWER_LIMIT.as_secs()
++        && ANSWER_LIMIT.as_secs() < AGY_HOOK_TIMEOUT.as_secs()
++);
+ 
+-pub(crate) async fn run_antigravity_hook() -> ExitCode {
+-    let decision = decide().await;
++/// Ends the process itself: a read of stdin that was given up would keep the runtime, and with it agy, waiting.
++pub(crate) async fn run_antigravity_hook() -> ! {
++    let decision = decide_within(ANSWER_LIMIT, tokio::io::stdin(), Callback::from_env()).await;
+     let body = serde_json::to_string(&decision).unwrap_or_else(|_| {
+         // Serializing our own type cannot realistically fail, but agy MUST get
+         // parseable JSON or it will treat the hook as broken.
+@@ -31,12 +36,36 @@ pub(crate) async fn run_antigravity_hook() -> ExitCode {
+     let mut stdout = tokio::io::stdout();
+     let _ = stdout.write_all(body.as_bytes()).await;
+     let _ = stdout.flush().await;
+-    ExitCode::SUCCESS
++    std::process::exit(0)
+ }
+ 
+-async fn decide() -> AntigravityHookOutput {
++/// Where the core of this chat is, as agy's environment says.
++struct Callback {
++    base_url: Option<String>,
++    token: String,
++    conversation_id: Option<String>,
++}
++
++impl Callback {
++    fn from_env() -> Self {
++        let set = |name| std::env::var(name).ok().filter(|value| !value.trim().is_empty());
++        Self {
++            base_url: set(AntigravityHookConfig::ENV_BASE_URL),
++            token: std::env::var(AntigravityHookConfig::ENV_TOKEN).unwrap_or_default(),
++            conversation_id: set(AntigravityHookConfig::ENV_CONVERSATION_ID),
++        }
++    }
++}
++
++async fn decide_within(limit: Duration, request: impl AsyncRead + Unpin, callback: Callback) -> AntigravityHookOutput {
++    tokio::time::timeout(limit, decide(request, callback))
++        .await
++        .unwrap_or_else(|_| AntigravityHookOutput::deny("aionui did not answer in time"))
++}
++
++async fn decide(mut request: impl AsyncRead + Unpin, callback: Callback) -> AntigravityHookOutput {
+     let mut raw = String::new();
+-    if let Err(e) = tokio::io::stdin().read_to_string(&mut raw).await {
++    if let Err(e) = request.read_to_string(&mut raw).await {
+         return AntigravityHookOutput::deny(format!("aionui hook could not read the request: {e}"));
+     }
+     let input: AntigravityHookInput = match serde_json::from_str(&raw) {
+@@ -44,30 +73,23 @@ async fn decide() -> AntigravityHookOutput {
+         Err(e) => return AntigravityHookOutput::deny(format!("aionui hook could not parse the request: {e}")),
+     };
+ 
+-    let base_url = match std::env::var(AntigravityHookConfig::ENV_BASE_URL) {
+-        Ok(v) if !v.trim().is_empty() => v,
+-        _ => {
+-            return AntigravityHookOutput::deny("aionui hook is not configured (missing callback address)");
+-        }
++    let Some(base_url) = callback.base_url else {
++        return AntigravityHookOutput::deny("aionui hook is not configured (missing callback address)");
+     };
+-    let token = std::env::var(AntigravityHookConfig::ENV_TOKEN).unwrap_or_default();
+-    let conversation_id = std::env::var(AntigravityHookConfig::ENV_CONVERSATION_ID)
+-        .ok()
+-        .filter(|v| !v.trim().is_empty())
+-        .unwrap_or_else(|| input.conversation_id.clone());
++    let conversation_id = callback.conversation_id.unwrap_or(input.conversation_id);
+ 
+     let url = format!(
+         "{}/internal/antigravity-hook/{conversation_id}",
+         base_url.trim_end_matches('/')
+     );
+-    let client = match core_client_builder().timeout(CALLBACK_TIMEOUT).build() {
++    let client = match core_client_builder().build() {
+         Ok(c) => c,
+         Err(e) => return AntigravityHookOutput::deny(format!("aionui hook could not build its client: {e}")),
+     };
+ 
+     match client
+         .post(&url)
+-        .header(AntigravityHookConfig::TOKEN_HEADER, token)
++        .header(AntigravityHookConfig::TOKEN_HEADER, callback.token)
+         .body(raw)
+         .header("content-type", "application/json")
+         .send()
+@@ -78,8 +100,7 @@ async fn decide() -> AntigravityHookOutput {
+             let body = resp.text().await.unwrap_or_default();
+             decision_from_response(status, &body)
+         }
+-        // The user closed AionUi, the turn was cancelled, or nobody answered in
+-        // time. Denying is the only safe reading of "no answer".
++        // The user closed AionUi or the turn was cancelled. Denying is the only safe reading of "no answer".
+         Err(e) => AntigravityHookOutput::deny(format!("aionui did not answer: {e}")),
+     }
+ }
+@@ -122,15 +143,58 @@ mod tests {
+     use super::*;
+     use aionui_api_types::AntigravityHookDecision;
+ 
++    const REQUEST: &str = r#"{"conversationId":"agys-own","stepIdx":1,"toolCall":{"name":"run_command","args":{"CommandLine":"echo hi"}}}"#;
++
++    fn callback(base_url: Option<String>) -> Callback {
++        Callback {
++            base_url,
++            token: "made-up-token".into(),
++            conversation_id: Some("chat-1".into()),
++        }
++    }
++
+     #[tokio::test]
+     async fn unconfigured_bridge_denies_instead_of_allowing() {
+         // Safety property: a hook that cannot reach AionUi must never let the
+         // tool through.
+-        unsafe {
+-            std::env::remove_var(AntigravityHookConfig::ENV_BASE_URL);
+-        }
+-        let out = AntigravityHookOutput::deny("unconfigured");
+-        assert_eq!(out.decision, AntigravityHookDecision::Deny);
++        let out = decide_within(ANSWER_LIMIT, REQUEST.as_bytes(), callback(None)).await;
++        assert_eq!(
++            out,
++            AntigravityHookOutput::deny("aionui hook is not configured (missing callback address)")
++        );
++    }
++
++    /// core-0061: a core that hangs. agy would stop waiting and run the tool.
++    #[tokio::test]
++    async fn a_core_that_takes_the_call_and_never_answers_is_a_no_in_time() {
++        let hangs = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
++        let base_url = format!("http://{}", hangs.local_addr().unwrap());
++        let taken = tokio::spawn(async move {
++            let (mut call, _) = hangs.accept().await.unwrap();
++            let mut first = [0; 4];
++            call.read_exact(&mut first).await.unwrap();
++            (first, call)
++        });
++        let limit = Duration::from_millis(1500);
++        let asked = decide_within(limit, REQUEST.as_bytes(), callback(Some(base_url)));
++        let out = tokio::time::timeout(limit * 4, asked)
++            .await
++            .expect("it keeps its limit");
++        assert_eq!(out, AntigravityHookOutput::deny("aionui did not answer in time"));
++        assert_eq!(&taken.await.unwrap().0, b"POST", "the call had arrived");
++    }
++
++    #[tokio::test]
++    async fn a_request_that_never_ends_is_a_no_in_time() {
++        let (mut agy, request) = tokio::io::duplex(1024);
++        agy.write_all(REQUEST.as_bytes()).await.unwrap();
++        let limit = Duration::from_millis(200);
++        let asked = decide_within(limit, request, callback(Some("http://127.0.0.1:9".into())));
++        let out = tokio::time::timeout(limit * 20, asked)
++            .await
++            .expect("it keeps its limit");
++        assert_eq!(out, AntigravityHookOutput::deny("aionui did not answer in time"));
++        drop(agy);
+     }
+ 
+     /// The bug this split exists for: a refusal used to be reported as a parse
+diff --git a/crates/aionui-app/src/main.rs b/crates/aionui-app/src/main.rs
+index 0f531318abcd2617490acdcbae1440aa35df824c..35a4b2b3a8e6db60ccb137d69385bf5e205d1899 100644
+--- a/crates/aionui-app/src/main.rs
++++ b/crates/aionui-app/src/main.rs
+@@ -58,10 +58,16 @@ fn run_main() -> Result<ExitCode, MainError> {
+         unsafe { aionui_runtime::reach_this_pc_past_proxy() };
+     }
+ 
+-    // SAFETY: called before any worker thread exists (including the tokio
+-    // runtime constructed below). Rust 2024 requires `unsafe` for
+-    // `std::env::set_var` invoked inside `enhance_process_path`.
+-    let merged_path = unsafe { aionui_runtime::enhance_process_path() };
++    // AionDX core-0061: the approval hook starts no program, and agy waits only so long for it. On macOS and Linux this asks the login
++    // shell, which can take seconds.
++    let merged_path = if matches!(cli.command, Some(Command::AntigravityHook)) {
++        String::new()
++    } else {
++        // SAFETY: called before any worker thread exists (including the tokio
++        // runtime constructed below). Rust 2024 requires `unsafe` for
++        // `std::env::set_var` invoked inside `enhance_process_path`.
++        unsafe { aionui_runtime::enhance_process_path() }
++    };
+ 
+     let runtime = tokio::runtime::Builder::new_multi_thread()
+         .enable_all()
+@@ -103,7 +109,7 @@ async fn async_main(
+         Some(Command::Session(args)) => Ok(commands::run_session(args).await),
+         Some(Command::Conversation(args)) => Ok(commands::run_conversation(args).await),
+         Some(Command::Skills(args)) => Ok(commands::run_skills(args).await),
+-        Some(Command::AntigravityHook) => Ok(commands::run_antigravity_hook().await),
++        Some(Command::AntigravityHook) => commands::run_antigravity_hook().await,
+         Some(Command::McpTeamStdio) => Ok(commands::run_team_stdio().await),
+         Some(Command::McpMemberStdio) => Ok(commands::run_member_stdio().await),
+         Some(Command::Doctor) => Ok(commands::run_doctor(&cli, &merged_path).await?),
+diff --git a/crates/aionui-app/tests/antigravity_hook_cli_e2e.rs b/crates/aionui-app/tests/antigravity_hook_cli_e2e.rs
+index 1c1a650ec16fb609ad0190fa47cc210849386c06..4f9303dd7fbf80cd031646f560bdf54d05f0bef3 100644
+--- a/crates/aionui-app/tests/antigravity_hook_cli_e2e.rs
++++ b/crates/aionui-app/tests/antigravity_hook_cli_e2e.rs
+@@ -1,6 +1,7 @@
+ //! AionDX core-0061: `aioncore antigravity-hook` reaches the running AionDX on this PC, whatever proxy the user has set.
+ 
+ use std::process::{Command, Stdio};
++use std::time::{Duration, Instant};
+ 
+ use aionui_api_types::{AntigravityHookConfig, AntigravityHookDecision, AntigravityHookOutput};
+ use wiremock::matchers::{any, header, method, path};
+@@ -11,6 +12,11 @@ const REQUEST: &str =
+ 
+ /// Runs the real program the way agy runs it, with every way to name a proxy set to `proxy`.
+ async fn ask(base_url: String, proxy: String) -> AntigravityHookOutput {
++    ask_and(base_url, proxy, false).await
++}
++
++/// `stays_open`: the request is written, and its end never comes.
++async fn ask_and(base_url: String, proxy: String, stays_open: bool) -> AntigravityHookOutput {
+     let output = tokio::task::spawn_blocking(move || {
+         let mut command = Command::new(env!("CARGO_BIN_EXE_aioncore"));
+         command
+@@ -28,7 +34,9 @@ async fn ask(base_url: String, proxy: String) -> AntigravityHookOutput {
+             command.env(name, &proxy);
+         }
+         let mut child = command.spawn().unwrap();
+-        std::io::Write::write_all(&mut child.stdin.take().unwrap(), REQUEST.as_bytes()).unwrap();
++        let mut stdin = child.stdin.take().unwrap();
++        std::io::Write::write_all(&mut stdin, REQUEST.as_bytes()).unwrap();
++        let _open = stays_open.then_some(stdin);
+         child.wait_with_output().unwrap()
+     })
+     .await
+@@ -70,3 +78,27 @@ async fn a_hook_that_reaches_nobody_says_no() {
+     assert_eq!(answer.decision, AntigravityHookDecision::Deny);
+     assert!(answer.reason.unwrap().starts_with("aionui did not answer"));
+ }
++
++/// The real program with its real limit, so this takes 25 seconds. It has to be gone, not only to have answered: agy waits for its end, and
++/// runs the tool after 30.
++#[tokio::test(flavor = "multi_thread")]
++async fn a_hook_that_gets_no_answer_has_said_no_and_ended_before_agy_gives_up() {
++    let hangs = MockServer::start().await;
++    Mock::given(any())
++        .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(120)))
++        .mount(&hangs)
++        .await;
++    let nobody = "http://127.0.0.1:9".to_owned();
++    let began = Instant::now();
++
++    let (no_answer, no_end) = tokio::join!(
++        ask(hangs.uri(), nobody.clone()),
++        ask_and(hangs.uri(), nobody.clone(), true)
++    );
++
++    let took = began.elapsed();
++    assert!(took < aionui_session::AGY_HOOK_TIMEOUT, "{took:?}");
++    for answer in [no_answer, no_end] {
++        assert_eq!(answer, AntigravityHookOutput::deny("aionui did not answer in time"));
++    }
++}
+diff --git a/crates/aionui-session/src/backend/antigravity/conn.rs b/crates/aionui-session/src/backend/antigravity/conn.rs
+index 85f3694e4cb8525c1942bbb6981bc95f014fa7f2..ff88ab96d0cb3e0e06e01df2802bc42b02f4b0fd 100644
+--- a/crates/aionui-session/src/backend/antigravity/conn.rs
++++ b/crates/aionui-session/src/backend/antigravity/conn.rs
+@@ -92,7 +92,11 @@ fn store_models(models: &[ModelInfo]) {
+ /// (measured against 1.1.9: a hook that blocked for 180s saw the tool execute
+ /// at 29.5s / 30.0s while it was still blocked). Deciding before that keeps the
+ /// refusal ours; leaving it to agy would mean silent approval.
+-const PERMISSION_ANSWER_DEADLINE: std::time::Duration = std::time::Duration::from_secs(20);
++pub const PERMISSION_ANSWER_DEADLINE: std::time::Duration = std::time::Duration::from_secs(20);
++
++/// After this agy ignores a hook that hasn't answered and runs the tool: measured with 1.1.9, see above, and the documented default
++/// (<https://antigravity.google/docs/hooks>). Whatever answers for us has to be faster.
++pub const AGY_HOOK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+ 
+ /// Which text represents the turn's reply, given agy's terminal frame.
+ ///
+diff --git a/crates/aionui-session/src/backend/antigravity/gate.rs b/crates/aionui-session/src/backend/antigravity/gate.rs
+index d382af611ea1fc2cd3145d6f8ba95d85f0c2b7e2..526a16004b53f6fc60382e2929c9eebbab080beb 100644
+--- a/crates/aionui-session/src/backend/antigravity/gate.rs
++++ b/crates/aionui-session/src/backend/antigravity/gate.rs
+@@ -5,7 +5,9 @@
+ //! by the mode of the chat that calls.
+ //!
+ //! What agy does with the file is from Google's documentation (<https://antigravity.google/docs/hooks>): top-level names map to hooks,
+-//! `enabled` "defaults to true", and each hook runs a shell command.
++//! `enabled` "defaults to true", and each hook runs a shell command. It reads the
++//! folder it was started in "and each parent folder up to the root of its repository"
++//! (<https://antigravity.google/docs/customization-discovery/>).
+ 
+ use std::collections::{BTreeMap, BTreeSet};
+ use std::io::Write as _;
+@@ -19,6 +21,8 @@ const HOOKS_FILE: &str = "hooks.json";
+ const AGENTS_DIR: &str = ".agents";
+ /// Other names agy may take for the same folder. Nothing is ever written there.
+ const OTHER_AGENTS_DIRS: [&str; 3] = [".agent", "_agents", "_agent"];
++/// What makes a folder the root of a repository.
++const REPOSITORY_MARKERS: [&str; 2] = [".git", ".jj"];
+ 
+ /// How many names of other hooks the chat shows, and how much of each.
+ const SHOWN_NAMES: usize = 3;
+@@ -44,8 +48,11 @@ pub enum PermissionHookError {
+     OtherHooks { path: PathBuf, names: Vec<String> },
+ }
+ 
+-/// The file with its folder, `.agents/hooks.json`.
++/// The file with its folder, `.agents/hooks.json`. One above the chat's folder is given as `../.agents/hooks.json` and shown like that.
+ fn shown(path: &Path) -> String {
++    if path.starts_with("..") {
++        return path.to_string_lossy().into_owned();
++    }
+     let name = |path: Option<&Path>| {
+         path.and_then(Path::file_name)
+             .unwrap_or_default()
+@@ -123,20 +130,55 @@ pub fn ensure_permission_hook(workspace: &Path, body: &str) -> Result<(), Permis
+     none_switched_on(&path, &hooks)?;
+     for other in OTHER_AGENTS_DIRS {
+         let path = workspace.join(other).join(HOOKS_FILE);
+-        if let Some(text) = read(&path)? {
+-            let mut hooks = parse(&path, &text)?;
+-            // These files aren't written anew, so what's in there twice stays, and agy may take the other one.
+-            if serde_json::from_str::<NoRepeats>(plain(&text)).is_err() {
+-                return Err(PermissionHookError::NotReadable { path });
+-            }
+-            // The folder can be a link to `.agents`.
+-            hooks.retain(|name, hook| ours.get(name) != Some(hook));
+-            none_switched_on(&path, &hooks)?;
++        none_but_ours(&path, &path, &ours)?;
++    }
++    for (folder, up) in folders_above(workspace) {
++        for name in std::iter::once(AGENTS_DIR).chain(OTHER_AGENTS_DIRS) {
++            let named = PathBuf::from(format!("{up}{name}/{HOOKS_FILE}"));
++            none_but_ours(&folder.join(name).join(HOOKS_FILE), &named, &ours)?;
+         }
+     }
+     Ok(())
+ }
+ 
++/// A file that agy may read too, and that is never written here. `named`: how an error calls it.
++fn none_but_ours(path: &Path, named: &Path, ours: &Map<String, Value>) -> Result<(), PermissionHookError> {
++    let not_readable = |_| PermissionHookError::NotReadable { path: named.to_owned() };
++    let Some(text) = read(path).map_err(not_readable)? else {
++        return Ok(());
++    };
++    let mut hooks = parse(named, &text)?;
++    // It isn't written anew, so what's in there twice stays, and agy may take the other one.
++    if serde_json::from_str::<NoRepeats>(plain(&text)).is_err() {
++        return Err(PermissionHookError::NotReadable { path: named.to_owned() });
++    }
++    // The folder can be a link to `.agents`, and a chat in a folder above has the same entry there.
++    hooks.retain(|name, hook| ours.get(name) != Some(hook));
++    none_switched_on(named, &hooks)
++}
++
++/// The folders above `workspace` up to the root of its repository, each with the way there (`../`). In a repository within another one
++/// it's the outer root, as Google names its markers only as examples. A folder that is reached through a link has two ways up, and both count.
++fn folders_above(workspace: &Path) -> Vec<(PathBuf, String)> {
++    let is_root = |folder: &Path| REPOSITORY_MARKERS.iter().any(|marker| folder.join(marker).exists());
++    let mut above = Vec::new();
++    for start in [Some(workspace.to_owned()), std::fs::canonicalize(workspace).ok()]
++        .into_iter()
++        .flatten()
++    {
++        let levels = start.ancestors().enumerate();
++        let root = levels.clone().filter(|(_, folder)| is_root(folder)).last();
++        let root = root.map_or(0, |(level, _)| level);
++        above.extend(
++            levels
++                .skip(1)
++                .take(root)
++                .map(|(level, folder)| (folder.to_owned(), "../".repeat(level))),
++        );
++    }
++    above
++}
++
+ fn lock_of(workspace: &Path) -> Arc<Mutex<()>> {
+     static FOLDERS: Mutex<BTreeMap<PathBuf, Arc<Mutex<()>>>> = Mutex::new(BTreeMap::new());
+     let mut folders = FOLDERS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+@@ -407,6 +449,70 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn hooks_above_the_folder_count_up_to_the_root_of_the_repository() {
++        for marker in REPOSITORY_MARKERS {
++            let dir = tempfile::tempdir().unwrap();
++            let workspace = dir.path().join("repo/services/api");
++            std::fs::create_dir_all(&workspace).unwrap();
++            let place = |folder: &str, name: &str, hooks: &str| {
++                let path = dir.path().join(folder).join(name).join("hooks.json");
++                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
++                std::fs::write(&path, hooks).unwrap();
++                path
++            };
++            let ensure = || ensure_permission_hook(&workspace, BODY);
++            let on = r#"{"lint":{}}"#;
++
++            // no repository: agy looks in the chat's folder alone
++            let root = place("repo", ".agents", on);
++            assert_eq!(ensure(), Ok(()), "{marker}");
++
++            // A linked worktree has a file there and no folder.
++            std::fs::write(dir.path().join("repo").join(marker), "gitdir: elsewhere").unwrap();
++            let refused = |path: &str| {
++                let names = vec!["lint".into()];
++                Err(PermissionHookError::OtherHooks {
++                    path: path.into(),
++                    names,
++                })
++            };
++            std::fs::remove_dir_all(workspace.join(".agents")).unwrap();
++            let error = ensure();
++            assert_eq!(error, refused("../../.agents/hooks.json"), "{marker}");
++            assert!(
++                error
++                    .unwrap_err()
++                    .to_string()
++                    .contains("switched on in ../../.agents/hooks.json: \"lint\"")
++            );
++            assert_eq!(
++                content(&workspace.join(".agents/hooks.json")),
++                ours(),
++                "other chats still need ours"
++            );
++            assert_eq!(std::fs::read_to_string(&root).unwrap(), on, "left as it was");
++
++            // switched off, or a chat's of a folder above
++            for fine in [r#"{"lint":{"enabled":false}}"#, BODY] {
++                place("repo", ".agents", fine);
++                assert_eq!(ensure(), Ok(()), "{marker} {fine}");
++            }
++            let between = place("repo/services", "_agents", on);
++            assert_eq!(ensure(), refused("../_agents/hooks.json"), "{marker}");
++            std::fs::write(&between, "{").unwrap();
++            let path = "../_agents/hooks.json".into();
++            assert_eq!(ensure(), Err(PermissionHookError::NotReadable { path }), "{marker}");
++            std::fs::remove_file(between).unwrap();
++
++            // above the repository, until that folder is one too
++            place("", ".agents", on);
++            assert_eq!(ensure(), Ok(()), "{marker}");
++            std::fs::create_dir(dir.path().join(marker)).unwrap();
++            assert_eq!(ensure(), refused("../../../.agents/hooks.json"), "{marker}");
++        }
++    }
++
+     #[test]
+     fn the_users_own_hooks_are_named_when_switched_on() {
+         let home = tempfile::tempdir().unwrap();
+diff --git a/crates/aionui-session/src/backend/antigravity/mod.rs b/crates/aionui-session/src/backend/antigravity/mod.rs
+index 478090ed7761991091c1b0245baabae552cb6269..6327f9d7567a24a86892b0e7a2e3ded6bbc38ace 100644
+--- a/crates/aionui-session/src/backend/antigravity/mod.rs
++++ b/crates/aionui-session/src/backend/antigravity/mod.rs
+@@ -22,5 +22,6 @@ mod skills;
+ mod translate;
+ mod wire;
+ 
++pub use conn::{AGY_HOOK_TIMEOUT, PERMISSION_ANSWER_DEADLINE};
+ pub use conn::{AntigravityConnection, AntigravitySessionBackend, antigravity_capabilities};
+ pub use gate::{PermissionHookError, ensure_permission_hook, hooks_in_home, refusal_for_agents};
+diff --git a/crates/aionui-session/src/backend/mod.rs b/crates/aionui-session/src/backend/mod.rs
+index a7ea72c6d228a0cde67fd4ed335961be6de1b2f5..b7df974459909faf3f04acf5d8e7d9c345b25856 100644
+--- a/crates/aionui-session/src/backend/mod.rs
++++ b/crates/aionui-session/src/backend/mod.rs
+@@ -34,6 +34,7 @@ pub use antigravity::{
+     AntigravityConnection, AntigravitySessionBackend, PermissionHookError, antigravity_capabilities,
+     ensure_permission_hook, hooks_in_home, refusal_for_agents,
+ };
++pub use antigravity::{AGY_HOOK_TIMEOUT, PERMISSION_ANSWER_DEADLINE};
+ pub use claude_conn::{ClaudeConnection, ClaudeSessionBackend};
+ pub use claude_hosted::{HostedMember, start_env as claude_start_env};
+ pub use claude_timers::PendingTimers;
+diff --git a/crates/aionui-session/src/lib.rs b/crates/aionui-session/src/lib.rs
+index 8cadcb442cfdf4e840e054bcc7f38d4f61d20dc8..27c5e8459e353ffc5bf0812c19975444fdb465c5 100644
+--- a/crates/aionui-session/src/lib.rs
++++ b/crates/aionui-session/src/lib.rs
+@@ -52,6 +52,7 @@ pub use adapter::{AgentIo, ManagedProcessIo, is_valid_claude_permission_mode};
+ // 007 §C1 seam: the live Command/SessionSpec/etc. DUP-10 removed the legacy
+ // `command`/`session` modules that forced the `BackendCommand`/`BackendSessionSpec`
+ // aliases, so these are now exported under their plain names.
++pub use backend::{AGY_HOOK_TIMEOUT, PERMISSION_ANSWER_DEADLINE};
+ pub use backend::{
+     AcpConnection, AcpSessionBackend, Admission, AntigravityConnection, AntigravitySessionBackend,
+     BackendCapabilityDescriptor, BackendConnection, BackendError, CancelTarget, ClaudeConnection, ClaudeSessionBackend,

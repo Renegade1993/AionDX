@@ -1,0 +1,27 @@
+diff --git a/crates/aionui-common/src/file_names.rs b/crates/aionui-common/src/file_names.rs
+index 17ec3a95cc03b13afbaa12fdc5ab24c589668c40..499945775e49324ce2b7764aca50a583fa4dd4df 100644
+--- a/crates/aionui-common/src/file_names.rs
++++ b/crates/aionui-common/src/file_names.rs
+@@ -21,9 +21,9 @@ pub fn plain_child(dir: &Path, name: &str) -> Option<PathBuf> {
+ }
+ 
+ /// The same for the name of something that is stored already, to read it: older versions took more names than [`is_plain_file_name`], and
+-/// some work only on some systems. `None` when it leads out of `dir`.
++/// some work only on some systems. `None` when it leads out of `dir`, or is `dir` itself, as a name of dots and spaces is on Windows.
+ pub fn stored_child(dir: &Path, name: &str) -> Option<PathBuf> {
+-    let is_one_name = !name.is_empty() && !name.contains(['/', '\\', '\0']);
++    let is_one_name = !name.trim_matches(['.', ' ']).is_empty() && !name.contains(['/', '\\', '\0']);
+     is_one_name
+         .then(|| dir.join(name))
+         .filter(|path| is_directly_in(dir, path, name))
+@@ -101,7 +101,9 @@ mod tests {
+             let is_drive = cfg!(windows) && name.starts_with("a:");
+             assert_eq!(stored_child(dir, name), (!is_drive).then(|| dir.join(name)), "{name:?}");
+         }
+-        for name in ["", ".", "..", "a/b", "../a", "a\\b", "/a", "\\a", "C:/a", "a\0b"] {
++        for name in [
++            "", ".", "..", "...", " ", ". .", "a/b", "../a", "a\\b", "/a", "\\a", "C:/a", "a\0b",
++        ] {
+             assert_eq!(stored_child(dir, name), None, "{name:?}");
+         }
+     }

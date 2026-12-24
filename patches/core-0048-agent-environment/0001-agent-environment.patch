@@ -1,0 +1,1173 @@
+diff --git a/ARCHITECTURE.md b/ARCHITECTURE.md
+index aecfcc5e4bd2171e57e064f556a47749fc2c1b0f..b5dcc4e16aa4105cf44cc3b4292d66d893bd8efa 100644
+--- a/ARCHITECTURE.md
++++ b/ARCHITECTURE.md
+@@ -730,8 +730,10 @@ New subprocess spawn sites should go through
+ `aionui_runtime::Builder::agent(program)` (for long-running agent CLIs
+ whose stdio the caller owns) or `aionui_runtime::Builder::clean_cli(program)`
+ (for short-lived tools whose output we parse). Both set
+-`kill_on_drop(true)` and strip `NODE_OPTIONS`/`NODE_INSPECT`/`NODE_DEBUG`/
+-`CLAUDECODE` so debug-profile env doesn't leak into the child.
++`kill_on_drop(true)` and strip the names of `never_inherited`
++(`crates/aionui-runtime/src/core_env.rs`): the debug-profile env and the
++core's own secrets. A new secret of the core belongs on the `SECRETS` list
++there; the server also removes those from its own environment at its start.
+ `clean_cli` additionally pipes stdio and sets `NO_COLOR=1` + `TERM=dumb`
+ to keep ANSI codes out of captured output.
+ 
+diff --git a/ARCHITECTURE.zh-CN.md b/ARCHITECTURE.zh-CN.md
+index ec3ea41b4da1fb02383a8a14a2e3c5bbf64200d9..099b9a5edeac80db978f3641b891681bfdf5fe8d 100644
+--- a/ARCHITECTURE.zh-CN.md
++++ b/ARCHITECTURE.zh-CN.md
+@@ -725,8 +725,8 @@ PATH → 平台 fallback 目录（`~/.cargo/bin`、`~/.local/bin`、版本管理
+ `aionui_runtime::Builder::agent(program)`（长期运行的 Agent CLI，
+ 调用者拥有 stdio）或 `aionui_runtime::Builder::clean_cli(program)`
+ （短期工具，解析输出）创建。两者都设置 `kill_on_drop(true)`
+-并清除 `NODE_OPTIONS`/`NODE_INSPECT`/`NODE_DEBUG`/`CLAUDECODE`
+-防止调试环境泄露到子进程。`clean_cli` 额外设置管道 stdio
++并清除 `never_inherited`（`crates/aionui-runtime/src/core_env.rs`）
++中的变量，防止调试环境和核心自身的密钥泄露到子进程；核心新增的密钥应加入该文件的 `SECRETS` 列表，服务器启动时也会从自身环境中移除它们。`clean_cli` 额外设置管道 stdio
+ 和 `NO_COLOR=1` + `TERM=dumb` 以避免 ANSI 码干扰输出解析。
+ 
+ 禁止使用原始 `tokio::process::Command` 手动实现这些行为——
+diff --git a/crates/aionui-ai-agent/src/terminal.rs b/crates/aionui-ai-agent/src/terminal.rs
+index dd6517cefe571268d4b4d7385ea9090f0bfc5c93..9cc2887bdc6b0eab62cd3ad5c0494d7df328f088 100644
+--- a/crates/aionui-ai-agent/src/terminal.rs
++++ b/crates/aionui-ai-agent/src/terminal.rs
+@@ -409,6 +409,48 @@ mod tests {
+         assert!(snap.exit.is_some());
+     }
+ 
++    /// AionDX core-0048: the core is started with secrets of its own.
++    #[tokio::test]
++    async fn a_terminal_finds_no_secret_of_the_core() {
++        const CHILD: &str = "AIONUI_TEST_TERMINAL_CHILD";
++        const SECRETS: [&str; 3] = ["AIONCORE_BOOTSTRAP_SECRET", "JWT_SECRET", "AIONUI_ENCRYPTION_SECRET"];
++        const VALUE: &str = "made-up-4b1d";
++        if std::env::var_os(CHILD).is_none() {
++            let output = std::process::Command::new(std::env::current_exe().unwrap())
++                .args([
++                    "--exact",
++                    "terminal::tests::a_terminal_finds_no_secret_of_the_core",
++                    "--nocapture",
++                ])
++                .env(CHILD, "1")
++                .envs(SECRETS.map(|name| (name, VALUE)))
++                .output()
++                .unwrap();
++            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
++            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
++            return;
++        }
++
++        let reg = TerminalRegistry::new("conv-t", None);
++        let print = if cfg!(windows) {
++            "set & echo all_printed"
++        } else {
++            "env; echo all_printed"
++        };
++        let id = reg.create(params(print, &[])).await.unwrap();
++        reg.wait_for_exit(&id).await.unwrap();
++        let printed = wait_for_output_contains(&reg, &id, "all_printed").await.output;
++        assert!(printed.contains(CHILD) && printed.contains("all_printed"));
++        // Only the names: the rest of it is the environment of whoever runs the tests.
++        let names: Vec<_> = printed.lines().filter_map(|line| line.split_once('=')).collect();
++        let found: Vec<_> = SECRETS
++            .into_iter()
++            .filter(|secret| names.iter().any(|(name, _)| name.eq_ignore_ascii_case(secret)))
++            .collect();
++        assert_eq!(found, Vec::<&str>::new());
++        assert!(!printed.contains(VALUE));
++    }
++
+     #[tokio::test]
+     async fn output_byte_limit_truncates_from_front() {
+         let reg = TerminalRegistry::new("conv-t", None);
+diff --git a/crates/aionui-app/src/bootstrap/environment.rs b/crates/aionui-app/src/bootstrap/environment.rs
+index 3cb50837694ec8cc1bfe82c28c521528bbb49849..d3b87498771aef5024248b4661ccab8c470415da 100644
+--- a/crates/aionui-app/src/bootstrap/environment.rs
++++ b/crates/aionui-app/src/bootstrap/environment.rs
+@@ -6,7 +6,7 @@ use tracing::{info, warn};
+ 
+ use aionui_app::{AppConfig, IdentityMode};
+ use aionui_db::Database;
+-use aionui_runtime::ShellProbeStatus;
++use aionui_runtime::{CoreSecrets, ShellProbeStatus};
+ 
+ use crate::cli::Cli;
+ 
+@@ -26,7 +26,11 @@ pub struct ServerEnvironment {
+ ///
+ /// Cheap, synchronous, no IO beyond creating the log directory.
+ /// All subcommands that need logging and config should call this first.
+-pub fn init_environment(cli: &Cli, merged_path: &str) -> Result<ServerEnvironment, BootstrapError> {
++pub fn init_environment(
++    cli: &Cli,
++    merged_path: &str,
++    secrets: CoreSecrets,
++) -> Result<ServerEnvironment, BootstrapError> {
+     // A custom --log-dir that cannot be created must not permanently brick
+     // bootstrap (AIONUI-231): init_tracing falls back to the default dir.
+     let default_log_dir = cli.data_dir.join("logs");
+@@ -70,9 +74,7 @@ pub fn init_environment(cli: &Cli, merged_path: &str) -> Result<ServerEnvironmen
+     if cli.local {
+         identity_mode = IdentityMode::Local;
+     }
+-    let bootstrap_secret = std::env::var("AIONCORE_BOOTSTRAP_SECRET")
+-        .ok()
+-        .filter(|secret| !secret.is_empty());
++    let bootstrap_secret = secrets.bootstrap.filter(|secret| !secret.is_empty());
+     validate_identity_environment(identity_mode, bootstrap_secret.as_deref())?;
+ 
+     let config = AppConfig {
+@@ -84,6 +86,8 @@ pub fn init_environment(cli: &Cli, merged_path: &str) -> Result<ServerEnvironmen
+         local: cli.local || identity_mode.is_local(),
+         identity_mode,
+         bootstrap_secret,
++        jwt_secret: secrets.jwt,
++        encryption_secret: secrets.encryption,
+         dump_prompts: cli.dump_prompts,
+         recover_corrupted_database: cli.recover_corrupted_database,
+     };
+diff --git a/crates/aionui-app/src/config.rs b/crates/aionui-app/src/config.rs
+index e4bf9edf2541e732c5c20cfef807d4b10affac72..a1d7e3696f66e9dc6ad3e0901777fd853d394214 100644
+--- a/crates/aionui-app/src/config.rs
++++ b/crates/aionui-app/src/config.rs
+@@ -26,7 +26,9 @@ impl IdentityMode {
+ }
+ 
+ /// Application configuration parsed from CLI arguments.
+-#[derive(Debug, Clone)]
++///
++/// It has no `Debug`, because it holds the server's secrets and a printed one would end up in a log.
++#[derive(Clone)]
+ pub struct AppConfig {
+     pub host: String,
+     pub port: u16,
+@@ -37,6 +39,10 @@ pub struct AppConfig {
+     pub local: bool,
+     pub identity_mode: IdentityMode,
+     pub bootstrap_secret: Option<String>,
++    /// AionDX core-0048: `JWT_SECRET` and `AIONUI_ENCRYPTION_SECRET` as the server was started with them. Its environment no
++    /// longer has them when the services are built.
++    pub jwt_secret: Option<String>,
++    pub encryption_secret: Option<String>,
+     /// Dump prompt diagnostics under `data_dir/prompt-dumps`.
+     pub dump_prompts: bool,
+     /// Explicitly authorize backup and rebuild for corruption-like local databases.
+@@ -111,6 +117,8 @@ impl Default for AppConfig {
+             local: false,
+             identity_mode: IdentityMode::WebUi,
+             bootstrap_secret: None,
++            jwt_secret: None,
++            encryption_secret: None,
+             dump_prompts: false,
+             recover_corrupted_database: false,
+         }
+diff --git a/crates/aionui-app/src/main.rs b/crates/aionui-app/src/main.rs
+index ae3fc72a235a937afc701c28939c9ef6126f051f..8842e39f42586fd9d5b29239782dc58d33a5e662 100644
+--- a/crates/aionui-app/src/main.rs
++++ b/crates/aionui-app/src/main.rs
+@@ -29,6 +29,14 @@ fn main() -> ExitCode {
+ fn run_main() -> Result<ExitCode, MainError> {
+     let cli = Cli::parse();
+ 
++    // AionDX core-0048: the server takes its secrets out of its environment before it starts anything, the login shell below
++    // included. A subcommand keeps its own, because `secret` reads them later.
++    let secrets = match cli.command {
++        // SAFETY: no other thread exists yet.
++        None => unsafe { aionui_runtime::CoreSecrets::take() },
++        Some(_) => aionui_runtime::CoreSecrets::default(),
++    };
++
+     // mcp-* subcommands route into short-lived stdio helpers that live entirely
+     // outside the main HTTP server. They share the global flags so clap can
+     // parse a uniform CLI, but bypass `aionui_runtime::init` (which would
+@@ -53,7 +61,7 @@ fn run_main() -> Result<ExitCode, MainError> {
+         .enable_all()
+         .build()
+         .map_err(|error| runtime_init_error_for_command(&cli.command, error))?;
+-    runtime.block_on(async_main(merged_path, cli))
++    runtime.block_on(async_main(merged_path, cli, secrets))
+ }
+ 
+ fn runtime_init_error_for_command(command: &Option<Command>, error: std::io::Error) -> MainError {
+@@ -75,7 +83,11 @@ fn runtime_init_error_for_command(command: &Option<Command>, error: std::io::Err
+     ))
+ }
+ 
+-async fn async_main(merged_path: String, cli: Cli) -> Result<ExitCode, MainError> {
++async fn async_main(
++    merged_path: String,
++    cli: Cli,
++    secrets: aionui_runtime::CoreSecrets,
++) -> Result<ExitCode, MainError> {
+     // MCP stdio helpers must not touch the database, logging setup, or `AppServices`.
+     match cli.command {
+         Some(Command::Capabilities) => Ok(commands::run_capabilities()),
+@@ -92,7 +104,7 @@ async fn async_main(merged_path: String, cli: Cli) -> Result<ExitCode, MainError
+         Some(Command::Secret(ref args)) => Ok(commands::run_secret(&cli, args).await?),
+         Some(Command::PrepareManagedResources(args)) => Ok(commands::run_prepare_managed_resources(args).await?),
+         None => {
+-            let mut env = bootstrap::init_environment(&cli, &merged_path)?;
++            let mut env = bootstrap::init_environment(&cli, &merged_path, secrets)?;
+ 
+             // Acquire the data-dir process-level guard before binding a port or
+             // touching the DB, so a second aioncore yields structurally rather
+diff --git a/crates/aionui-app/src/services.rs b/crates/aionui-app/src/services.rs
+index 098eb844dc98229cef451616b082b44944b611ff..0e60aae1fb4ef5a71dd7c3ab3b99ee4497fb7ca9 100644
+--- a/crates/aionui-app/src/services.rs
++++ b/crates/aionui-app/src/services.rs
+@@ -188,7 +188,8 @@ impl AppServices {
+         // `resolve_jwt_secret` treats an empty value from either source as absent
+         // (an empty string is never a usable secret), so both are passed through
+         // raw — the empty-handling invariant lives in one place.
+-        let env_secret = std::env::var("JWT_SECRET").ok();
++        // AionDX core-0048: the value of the env var comes in the config; the environment no longer has it.
++        let env_secret = config.jwt_secret.as_deref();
+         let system_user = user_repo
+             .get_system_user()
+             .await
+@@ -196,7 +197,7 @@ impl AppServices {
+ 
+         let db_secret = system_user.as_ref().and_then(|u| u.jwt_secret.as_deref());
+ 
+-        let (secret, is_new) = resolve_jwt_secret(env_secret.as_deref(), db_secret);
++        let (secret, is_new) = resolve_jwt_secret(env_secret, db_secret);
+ 
+         // Defense-in-depth for the encryption key: generating a NEW secret is
+         // only legitimate on a genuinely fresh install. If the read path
+@@ -244,10 +245,10 @@ impl AppServices {
+         // decryption regression. The ELECTRON-3T0 guard above already refuses to
+         // proceed on the one dangerous state (fresh-generated signing secret
+         // masking an existing-but-unreadable row).
+-        let env_encryption_secret = std::env::var("AIONUI_ENCRYPTION_SECRET").ok();
++        let env_encryption_secret = config.encryption_secret.as_deref();
+         let db_encryption_secret = system_user.as_ref().and_then(|u| u.encryption_secret.as_deref());
+         let (encryption_secret, encryption_is_new) =
+-            resolve_encryption_secret(env_encryption_secret.as_deref(), db_encryption_secret, &secret);
++            resolve_encryption_secret(env_encryption_secret, db_encryption_secret, &secret);
+ 
+         // Persist a seeded/generated encryption secret so it survives restarts
+         // and stays stable when the signing secret later rotates. Only persist
+@@ -627,6 +628,26 @@ mod tests {
+         services.database.close().await;
+     }
+ 
++    /// AionDX core-0048: they used to be read from the environment here.
++    #[tokio::test]
++    async fn the_secrets_in_the_config_are_used_and_not_stored() {
++        let db = aionui_db::init_database_memory().await.unwrap();
++        let config = AppConfig {
++            jwt_secret: Some("made-up-jwt".to_string()),
++            encryption_secret: Some("made-up-encryption".to_string()),
++            ..Default::default()
++        };
++        let services = AppServices::from_config(db, &config).await.unwrap();
++
++        let token = services.jwt_service.sign("test_user", "testuser").unwrap();
++        JwtService::new("made-up-jwt".to_string()).verify(&token).unwrap();
++        assert_eq!(services.encryption_secret_raw, "made-up-encryption");
++        let system_user = services.user_repo.get_system_user().await.unwrap().unwrap();
++        assert_eq!((system_user.jwt_secret, system_user.encryption_secret), (None, None));
++
++        services.database.close().await;
++    }
++
+     #[tokio::test]
+     async fn test_app_services_uses_supplied_app_version() {
+         let db = aionui_db::init_database_memory().await.unwrap();
+diff --git a/crates/aionui-app/tests/child_environment_e2e.rs b/crates/aionui-app/tests/child_environment_e2e.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..1b5d16813b428423d893116c9389fae90f217f0b
+--- /dev/null
++++ b/crates/aionui-app/tests/child_environment_e2e.rs
+@@ -0,0 +1,571 @@
++//! AionDX core-0048: the server is started with secrets of its own, and no process that it starts may find them.
++//!
++//! Runs the real `aioncore` the way the desktop app does, signs in the way the app does, and starts agents, a scheduled job, an
++//! extension hook, MCP servers and connection tests through the API. The programs are scripts that write down what the test asks
++//! about in the environment they were given. Terminals have a test of their own in `aionui-ai-agent`.
++
++use std::collections::{BTreeMap, BTreeSet};
++use std::ffi::OsString;
++use std::path::{Path, PathBuf};
++use std::process::Stdio;
++use std::sync::{Arc, Mutex};
++use std::time::Duration;
++
++use aionui_db::{IAgentMetadataRepository, SqliteAgentMetadataRepository};
++use reqwest::{Method, StatusCode};
++use serde_json::{Value, json};
++use tokio::io::{AsyncRead, AsyncReadExt};
++use tokio::process::{Child, Command};
++use tokio::task::JoinHandle;
++use tokio::time::{Instant, sleep, timeout};
++
++const BOOTSTRAP: (&str, &str) = ("AIONCORE_BOOTSTRAP_SECRET", "made-up-bootstrap-5f1c");
++const JWT: (&str, &str) = ("JWT_SECRET", "made-up-jwt-83aa");
++const ENCRYPTION: (&str, &str) = ("AIONUI_ENCRYPTION_SECRET", "made-up-encryption-c07e");
++const SECRETS: [(&str, &str); 3] = [BOOTSTRAP, JWT, ENCRYPTION];
++/// Every child must have this one, so that a script that wrote nothing is not taken for a clean child.
++const ORDINARY: (&str, &str) = ("CHILD_TEST_ORDINARY", "ordinary-19d4");
++
++/// What the scripts write down. The rest of an agent's environment can hold what the tester's own account settings add.
++const WRITTEN: [&str; 7] = [
++    "made-up-",
++    BOOTSTRAP.0,
++    JWT.0,
++    ENCRYPTION.0,
++    ORDINARY.0,
++    "AIONUI_CONVERSATION_ID",
++    "AIONUI_RUNTIME_TOKEN",
++];
++
++const EXTERNAL_USER: &str = "desktop-user";
++const START: Duration = Duration::from_secs(120);
++
++/// The folders of one server, all of them in a temporary folder.
++struct Place {
++    root: tempfile::TempDir,
++}
++
++impl Place {
++    fn new() -> Self {
++        let place = Self {
++            root: tempfile::tempdir().unwrap(),
++        };
++        for dir in ["bin", "data", "dumps", "home", "logs", "tmp", "work"] {
++            std::fs::create_dir(place.dir(dir)).unwrap();
++        }
++        place
++    }
++
++    fn dir(&self, name: &str) -> PathBuf {
++        self.root.path().join(name)
++    }
++
++    /// A program that writes down its environment ([`WRITTEN`]) and ends. Each run gets a folder of its own.
++    fn script(&self, dir: &Path, name: &str) -> PathBuf {
++        let dumps = self.dir("dumps");
++        let dumps = dumps.display();
++        let (file, text) = if cfg!(windows) {
++            let patterns = WRITTEN.map(|text| format!("/c:{text}")).join(" ");
++            let text = format!(
++                "@echo off\r\n\
++                 :again\r\n\
++                 if not exist \"{dumps}\" exit /b 1\r\n\
++                 set \"DUMP={dumps}\\{name}-%RANDOM%%RANDOM%\"\r\n\
++                 md \"%DUMP%\" 2>nul || goto again\r\n\
++                 set | findstr /i {patterns} > \"%DUMP%\\env.part\"\r\n\
++                 ren \"%DUMP%\\env.part\" env.txt\r\n"
++            );
++            (format!("{name}.cmd"), text)
++        } else {
++            let patterns = WRITTEN.map(|text| format!("-e {text}")).join(" ");
++            let text = format!(
++                "#!/bin/sh\n\
++                 d=$(mktemp -d '{dumps}/{name}-XXXXXX') && env | grep -i {patterns} > \"$d/env.part\" && mv \"$d/env.part\" \"$d/env.txt\"\n"
++            );
++            (name.to_owned(), text)
++        };
++        let path = dir.join(file);
++        std::fs::write(&path, text).unwrap();
++        #[cfg(unix)]
++        {
++            use std::os::unix::fs::PermissionsExt;
++            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
++        }
++        path
++    }
++
++    fn dumps(&self) -> Vec<Dump> {
++        std::fs::read_dir(self.dir("dumps"))
++            .unwrap()
++            .filter_map(|entry| {
++                let path = entry.unwrap().path();
++                let text = std::fs::read(path.join("env.txt")).ok()?;
++                let name = path.file_name()?.to_string_lossy().into_owned();
++                Some(Dump {
++                    program: name.rsplit_once('-')?.0.to_owned(),
++                    text: String::from_utf8_lossy(&text).into_owned(),
++                })
++            })
++            .collect()
++    }
++
++    /// The server with this environment and nothing else of the one the tests run in.
++    fn server(&self, secrets: &[(&str, &str)]) -> Command {
++        let mut command = Command::new(env!("CARGO_BIN_EXE_aioncore"));
++        command
++            .args(["--host", "127.0.0.1", "--port", "0"])
++            .args(["--identity-mode", "aionpro", "--managed-resources-mode", "bundled"])
++            .arg("--data-dir")
++            .arg(self.dir("data"))
++            .arg("--log-dir")
++            .arg(self.dir("logs"))
++            .env_clear()
++            .envs(
++                [
++                    "SystemRoot",
++                    "SystemDrive",
++                    "windir",
++                    "ComSpec",
++                    "PATHEXT",
++                    "NUMBER_OF_PROCESSORS",
++                ]
++                .into_iter()
++                .filter_map(|name| Some((name, std::env::var_os(name)?))),
++            )
++            .env("PATH", self.search_path())
++            .envs(["HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA"].map(|name| (name, self.dir("home"))))
++            .envs(["TEMP", "TMP", "TMPDIR"].map(|name| (name, self.dir("tmp"))))
++            // Saves a custom agent without a first connection, which these scripts could not answer.
++            .env("AIONUI_BYPASS_PROBE", "1")
++            .env(ORDINARY.0, ORDINARY.1)
++            .envs(secrets.iter().copied())
++            .stdin(Stdio::null())
++            .stdout(Stdio::piped())
++            .stderr(Stdio::piped())
++            .kill_on_drop(true);
++        command
++    }
++
++    /// The scripts come first. On Windows the server adds folders of the tester's real profile at the end, so every agent it
++    /// knows needs a script ([`known_agents`]).
++    fn search_path(&self) -> OsString {
++        let mut dirs = vec![self.dir("bin")];
++        if let Some(system) = std::env::var_os("SystemRoot").map(PathBuf::from) {
++            dirs.extend([
++                system.join("System32"),
++                system.join(r"System32\WindowsPowerShell\v1.0"),
++                system,
++            ]);
++        } else {
++            dirs.extend(["/usr/bin", "/bin"].map(PathBuf::from));
++        }
++        std::env::join_paths(dirs).unwrap()
++    }
++
++    /// Where a secret was written down, apart from what the scripts wrote.
++    fn files_with_a_secret(&self) -> Vec<PathBuf> {
++        let mut found = vec![];
++        let mut dirs = vec![self.root.path().to_owned()];
++        while let Some(dir) = dirs.pop() {
++            for entry in std::fs::read_dir(&dir).unwrap() {
++                let path = entry.unwrap().path();
++                if path == self.dir("dumps") {
++                    continue;
++                }
++                if path.is_dir() {
++                    dirs.push(path);
++                } else if !secrets_in(&std::fs::read(&path).unwrap()).is_empty() {
++                    found.push(path);
++                }
++            }
++        }
++        found
++    }
++}
++
++/// The names of the secrets whose value is in there.
++fn secrets_in(bytes: &[u8]) -> BTreeSet<&'static str> {
++    SECRETS
++        .into_iter()
++        .filter(|(_, value)| bytes.windows(value.len()).any(|part| part == value.as_bytes()))
++        .map(|(name, _)| name)
++        .collect()
++}
++
++/// What one run of a script was given.
++struct Dump {
++    program: String,
++    text: String,
++}
++
++impl Dump {
++    fn value(&self, name: &str) -> Option<&str> {
++        self.text
++            .lines()
++            .filter_map(|line| line.split_once('='))
++            .find(|(key, _)| key.eq_ignore_ascii_case(name))
++            .map(|(_, value)| value.trim_end())
++    }
++
++    /// The secrets it found, by name or by value.
++    fn secrets(&self) -> BTreeSet<&'static str> {
++        let mut found = secrets_in(self.text.as_bytes());
++        found.extend(
++            SECRETS
++                .iter()
++                .map(|(name, _)| *name)
++                .filter(|name| self.value(name).is_some()),
++        );
++        found
++    }
++}
++
++struct Server {
++    process: Child,
++    /// All it printed.
++    printed: Arc<Mutex<Vec<u8>>>,
++    readers: Vec<JoinHandle<()>>,
++    base: String,
++    http: reqwest::Client,
++    token: String,
++}
++
++fn collect(mut stream: impl AsyncRead + Unpin + Send + 'static, printed: Arc<Mutex<Vec<u8>>>) -> JoinHandle<()> {
++    tokio::spawn(async move {
++        let mut buffer = [0; 4096];
++        while let Ok(read @ 1..) = stream.read(&mut buffer).await {
++            printed.lock().unwrap().extend_from_slice(&buffer[..read]);
++        }
++    })
++}
++
++/// Every program that the server knows as an agent. It asks each one it finds for its version when it starts.
++async fn known_agents() -> BTreeSet<String> {
++    let db = aionui_db::init_database_memory().await.unwrap();
++    let agents = SqliteAgentMetadataRepository::new(db.pool().clone());
++    let agents = agents.list_all().await.unwrap();
++    db.close().await;
++    let mut names = BTreeSet::new();
++    for agent in agents {
++        let info: Value = serde_json::from_str(agent.agent_source_info.as_deref().unwrap_or("null")).unwrap();
++        names.extend(agent.command);
++        names.extend(
++            ["binary_name", "bridge_binary"]
++                .iter()
++                .filter_map(|key| Some(info[key].as_str()?.to_owned())),
++        );
++    }
++    names
++}
++
++impl Server {
++    /// Starts it and signs in as the desktop app does.
++    async fn start(place: &Place) -> Self {
++        let mut process = place.server(&SECRETS).spawn().unwrap();
++        let printed = Arc::new(Mutex::new(vec![]));
++        let readers = vec![
++            collect(process.stdout.take().unwrap(), printed.clone()),
++            collect(process.stderr.take().unwrap(), printed.clone()),
++        ];
++
++        let until = Instant::now() + START;
++        let port = loop {
++            let so_far = String::from_utf8_lossy(&printed.lock().unwrap()).into_owned();
++            if so_far.lines().any(|line| line == "AIONCORE_READY") {
++                let listening = so_far
++                    .lines()
++                    .find_map(|line| line.strip_prefix("AIONCORE_LISTENING "))
++                    .unwrap();
++                break serde_json::from_str::<Value>(listening).unwrap()["port"]
++                    .as_u64()
++                    .unwrap();
++            }
++            let ended = process.try_wait().unwrap();
++            assert!(
++                ended.is_none() && Instant::now() < until,
++                "the server did not start ({ended:?}):\n{so_far}"
++            );
++            sleep(Duration::from_millis(50)).await;
++        };
++
++        let mut server = Self {
++            process,
++            printed,
++            readers,
++            base: format!("http://127.0.0.1:{port}"),
++            http: reqwest::Client::builder().no_proxy().build().unwrap(),
++            token: String::new(),
++        };
++        server.token = server.sign_in().await;
++        server
++    }
++
++    async fn sign_in(&self) -> String {
++        let user = format!("{}/api/auth/internal/external-users/{EXTERNAL_USER}", self.base);
++        let session = format!("{}/api/auth/internal/external-sessions", self.base);
++        let body = json!({"user_type": "aionpro", "external_user_id": EXTERNAL_USER});
++
++        for (secret, code) in [
++            (None, "BOOTSTRAP_SECRET_REQUIRED"),
++            (Some("made-up-wrong"), "INVALID_BOOTSTRAP_SECRET"),
++        ] {
++            let mut request = self.http.post(&session).json(&body);
++            if let Some(secret) = secret {
++                request = request.header("x-aioncore-bootstrap-secret", secret);
++            }
++            let response = request.send().await.unwrap();
++            assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
++            assert_eq!(response.json::<Value>().await.unwrap()["code"], code);
++        }
++
++        let response = self
++            .http
++            .put(user)
++            .header("x-aioncore-bootstrap-secret", BOOTSTRAP.1)
++            .json(&json!({"user_type": "aionpro", "username": "Desktop User"}))
++            .send()
++            .await
++            .unwrap();
++        assert_eq!(response.status(), StatusCode::OK);
++        let response = self
++            .http
++            .post(session)
++            .header("x-aioncore-bootstrap-secret", BOOTSTRAP.1)
++            .json(&body)
++            .send()
++            .await
++            .unwrap();
++        assert_eq!(response.status(), StatusCode::OK);
++        let token = response
++            .headers()
++            .get_all("set-cookie")
++            .iter()
++            .find_map(|cookie| cookie.to_str().ok()?.strip_prefix("aionui-session=")?.split(';').next())
++            .expect("a session cookie")
++            .to_owned();
++        aionui_auth::JwtService::new(JWT.1.to_owned())
++            .verify_access(&token)
++            .expect("signed with the secret from the environment");
++        token
++    }
++
++    async fn call(&self, method: Method, path: &str, body: Value) -> (StatusCode, Value) {
++        let response = self
++            .http
++            .request(method, format!("{}{path}", self.base))
++            .header(
++                "cookie",
++                format!("aionui-session={}; aionui-csrf-token=made-up-csrf", self.token),
++            )
++            .header("x-csrf-token", "made-up-csrf")
++            .json(&body)
++            .send()
++            .await
++            .unwrap();
++        let status = response.status();
++        (status, response.json().await.unwrap_or_default())
++    }
++
++    /// Makes something and gives back its data.
++    async fn make(&self, path: &str, body: Value) -> Value {
++        let (status, answer) = self.call(Method::POST, path, body).await;
++        assert!(status.is_success(), "{path}: {status} {answer}");
++        answer["data"].clone()
++    }
++
++    async fn make_chat(&self, kind: &str, model: Option<Value>, extra: Value) -> String {
++        let mut body = json!({"type": kind, "extra": extra});
++        if let Some(model) = model {
++            body["model"] = model;
++        }
++        let chat = self.make("/api/conversations", body).await;
++        chat["id"].as_str().unwrap().to_owned()
++    }
++
++    /// The agent behind it is a script that ends at once, so whether the chat then works is not asked.
++    async fn start_agent(&self, chat: &str) {
++        let path = format!("/api/conversations/{chat}/runtime/ensure");
++        let _ = timeout(START, self.call(Method::POST, &path, json!({}))).await;
++    }
++
++    /// Waits until this program ran, for this chat if one is given.
++    async fn ran(&self, place: &Place, program: &str, chat: Option<&str>) {
++        let until = Instant::now() + START;
++        while !place
++            .dumps()
++            .iter()
++            .any(|dump| dump.program == program && (chat.is_none() || dump.value("AIONUI_CONVERSATION_ID") == chat))
++        {
++            if Instant::now() > until {
++                let seen: Vec<_> = place
++                    .dumps()
++                    .iter()
++                    .map(|dump| {
++                        (
++                            dump.program.clone(),
++                            dump.value("AIONUI_CONVERSATION_ID").map(str::to_owned),
++                        )
++                    })
++                    .collect();
++                panic!(
++                    "{program} did not run for {chat:?}; ran: {seen:?}\n{}",
++                    String::from_utf8_lossy(&self.printed.lock().unwrap())
++                );
++            }
++            sleep(Duration::from_millis(100)).await;
++        }
++    }
++}
++
++#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++async fn no_process_the_server_starts_finds_its_secrets() {
++    let place = Place::new();
++    let bin = place.dir("bin");
++    let mut names = known_agents().await;
++    assert!(
++        ["claude", "codex", "agy"].iter().all(|name| names.contains(*name)),
++        "{names:?}"
++    );
++    names.extend(["acp-agent", "acp-probe", "mcp-probe"].map(str::to_owned));
++    for name in &names {
++        place.script(&bin, name);
++    }
++    let library_mcp = place.script(&bin, "mcp-of-a-library");
++    let extension = place.dir("data").join("extensions").join("child-test");
++    std::fs::create_dir_all(&extension).unwrap();
++    let hook = place.script(&extension, "extension-hook");
++    let hook = hook.file_name().unwrap().to_str().unwrap();
++    std::fs::write(
++        extension.join("aion-extension.json"),
++        json!({"name": "child-test", "version": "1.0.0", "lifecycle": {"on_activate": hook}}).to_string(),
++    )
++    .unwrap();
++
++    let mut server = Server::start(&place).await;
++    let workspace = place.dir("work");
++    let mut agents: Vec<(&str, String)> = vec![];
++
++    // Claude, Codex and Antigravity, each started directly.
++    for (program, backend) in [("claude", "claude"), ("codex", "codex"), ("agy", "antigravity")] {
++        let chat = server
++            .make_chat("acp", None, json!({"workspace": workspace, "backend": backend}))
++            .await;
++        server.start_agent(&chat).await;
++        // Antigravity gets a process for each turn.
++        let path = format!("/api/conversations/{chat}/messages");
++        let _ = timeout(START, server.call(Method::POST, &path, json!({"content": "hello"}))).await;
++        agents.push((program, chat));
++    }
++    // An agent that speaks ACP.
++    let custom = json!({"name": "Child test", "command": "acp-agent", "args": [], "env": []});
++    let custom = server.make("/api/agents/custom", custom).await;
++    let chat = server
++        .make_chat("acp", None, json!({"workspace": workspace, "agent_id": custom["id"]}))
++        .await;
++    server.start_agent(&chat).await;
++    agents.push(("acp-agent", chat));
++    // A scheduled job.
++    let assistant = json!({"id": "child-test", "name": "Child test", "agent_id": "2d23ff1c"});
++    server.make("/api/assistants", assistant).await;
++    let job = json!({
++        "name": "Child test",
++        "schedule": {"kind": "every", "every_ms": 86_400_000, "description": "daily"},
++        "message": "hello",
++        "conversation_id": "",
++        "execution_mode": "new_conversation",
++        "created_by": "user",
++        "agent_config": {"name": "Child test", "assistant_id": "child-test"},
++    });
++    let job = server.make("/api/cron/jobs", job).await;
++    let path = format!("/api/cron/jobs/{}/run", job["id"].as_str().unwrap());
++    let run = server.make(&path, json!({})).await;
++    agents.push(("claude", run["conversation_id"].as_str().unwrap().to_owned()));
++
++    // An MCP server that aionrs starts by itself, not through the core's spawn builder. On Windows it would also start those in
++    // the tester's own aionrs settings, whose folder no variable can change.
++    let aionrs = !cfg!(windows) || !dirs::config_dir().unwrap().join("aionrs").exists();
++    if aionrs {
++        let provider = json!({"platform": "anthropic", "name": "Child test", "base_url": "http://127.0.0.1:9", "api_key": "made-up"});
++        let provider = server.make("/api/providers", provider).await;
++        let mcp = json!({"name": "child-test", "transport": {"type": "stdio", "command": library_mcp, "args": []}});
++        let mcp = server.make("/api/mcp/servers", mcp).await;
++        let chat = server
++            .make_chat(
++                "aionrs",
++                Some(json!({"provider_id": provider["id"], "model": "made-up-model"})),
++                json!({"workspace": workspace, "selected_mcp_server_ids": [mcp["id"]]}),
++            )
++            .await;
++        server.start_agent(&chat).await;
++    } else {
++        eprintln!("SKIPPED: the MCP server of aionrs, because aionrs has settings of its own on this PC");
++    }
++
++    // The connection tests of the settings.
++    let probe = json!({"command": "acp-probe"});
++    let _ = timeout(
++        START,
++        server.call(Method::POST, "/api/agents/custom/try-connect", probe),
++    )
++    .await;
++    let probe = json!({"name": "child-test", "transport": {"type": "stdio", "command": "mcp-probe", "args": []}});
++    let _ = timeout(START, server.call(Method::POST, "/api/mcp/test-connection", probe)).await;
++
++    for (program, chat) in &agents {
++        server.ran(&place, program, Some(chat)).await;
++    }
++    for program in ["extension-hook", "mcp-of-a-library", "acp-probe", "mcp-probe"] {
++        if program == "mcp-of-a-library" && !aionrs {
++            continue;
++        }
++        server.ran(&place, program, None).await;
++    }
++    server.process.kill().await.unwrap();
++    // What it started can hold its streams open.
++    for reader in std::mem::take(&mut server.readers) {
++        timeout(START, reader).await.unwrap().unwrap();
++    }
++
++    let dumps = place.dumps();
++    let mut found: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
++    for dump in &dumps {
++        assert_eq!(
++            dump.value(ORDINARY.0),
++            Some(ORDINARY.1),
++            "{} wrote no environment",
++            dump.program
++        );
++        let secrets = dump.secrets();
++        if !secrets.is_empty() {
++            found.entry(&dump.program).or_default().extend(secrets);
++        }
++    }
++    assert_eq!(found, BTreeMap::new(), "secrets of the server that a program found");
++
++    // An agent keeps the credential of its own.
++    for (program, chat) in &agents {
++        let own = dumps.iter().any(|dump| {
++            dump.program == *program
++                && dump.value("AIONUI_CONVERSATION_ID") == Some(chat)
++                && dump
++                    .value("AIONUI_RUNTIME_TOKEN")
++                    .is_some_and(|token| !token.is_empty())
++        });
++        assert!(own, "{program} got no token of its own");
++    }
++
++    assert_eq!(place.files_with_a_secret(), Vec::<PathBuf>::new());
++    assert_eq!(secrets_in(&server.printed.lock().unwrap()), BTreeSet::new());
++}
++
++#[tokio::test]
++async fn an_empty_bootstrap_secret_is_still_none() {
++    let place = Place::new();
++    let output = timeout(START, place.server(&[(BOOTSTRAP.0, "")]).output())
++        .await
++        .unwrap()
++        .unwrap();
++    assert!(!output.status.success());
++    let errors = String::from_utf8_lossy(&output.stderr);
++    assert!(errors.contains("BOOTSTRAP_CONFIG_INVALID"), "{errors}");
++}
+diff --git a/crates/aionui-runtime/src/agent_env.rs b/crates/aionui-runtime/src/agent_env.rs
+index cbbb14e8c7a184f61c6a82df33d96d1be6bbc4eb..732ca277e0397e131a4957d3163457cc9e8af502 100644
+--- a/crates/aionui-runtime/src/agent_env.rs
++++ b/crates/aionui-runtime/src/agent_env.rs
+@@ -10,6 +10,7 @@ use tokio::sync::OnceCell;
+ 
+ #[cfg(unix)]
+ use crate::Builder;
++use crate::core_env::never_inherited;
+ 
+ static FULL_SHELL_ENV: OnceCell<Vec<(OsString, OsString)>> = OnceCell::const_new();
+ 
+@@ -60,17 +61,7 @@ fn build_agent_process_env(
+ }
+ 
+ fn clean_agent_env(env: &mut BTreeMap<OsString, OsString>) {
+-    for key in [
+-        "NODE_OPTIONS",
+-        "NODE_INSPECT",
+-        "NODE_DEBUG",
+-        "CLAUDECODE",
+-        "SSL_CERT_FILE",
+-        "SSL_CERT_DIR",
+-        // AionDX core-0028: AionCore's own bootstrap secret authenticates the /api/auth/internal routes (create users,
+-        // set passwords, rotate JWT secrets). Agents never need it, and inheriting it bypassed every channel check.
+-        "AIONCORE_BOOTSTRAP_SECRET",
+-    ] {
++    for key in never_inherited().chain(["SSL_CERT_FILE", "SSL_CERT_DIR"]) {
+         remove_env_key(env, key);
+     }
+     env.retain(|key, _| !env_key_starts_with(key, "npm_"));
+diff --git a/crates/aionui-runtime/src/core_env.rs b/crates/aionui-runtime/src/core_env.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..d466288478e3c3abfc8a5aeb8b4a54c8440bd53c
+--- /dev/null
++++ b/crates/aionui-runtime/src/core_env.rs
+@@ -0,0 +1,189 @@
++//! AionDX core-0048: what no process that the core starts may find in its environment.
++//!
++//! The core is started with secrets of its own. The bootstrap secret alone is enough to sign in as the user, and a session opens
++//! every route that only the user may call. So they are kept from its children twice: the server takes them out of its own
++//! environment before it starts anything ([`CoreSecrets::take`]), which also covers what libraries start, and the spawn
++//! [`crate::Builder`] and [`crate::agent_process_env`] leave them out again ([`never_inherited`]).
++
++use std::fmt;
++
++/// Signs in any user, at `/api/auth/internal/*`.
++const BOOTSTRAP_SECRET_ENV: &str = "AIONCORE_BOOTSTRAP_SECRET";
++/// Signs the sessions, where the operator sets it.
++const JWT_SECRET_ENV: &str = "JWT_SECRET";
++/// The root of the key for stored credentials, where the operator sets it.
++const ENCRYPTION_SECRET_ENV: &str = "AIONUI_ENCRYPTION_SECRET";
++
++/// The core's own secrets. Both safeguards go by this list, so a new secret belongs here.
++const SECRETS: [&str; 3] = [BOOTSTRAP_SECRET_ENV, JWT_SECRET_ENV, ENCRYPTION_SECRET_ENV];
++
++/// What the builder and [`crate::agent_process_env`] leave out: debugging and agent state that belongs to the parent, and the
++/// core's own secrets.
++pub(crate) fn never_inherited() -> impl Iterator<Item = &'static str> {
++    ["NODE_OPTIONS", "NODE_INSPECT", "NODE_DEBUG", "CLAUDECODE"]
++        .into_iter()
++        .chain(SECRETS)
++}
++
++/// The secrets the server was started with. Its `Debug` shows which ones there are, never a value.
++#[derive(Clone, Default)]
++pub struct CoreSecrets {
++    pub bootstrap: Option<String>,
++    pub jwt: Option<String>,
++    pub encryption: Option<String>,
++}
++
++impl CoreSecrets {
++    /// Reads them and removes them from this process's environment.
++    ///
++    /// # Safety
++    ///
++    /// Must be called **before** any other thread exists, like [`crate::enhance_process_path`].
++    pub unsafe fn take() -> Self {
++        let secrets = Self {
++            bootstrap: std::env::var(BOOTSTRAP_SECRET_ENV).ok(),
++            jwt: std::env::var(JWT_SECRET_ENV).ok(),
++            encryption: std::env::var(ENCRYPTION_SECRET_ENV).ok(),
++        };
++        for name in SECRETS {
++            // SAFETY: the caller guarantees that this is the only thread.
++            unsafe { std::env::remove_var(name) };
++        }
++        secrets
++    }
++}
++
++impl fmt::Debug for CoreSecrets {
++    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        f.debug_struct("CoreSecrets")
++            .field("bootstrap", &self.bootstrap.is_some())
++            .field("jwt", &self.jwt.is_some())
++            .field("encryption", &self.encryption.is_some())
++            .finish()
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use std::process::Stdio;
++
++    use crate::{Builder, ResolvedCommand, agent_process_env};
++
++    const MADE_UP: [(&str, &str); 3] = [
++        (BOOTSTRAP_SECRET_ENV, "made-up-bootstrap-5f1c"),
++        (JWT_SECRET_ENV, "made-up-jwt-83aa"),
++        (ENCRYPTION_SECRET_ENV, "made-up-encryption-c07e"),
++    ];
++    /// Must get through, so that an empty or a failed print never passes for a clean one.
++    const ORDINARY: (&str, &str) = ("AIONUI_TEST_ORDINARY", "ordinary-19d4");
++
++    /// Runs the test again in a process that was started with the secrets, as the core is. True in that process.
++    fn started_with_secrets(test: &str) -> bool {
++        crate::test_support::run_in_env_child(&format!("core_env::tests::{test}"), |command| {
++            command.envs(MADE_UP).env(ORDINARY.0, ORDINARY.1).env_remove("SHELL");
++        })
++    }
++
++    /// A program that prints its environment.
++    fn printer() -> (&'static str, &'static [&'static str]) {
++        if cfg!(windows) {
++            ("cmd", &["/d", "/c", "set"])
++        } else {
++            ("env", &[])
++        }
++    }
++
++    /// The secrets that a child found, by name or by value. Says which, and never prints the environment itself.
++    fn found(printed: &[u8]) -> Vec<&'static str> {
++        let printed = String::from_utf8_lossy(printed);
++        let ordinary = format!("{}={}", ORDINARY.0, ORDINARY.1);
++        assert!(
++            printed.lines().any(|line| line.trim_end() == ordinary),
++            "no environment printed"
++        );
++        MADE_UP
++            .into_iter()
++            .filter(|(name, value)| {
++                printed.contains(value)
++                    || printed
++                        .lines()
++                        .filter_map(|line| line.split_once('='))
++                        .any(|(key, _)| key.eq_ignore_ascii_case(name))
++            })
++            .map(|(name, _)| name)
++            .collect()
++    }
++
++    const NOTHING: [&str; 0] = [];
++
++    #[tokio::test]
++    async fn a_child_of_the_builder_finds_no_secret_of_the_core() {
++        if !started_with_secrets("a_child_of_the_builder_finds_no_secret_of_the_core") {
++            return;
++        }
++        let (program, args) = printer();
++        let resolved = ResolvedCommand {
++            program: program.into(),
++            args_prefix: vec![],
++            env: vec![],
++        };
++        for (kind, mut builder) in [
++            ("new", Builder::new(program)),
++            ("clean_cli", Builder::clean_cli(program)),
++            ("from_resolved", Builder::from_resolved(&resolved)),
++        ] {
++            builder.args(args).stdout(Stdio::piped());
++            let output = builder.output().await.unwrap();
++            assert_eq!(found(&output.stdout), NOTHING, "{kind}");
++        }
++    }
++
++    #[tokio::test]
++    async fn the_environment_made_for_an_agent_has_no_secret_of_the_core() {
++        if !started_with_secrets("the_environment_made_for_an_agent_has_no_secret_of_the_core") {
++            return;
++        }
++        let printed: String = agent_process_env()
++            .await
++            .iter()
++            .map(|(name, value)| format!("{}={}\n", name.to_string_lossy(), value.to_string_lossy()))
++            .collect();
++        assert_eq!(found(printed.as_bytes()), NOTHING);
++    }
++
++    /// What a library starts does not go through the builder.
++    #[test]
++    fn once_taken_no_child_at_all_finds_a_secret() {
++        if !started_with_secrets("once_taken_no_child_at_all_finds_a_secret") {
++            return;
++        }
++        let raw_child = || {
++            let (program, args) = printer();
++            std::process::Command::new(program).args(args).output().unwrap().stdout
++        };
++        assert_eq!(found(&raw_child()), MADE_UP.map(|(name, _)| name));
++
++        // SAFETY: this process runs this one test, and nothing else in it uses the environment meanwhile.
++        let taken = unsafe { CoreSecrets::take() };
++        assert_eq!(
++            [taken.bootstrap, taken.jwt, taken.encryption],
++            MADE_UP.map(|(_, value)| Some(value.to_owned()))
++        );
++        assert_eq!(found(&raw_child()), NOTHING);
++        assert!(MADE_UP.iter().all(|(name, _)| std::env::var_os(name).is_none()));
++    }
++
++    #[test]
++    fn debug_shows_which_secrets_there_are_and_no_value() {
++        let secrets = CoreSecrets {
++            bootstrap: Some(MADE_UP[0].1.to_owned()),
++            jwt: None,
++            encryption: Some(MADE_UP[2].1.to_owned()),
++        };
++        assert_eq!(
++            format!("{secrets:?}"),
++            "CoreSecrets { bootstrap: true, jwt: false, encryption: true }"
++        );
++    }
++}
+diff --git a/crates/aionui-runtime/src/lib.rs b/crates/aionui-runtime/src/lib.rs
+index 394d6052ff81cdb8f5259ca0e0d1c2b200c7dd9d..7d6c92beb7184776c4973ab71bb3496d45f209b8 100644
+--- a/crates/aionui-runtime/src/lib.rs
++++ b/crates/aionui-runtime/src/lib.rs
+@@ -4,6 +4,7 @@
+ 
+ mod agent_env;
+ mod cache;
++mod core_env;
+ mod http_client;
+ pub mod managed_resources;
+ pub mod managed_resources_contract;
+@@ -15,6 +16,7 @@ mod shell_env;
+ 
+ pub use agent_env::agent_process_env;
+ pub use cache::init;
++pub use core_env::CoreSecrets;
+ pub use managed_resources::{ManagedResourcesMode, managed_resources_mode, set_managed_resources_mode};
+ pub use node_runtime::{
+     DoctorRow, NodeRuntimeError, NodeRuntimeFailureKind, NodeRuntimeProgress, NodeRuntimeProgressPhase,
+diff --git a/crates/aionui-runtime/src/spawn.rs b/crates/aionui-runtime/src/spawn.rs
+index cc4764275bf13c90c98315e1edcb791969d9561c..43dc435a78225ecfb4efa684644c65d1107545da 100644
+--- a/crates/aionui-runtime/src/spawn.rs
++++ b/crates/aionui-runtime/src/spawn.rs
+@@ -15,9 +15,9 @@
+ //! Both flavours:
+ //! * set `kill_on_drop(true)` so a panicking / erroring caller cannot
+ //!   leave orphaned children;
+-//! * remove `NODE_OPTIONS`, `NODE_INSPECT`, `NODE_DEBUG`, `CLAUDECODE`
+-//!   so the child doesn't inherit debug/agent state that belongs to the
+-//!   parent (matches v1 `acpConnectors.ts::getCleanAgentEnv`).
++//! * remove the names of [`never_inherited`], so the child inherits neither
++//!   debug/agent state that belongs to the parent (matches v1
++//!   `acpConnectors.ts::getCleanAgentEnv`) nor a secret of the core.
+ //!
+ //! Enhanced `PATH` is handled once at process startup by
+ //! [`crate::enhance_process_path`]; Builder does not re-inject it.
+@@ -30,6 +30,7 @@ use std::process::Stdio;
+ use tokio::process::{Child, Command};
+ 
+ use crate::ResolvedCommand;
++use crate::core_env::never_inherited;
+ use crate::resolver::resolve_command_path;
+ 
+ struct ProgramPlan {
+@@ -93,7 +94,7 @@ impl Builder {
+     /// - stdio: inherit (callers typically override with `.stdin(piped())`
+     ///   etc. when they need to own the streams)
+     /// - `kill_on_drop(true)`
+-    /// - removes `NODE_OPTIONS`, `NODE_INSPECT`, `NODE_DEBUG`, `CLAUDECODE`
++    /// - removes the names of [`never_inherited`]
+     pub fn new<S: AsRef<OsStr>>(program: S) -> Self {
+         let mut inner = command_from_program(program.as_ref());
+         inner.kill_on_drop(true);
+@@ -110,7 +111,7 @@ impl Builder {
+     /// Defaults:
+     /// - stdio: all piped
+     /// - `kill_on_drop(true)`
+-    /// - removes `NODE_OPTIONS`, `NODE_INSPECT`, `NODE_DEBUG`, `CLAUDECODE`
++    /// - removes the names of [`never_inherited`]
+     /// - sets `NO_COLOR=1`, `TERM=dumb`
+     pub fn clean_cli<S: AsRef<OsStr>>(program: S) -> Self {
+         let mut inner = command_from_program(program.as_ref());
+@@ -280,10 +281,9 @@ fn shell_wrap_windows_script(_program: &OsStr) -> Option<ProgramPlan> {
+ }
+ 
+ fn strip_pollution(cmd: &mut Command) {
+-    cmd.env_remove("NODE_OPTIONS")
+-        .env_remove("NODE_INSPECT")
+-        .env_remove("NODE_DEBUG")
+-        .env_remove("CLAUDECODE");
++    for name in never_inherited() {
++        cmd.env_remove(name);
++    }
+ }
+ 
+ #[cfg(unix)]
+diff --git a/crates/aionui-runtime/src/test_support.rs b/crates/aionui-runtime/src/test_support.rs
+index 0e6bdb03b000ad17de07bd978ab939ae009584df..12c325130a03794c8b7e71c75e90776782260b7b 100644
+--- a/crates/aionui-runtime/src/test_support.rs
++++ b/crates/aionui-runtime/src/test_support.rs
+@@ -22,5 +22,9 @@ where
+         String::from_utf8_lossy(&output.stdout),
+         String::from_utf8_lossy(&output.stderr)
+     );
++    assert!(
++        String::from_utf8_lossy(&output.stdout).contains("1 passed"),
++        "no test is called {test_name}"
++    );
+     false
+ }

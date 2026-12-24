@@ -1,0 +1,2880 @@
+diff --git a/crates/aionui-app/src/router/team_conversation_adapters.rs b/crates/aionui-app/src/router/team_conversation_adapters.rs
+index cbdc4715b7ee9f9a2607ebed19c3ff8a55fe7e36..80f272a4029b1c28eb24ad21e3a758bbf843727a 100644
+--- a/crates/aionui-app/src/router/team_conversation_adapters.rs
++++ b/crates/aionui-app/src/router/team_conversation_adapters.rs
+@@ -557,26 +557,25 @@ impl TeamConversationProvisioningPort for TeamConversationAdapters {
+         &self,
+         request: TeamConversationCreateRequest,
+     ) -> Result<TeamConversationCreateResult, TeamError> {
+-        let response = self
+-            .conversation_service
+-            .create(
+-                &request.user_id,
+-                CreateConversationRequest {
+-                    r#type: request.agent_type,
+-                    name: Some(request.name),
+-                    model: request.top_level_model,
+-                    assistant: request.assistant_id.map(|assistant_id| AssistantConversationRequest {
+-                        id: assistant_id,
+-                        locale: None,
+-                        conversation_overrides: None,
+-                    }),
+-                    source: None,
+-                    channel_chat_id: None,
+-                    extra: request.extra,
+-                },
+-            )
+-            .await
+-            .map_err(map_conversation_create_error)?;
++        let chat = CreateConversationRequest {
++            r#type: request.agent_type,
++            name: Some(request.name),
++            model: request.top_level_model,
++            assistant: request.assistant_id.map(|assistant_id| AssistantConversationRequest {
++                id: assistant_id,
++                locale: None,
++                conversation_overrides: None,
++            }),
++            source: None,
++            channel_chat_id: None,
++            extra: request.extra,
++        };
++        let response = if request.hosted {
++            self.conversation_service.create_hosted(&request.user_id, chat).await
++        } else {
++            self.conversation_service.create(&request.user_id, chat).await
++        }
++        .map_err(map_conversation_create_error)?;
+         let workspace = response
+             .extra
+             .get("workspace")
+@@ -634,10 +633,6 @@ impl TeamConversationProvisioningPort for TeamConversationAdapters {
+         Ok(Some((row.name.clone(), extra)))
+     }
+ 
+-    async fn mark_hosted(&self, conversation_id: &str) -> Result<(), TeamError> {
+-        Ok(self.conversation_repo.mark_hosted(conversation_id).await?)
+-    }
+-
+     async fn was_hosted(&self, conversation_id: &str) -> Result<bool, TeamError> {
+         Ok(self.conversation_repo.was_hosted(conversation_id).await?)
+     }
+diff --git a/crates/aionui-app/tests/agent_reads_e2e.rs b/crates/aionui-app/tests/agent_reads_e2e.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..5caee014099477523b2a1606697f1e70b4cdeea0
+--- /dev/null
++++ b/crates/aionui-app/tests/agent_reads_e2e.rs
+@@ -0,0 +1,662 @@
++//! AionDX core-0056: what an agent's token reads of a message from another PC, over every route that lists or finds messages, beside what
++//! the user reads there. And a chat or a team that works for a team on another PC: for another agent it isn't there.
++
++mod common;
++
++use aionui_ai_agent::{RuntimeTokenScope, TEAM_RUNTIME_TOKEN_SESSION_GENERATION};
++use aionui_app::{AppConfig, AppServices, build_module_states, create_router_with_states};
++use aionui_common::remote_delivery::{REMOTE_MAIL_NOTE, RemoteMessage, RemotePeer, RemoteSender, RemoteTeamDelivery};
++use aionui_common::remote_member::{HostedSeat, SeatLink};
++use aionui_db::models::{CronJobRow, MessageRow};
++use aionui_db::{
++    IConversationRepository, ICronRepository, ITeamRepository, OrderItemRef, OrderItemType, OrderScene,
++    SqliteConversationRepository, SqliteCronRepository, SqliteTeamRepository,
++};
++use axum::Router;
++use axum::body::Body;
++use axum::http::{Request, StatusCode};
++use common::{body_json, get_with_token, json_with_token, setup_and_login};
++use serde_json::{Value, json};
++use tower::ServiceExt;
++
++const AGENT_ID: &str = "2d23ff1c";
++const BOB: &str = "aibaeaqcaibaeaqcaibaeaqcai";
++const PERSON: &str = "aeaqcaibaeaqcaibaeaqcaibae";
++const MSG_ID: &str = "01JFMZ8Q3V7X2K9T4B6N8P0R5S";
++/// Only in the message from the other PC.
++const SECRET: &str = "marmalade";
++
++struct Setup {
++    app: Router,
++    services: AppServices,
++    owner: String,
++    session: String,
++    csrf: String,
++    runtime: String,
++    team: String,
++    lead: String,
++    worker: String,
++    /// The bubble of the message from the other PC, in the lead's chat.
++    bubble: String,
++    sent_at: i64,
++    /// The team's folder, outside of AionDX's own, so that it's a project of the user's.
++    _folder: tempfile::TempDir,
++}
++
++fn sender() -> RemoteSender {
++    RemoteSender {
++        person_id: PERSON.into(),
++        instance_id: BOB.into(),
++    }
++}
++
++fn text(id: &str, chat: &str, position: &str, words: &str, at: i64) -> MessageRow {
++    MessageRow {
++        id: id.into(),
++        conversation_id: chat.into(),
++        msg_id: Some(id.into()),
++        r#type: "text".into(),
++        content: json!({ "content": words }).to_string(),
++        position: Some(position.into()),
++        status: Some("finish".into()),
++        hidden: false,
++        created_at: at,
++        backend_turn_id: None,
++    }
++}
++
++impl Setup {
++    fn repo(&self) -> SqliteConversationRepository {
++        SqliteConversationRepository::new(self.services.database.pool().clone())
++    }
++
++    async fn new() -> (Self, std::sync::Arc<aionui_team::TeamSessionService>) {
++        let db = aionui_db::init_database_memory().await.unwrap();
++        let services = AppServices::from_config(db, &AppConfig::default()).await.unwrap();
++        let (states, _) = build_module_states(&services).await.expect("build module states");
++        let teams = states.team.service.clone();
++        let mut app = create_router_with_states(&services, states);
++        let (session, csrf) = setup_and_login(&mut app, &services, "alice", "StrongP@ss1").await;
++        let owner = services.user_repo.find_by_username("alice").await.unwrap().unwrap().id;
++
++        let command = std::env::current_exe().unwrap().to_string_lossy().to_string();
++        sqlx::query(
++            "UPDATE agent_metadata SET agent_source = 'custom', agent_source_info = ?, command = ?, args = '[]', env = '[]' \
++             WHERE agent_id = ?",
++        )
++        .bind(json!({ "binary_name": command }).to_string())
++        .bind(&command)
++        .bind(AGENT_ID)
++        .execute(services.database.pool())
++        .await
++        .unwrap();
++        services.agent_registry.reload_one(AGENT_ID).await.unwrap();
++        let member =
++            |name: &str, role: &str| json!({ "name": name, "role": role, "model": "claude", "assistant_id": "reads" });
++        let folder = tempfile::tempdir().unwrap();
++        let workspace = folder.path().to_string_lossy();
++        let mut team = Value::Null;
++        for (uri, body) in [
++            (
++                "/api/assistants",
++                json!({ "id": "reads", "name": "Reads", "agent_id": AGENT_ID }),
++            ),
++            (
++                "/api/teams",
++                json!({
++                    "name": "Alpha",
++                    "agents": [member("Lead", "lead"), member("Worker", "teammate")],
++                    "workspace": workspace,
++                }),
++            ),
++        ] {
++            let request = json_with_token("POST", uri, body, &session, &csrf);
++            let response = app.clone().oneshot(request).await.unwrap();
++            assert_eq!(response.status(), StatusCode::CREATED, "{uri}");
++            team = body_json(response).await["data"].clone();
++        }
++        let chat = |n: usize| team["assistants"][n]["conversation_id"].as_str().unwrap().to_owned();
++        let (team_id, lead, worker) = (team["id"].as_str().unwrap().to_owned(), chat(0), chat(1));
++
++        let peer = RemotePeer {
++            instance_id: BOB.into(),
++            label: "Bob desktop".into(),
++            person_id: PERSON.into(),
++            person_label: "Bob".into(),
++        };
++        let reply_to = format!("fed:{PERSON}/{BOB}/team/t-1");
++        let message = RemoteMessage::new(MSG_ID, peer, &reply_to, &format!("the heron eats {SECRET}")).unwrap();
++        teams.store_remote(&owner, &team_id, message, None).await.unwrap();
++        let (bubble, sent_at): (String, i64) =
++            sqlx::query_as("SELECT id, created_at FROM messages WHERE conversation_id = ? AND content LIKE ?")
++                .bind(&lead)
++                .bind(format!("%{SECRET}%"))
++                .fetch_one(services.database.pool())
++                .await
++                .unwrap();
++        // The agent whose token reads is a member, not the lead.
++        let runtime = services
++            .runtime_token_service
++            .issue(
++                owner.as_str(),
++                worker.as_str(),
++                TEAM_RUNTIME_TOKEN_SESSION_GENERATION,
++                [RuntimeTokenScope::ConversationHelper],
++            )
++            .token;
++        let setup = Self {
++            app,
++            services,
++            owner,
++            session,
++            csrf,
++            runtime,
++            team: team_id,
++            lead,
++            worker,
++            bubble,
++            sent_at,
++            _folder: folder,
++        };
++        for row in [
++            text("asked", &setup.lead, "right", "where is the heron", setup.sent_at - 2),
++            text("answered", &setup.lead, "left", "the heron is here", setup.sent_at + 2),
++        ] {
++            setup.repo().insert_message(&setup.owner, &row).await.unwrap();
++        }
++        sqlx::query(
++            "INSERT INTO mailbox (id, team_id, to_agent_id, from_agent_id, type, content, summary, files, read, created_at) \
++             SELECT 'local', team_id, to_agent_id, 'user', type, 'feed the heron', 'heron', NULL, 1, created_at - 1 FROM mailbox",
++        )
++        .execute(setup.services.database.pool())
++        .await
++        .unwrap();
++        (setup, teams)
++    }
++
++    async fn as_user(&self, uri: &str) -> Value {
++        self.answer(uri, get_with_token(uri, &self.session)).await
++    }
++
++    async fn as_agent(&self, uri: &str) -> Value {
++        self.answer(uri, self.agents("GET", uri)).await
++    }
++
++    fn agents(&self, method: &str, uri: &str) -> Request<Body> {
++        Request::builder()
++            .method(method)
++            .uri(uri)
++            .header("x-aionui-user-id", &self.owner)
++            .header("x-aionui-conversation-id", &self.worker)
++            .header("x-aionui-runtime-token", &self.runtime)
++            .body(Body::empty())
++            .unwrap()
++    }
++
++    async fn answer(&self, uri: &str, request: Request<Body>) -> Value {
++        let response = self.app.clone().oneshot(request).await.unwrap();
++        let status = response.status();
++        let body = body_json(response).await;
++        assert_eq!(status, StatusCode::OK, "{uri}: {body}");
++        body["data"].clone()
++    }
++}
++
++/// Nothing of the message, nor of who sent it.
++fn assert_hidden(uri: &str, answer: &Value) {
++    let answer = answer.to_string();
++    for word in [SECRET, "Bob", "federation"] {
++        assert!(!answer.contains(word), "{uri} gave an agent {word:?}: {answer}");
++    }
++}
++
++/// Lists: as many entries as the user gets, in the same order, with a note in the message's place.
++async fn check_lists(s: &Setup, chat: &str, bubble: &str) {
++    for uri in [
++        format!("/api/conversations/{chat}/messages"),
++        format!("/api/conversations/{chat}/messages?content_mode=compact"),
++        format!("/api/conversations/{chat}/messages?anchor_message_id={bubble}"),
++        format!("/api/conversations/{chat}/anchors"),
++        format!("/api/conversations/{chat}/messages/{bubble}"),
++    ] {
++        let (user, agent) = (s.as_user(&uri).await, s.as_agent(&uri).await);
++        // An anchor's preview ends before the message's own words; the sender's name is in it.
++        assert!(user.to_string().contains("Bob"), "{uri}: {user}");
++        assert_eq!(
++            user.to_string().contains(SECRET),
++            !uri.ends_with("anchors"),
++            "{uri}: {user}"
++        );
++        assert_hidden(&uri, &agent);
++        assert!(agent.to_string().contains(REMOTE_MAIL_NOTE), "{uri}: {agent}");
++        let ids = |answer: &Value| {
++            let items = answer["items"]
++                .as_array()
++                .cloned()
++                .unwrap_or_else(|| vec![answer.clone()]);
++            items
++                .iter()
++                .map(|item| item["id"].as_str().or(item["message_id"].as_str()).unwrap().to_owned())
++                .collect::<Vec<_>>()
++        };
++        assert_eq!(ids(&user), ids(&agent), "{uri}");
++    }
++}
++
++/// Searches: only what this PC's user and agents wrote, and no count that tells of more.
++async fn check_searches(s: &Setup, chat: &str) {
++    let in_chat = |word: &str| format!("/api/conversations/{chat}/messages/search?q={word}&all=true");
++    let in_all = |word: &str| format!("/api/messages/search?keyword={word}");
++    for word in [SECRET, PERSON, MSG_ID] {
++        for uri in [in_chat(word), in_all(word)] {
++            let (user, agent) = (s.as_user(&uri).await, s.as_agent(&uri).await);
++            assert!(!user["items"].as_array().unwrap().is_empty(), "{uri}: {user}");
++            assert_eq!(agent["items"], json!([]), "{uri}");
++            assert!(matches!(agent["total"].as_i64(), None | Some(0)), "{uri}: {agent}");
++        }
++    }
++    let (user, agent) = (s.as_user(&in_chat("heron")).await, s.as_agent(&in_chat("heron")).await);
++    let count = |answer: &Value| answer["items"].as_array().unwrap().len();
++    assert_eq!((count(&user), count(&agent)), (3, 2), "{agent}");
++    assert_hidden("search", &agent);
++    // A page of one: the message left out neither takes a place nor counts.
++    let uri = format!("{}&page=1&page_size=1", in_all("heron"));
++    let (user, agent) = (s.as_user(&uri).await, s.as_agent(&uri).await);
++    assert_eq!(count(&agent), 1, "{agent}");
++    let remote = user["total"].as_i64().unwrap() - agent["total"].as_i64().unwrap();
++    let stored: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM messages WHERE content LIKE ?")
++        .bind(format!("%{SECRET}%"))
++        .fetch_one(s.services.database.pool())
++        .await
++        .unwrap();
++    assert_eq!(remote, stored);
++}
++
++#[tokio::test]
++async fn an_agent_reads_a_note_and_the_user_the_message() {
++    let (s, _teams) = Setup::new().await;
++    check_lists(&s, &s.lead, &s.bubble).await;
++
++    // The newest message of a type: only while it's the newest.
++    let uri = format!("/api/conversations/{}/messages/latest?type=text", s.lead);
++    assert_eq!(s.as_agent(&uri).await["content"]["content"], "the heron is here");
++    sqlx::query("DELETE FROM messages WHERE id = 'answered'")
++        .execute(s.services.database.pool())
++        .await
++        .unwrap();
++    assert_eq!(s.as_user(&uri).await["id"], json!(s.bubble));
++    let latest = s.as_agent(&uri).await;
++    assert_eq!(latest["content"]["content"], REMOTE_MAIL_NOTE);
++    assert_hidden(&uri, &latest);
++}
++
++#[tokio::test]
++async fn an_agents_search_never_finds_or_counts_it() {
++    let (s, _teams) = Setup::new().await;
++    check_searches(&s, &s.lead).await;
++}
++
++#[tokio::test]
++async fn the_teams_mailbox_and_activity_show_an_agent_a_note() {
++    let (s, _teams) = Setup::new().await;
++    for uri in [
++        format!("/api/teams/{}/mailbox", s.team),
++        format!("/api/teams/{}/activity", s.team),
++        format!("/api/teams/{}/activity?kind=message&direction=asc", s.team),
++    ] {
++        let (user, agent) = (s.as_user(&uri).await, s.as_agent(&uri).await);
++        assert!(user.to_string().contains(SECRET), "{uri}: {user}");
++        assert!(!agent.to_string().contains(SECRET), "{uri}: {agent}");
++        assert!(!agent.to_string().contains("Bob"), "{uri}: {agent}");
++        assert!(agent.to_string().contains(REMOTE_MAIL_NOTE), "{uri}: {agent}");
++        assert!(agent.to_string().contains("feed the heron"), "{uri}: {agent}");
++        let count = |answer: &Value| {
++            let items = answer.as_array().or(answer["items"].as_array());
++            items.unwrap().len()
++        };
++        assert_eq!(count(&user), count(&agent), "{uri}");
++    }
++}
++
++/// Withdrawn mail keeps its bubble, and a copy of a chat has the bubble under another id.
++#[tokio::test]
++async fn it_stays_hidden_once_withdrawn_and_in_a_copy_of_the_chat() {
++    let (s, teams) = Setup::new().await;
++    assert_eq!(teams.discard_remote(&s.owner, &sender(), None).await.unwrap(), 1);
++    check_lists(&s, &s.lead, &s.bubble).await;
++    let mailbox = format!("/api/teams/{}/mailbox", s.team);
++    assert!(!s.as_agent(&mailbox).await.to_string().contains(SECRET));
++
++    let copied = s
++        .repo()
++        .copy_messages_up_to(&s.owner, &s.lead, &s.worker, (s.sent_at + 2, "zzzz"))
++        .await
++        .unwrap();
++    assert_eq!(copied, 3);
++    let bubble: String = sqlx::query_scalar("SELECT id FROM messages WHERE conversation_id = ? AND content LIKE ?")
++        .bind(&s.worker)
++        .bind(format!("%{SECRET}%"))
++        .fetch_one(s.services.database.pool())
++        .await
++        .unwrap();
++    assert_ne!(bubble, s.bubble);
++    check_lists(&s, &s.worker, &bubble).await;
++    check_searches(&s, &s.worker).await;
++}
++
++/// What another PC called the team and its member here: in no answer to an agent.
++const THEIRS: &str = "Quagga";
++/// In the task that the other PC gave the member.
++const TASK: &str = "tamarind";
++
++/// A chat's place in the lists, by its id.
++struct Hosted {
++    /// The chat of the member's local team.
++    member: String,
++    team: String,
++    /// A copy that belongs to no team.
++    copy: String,
++}
++
++impl Setup {
++    /// A team that works for one on another PC, and a copy of its chat. Both have the same folder and project as the user's own team, are
++    /// newer, and are pinned above the worker's chat.
++    async fn host(&self) -> Hosted {
++        let pool = self.services.database.pool();
++        let repo = self.repo();
++        let teams = SqliteTeamRepository::new(pool.clone());
++        let hosted = Hosted {
++            member: "conv-hosted".into(),
++            team: "team-hosted".into(),
++            copy: "conv-copy".into(),
++        };
++
++        let lead = repo.get(&self.owner, &self.lead).await.unwrap().unwrap();
++        let mut extra: Value = serde_json::from_str(&lead.extra).unwrap();
++        for key in ["team_id", "teamId"] {
++            extra.as_object_mut().unwrap().remove(key);
++        }
++        for (id, name, own_team) in [
++            (&hosted.member, "Quagga helper", Some(&hosted.team)),
++            (&hosted.copy, "Quagga copy", None),
++            (&"conv-plain".to_owned(), "Plain", None),
++        ] {
++            let mut row = lead.clone();
++            let mut extra = extra.clone();
++            if let Some(team) = own_team {
++                extra["teamId"] = json!(team);
++            }
++            // both came from the same scheduled job
++            extra["cronJobId"] = json!("cron-plain");
++            row.id = id.clone();
++            row.name = name.into();
++            row.extra = extra.to_string();
++            row.updated_at += if name == "Plain" { 1_000 } else { 5_000 };
++            repo.create(&row).await.unwrap();
++        }
++        for id in [&hosted.member, &hosted.copy] {
++            repo.mark_hosted(id).await.unwrap();
++        }
++
++        let mut team = teams.get_team(&self.owner, &self.team).await.unwrap().unwrap();
++        let mut agents: Vec<Value> = serde_json::from_str(&team.agents).unwrap();
++        agents.truncate(1);
++        agents[0]["slot_id"] = json!("slot-hosted");
++        agents[0]["name"] = json!("Quagga helper");
++        agents[0]["conversation_id"] = json!(hosted.member);
++        agents[0]["hosted"] = json!(HostedSeat {
++            link: SeatLink {
++                seat_id: "seat-1".into(),
++                person_id: PERSON.into(),
++                instance_id: BOB.into(),
++            },
++            acceptance_id: "acceptance-1".into(),
++            assistant_id: "reads".into(),
++            model: None,
++            folder: team.workspace.clone(),
++            backend: "claude".into(),
++            mode: "default".into(),
++        });
++        team.id = hosted.team.clone();
++        team.name = "Quagga squad".into();
++        team.agents = json!(agents).to_string();
++        team.lead_agent_id = Some("slot-hosted".into());
++        team.updated_at += 5_000;
++        teams.create_team(&team).await.unwrap();
++        // Two more, each with one of the two signs only: a seat, and a chat that worked for another PC once.
++        let seat = agents[0]["hosted"].take();
++        for (id, chat, hosted) in [
++            ("team-kept", hosted.copy.as_str(), Value::Null),
++            ("team-seat", "conv-gone", seat),
++        ] {
++            agents[0]["conversation_id"] = json!(chat);
++            agents[0]["hosted"] = hosted;
++            team.id = id.into();
++            team.name = format!("Quagga {id}");
++            team.agents = json!(agents).to_string();
++            team.updated_at -= 1;
++            teams.create_team(&team).await.unwrap();
++        }
++
++        // The task, as its own tool answers it and as the command line prints it.
++        let task = json!([{ "id": "t-1", "subject": format!("press the {TASK}") }]).to_string();
++        let tools = [
++            json!({ "name": "mcp__aionui-team__team_task_list", "status": "completed", "output": task }),
++            json!({ "name": "Bash", "status": "completed", "output": task }),
++        ];
++        for chat in [&hosted.member, &hosted.copy] {
++            for (n, content) in tools.iter().enumerate() {
++                let mut row = text(&format!("{chat}-{n}"), chat, "left", "", self.sent_at + n as i64);
++                row.r#type = "tool_call".into();
++                row.content = content.to_string();
++                repo.insert_message(&self.owner, &row).await.unwrap();
++            }
++        }
++
++        let cron = SqliteCronRepository::new(pool.clone());
++        for (id, name, chat, title) in [
++            ("cron-hosted", "Nightly", &hosted.member, "Quagga helper"),
++            ("cron-plain", "Weekly", &self.worker, "Worker"),
++        ] {
++            let job = CronJobRow {
++                id: id.into(),
++                user_id: self.owner.clone(),
++                name: name.into(),
++                enabled: false,
++                schedule_kind: "every".into(),
++                schedule_value: "3600000".into(),
++                schedule_tz: None,
++                schedule_description: None,
++                payload_message: "go on".into(),
++                execution_mode: "existing".into(),
++                agent_config: Some(json!({ "name": "Reads", "assistant_id": "reads" }).to_string()),
++                conversation_id: chat.clone(),
++                conversation_title: Some(title.into()),
++                created_by: "user".into(),
++                skill_content: None,
++                description: None,
++                created_at: self.sent_at,
++                updated_at: self.sent_at,
++                next_run_at: None,
++                last_run_at: None,
++                last_status: None,
++                last_error: None,
++                run_count: 0,
++                retry_count: 0,
++                max_retries: 3,
++                queue_enabled: false,
++            };
++            cron.insert(&job).await.unwrap();
++        }
++        hosted
++    }
++
++    /// The last one pinned is on top.
++    async fn pin(&self, item_type: OrderItemType, id: &str) {
++        let item = OrderItemRef::new(item_type, id);
++        let order = &self.services.user_order_store;
++        order.pin(&self.owner, OrderScene::Pinned, &item).await.unwrap();
++    }
++}
++
++#[tokio::test]
++async fn a_chat_that_works_for_another_pcs_team_is_in_no_list_of_an_agent() {
++    let (s, _teams) = Setup::new().await;
++    let before = s.as_agent("/api/conversations").await["total"].clone();
++    let hosted = s.host().await;
++    let theirs = [THEIRS, TASK, &hosted.member, &hosted.team, &hosted.copy];
++    let project: Option<String> = sqlx::query_scalar("SELECT project_id FROM conversations WHERE id = ?")
++        .bind(&s.lead)
++        .fetch_one(s.services.database.pool())
++        .await
++        .unwrap();
++
++    let current = format!("current_conversation_id={}", s.worker);
++    let check = async |uri: &str, own: &str| {
++        let (user, agent) = (s.as_user(uri).await.to_string(), s.as_agent(uri).await.to_string());
++        assert!(theirs.iter().any(|word| user.contains(word)), "{uri}: {user}");
++        for word in theirs {
++            assert!(!agent.contains(word), "{uri} gave an agent {word:?}: {agent}");
++        }
++        assert!(agent.contains(own), "{uri}: {agent}");
++    };
++    for (uri, own) in [
++        ("/api/conversations".to_owned(), "Plain"),
++        ("/api/conversations?cron_job_id=cron-plain".to_owned(), "Plain"),
++        (format!("/api/conversations/{}/associated", s.lead), "Plain"),
++        ("/api/teams".to_owned(), "Alpha"),
++        ("/api/sidebar?limit=50".to_owned(), "Plain"),
++        ("/api/cron/jobs".to_owned(), "Weekly"),
++        ("/api/cron/jobs/cron-plain/conversations".to_owned(), "Plain"),
++        (format!("/api/session-messages/mentionable?{current}"), "Plain"),
++        (
++            format!("/api/session-messages/mentionable?{current}&lanes=true"),
++            "Lead",
++        ),
++    ] {
++        check(&uri, own).await;
++    }
++    let teams = s.as_user("/api/teams").await;
++    assert_eq!(teams.as_array().unwrap().len(), 4, "{teams}");
++
++    // The task: the user finds both of its rows in both chats.
++    for word in [TASK, THEIRS] {
++        let uri = format!("/api/messages/search?keyword={word}");
++        let (user, agent) = (s.as_user(&uri).await, s.as_agent(&uri).await);
++        if word == TASK {
++            assert_eq!(user["total"], json!(4), "{user}");
++        }
++        assert_eq!((&agent["items"], &agent["total"]), (&json!([]), &json!(0)));
++    }
++
++    // Counts, and pages of one: nothing tells that something was left out.
++    let page = s.as_agent("/api/conversations?limit=1").await;
++    assert_eq!(page["total"].as_i64().unwrap(), before.as_i64().unwrap() + 1, "{page}");
++    assert_eq!(page["items"][0]["name"], "Plain", "{page}");
++    // As a page's start it's no better than an id that doesn't exist.
++    for (cursor, found) in [
++        (hosted.copy.as_str(), false),
++        ("conv-none", false),
++        ("conv-plain", true),
++    ] {
++        let uri = format!("/api/conversations?cursor={cursor}");
++        assert!(
++            !s.as_user("/api/conversations?cursor=conv-copy").await["items"]
++                .as_array()
++                .unwrap()
++                .is_empty()
++        );
++        let items = s.as_agent(&uri).await["items"].clone();
++        assert_eq!(!items.as_array().unwrap().is_empty(), found, "{uri}: {items}");
++    }
++
++    // An agent asks for one of them by its id: no target.
++    for id in [&hosted.member, &hosted.copy] {
++        for lanes in ["", "&lanes=true"] {
++            let uri = format!("/api/session-messages/mentionable?{current}&id={id}{lanes}");
++            assert_eq!(s.as_agent(&uri).await["items"], json!([]), "{uri}");
++        }
++    }
++    // Named as the chat that asks: the answer is the one for the agent's own chat.
++    let own = s
++        .as_agent(&format!("/api/session-messages/mentionable?{current}"))
++        .await;
++    for id in [hosted.member.as_str(), "conv-none"] {
++        let uri = format!("/api/session-messages/mentionable?current_conversation_id={id}");
++        assert_eq!(s.as_agent(&uri).await, own, "{uri}");
++    }
++    // The agents' own command. It answers with another envelope.
++    for (more, own) in [("", "Plain"), ("?lanes=true", "Alpha"), ("?id=conv-copy", "[]")] {
++        let uri = format!("/api/runtime/session-messages/targets{more}");
++        let response = s.app.clone().oneshot(s.agents("GET", &uri)).await.unwrap();
++        assert_eq!(response.status(), StatusCode::OK, "{uri}");
++        let agent = body_json(response).await.to_string();
++        assert!(theirs.iter().all(|word| !agent.contains(word)), "{uri}: {agent}");
++        assert!(agent.contains(own), "{uri}: {agent}");
++    }
++
++    // What removing the project would take with it, by name and number.
++    let project = project.expect("the team has a project");
++    let uri = format!("/api/sidebar/project/{project}?dry_run=true");
++    let ask = json_with_token("DELETE", &uri, json!({}), &s.session, &s.csrf);
++    let user = s.answer(&uri, ask).await;
++    let agent = s.answer(&uri, s.agents("DELETE", &uri)).await;
++    assert!(user.to_string().contains(THEIRS), "{user}");
++    assert!(!agent.to_string().contains(THEIRS), "{agent}");
++    let count = |answer: &Value| {
++        (
++            answer["teams_deleted"].as_i64(),
++            answer["conversations_deleted"].as_i64(),
++        )
++    };
++    assert_eq!((count(&user), count(&agent)), ((Some(4), Some(2)), (Some(1), Some(1))));
++}
++
++#[tokio::test]
++async fn an_agents_sidebar_has_no_gap_where_it_would_be() {
++    let (s, _teams) = Setup::new().await;
++    let hosted = s.host().await;
++    let theirs = [THEIRS, &hosted.member, &hosted.team, &hosted.copy];
++    s.pin(OrderItemType::Conversation, "conv-plain").await;
++    s.pin(OrderItemType::Conversation, &hosted.copy).await;
++    s.pin(OrderItemType::Team, &hosted.team).await;
++
++    let uri = "/api/sidebar/items?scope=pinned&limit=1";
++    let (user, agent) = (s.as_user(uri).await, s.as_agent(uri).await);
++    assert!(user.to_string().contains("Quagga squad"), "{user}");
++    assert_eq!(user["has_more"], json!(true));
++    assert!(agent.to_string().contains("Plain"), "{agent}");
++    assert_eq!(agent["items"].as_array().unwrap().len(), 1);
++    assert_eq!(agent["has_more"], json!(false), "{agent}");
++
++    let first = s.as_agent("/api/sidebar?limit=1").await.to_string();
++    assert!(theirs.iter().all(|word| !first.contains(word)), "{first}");
++
++    // The archive, too.
++    for (table, id) in [
++        ("teams", &hosted.team),
++        ("conversations", &hosted.member),
++        ("conversations", &hosted.copy),
++    ] {
++        sqlx::query(&format!("UPDATE {table} SET archived_at = 1 WHERE id = ?"))
++            .bind(id)
++            .execute(s.services.database.pool())
++            .await
++            .unwrap();
++    }
++    let uri = "/api/sidebar?archived=true&limit=50";
++    let (user, agent) = (s.as_user(uri).await.to_string(), s.as_agent(uri).await.to_string());
++    assert!(user.contains(THEIRS), "{user}");
++    assert!(theirs.iter().all(|word| !agent.contains(word)), "{agent}");
++}
++
++/// A command that failed after it had printed the task would be in it, in full.
++#[tokio::test]
++async fn the_feedback_report_is_for_the_user() {
++    let (s, _teams) = Setup::new().await;
++    let uri = "/api/system/diagnostics/feedback-report?route_at_submit=%23%2Fguid&selected_module=conversation-session";
++    s.as_user(uri).await;
++    let response = s.app.clone().oneshot(s.agents("GET", uri)).await.unwrap();
++    assert_eq!(response.status(), StatusCode::FORBIDDEN);
++    assert_eq!(body_json(response).await["code"], "HUMAN_ONLY_ROUTE");
++}
+diff --git a/crates/aionui-app/tests/hosted_member_access_e2e.rs b/crates/aionui-app/tests/hosted_member_access_e2e.rs
+index df427afc976a659a8f70fe2f954b111b37ed53cf..b2e4990f317986a5db566d9dc8ede83f796a0bb3 100644
+--- a/crates/aionui-app/tests/hosted_member_access_e2e.rs
++++ b/crates/aionui-app/tests/hosted_member_access_e2e.rs
+@@ -243,6 +243,11 @@ impl Pc {
+     }
+ 
+     async fn accept_member(&self) -> (HostedTeam, HostedSeat) {
++        let (team, seat) = self.try_accept_member().await;
++        (team.expect("a hosted member"), seat)
++    }
++
++    async fn try_accept_member(&self) -> (Result<HostedTeam, MemberError>, HostedSeat) {
+         let seat = HostedSeat {
+             link: SeatLink {
+                 seat_id: "01JFMZ8Q3V7X2K9T4B6N8P0R5S".into(),
+@@ -261,8 +266,7 @@ impl Pc {
+             team_name: "Bob's".into(),
+             member_name: "Helper".into(),
+         };
+-        let team = self.team.create_hosted(OWNER, &plan).await.expect("a hosted member");
+-        (team, seat)
++        (self.team.create_hosted(OWNER, &plan).await, seat)
+     }
+ 
+     async fn project_of(&self, member: &HostedTeam) -> String {
+@@ -795,6 +799,34 @@ async fn an_archived_team_whose_agent_still_stops_says_so() {
+     assert!(opened.await.unwrap().is_err(), "it was stopped before it was ready");
+ }
+ 
++/// AionDX core-0056: without its mark the other agents would find the chat in their lists. So if it can't be marked, there's no chat, and
++/// the member isn't accepted.
++#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++async fn without_its_mark_there_is_no_chat_and_no_member() {
++    let pc = Pc::new().await;
++    let db = pc.services.database.pool();
++    let count = async |table: &str| -> i64 {
++        let count = format!("SELECT COUNT(*) FROM {table}");
++        sqlx::query_scalar(&count).fetch_one(db).await.unwrap()
++    };
++    sqlx::query("CREATE TRIGGER broken BEFORE INSERT ON aiondx_hosted_chats BEGIN SELECT RAISE(ABORT, 'disk'); END")
++        .execute(db)
++        .await
++        .unwrap();
++    let (failed, _) = pc.try_accept_member().await;
++    assert!(failed.is_err());
++    assert_eq!((count("conversations").await, count("teams").await), (0, 0));
++
++    sqlx::query("DROP TRIGGER broken").execute(db).await.unwrap();
++    pc.accept_member().await;
++    let now = (
++        count("conversations").await,
++        count("aiondx_hosted_chats").await,
++        count("teams").await,
++    );
++    assert_eq!(now, (1, 1, 1), "a second try works");
++}
++
+ /// What the other PC's team wrote is still in the chat, so its agent never gets this PC's credential, whatever becomes of the team.
+ #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+ async fn after_its_team_is_gone_the_chat_stays_without_a_credential() {
+@@ -914,11 +946,7 @@ async fn no_other_agent_puts_text_into_its_chat() {
+                 format!("/api/conversations/{chat}/side-question"),
+                 json!({ "question": "hi" }),
+             ),
+-            (
+-                "PATCH",
+-                format!("/api/conversations/{chat}"),
+-                json!({ "extra": { "note": "hi" } }),
+-            ),
++            ("PATCH", format!("/api/conversations/{chat}"), json!({ "name": "hi" })),
+             ("POST", "/api/cron/jobs".to_owned(), job(chat)),
+         ] {
+             let (status, said) = other.ask(method, &path, body).await;
+diff --git a/crates/aionui-auth/src/human_only.rs b/crates/aionui-auth/src/human_only.rs
+index a809abab8316d4735ac6f74930bb3af4d86b5659..6ffde7e6eb9f57d261622a22e86a47fe2ff6e076 100644
+--- a/crates/aionui-auth/src/human_only.rs
++++ b/crates/aionui-auth/src/human_only.rs
+@@ -161,6 +161,9 @@ pub fn refusal(method: &Method, path: &str, body: Option<&Value>) -> Option<&'st
+         // federation with other PCs (core-0041): pairing, grants, blocks, the recovery words. Every method and every route
+         // under it, also ones added later; its own router refuses an agent's token too (`admin_guard`).
+         (_, ["api", "federation", "admin", ..]) => Some("changing federation"),
++        // the feedback report: it has failed messages and tool calls in full, also those of chats that other PCs' words are in (core-0056).
++        // The window's feedback form makes it, through the session.
++        (_, ["api", "system", "diagnostics", ..]) => Some("reading the feedback report"),
+         // what an extension may do
+         (&Method::POST, ["api", "extensions", "permissions" | "risk-level"]) => {
+             Some("granting an extension permissions")
+diff --git a/crates/aionui-auth/src/middleware.rs b/crates/aionui-auth/src/middleware.rs
+index 2859872f42f2fdb005f3980f2e4d94a64b3d85e1..83675bd2206efd42bcd2da00a5e22a6eabec0749 100644
+--- a/crates/aionui-auth/src/middleware.rs
++++ b/crates/aionui-auth/src/middleware.rs
+@@ -70,6 +70,14 @@ pub enum AuthChannel {
+     RuntimeToken { conversation_id: String },
+ }
+ 
++impl AuthChannel {
++    /// AionDX core-0056: whether the text of messages from other PCs may go into the answer. Only the user's own clients get it; an agent
++    /// gets such a message once it's delivered to it, never from a list or a search. A request with no channel is no user.
++    pub fn reads_remote_mail(channel: Option<&Self>) -> bool {
++        matches!(channel, Some(Self::Local | Self::Session))
++    }
++}
++
+ impl CurrentUser {
+     pub fn local_default() -> Self {
+         Self {
+diff --git a/crates/aionui-common/src/remote_delivery.rs b/crates/aionui-common/src/remote_delivery.rs
+index 67617924f27aa66c2fc4a2356cd4278b105f041a..1ce458f370d65e7642ba1ee18afe8311597e636a 100644
+--- a/crates/aionui-common/src/remote_delivery.rs
++++ b/crates/aionui-common/src/remote_delivery.rs
+@@ -19,6 +19,9 @@ pub const MAX_REMOTE_RESULT_BYTES: usize = 256 * 1024;
+ /// As the federation crate's `text::MAX_LABEL_CHARS`.
+ pub const MAX_REMOTE_LABEL_CHARS: usize = 64;
+ pub const MAX_REMOTE_TITLE_CHARS: usize = 120;
++/// AionDX core-0056: what an agent reads in a list in place of a message from another PC. Whether such a message was ever delivered can't
++/// be told from its row, so it stands for all of them.
++pub const REMOTE_MAIL_NOTE: &str = "[A message from another PC. Agents can't read it here; a lead finds those from other teams in `aiondx fed inbox`.]";
+ 
+ /// A field of a remote message that was refused. Names the field, never its value.
+ #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+diff --git a/crates/aionui-conversation/src/agent_view.rs b/crates/aionui-conversation/src/agent_view.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..3265782045a3ee2f53144039b7403616985d1ac4
+--- /dev/null
++++ b/crates/aionui-conversation/src/agent_view.rs
+@@ -0,0 +1,101 @@
++//! AionDX core-0056: what an agent gets to read of the messages from other PCs that a chat shows.
++//!
++//! Such a message is in the chat from the moment it arrives, so that the user sees it, but its agent gets it only when it may (the
++//! user allowed it, the team asks first, and so on). So no list and no search gives its text to an agent: a list has a note in its
++//! place, and a search doesn't find it.
++//!
++//! A chat that works for a team on another PC (a hosted one, core-0043) has more of that team's words in it: in its agent's tool calls
++//! and answers, and in its name. For another agent it isn't there at all, so no answer that covers several chats has it or counts it.
++
++use std::borrow::Cow;
++use std::collections::HashSet;
++
++use aionui_api_types::{ConversationResponse, MessageResponse};
++use aionui_auth::AuthChannel;
++use aionui_common::remote_delivery::REMOTE_MAIL_NOTE;
++use aionui_db::models::MessageRow;
++use serde_json::{Value, json};
++
++use crate::{ConversationError, ConversationService};
++
++/// Who asks for a chat's messages.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum Reader {
++    User,
++    Agent,
++}
++
++impl Reader {
++    pub fn of(channel: Option<&AuthChannel>) -> Self {
++        if AuthChannel::reads_remote_mail(channel) {
++            Self::User
++        } else {
++            Self::Agent
++        }
++    }
++
++    pub(crate) fn shown(self, mut message: MessageResponse) -> MessageResponse {
++        if self == Self::Agent && is_remote(&message.content) {
++            message.content = note();
++            message.federation = None;
++        }
++        message
++    }
++
++    /// As [`Self::shown`], for a row's stored content.
++    pub(crate) fn content_of(self, row: &MessageRow) -> Cow<'_, str> {
++        let hidden =
++            self == Self::Agent && serde_json::from_str::<Value>(&row.content).is_ok_and(|content| is_remote(&content));
++        if hidden {
++            Cow::Owned(note().to_string())
++        } else {
++            Cow::Borrowed(&row.content)
++        }
++    }
++}
++
++impl ConversationService {
++    /// The chats that aren't there for this reader: none for the user.
++    pub async fn hidden_from(&self, reader: Reader) -> Result<HashSet<String>, ConversationError> {
++        match reader {
++            Reader::User => Ok(HashSet::new()),
++            Reader::Agent => Ok(self.conversation_repo().hosted_chats().await?),
++        }
++    }
++
++    /// A list that isn't cut into pages, as this reader gets it.
++    pub async fn list_for(
++        &self,
++        reader: Reader,
++        mut chats: Vec<ConversationResponse>,
++    ) -> Result<Vec<ConversationResponse>, ConversationError> {
++        let hidden = self.hidden_from(reader).await?;
++        chats.retain(|chat| !hidden.contains(&chat.id));
++        Ok(chats)
++    }
++}
++
++/// As the searches tell it in SQL: by the key alone, whatever it holds.
++fn is_remote(content: &Value) -> bool {
++    content.get("federation").is_some()
++}
++
++fn note() -> Value {
++    json!({ "content": REMOTE_MAIL_NOTE, "teammate_message": true, "sender_name": "another PC" })
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn only_the_users_own_clients_read_as_the_user() {
++        assert_eq!(Reader::of(Some(&AuthChannel::Session)), Reader::User);
++        assert_eq!(Reader::of(Some(&AuthChannel::Local)), Reader::User);
++        let agent = AuthChannel::RuntimeToken {
++            conversation_id: "c".into(),
++        };
++        assert_eq!(Reader::of(Some(&agent)), Reader::Agent);
++        assert_eq!(Reader::of(None), Reader::Agent);
++    }
++}
+diff --git a/crates/aionui-conversation/src/lib.rs b/crates/aionui-conversation/src/lib.rs
+index 3f6c4da61a8f3a6684e76807c810da250e6d8ceb..1a7d037bec99a5a232c9b3fb36d4902b2f071421 100644
+--- a/crates/aionui-conversation/src/lib.rs
++++ b/crates/aionui-conversation/src/lib.rs
+@@ -4,6 +4,7 @@
+ mod acp_error_recovery;
+ mod agent_health_policy;
+ mod agent_text;
++mod agent_view;
+ mod background_stream;
+ mod convert;
+ pub mod error;
+@@ -35,6 +36,7 @@ mod turn_continuation_policy;
+ mod turn_orchestrator;
+ mod turn_recovery_policy;
+ 
++pub use agent_view::Reader;
+ pub use convert::row_to_response_with_extra;
+ pub use error::ConversationError;
+ pub use response_middleware::{MessageMiddleware, MiddlewareResult, strip_think_tags};
+diff --git a/crates/aionui-conversation/src/routes.rs b/crates/aionui-conversation/src/routes.rs
+index 0413539880eee57e0dc3505b49bf5f578851c028..ed65e46875cfa926fe25b3a5152bc8bed3de36b7 100644
+--- a/crates/aionui-conversation/src/routes.rs
++++ b/crates/aionui-conversation/src/routes.rs
+@@ -15,10 +15,11 @@ use aionui_api_types::{
+     SendMessageRequest, SendMessageResponse, UpdateConversationArtifactRequest, UpdateConversationMcpRequest,
+     UpdateConversationMcpResponse, UpdateConversationRequest,
+ };
+-use aionui_auth::CurrentUser;
++use aionui_auth::{AuthChannel, CurrentUser};
+ use aionui_common::ApiError;
+ 
+ use crate::ConversationError;
++use crate::agent_view::Reader;
+ use crate::state::ConversationRouterState;
+ 
+ impl From<ConversationError> for ApiError {
+@@ -185,9 +186,15 @@ async fn create(
+ async fn list(
+     State(state): State<ConversationRouterState>,
+     Extension(user): Extension<CurrentUser>,
++    channel: Option<Extension<AuthChannel>>,
+     Query(query): Query<ListConversationsQuery>,
+ ) -> Result<Json<ApiResponse<ConversationListResponse>>, ApiError> {
+-    let result = state.service.list(&user.id, query).await.map_err(ApiError::from)?;
++    let reader = Reader::of(channel.as_deref());
++    let result = state
++        .service
++        .list_as(&user.id, query, reader)
++        .await
++        .map_err(ApiError::from)?;
+     Ok(Json(ApiResponse::ok(result)))
+ }
+ 
+@@ -261,6 +268,7 @@ async fn fork(
+ async fn associated(
+     State(state): State<ConversationRouterState>,
+     Extension(user): Extension<CurrentUser>,
++    channel: Option<Extension<AuthChannel>>,
+     Path(id): Path<String>,
+ ) -> Result<Json<ApiResponse<Vec<ConversationResponse>>>, ApiError> {
+     let items = state
+@@ -268,20 +276,25 @@ async fn associated(
+         .list_associated(&user.id, &id)
+         .await
+         .map_err(ApiError::from)?;
++    let reader = Reader::of(channel.as_deref());
++    let items = state.service.list_for(reader, items).await.map_err(ApiError::from)?;
+     Ok(Json(ApiResponse::ok(items)))
+ }
+ 
+ async fn list_msg(
+     State(state): State<ConversationRouterState>,
+     Extension(user): Extension<CurrentUser>,
++    channel: Option<Extension<AuthChannel>>,
+     Path(id): Path<String>,
+     Query(query): Query<ListMessagesQuery>,
+ ) -> Result<Json<ApiResponse<MessageListResponse>>, ApiError> {
+-    let result = state
++    let mut result = state
+         .service
+         .list_messages(&user.id, &id, query)
+         .await
+         .map_err(ApiError::from)?;
++    let reader = Reader::of(channel.as_deref());
++    result.items = result.items.into_iter().map(|item| reader.shown(item)).collect();
+     Ok(Json(ApiResponse::ok(result)))
+ }
+ 
+@@ -289,9 +302,15 @@ async fn list_msg(
+ async fn list_anchors(
+     State(state): State<ConversationRouterState>,
+     Extension(user): Extension<CurrentUser>,
++    channel: Option<Extension<AuthChannel>>,
+     Path(id): Path<String>,
+ ) -> Result<Json<ApiResponse<crate::service::ConversationAnchorsResponse>>, ApiError> {
+-    let result = state.service.list_anchors(&user.id, &id).await.map_err(ApiError::from)?;
++    let reader = Reader::of(channel.as_deref());
++    let result = state
++        .service
++        .list_anchors(&user.id, &id, reader)
++        .await
++        .map_err(ApiError::from)?;
+     Ok(Json(ApiResponse::ok(result)))
+ }
+ 
+@@ -319,12 +338,21 @@ struct SearchConversationMessagesQuery {
+ async fn search_conv_msgs(
+     State(state): State<ConversationRouterState>,
+     Extension(user): Extension<CurrentUser>,
++    channel: Option<Extension<AuthChannel>>,
+     Path(id): Path<String>,
+     Query(query): Query<SearchConversationMessagesQuery>,
+ ) -> Result<Json<ApiResponse<crate::service::ConversationMessageSearchResponse>>, ApiError> {
+     let result = state
+         .service
+-        .search_conversation_messages(&user.id, &id, &query.q, query.all.unwrap_or(false), query.before, query.limit)
++        .search_conversation_messages(
++            &user.id,
++            &id,
++            &query.q,
++            query.all.unwrap_or(false),
++            query.before,
++            query.limit,
++            Reader::of(channel.as_deref()),
++        )
+         .await
+         .map_err(ApiError::from)?;
+     Ok(Json(ApiResponse::ok(result)))
+@@ -333,6 +361,7 @@ async fn search_conv_msgs(
+ async fn latest_msg(
+     State(state): State<ConversationRouterState>,
+     Extension(user): Extension<CurrentUser>,
++    channel: Option<Extension<AuthChannel>>,
+     Path(id): Path<String>,
+     Query(query): Query<LatestMessageQuery>,
+ ) -> Result<Json<ApiResponse<Option<MessageResponse>>>, ApiError> {
+@@ -341,12 +370,14 @@ async fn latest_msg(
+         .latest_message_of_type(&user.id, &id, &query.r#type)
+         .await
+         .map_err(ApiError::from)?;
+-    Ok(Json(ApiResponse::ok(result)))
++    let reader = Reader::of(channel.as_deref());
++    Ok(Json(ApiResponse::ok(result.map(|message| reader.shown(message)))))
+ }
+ 
+ async fn get_msg(
+     State(state): State<ConversationRouterState>,
+     Extension(user): Extension<CurrentUser>,
++    channel: Option<Extension<AuthChannel>>,
+     Path(params): Path<MessagePathParams>,
+ ) -> Result<Json<ApiResponse<MessageResponse>>, ApiError> {
+     let result = state
+@@ -354,7 +385,7 @@ async fn get_msg(
+         .get_message(&user.id, &params.id, &params.message_id)
+         .await
+         .map_err(ApiError::from)?;
+-    Ok(Json(ApiResponse::ok(result)))
++    Ok(Json(ApiResponse::ok(Reader::of(channel.as_deref()).shown(result))))
+ }
+ 
+ async fn send_msg(
+@@ -533,11 +564,12 @@ async fn active_lease(
+ async fn search_messages(
+     State(state): State<ConversationRouterState>,
+     Extension(user): Extension<CurrentUser>,
++    channel: Option<Extension<AuthChannel>>,
+     Query(query): Query<SearchMessagesQuery>,
+ ) -> Result<Json<ApiResponse<MessageSearchResponse>>, ApiError> {
+     let result = state
+         .service
+-        .search_messages(&user.id, query)
++        .search_messages_for(&user.id, query, Reader::of(channel.as_deref()))
+         .await
+         .map_err(ApiError::from)?;
+     Ok(Json(ApiResponse::ok(result)))
+@@ -652,8 +684,10 @@ async fn check_approval(
+ async fn active_count(
+     State(state): State<ConversationRouterState>,
+     Extension(user): Extension<CurrentUser>,
++    channel: Option<Extension<AuthChannel>>,
+ ) -> Result<Json<ApiResponse<ActiveCountResponse>>, ApiError> {
+-    let count = state.service.active_count_for_user(&user.id).await?;
++    let reader = Reader::of(channel.as_deref());
++    let count = state.service.active_count_as(&user.id, reader).await?;
+     Ok(Json(ApiResponse::ok(ActiveCountResponse { count })))
+ }
+ 
+diff --git a/crates/aionui-conversation/src/service.rs b/crates/aionui-conversation/src/service.rs
+index 4d1816bd41fed68fa25d8583bd39cc02379ecc29..2ba16512b52ed82766661417e1297ddd4ab0fbd2 100644
+--- a/crates/aionui-conversation/src/service.rs
++++ b/crates/aionui-conversation/src/service.rs
+@@ -57,6 +57,7 @@ use std::collections::{HashMap, HashSet};
+ use std::time::Duration;
+ use tracing::{debug, error, info, warn};
+ 
++use crate::agent_view::Reader;
+ use crate::convert::{
+     TOOL_CONTENT_COMPACT_THRESHOLD_BYTES, federation_of, row_to_artifact_response, row_to_message_response,
+     row_to_message_response_compact, row_to_response, row_to_response_with_extra, search_row_to_item, string_to_enum,
+@@ -939,8 +940,17 @@ impl ConversationService {
+     }
+ 
+     pub async fn active_count_for_user(&self, user_id: &str) -> Result<usize, ConversationError> {
++        self.active_count_as(user_id, Reader::User).await
++    }
++
++    /// AionDX core-0056: [`Self::active_count_for_user`], without the hosted chats when an agent asks.
++    pub async fn active_count_as(&self, user_id: &str, reader: Reader) -> Result<usize, ConversationError> {
++        let hosted = self.hidden_from(reader).await?;
+         let mut count = 0;
+         for conversation_id in self.task_manager.active_conversation_ids() {
++            if hosted.contains(&conversation_id) {
++                continue;
++            }
+             let belongs_to_user = self
+                 .conversation_repo
+                 .get(user_id, &conversation_id)
+@@ -1107,11 +1117,30 @@ impl ConversationService {
+     ///
+     /// Generates a UUID v7, sets status to `pending`, defaults source
+     /// to `aionui`, and broadcasts `conversation.listChanged(created)`.
+-    #[tracing::instrument(skip_all, fields(user_id = %user_id, req_type = ?req.r#type))]
+     pub async fn create(
+         &self,
+         user_id: &str,
+         req: CreateConversationRequest,
++    ) -> Result<ConversationResponse, ConversationError> {
++        self.create_as(user_id, req, false).await
++    }
++
++    /// AionDX core-0056: a chat whose agent works for a team on another PC. It's marked from the start
++    /// (`IConversationRepository::create_hosted`), as the agents of this PC may never come across it.
++    pub async fn create_hosted(
++        &self,
++        user_id: &str,
++        req: CreateConversationRequest,
++    ) -> Result<ConversationResponse, ConversationError> {
++        self.create_as(user_id, req, true).await
++    }
++
++    #[tracing::instrument(skip_all, fields(user_id = %user_id, req_type = ?req.r#type))]
++    async fn create_as(
++        &self,
++        user_id: &str,
++        req: CreateConversationRequest,
++        hosted: bool,
+     ) -> Result<ConversationResponse, ConversationError> {
+         let id = generate_short_id();
+         let now = now_ms();
+@@ -1527,7 +1556,11 @@ impl ConversationService {
+             name_source: None,
+         };
+ 
+-        self.conversation_repo.create(&row).await?;
++        if hosted {
++            self.conversation_repo.create_hosted(&row).await?;
++        } else {
++            self.conversation_repo.create(&row).await?;
++        }
+ 
+         // Project-bind side branch (best-effort; never affects creation).
+         // Uses the workspace the existing flow already decided + created.
+@@ -2287,11 +2320,21 @@ impl ConversationService {
+     }
+ 
+     /// List conversations with cursor-based pagination and optional filters.
+-    #[tracing::instrument(skip_all, fields(user_id = %user_id))]
+     pub async fn list(
+         &self,
+         user_id: &str,
+         query: ListConversationsQuery,
++    ) -> Result<ConversationListResponse, ConversationError> {
++        self.list_as(user_id, query, Reader::User).await
++    }
++
++    /// AionDX core-0056: [`Self::list`], without the hosted chats when an agent asks.
++    #[tracing::instrument(skip_all, fields(user_id = %user_id))]
++    pub async fn list_as(
++        &self,
++        user_id: &str,
++        query: ListConversationsQuery,
++        reader: Reader,
+     ) -> Result<ConversationListResponse, ConversationError> {
+         let filters = ConversationFilters {
+             cursor: query.cursor,
+@@ -2299,6 +2342,7 @@ impl ConversationService {
+             source: query.source,
+             cron_job_id: query.cron_job_id,
+             pinned: query.pinned,
++            without_hosted: reader == Reader::Agent,
+         };
+ 
+         let result = self.conversation_repo.list_paginated(user_id, &filters).await?;
+@@ -3416,6 +3460,7 @@ impl ConversationService {
+         &self,
+         user_id: &str,
+         conversation_id: &str,
++        reader: Reader,
+     ) -> Result<ConversationAnchorsResponse, ConversationError> {
+         self.conversation_repo
+             .get(user_id, conversation_id)
+@@ -3435,7 +3480,7 @@ impl ConversationService {
+                 id: row.id.clone(),
+                 msg_id: row.msg_id.clone(),
+                 from_user,
+-                preview: anchor_preview(&row.content)?,
++                preview: anchor_preview(&reader.content_of(row))?,
+             })
+         });
+ 
+@@ -3659,6 +3704,7 @@ impl ConversationService {
+     /// AionDX core-0031: one conversation's messages holding every word of `q`, newest first, so an agent can search the
+     /// history of the lane it took over (`aiondx chat search`). A phrase in double quotes counts as one word. Text messages
+     /// only unless `all_types`; at most 100.
++    #[allow(clippy::too_many_arguments)]
+     pub async fn search_conversation_messages(
+         &self,
+         user_id: &str,
+@@ -3667,6 +3713,7 @@ impl ConversationService {
+         all_types: bool,
+         before_ms: Option<i64>,
+         limit: Option<u32>,
++        reader: Reader,
+     ) -> Result<ConversationMessageSearchResponse, ConversationError> {
+         self.conversation_repo
+             .get(user_id, conversation_id)
+@@ -3679,10 +3726,24 @@ impl ConversationService {
+             return Err(ConversationError::bad_request("give at least one word to search for"));
+         }
+         let limit = limit.unwrap_or(20).clamp(1, 100);
+-        let rows = self
+-            .conversation_repo
+-            .search_conversation_messages(user_id, conversation_id, &words, all_types, before_ms, limit)
+-            .await?;
++        let repo = &self.conversation_repo;
++        let rows = match reader {
++            Reader::User => {
++                repo.search_conversation_messages(user_id, conversation_id, &words, all_types, before_ms, limit)
++                    .await?
++            }
++            Reader::Agent => {
++                repo.search_conversation_messages_without_remote(
++                    user_id,
++                    conversation_id,
++                    &words,
++                    all_types,
++                    before_ms,
++                    limit,
++                )
++                .await?
++            }
++        };
+         let items = rows
+             .into_iter()
+             .map(row_to_message_response)
+@@ -3810,6 +3871,15 @@ impl ConversationService {
+         &self,
+         user_id: &str,
+         query: SearchMessagesQuery,
++    ) -> Result<MessageSearchResponse, ConversationError> {
++        self.search_messages_for(user_id, query, Reader::User).await
++    }
++
++    pub(crate) async fn search_messages_for(
++        &self,
++        user_id: &str,
++        query: SearchMessagesQuery,
++        reader: Reader,
+     ) -> Result<MessageSearchResponse, ConversationError> {
+         if query.keyword.trim().is_empty() {
+             return Err(ConversationError::BadRequest {
+@@ -3820,10 +3890,14 @@ impl ConversationService {
+         let page = query.page.unwrap_or(1);
+         let page_size = query.page_size.unwrap_or(20);
+ 
+-        let result = self
+-            .conversation_repo
+-            .search_messages(user_id, &query.keyword, page, page_size)
+-            .await?;
++        let repo = &self.conversation_repo;
++        let result = match reader {
++            Reader::User => repo.search_messages(user_id, &query.keyword, page, page_size).await?,
++            Reader::Agent => {
++                repo.search_messages_without_remote(user_id, &query.keyword, page, page_size)
++                    .await?
++            }
++        };
+ 
+         let items = result
+             .items
+diff --git a/crates/aionui-conversation/src/service_test.rs b/crates/aionui-conversation/src/service_test.rs
+index 188f7ad4344483bb42c6189a155ed774c2361f7a..f01822221f39fae8177c55560726a2d4735c6059 100644
+--- a/crates/aionui-conversation/src/service_test.rs
++++ b/crates/aionui-conversation/src/service_test.rs
+@@ -239,6 +239,7 @@ struct MockRepo {
+     artifacts: Mutex<Vec<ConversationArtifactRow>>,
+     assistant_snapshots: Mutex<Vec<ConversationAssistantSnapshotRow>>,
+     archived: AtomicBool,
++    hosted: Mutex<Vec<String>>,
+ }
+ 
+ impl MockRepo {
+@@ -249,6 +250,7 @@ impl MockRepo {
+             artifacts: Mutex::new(vec![]),
+             assistant_snapshots: Mutex::new(vec![]),
+             archived: AtomicBool::new(false),
++            hosted: Mutex::new(vec![]),
+         }
+     }
+ }
+@@ -290,6 +292,10 @@ impl IConversationRepository for MockRepo {
+         Ok(false)
+     }
+ 
++    async fn hosted_chats(&self) -> Result<std::collections::HashSet<String>, aionui_db::DbError> {
++        Ok(self.hosted.lock().unwrap().iter().cloned().collect())
++    }
++
+     async fn owner_user_id(&self, id: &str) -> Result<Option<String>, aionui_db::DbError> {
+         let rows = self.rows.lock().unwrap();
+         Ok(rows.iter().find(|r| r.id == id).map(|row| row.user_id.clone()))
+@@ -4974,6 +4980,46 @@ async fn active_count_for_user_counts_only_owned_active_tasks() {
+     assert_eq!(svc.active_count_for_user("user_3").await.unwrap(), 0);
+ }
+ 
++/// AionDX core-0056
++#[tokio::test]
++async fn an_agents_active_count_leaves_out_a_hosted_chat() {
++    let task_mgr = Arc::new(MockTaskManager::new());
++    let (svc, _broadcaster, repo) = make_service_with_mock_task_manager(task_mgr.clone());
++    let own = svc.create("user_1", make_create_req()).await.unwrap();
++    let hosted = svc.create("user_1", make_create_req()).await.unwrap();
++    for chat in [&own, &hosted] {
++        task_mgr.insert_agent(&chat.id, AgentInstance::Mock(Arc::new(MockAgent::new(&chat.id))));
++    }
++    repo.hosted.lock().unwrap().push(hosted.id);
++
++    assert_eq!(svc.active_count_as("user_1", crate::Reader::User).await.unwrap(), 2);
++    assert_eq!(svc.active_count_as("user_1", crate::Reader::Agent).await.unwrap(), 1);
++
++    // over the route, by who asks
++    let router = crate::conversation_routes(crate::ConversationRouterState {
++        service: svc,
++        task_manager: task_mgr,
++        active_leases: Arc::new(aionui_ai_agent::ActiveLeaseRegistry::new()),
++    });
++    let mut user = aionui_auth::CurrentUser::local_default();
++    user.id = "user_1".into();
++    let agent = aionui_auth::AuthChannel::RuntimeToken {
++        conversation_id: own.id.clone(),
++    };
++    for (channel, count) in [(aionui_auth::AuthChannel::Session, 2), (agent, 1)] {
++        let request = axum::http::Request::builder()
++            .uri("/api/conversations/active-count")
++            .extension(user.clone())
++            .extension(channel)
++            .body(axum::body::Body::empty())
++            .unwrap();
++        let response = tower::ServiceExt::oneshot(router.clone(), request).await.unwrap();
++        let body = axum::body::to_bytes(response.into_body(), 10_000).await.unwrap();
++        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
++        assert_eq!(body["data"]["count"], count, "{body}");
++    }
++}
++
+ #[tokio::test]
+ async fn terminate_runtime_for_user_kills_only_owned_active_tasks() {
+     let task_mgr = Arc::new(MockTaskManager::new());
+diff --git a/crates/aionui-cron/src/routes.rs b/crates/aionui-cron/src/routes.rs
+index bf1a53cb52fe93f0d3358690432c1b2907650b3b..1cf95d644b31b2f3034537483cccf1fb2c621013 100644
+--- a/crates/aionui-cron/src/routes.rs
++++ b/crates/aionui-cron/src/routes.rs
+@@ -13,6 +13,7 @@ use aionui_api_types::{
+ };
+ use aionui_auth::{AuthChannel, CurrentUser};
+ use aionui_common::ApiError;
++use aionui_conversation::Reader;
+ use aionui_db::DbError;
+ 
+ use crate::error::CronError;
+@@ -106,9 +107,18 @@ async fn create_job(
+ async fn list_jobs(
+     State(state): State<CronRouterState>,
+     Extension(user): Extension<CurrentUser>,
++    channel: Channel,
+     Query(query): Query<ListCronJobsQuery>,
+ ) -> Result<Json<ApiResponse<Vec<CronJobResponse>>>, ApiError> {
+-    let jobs = state.cron_service.list_jobs(&user.id, &query).await?;
++    let mut jobs = state.cron_service.list_jobs(&user.id, &query).await?;
++    // AionDX core-0056: a job has the name of its chat, and a hosted chat isn't there for an agent
++    let reader = Reader::of(channel.as_deref());
++    let hidden = state
++        .conversation_service
++        .hidden_from(reader)
++        .await
++        .map_err(CronError::from)?;
++    jobs.retain(|job| !hidden.contains(&job.conversation_id));
+     let items: Vec<CronJobResponse> = jobs.iter().map(CronService::to_response).collect();
+     Ok(Json(ApiResponse::ok(items)))
+ }
+@@ -261,9 +271,16 @@ async fn save_skill(
+ async fn list_conversations_by_cron_job(
+     State(state): State<CronRouterState>,
+     Extension(user): Extension<CurrentUser>,
++    channel: Channel,
+     Path(id): Path<String>,
+ ) -> Result<Json<ApiResponse<Vec<ConversationResponse>>>, ApiError> {
+     let items = state.conversation_service.list_by_cron_job(&user.id, &id).await?;
++    let reader = Reader::of(channel.as_deref());
++    let items = state
++        .conversation_service
++        .list_for(reader, items)
++        .await
++        .map_err(CronError::from)?;
+     Ok(Json(ApiResponse::ok(items)))
+ }
+ 
+diff --git a/crates/aionui-db/src/lib.rs b/crates/aionui-db/src/lib.rs
+index a6c8fe9ed8ad953a74790e47793c8f1beb725f87..ed16c777eabb9e91ebcbd8c3c2fb3a82c1e52e3c 100644
+--- a/crates/aionui-db/src/lib.rs
++++ b/crates/aionui-db/src/lib.rs
+@@ -36,7 +36,7 @@ pub use models::{
+ pub use repository::channel::UpdatePluginStatusParams;
+ pub use repository::conversation::{
+     ConversationFilters, ConversationRowUpdate, MentionableCandidatesParams, MessagePageCursor, MessagePageDirection,
+-    MessagePageParams, MessagePageResult, MessageRowUpdate, MessageSearchRow, StaleRuntimeMessageRow,
++    MessagePageParams, MessagePageResult, MessageRowUpdate, MessageSearchRow, StaleRuntimeMessageRow, is_hosted_team,
+ };
+ pub use repository::cron::{
+     ClaimCronRunParams, CronRunClaimResult, FinishCronRunParams, RecoverableCronRun, UpdateCronJobParams,
+@@ -56,7 +56,7 @@ pub use repository::{
+     IMcpServerRepository, IOAuthTokenRepository, IProjectStore, IProviderRepository, IRemoteAgentRepository,
+     ISettingsRepository, ISidebarStore, ISkillRepository, ITeamRepository, IUserOrderStore, IUserRepository,
+     MoveOutcome, OrderItemRef, PageDirection, PersistedSessionState, PinOutcome, PinnedCursor, SaveRuntimeStateParams,
+-    SidebarConversationThin, SidebarProjectMeta, SidebarTeamThin, SqliteAcpSessionRepository,
++    SidebarConversationThin, SidebarHosted, SidebarProjectMeta, SidebarTeamThin, SqliteAcpSessionRepository,
+     SqliteAgentMetadataRepository, SqliteAssistantDefinitionRepository, SqliteAssistantOverlayRepository,
+     SqliteAssistantOverrideRepository, SqliteAssistantPreferenceRepository, SqliteAssistantRepository,
+     SqliteChannelRepository, SqliteClientPreferenceRepository, SqliteConversationRepository, SqliteCronRepository,
+diff --git a/crates/aionui-db/src/repository/conversation.rs b/crates/aionui-db/src/repository/conversation.rs
+index 3d25de8a8cf30d5dddb73853f98377703cb0968b..fab8ad9b9bbe33d723f1ce27e7f50acff7c6f871 100644
+--- a/crates/aionui-db/src/repository/conversation.rs
++++ b/crates/aionui-db/src/repository/conversation.rs
+@@ -1,3 +1,5 @@
++use std::collections::HashSet;
++
+ use aionui_common::{PaginatedResult, TimestampMs};
+ use serde::{Deserialize, Serialize};
+ 
+@@ -142,11 +144,22 @@ pub trait IConversationRepository: Send + Sync {
+         Err(DbError::Init("hosted chats are not supported here".into()))
+     }
+ 
++    /// AionDX core-0056: [`Self::create`] and [`Self::mark_hosted`] in one step. If either fails, there's neither the chat nor the mark, so
++    /// no such chat is ever there without its mark.
++    async fn create_hosted(&self, _row: &ConversationRow) -> Result<(), DbError> {
++        Err(DbError::Init("hosted chats are not supported here".into()))
++    }
++
+     /// AionDX core-0043: whether [`Self::mark_hosted`] was ever called for this chat. An error is not a no.
+     async fn was_hosted(&self, _conversation_id: &str) -> Result<bool, DbError> {
+         Err(DbError::Init("hosted chats are not supported here".into()))
+     }
+ 
++    /// AionDX core-0056: every chat [`Self::mark_hosted`] was called for, those of all users and those that are gone too.
++    async fn hosted_chats(&self) -> Result<HashSet<String>, DbError> {
++        Err(DbError::Init("hosted chats are not supported here".into()))
++    }
++
+     /// AionDX core-0043: marks the chat and keeps which MCP servers its owner accepted for it. Written once, when it is made: a second
+     /// call changes nothing. Copies of the chat don't have them.
+     async fn accept_servers(&self, _conversation_id: &str, _servers: &str) -> Result<(), DbError> {
+@@ -198,6 +211,21 @@ pub trait IConversationRepository: Send + Sync {
+         Ok(Vec::new())
+     }
+ 
++    /// AionDX core-0056: as [`Self::search_conversation_messages`], but messages from other PCs are never found.
++    async fn search_conversation_messages_without_remote(
++        &self,
++        _user_id: &str,
++        _conversation_id: &str,
++        _words: &[String],
++        _all_types: bool,
++        _before_ms: Option<TimestampMs>,
++        _limit: u32,
++    ) -> Result<Vec<MessageRow>, DbError> {
++        Err(DbError::Init(
++            "search_conversation_messages_without_remote is not supported by this repository".into(),
++        ))
++    }
++
+     /// Returns the persisted assistant snapshot for a conversation, if any.
+     async fn get_assistant_snapshot(
+         &self,
+@@ -391,6 +419,19 @@ pub trait IConversationRepository: Send + Sync {
+         page_size: u32,
+     ) -> Result<PaginatedResult<MessageSearchRow>, DbError>;
+ 
++    /// AionDX core-0056: as [`Self::search_messages`], but messages from other PCs are neither found nor counted.
++    async fn search_messages_without_remote(
++        &self,
++        _user_id: &str,
++        _keyword: &str,
++        _page: u32,
++        _page_size: u32,
++    ) -> Result<PaginatedResult<MessageSearchRow>, DbError> {
++        Err(DbError::Init(
++            "search_messages_without_remote is not supported by this repository".into(),
++        ))
++    }
++
+     /// Returns persisted conversation artifacts ordered by `created_at`.
+     async fn list_artifacts(
+         &self,
+@@ -515,6 +556,8 @@ pub struct ConversationFilters {
+     pub cron_job_id: Option<String>,
+     /// Filter by pinned status.
+     pub pinned: Option<bool>,
++    /// AionDX core-0056: leave out the chats that work for a team on another PC, as for an agent.
++    pub without_hosted: bool,
+ }
+ 
+ impl ConversationFilters {
+@@ -554,6 +597,23 @@ pub struct MentionableCandidatesParams {
+     pub limit: u32,
+     /// Rows to skip, counted in the ranked order.
+     pub offset: u32,
++    /// AionDX core-0056: as [`ConversationFilters::without_hosted`].
++    pub without_hosted: bool,
++}
++
++/// AionDX core-0056: whether a team, by its `agents` JSON, is the local team of a member of a team on another PC, or has a chat that is
++/// or was such a member's (`hosted_chats`). One that can't be read counts as such a team.
++pub fn is_hosted_team(agents_json: &str, hosted_chats: &HashSet<String>) -> bool {
++    let Ok(agents) = serde_json::from_str::<Vec<serde_json::Value>>(agents_json) else {
++        return true;
++    };
++    agents.iter().any(|agent| {
++        let chat = ["conversation_id", "conversationId"]
++            .iter()
++            .find_map(|key| agent.get(key)?.as_str());
++        agent.get("hosted").is_some_and(|hosted| !hosted.is_null())
++            || chat.is_some_and(|chat| hosted_chats.contains(chat))
++    })
+ }
+ 
+ /// Partial update payload for a conversation row.
+@@ -608,3 +668,26 @@ pub struct MessageSearchRow {
+     pub conversation_created_at: TimestampMs,
+     pub conversation_updated_at: TimestampMs,
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn a_seat_or_a_hosted_chat_makes_a_hosted_team() {
++        let chats = HashSet::from(["theirs".to_owned()]);
++        for (agents, hosted) in [
++            (
++                r#"[{"conversation_id":"own"},{"conversation_id":"own-2","hosted":null}]"#,
++                false,
++            ),
++            (r#"[]"#, false),
++            (r#"[{"conversation_id":"own","hosted":{"mode":"default"}}]"#, true),
++            (r#"[{"conversation_id":"own"},{"conversation_id":"theirs"}]"#, true),
++            (r#"[{"conversationId":"theirs"}]"#, true),
++            ("not a roster", true),
++        ] {
++            assert_eq!(is_hosted_team(agents, &chats), hosted, "{agents}");
++        }
++    }
++}
+diff --git a/crates/aionui-db/src/repository/mod.rs b/crates/aionui-db/src/repository/mod.rs
+index a57a18fe90eddf1a7b1f22bb4dfa6792eb20594a..6645fdad811977371ea2dbf990201746ac9548e5 100644
+--- a/crates/aionui-db/src/repository/mod.rs
++++ b/crates/aionui-db/src/repository/mod.rs
+@@ -58,7 +58,9 @@ pub use project::IProjectStore;
+ pub use provider::IProviderRepository;
+ pub use remote_agent::IRemoteAgentRepository;
+ pub use settings::ISettingsRepository;
+-pub use sidebar::{ArchiveScope, ISidebarStore, SidebarConversationThin, SidebarProjectMeta, SidebarTeamThin};
++pub use sidebar::{
++    ArchiveScope, ISidebarStore, SidebarConversationThin, SidebarHosted, SidebarProjectMeta, SidebarTeamThin,
++};
+ pub use skill::ISkillRepository;
+ pub use sqlite_acp_session::SqliteAcpSessionRepository;
+ pub use sqlite_agent_metadata::SqliteAgentMetadataRepository;
+diff --git a/crates/aionui-db/src/repository/sidebar.rs b/crates/aionui-db/src/repository/sidebar.rs
+index 6fb69d4ea0b855d37f48ab1b3096a4d6d245129e..31ca4ea95dda732afdac94428a125c43477bfd77 100644
+--- a/crates/aionui-db/src/repository/sidebar.rs
++++ b/crates/aionui-db/src/repository/sidebar.rs
+@@ -14,6 +14,8 @@
+ //! appears. Teams have no probe rows, so their thin listing filters
+ //! `archived_at` only.
+ 
++use std::collections::HashSet;
++
+ use crate::error::DbError;
+ use crate::models::ConversationRow;
+ 
+@@ -89,6 +91,13 @@ pub struct SidebarProjectMeta {
+     pub created_at: i64,
+ }
+ 
++/// AionDX core-0056: the ids of the chats and of the user's teams that work for a team on another PC, or did.
++#[derive(Debug, Clone, Default)]
++pub struct SidebarHosted {
++    pub chats: HashSet<String>,
++    pub teams: HashSet<String>,
++}
++
+ /// Read-only sidebar queries. Every method is user-scoped: conversations and
+ /// teams filter `user_id`, and the project enumeration filters `projects.user_id`
+ /// (added by migration 030). A conversation may carry a foreign `project_id`, but
+@@ -106,6 +115,9 @@ pub trait ISidebarStore: Send + Sync {
+     /// All teams for a user in the given archive slice, thin.
+     async fn list_teams_thin(&self, user_id: &str, scope: ArchiveScope) -> Result<Vec<SidebarTeamThin>, DbError>;
+ 
++    /// AionDX core-0056: what an agent's sidebar leaves out.
++    async fn list_hosted(&self, user_id: &str) -> Result<SidebarHosted, DbError>;
++
+     /// Every project owned by the user (standard *and* temp), each joined to its
+     /// workspace folder identity. This single enumeration is the service's whole
+     /// project picture: the group spine (standard subset, incl. zero-conversation
+diff --git a/crates/aionui-db/src/repository/sqlite_conversation.rs b/crates/aionui-db/src/repository/sqlite_conversation.rs
+index b044822df143a6896600cbeabeaf19eb437dbd48..2868531cd2636d5f66613e4f6085f1052819daa1 100644
+--- a/crates/aionui-db/src/repository/sqlite_conversation.rs
++++ b/crates/aionui-db/src/repository/sqlite_conversation.rs
+@@ -1,4 +1,6 @@
+-use sqlx::{Row, SqlitePool};
++use std::collections::HashSet;
++
++use sqlx::{Row, SqliteExecutor, SqlitePool};
+ 
+ use aionui_common::remote_delivery::ModeChange;
+ use aionui_common::{PaginatedResult, TimestampMs};
+@@ -291,6 +293,170 @@ impl SqliteConversationRepository {
+     }
+ }
+ 
++/// Leaves out messages from other PCs, whatever their `federation` holds.
++const NOT_REMOTE: &str = " AND CASE WHEN json_valid(m.content) THEN json_type(m.content, '$.federation') END IS NULL";
++
++/// What leaves out the chats that work for a team on another PC (core-0056), or did, or are copies of such a chat.
++const NOT_HOSTED: &str = " AND c.id NOT IN (SELECT conversation_id FROM aiondx_hosted_chats)";
++
++pub(super) async fn hosted_chats(pool: &SqlitePool) -> Result<HashSet<String>, sqlx::Error> {
++    let ids: Vec<String> = sqlx::query_scalar("SELECT conversation_id FROM aiondx_hosted_chats")
++        .fetch_all(pool)
++        .await?;
++    Ok(ids.into_iter().collect())
++}
++
++/// The searches, for the user (`with_remote`) and for an agent.
++impl SqliteConversationRepository {
++    #[allow(clippy::too_many_arguments)]
++    async fn find_in_conversation(
++        &self,
++        user_id: &str,
++        conversation_id: &str,
++        words: &[String],
++        all_types: bool,
++        before_ms: Option<TimestampMs>,
++        limit: u32,
++        with_remote: bool,
++    ) -> Result<Vec<MessageRow>, DbError> {
++        self.ensure_conversation_for_user(user_id, conversation_id).await?;
++        let words: Vec<&String> = words.iter().filter(|w| !w.trim().is_empty()).collect();
++        if words.is_empty() {
++            return Ok(Vec::new());
++        }
++        let mut sql = String::from(
++            "SELECT m.* FROM messages m WHERE m.conversation_id = ? AND m.hidden = 0 AND m.created_at < ?",
++        );
++        if !with_remote {
++            sql.push_str(NOT_REMOTE);
++        }
++        if !all_types {
++            sql.push_str(" AND m.type = 'text'");
++        }
++        for _ in &words {
++            sql.push_str(" AND m.content LIKE ? ESCAPE '\\'");
++        }
++        sql.push_str(" ORDER BY m.created_at DESC, m.id DESC LIMIT ?");
++        let mut query = sqlx::query_as::<_, MessageRow>(&sql)
++            .bind(conversation_id)
++            .bind(before_ms.unwrap_or(i64::MAX));
++        for word in &words {
++            let escaped = word.trim().replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
++            query = query.bind(format!("%{escaped}%"));
++        }
++        let rows = query.bind(i64::from(limit.max(1))).fetch_all(&self.pool).await?;
++        Ok(rows)
++    }
++
++    async fn find_in_all(
++        &self,
++        user_id: &str,
++        keyword: &str,
++        page: u32,
++        page_size: u32,
++        with_remote: bool,
++    ) -> Result<PaginatedResult<MessageSearchRow>, DbError> {
++        let effective_page = if page == 0 { 1 } else { page };
++        let effective_size = if page_size == 0 { 20 } else { page_size };
++        let offset = (effective_page - 1) * effective_size;
++        let fetch_limit = effective_size + 1;
++
++        let not_remote = if with_remote {
++            String::new()
++        } else {
++            format!("{NOT_REMOTE}{NOT_HOSTED}")
++        };
++        let like_pattern = format!("%{keyword}%");
++
++        let count_row: (i64,) = sqlx::query_as(&format!(
++            "SELECT COUNT(*) FROM messages m \
++             INNER JOIN conversations c ON m.conversation_id = c.id \
++             WHERE c.user_id = ? AND m.content LIKE ?{not_remote}",
++        ))
++        .bind(user_id)
++        .bind(&like_pattern)
++        .fetch_one(&self.pool)
++        .await?;
++        let total = count_row.0 as u64;
++
++        let rows = sqlx::query_as::<_, MessageSearchRow>(&format!(
++            "SELECT \
++                m.id AS message_id, \
++                m.type, \
++                m.content, \
++                m.created_at, \
++                c.id AS conversation_id, \
++                c.name AS conversation_name, \
++                c.type AS conversation_type, \
++                c.extra AS conversation_extra, \
++                c.model AS conversation_model, \
++                c.status AS conversation_status, \
++                c.source AS conversation_source, \
++                c.channel_chat_id AS conversation_channel_chat_id, \
++                c.pinned AS conversation_pinned, \
++                c.pinned_at AS conversation_pinned_at, \
++                c.created_at AS conversation_created_at, \
++                c.updated_at AS conversation_updated_at \
++             FROM messages m \
++             INNER JOIN conversations c ON m.conversation_id = c.id \
++             WHERE c.user_id = ? AND m.content LIKE ?{not_remote} \
++             ORDER BY m.created_at DESC \
++             LIMIT ? OFFSET ?",
++        ))
++        .bind(user_id)
++        .bind(&like_pattern)
++        .bind(fetch_limit)
++        .bind(offset)
++        .fetch_all(&self.pool)
++        .await?;
++
++        let has_more = rows.len() as u32 > effective_size;
++        let items = if has_more {
++            rows[..effective_size as usize].to_vec()
++        } else {
++            rows
++        };
++
++        Ok(PaginatedResult { items, total, has_more })
++    }
++}
++
++async fn insert_chat(db: impl SqliteExecutor<'_>, row: &ConversationRow) -> Result<(), DbError> {
++    sqlx::query(
++        "INSERT INTO conversations \
++            (id, user_id, name, type, extra, model, status, source, \
++             channel_chat_id, pinned, pinned_at, created_at, updated_at, project_id, folder_id) \
++         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
++    )
++    .bind(&row.id)
++    .bind(&row.user_id)
++    .bind(&row.name)
++    .bind(&row.r#type)
++    .bind(&row.extra)
++    .bind(&row.model)
++    .bind(&row.status)
++    .bind(&row.source)
++    .bind(&row.channel_chat_id)
++    .bind(row.pinned)
++    .bind(row.pinned_at)
++    .bind(row.created_at)
++    .bind(row.updated_at)
++    .bind(&row.project_id)
++    .bind(&row.folder_id)
++    .execute(db)
++    .await?;
++
++    Ok(())
++}
++
++async fn insert_mark(db: impl SqliteExecutor<'_>, conversation_id: &str) -> Result<(), DbError> {
++    sqlx::query("INSERT OR IGNORE INTO aiondx_hosted_chats (conversation_id) VALUES (?)")
++        .bind(conversation_id)
++        .execute(db)
++        .await?;
++    Ok(())
++}
++
+ #[async_trait::async_trait]
+ impl IConversationRepository for SqliteConversationRepository {
+     // ── Conversation CRUD ───────────────────────────────────────────
+@@ -315,31 +481,7 @@ impl IConversationRepository for SqliteConversationRepository {
+     }
+ 
+     async fn create(&self, row: &ConversationRow) -> Result<(), DbError> {
+-        sqlx::query(
+-            "INSERT INTO conversations \
+-                (id, user_id, name, type, extra, model, status, source, \
+-                 channel_chat_id, pinned, pinned_at, created_at, updated_at, project_id, folder_id) \
+-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+-        )
+-        .bind(&row.id)
+-        .bind(&row.user_id)
+-        .bind(&row.name)
+-        .bind(&row.r#type)
+-        .bind(&row.extra)
+-        .bind(&row.model)
+-        .bind(&row.status)
+-        .bind(&row.source)
+-        .bind(&row.channel_chat_id)
+-        .bind(row.pinned)
+-        .bind(row.pinned_at)
+-        .bind(row.created_at)
+-        .bind(row.updated_at)
+-        .bind(&row.project_id)
+-        .bind(&row.folder_id)
+-        .execute(&self.pool)
+-        .await?;
+-
+-        Ok(())
++        insert_chat(&self.pool, row).await
+     }
+ 
+     async fn update(&self, user_id: &str, id: &str, updates: &ConversationRowUpdate) -> Result<(), DbError> {
+@@ -446,12 +588,17 @@ impl IConversationRepository for SqliteConversationRepository {
+ 
+         // Cursor-based pagination: use updated_at of the cursor row
+         if let Some(ref cursor_id) = filters.cursor {
+-            where_parts.push(
+-                "(c.updated_at < (SELECT updated_at FROM conversations WHERE id = ?) \
+-                 OR (c.updated_at = (SELECT updated_at FROM conversations WHERE id = ?) \
++            // core-0056: a chat that is left out is no place in the list either, just like an id that doesn't exist
++            let known = if filters.without_hosted {
++                NOT_HOSTED.replace("c.id", "id")
++            } else {
++                String::new()
++            };
++            where_parts.push(format!(
++                "(c.updated_at < (SELECT updated_at FROM conversations WHERE id = ?{known}) \
++                 OR (c.updated_at = (SELECT updated_at FROM conversations WHERE id = ?{known}) \
+                      AND c.id < ?))"
+-                    .to_string(),
+-            );
++            ));
+             binds.push(BindValue::Str(cursor_id.clone()));
+             binds.push(BindValue::Str(cursor_id.clone()));
+             binds.push(BindValue::Str(cursor_id.clone()));
+@@ -519,6 +666,9 @@ impl IConversationRepository for SqliteConversationRepository {
+             where_clause.push_str(r" AND lower(c.name) LIKE ? ESCAPE '\'");
+             binds.push(BindValue::Str(format!("%{needle}%")));
+         }
++        if params.without_hosted {
++            where_clause.push_str(NOT_HOSTED);
++        }
+         // A real filter, unlike `project_id` below which is only a sort key. An
+         // explicit `=` rather than the NULL-tolerant trick used for the sort:
+         // scoping to a project must EXCLUDE unbound rows, not match them.
+@@ -1192,11 +1342,14 @@ impl IConversationRepository for SqliteConversationRepository {
+     }
+ 
+     async fn mark_hosted(&self, conversation_id: &str) -> Result<(), DbError> {
+-        sqlx::query("INSERT OR IGNORE INTO aiondx_hosted_chats (conversation_id) VALUES (?)")
+-            .bind(conversation_id)
+-            .execute(&self.pool)
+-            .await?;
+-        Ok(())
++        insert_mark(&self.pool, conversation_id).await
++    }
++
++    async fn create_hosted(&self, row: &ConversationRow) -> Result<(), DbError> {
++        let mut tx = self.pool.begin().await?;
++        insert_mark(&mut *tx, &row.id).await?;
++        insert_chat(&mut *tx, row).await?;
++        Ok(tx.commit().await?)
+     }
+ 
+     async fn was_hosted(&self, conversation_id: &str) -> Result<bool, DbError> {
+@@ -1207,6 +1360,10 @@ impl IConversationRepository for SqliteConversationRepository {
+         Ok(marked)
+     }
+ 
++    async fn hosted_chats(&self) -> Result<HashSet<String>, DbError> {
++        Ok(hosted_chats(&self.pool).await?)
++    }
++
+     async fn accept_servers(&self, conversation_id: &str, servers: &str) -> Result<(), DbError> {
+         sqlx::query(
+             "INSERT INTO aiondx_hosted_chats (conversation_id, servers) VALUES (?, ?) \
+@@ -1340,30 +1497,21 @@ impl IConversationRepository for SqliteConversationRepository {
+         before_ms: Option<TimestampMs>,
+         limit: u32,
+     ) -> Result<Vec<MessageRow>, DbError> {
+-        self.ensure_conversation_for_user(user_id, conversation_id).await?;
+-        let words: Vec<&String> = words.iter().filter(|w| !w.trim().is_empty()).collect();
+-        if words.is_empty() {
+-            return Ok(Vec::new());
+-        }
+-        let mut sql = String::from(
+-            "SELECT m.* FROM messages m WHERE m.conversation_id = ? AND m.hidden = 0 AND m.created_at < ?",
+-        );
+-        if !all_types {
+-            sql.push_str(" AND m.type = 'text'");
+-        }
+-        for _ in &words {
+-            sql.push_str(" AND m.content LIKE ? ESCAPE '\\'");
+-        }
+-        sql.push_str(" ORDER BY m.created_at DESC, m.id DESC LIMIT ?");
+-        let mut query = sqlx::query_as::<_, MessageRow>(&sql)
+-            .bind(conversation_id)
+-            .bind(before_ms.unwrap_or(i64::MAX));
+-        for word in &words {
+-            let escaped = word.trim().replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
+-            query = query.bind(format!("%{escaped}%"));
+-        }
+-        let rows = query.bind(i64::from(limit.max(1))).fetch_all(&self.pool).await?;
+-        Ok(rows)
++        self.find_in_conversation(user_id, conversation_id, words, all_types, before_ms, limit, true)
++            .await
++    }
++
++    async fn search_conversation_messages_without_remote(
++        &self,
++        user_id: &str,
++        conversation_id: &str,
++        words: &[String],
++        all_types: bool,
++        before_ms: Option<TimestampMs>,
++        limit: u32,
++    ) -> Result<Vec<MessageRow>, DbError> {
++        self.find_in_conversation(user_id, conversation_id, words, all_types, before_ms, limit, false)
++            .await
+     }
+ 
+     async fn resolve_backend_turn_anchor(
+@@ -1477,63 +1625,17 @@ impl IConversationRepository for SqliteConversationRepository {
+         page: u32,
+         page_size: u32,
+     ) -> Result<PaginatedResult<MessageSearchRow>, DbError> {
+-        let effective_page = if page == 0 { 1 } else { page };
+-        let effective_size = if page_size == 0 { 20 } else { page_size };
+-        let offset = (effective_page - 1) * effective_size;
+-        let fetch_limit = effective_size + 1;
+-
+-        let like_pattern = format!("%{keyword}%");
+-
+-        let count_row: (i64,) = sqlx::query_as(
+-            "SELECT COUNT(*) FROM messages m \
+-             INNER JOIN conversations c ON m.conversation_id = c.id \
+-             WHERE c.user_id = ? AND m.content LIKE ?",
+-        )
+-        .bind(user_id)
+-        .bind(&like_pattern)
+-        .fetch_one(&self.pool)
+-        .await?;
+-        let total = count_row.0 as u64;
+-
+-        let rows = sqlx::query_as::<_, MessageSearchRow>(
+-            "SELECT \
+-                m.id AS message_id, \
+-                m.type, \
+-                m.content, \
+-                m.created_at, \
+-                c.id AS conversation_id, \
+-                c.name AS conversation_name, \
+-                c.type AS conversation_type, \
+-                c.extra AS conversation_extra, \
+-                c.model AS conversation_model, \
+-                c.status AS conversation_status, \
+-                c.source AS conversation_source, \
+-                c.channel_chat_id AS conversation_channel_chat_id, \
+-                c.pinned AS conversation_pinned, \
+-                c.pinned_at AS conversation_pinned_at, \
+-                c.created_at AS conversation_created_at, \
+-                c.updated_at AS conversation_updated_at \
+-             FROM messages m \
+-             INNER JOIN conversations c ON m.conversation_id = c.id \
+-             WHERE c.user_id = ? AND m.content LIKE ? \
+-             ORDER BY m.created_at DESC \
+-             LIMIT ? OFFSET ?",
+-        )
+-        .bind(user_id)
+-        .bind(&like_pattern)
+-        .bind(fetch_limit)
+-        .bind(offset)
+-        .fetch_all(&self.pool)
+-        .await?;
+-
+-        let has_more = rows.len() as u32 > effective_size;
+-        let items = if has_more {
+-            rows[..effective_size as usize].to_vec()
+-        } else {
+-            rows
+-        };
++        self.find_in_all(user_id, keyword, page, page_size, true).await
++    }
+ 
+-        Ok(PaginatedResult { items, total, has_more })
++    async fn search_messages_without_remote(
++        &self,
++        user_id: &str,
++        keyword: &str,
++        page: u32,
++        page_size: u32,
++    ) -> Result<PaginatedResult<MessageSearchRow>, DbError> {
++        self.find_in_all(user_id, keyword, page, page_size, false).await
+     }
+ 
+     async fn list_artifacts(
+@@ -1803,6 +1905,9 @@ fn append_filter_conditions(filters: &ConversationFilters, where_parts: &mut Vec
+         where_parts.push("c.pinned = ?".to_string());
+         binds.push(BindValue::Bool(pinned));
+     }
++    if filters.without_hosted {
++        where_parts.push(NOT_HOSTED.trim_start_matches(" AND ").to_string());
++    }
+ }
+ 
+ /// Builds a count query and bind values for the total (ignoring cursor).
+@@ -2587,6 +2692,28 @@ mod tests {
+         assert!(repo.was_hosted(&hosted.id).await.unwrap());
+     }
+ 
++    /// AionDX core-0056
++    #[tokio::test]
++    async fn a_hosted_chat_is_made_with_its_mark_or_not_at_all() {
++        let (repo, _db) = setup().await;
++        let (hosted, unmarked) = (sample_conversation(SYSTEM_USER_ID), sample_conversation(SYSTEM_USER_ID));
++        repo.create_hosted(&hosted).await.unwrap();
++        assert!(repo.get(SYSTEM_USER_ID, &hosted.id).await.unwrap().is_some());
++        assert!(repo.was_hosted(&hosted.id).await.unwrap());
++
++        let other = sample_conversation(SYSTEM_USER_ID);
++        repo.create(&other).await.unwrap();
++        assert!(repo.create_hosted(&other).await.is_err(), "its id is taken");
++        assert!(!repo.was_hosted(&other.id).await.unwrap(), "no mark without the chat");
++
++        sqlx::query("CREATE TRIGGER broken BEFORE INSERT ON aiondx_hosted_chats BEGIN SELECT RAISE(ABORT, 'disk'); END")
++            .execute(&repo.pool)
++            .await
++            .unwrap();
++        assert!(repo.create_hosted(&unmarked).await.is_err());
++        assert!(repo.get(SYSTEM_USER_ID, &unmarked.id).await.unwrap().is_none(), "no chat without the mark");
++    }
++
+     #[tokio::test]
+     async fn the_accepted_servers_are_written_once_and_no_copy_has_them() {
+         let (repo, _db) = setup().await;
+@@ -2706,6 +2833,41 @@ mod tests {
+                 .unwrap()),
+             vec!["f", "d"]
+         );
++        // core-0056: the user finds both, an agent neither.
++        let leaked = vec!["leaked".to_owned()];
++        assert_eq!(
++            ids(repo
++                .search_conversation_messages(SYSTEM_USER_ID, &conv.id, &leaked, true, None, 10)
++                .await
++                .unwrap()),
++            vec!["r2", "r1"]
++        );
++        assert!(
++            repo.search_conversation_messages_without_remote(SYSTEM_USER_ID, &conv.id, &leaked, true, None, 10)
++                .await
++                .unwrap()
++                .is_empty()
++        );
++        let heron = vec!["heron".to_owned()];
++        assert_eq!(
++            ids(repo
++                .search_conversation_messages_without_remote(SYSTEM_USER_ID, &conv.id, &heron, false, None, 1)
++                .await
++                .unwrap()),
++            vec!["f"]
++        );
++        assert_eq!(
++            repo.search_messages(SYSTEM_USER_ID, "leaked", 1, 10)
++                .await
++                .unwrap()
++                .total,
++            2
++        );
++        let of_agent = repo
++            .search_messages_without_remote(SYSTEM_USER_ID, "leaked", 1, 10)
++            .await
++            .unwrap();
++        assert_eq!((of_agent.items.len(), of_agent.total, of_agent.has_more), (0, 0, false));
+         for id in remote_rows {
+             sqlx::query("DELETE FROM messages WHERE id = ?")
+                 .bind(id)
+diff --git a/crates/aionui-db/src/repository/sqlite_sidebar.rs b/crates/aionui-db/src/repository/sqlite_sidebar.rs
+index 697da27f7aed684aebc43dd22c47fef9ac822d1c..98c089d62613b62c868a8ad143de0c66cde073df 100644
+--- a/crates/aionui-db/src/repository/sqlite_sidebar.rs
++++ b/crates/aionui-db/src/repository/sqlite_sidebar.rs
+@@ -2,8 +2,9 @@ use sqlx::{Row, SqlitePool};
+ 
+ use crate::error::DbError;
+ use crate::models::ConversationRow;
++use crate::repository::conversation::is_hosted_team;
+ use crate::repository::sidebar::{
+-    ArchiveScope, ISidebarStore, SidebarConversationThin, SidebarProjectMeta, SidebarTeamThin,
++    ArchiveScope, ISidebarStore, SidebarConversationThin, SidebarHosted, SidebarProjectMeta, SidebarTeamThin,
+ };
+ 
+ /// SQLite-backed implementation of [`ISidebarStore`].
+@@ -108,6 +109,20 @@ impl ISidebarStore for SqliteSidebarStore {
+             .collect())
+     }
+ 
++    async fn list_hosted(&self, user_id: &str) -> Result<SidebarHosted, DbError> {
++        let chats = super::sqlite_conversation::hosted_chats(&self.pool).await?;
++        let rows: Vec<(String, String)> = sqlx::query_as("SELECT id, agents FROM teams WHERE user_id = ?")
++            .bind(user_id)
++            .fetch_all(&self.pool)
++            .await?;
++        let teams = rows
++            .into_iter()
++            .filter(|(_, agents)| is_hosted_team(agents, &chats))
++            .map(|(id, _)| id)
++            .collect();
++        Ok(SidebarHosted { chats, teams })
++    }
++
+     async fn list_user_projects(&self, user_id: &str) -> Result<Vec<SidebarProjectMeta>, DbError> {
+         // One user-scoped enumeration of every project (standard + temp), each
+         // LEFT JOINed to its workspace-root folder. `projects.user_id` (migration
+diff --git a/crates/aionui-session-message/src/routes.rs b/crates/aionui-session-message/src/routes.rs
+index aef5b6076afb2c7c58b39233270406befa1d1205..cb41feb087d0a932dbb6088b96673fe5af1669c7 100644
+--- a/crates/aionui-session-message/src/routes.rs
++++ b/crates/aionui-session-message/src/routes.rs
+@@ -19,7 +19,7 @@ use aionui_api_types::{
+     ApiResponse, SessionCliEnvelope, SessionMentionableQuery, SessionMentionableResponse, SessionSendMessageRequest,
+     SessionSendMessageResponse, SessionToolErrorCode, SessionToolErrorPayload,
+ };
+-use aionui_auth::CurrentUser;
++use aionui_auth::{AuthChannel, CurrentUser};
+ use axum::extract::{Query, State};
+ use axum::http::{HeaderMap, StatusCode};
+ use axum::routing::{get, post};
+@@ -173,7 +173,7 @@ async fn targets(
+     }
+     match state
+         .targets
+-        .list(&caller.user_id, &caller.conversation_id, &query)
++        .list_for_agent(&caller.user_id, &caller.conversation_id, &query)
+         .await
+     {
+         Ok(data) => (StatusCode::OK, Json(SessionCliEnvelope::success(data, command))),
+@@ -186,11 +186,18 @@ async fn targets(
+ async fn mentionable(
+     State(state): State<SessionMessageRouterState>,
+     Extension(user): Extension<CurrentUser>,
++    channel: Option<Extension<AuthChannel>>,
+     Query(query): Query<SessionMentionableQuery>,
+ ) -> Result<Json<ApiResponse<SessionMentionableResponse>>, aionui_common::ApiError> {
+     // The picker is per-conversation; the current conversation arrives as a
+     // query param rather than a path segment so the route stays flat.
+-    let current = query.current_conversation_id.clone().unwrap_or_default();
++    // AionDX core-0056: an agent can call this one too. It asks for its own chat, whichever it names: an answer for another one would
++    // tell whether that one exists, and in which project.
++    let agent = match channel.as_deref() {
++        Some(AuthChannel::RuntimeToken { conversation_id }) => Some(conversation_id.clone()),
++        _ => None,
++    };
++    let current = agent.unwrap_or_else(|| query.current_conversation_id.clone().unwrap_or_default());
+     // Same gate as `targets`. The front-end already hides `@@` when the feature
+     // is off, but these two routes are one service function behind two auth
+     // channels, and letting their POLICY diverge means a direct call answers a
+@@ -200,11 +207,13 @@ async fn mentionable(
+         .guard_list_access(&user.id, &current)
+         .await
+         .map_err(to_api_error)?;
+-    let data = state
+-        .targets
+-        .list(&user.id, &current, &query)
+-        .await
+-        .map_err(to_api_error)?;
++    let targets = &state.targets;
++    let data = if AuthChannel::reads_remote_mail(channel.as_deref()) {
++        targets.list(&user.id, &current, &query).await
++    } else {
++        targets.list_for_agent(&user.id, &current, &query).await
++    }
++    .map_err(to_api_error)?;
+     Ok(Json(ApiResponse::ok(data)))
+ }
+ 
+diff --git a/crates/aionui-session-message/src/targets.rs b/crates/aionui-session-message/src/targets.rs
+index 58999fb0d619d34691d02665cf6ad3a9522edc89..971ca9d426bcbeb0d52dbddb49e0c1d79c4ae133 100644
+--- a/crates/aionui-session-message/src/targets.rs
++++ b/crates/aionui-session-message/src/targets.rs
+@@ -5,13 +5,13 @@
+ //! `session list`) differ ONLY in their auth channel. Filtering and ranking
+ //! live here so the two cannot drift.
+ 
+-use std::collections::HashMap;
++use std::collections::{HashMap, HashSet};
+ use std::sync::Arc;
+ 
+ use aionui_api_types::{SessionMentionTarget, SessionMentionableQuery, SessionMentionableResponse};
+ use aionui_common::TimestampMs;
+ use aionui_conversation::session_mentions::team_id_from_extra_str;
+-use aionui_db::{IConversationRepository, ITeamRepository, MentionableCandidatesParams};
++use aionui_db::{IConversationRepository, ITeamRepository, MentionableCandidatesParams, is_hosted_team};
+ use aionui_project::ProjectService;
+ use tracing::warn;
+ 
+@@ -125,6 +125,7 @@ impl MentionableTargets {
+         name_query: Option<&str>,
+         id_scope: Option<&str>,
+         project_scope: Option<&str>,
++        hidden: Option<&HashSet<String>>,
+     ) -> Vec<TargetCandidate> {
+         let Some(team_repo) = self.team_repo.as_ref() else {
+             return Vec::new();
+@@ -146,6 +147,9 @@ impl MentionableTargets {
+         let query = name_query.map(str::to_lowercase);
+         let mut out = Vec::new();
+         for team in teams {
++            if hidden.is_some_and(|chats| is_hosted_team(&team.agents, chats)) {
++                continue;
++            }
+             if current_team.as_deref() == Some(team.id.as_str()) {
+                 continue;
+             }
+@@ -190,6 +194,7 @@ impl MentionableTargets {
+         name_query: Option<&str>,
+         id_scope: Option<&str>,
+         project_scope: Option<&str>,
++        hidden: Option<&HashSet<String>>,
+     ) -> Vec<TargetCandidate> {
+         let Some(team_repo) = self.team_repo.as_ref() else {
+             return Vec::new();
+@@ -204,6 +209,9 @@ impl MentionableTargets {
+         let query = name_query.map(str::to_lowercase);
+         let mut out = Vec::new();
+         for team in teams {
++            if hidden.is_some_and(|chats| is_hosted_team(&team.agents, chats)) {
++                continue;
++            }
+             if let Some(project) = project_scope {
+                 if team.project_id.as_deref() != Some(project) {
+                     continue;
+@@ -254,6 +262,33 @@ impl MentionableTargets {
+         user_id: &str,
+         current_conversation_id: &str,
+         query: &SessionMentionableQuery,
++    ) -> Result<SessionMentionableResponse, SessionMessageError> {
++        self.page(user_id, current_conversation_id, query, None).await
++    }
++
++    /// AionDX core-0056: [`Self::list`] for an agent: without the chats and teams that work for a team on another PC.
++    pub async fn list_for_agent(
++        &self,
++        user_id: &str,
++        current_conversation_id: &str,
++        query: &SessionMentionableQuery,
++    ) -> Result<SessionMentionableResponse, SessionMessageError> {
++        let hidden =
++            self.conversation_repo
++                .hosted_chats()
++                .await
++                .map_err(|error| SessionMessageError::TransportUnavailable {
++                    reason: error.to_string(),
++                })?;
++        self.page(user_id, current_conversation_id, query, Some(hidden)).await
++    }
++
++    async fn page(
++        &self,
++        user_id: &str,
++        current_conversation_id: &str,
++        query: &SessionMentionableQuery,
++        hidden: Option<HashSet<String>>,
+     ) -> Result<SessionMentionableResponse, SessionMessageError> {
+         let limit = query.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT) as usize;
+         // A blank search term is "no search term", not "match nothing".
+@@ -307,6 +342,7 @@ impl MentionableTargets {
+                     name_query.as_deref(),
+                     id_scope.as_deref(),
+                     project_scope.as_deref(),
++                    hidden.as_ref(),
+                 )
+                 .await;
+             let start = (parse_cursor(query.cursor.as_deref()) as usize).min(lanes.len());
+@@ -341,6 +377,7 @@ impl MentionableTargets {
+                 name_query.as_deref(),
+                 id_scope.as_deref(),
+                 project_scope.as_deref(),
++                hidden.as_ref(),
+             )
+             .await
+         } else {
+@@ -361,6 +398,7 @@ impl MentionableTargets {
+                         name_query: name_query.clone(),
+                         limit: scan_limit,
+                         offset,
++                        without_hosted: hidden.is_some(),
+                     },
+                 )
+                 .await
+diff --git a/crates/aionui-sidebar/src/routes.rs b/crates/aionui-sidebar/src/routes.rs
+index 37ab0e9e276c244736408b6638e99a853ef3d12a..659e1bee50a845f70b002058d7de65e070dfbdc3 100644
+--- a/crates/aionui-sidebar/src/routes.rs
++++ b/crates/aionui-sidebar/src/routes.rs
+@@ -22,7 +22,7 @@ use std::sync::Arc;
+ use aionui_api_types::{
+     ApiResponse, ArchiveDeleteResult, MoveOrderRequest, RemoveProjectResult, SidebarItemsResponse, SidebarResponse,
+ };
+-use aionui_auth::CurrentUser;
++use aionui_auth::{AuthChannel, CurrentUser};
+ use aionui_common::ApiError;
+ use aionui_db::ArchiveScope;
+ use axum::extract::{Path, RawQuery, State};
+@@ -70,10 +70,20 @@ pub fn sidebar_routes(state: SidebarRouterState) -> Router {
+         .with_state(state)
+ }
+ 
++/// AionDX core-0056: the sidebar service as the caller may read it.
++fn reading(state: &SidebarRouterState, channel: Option<Extension<AuthChannel>>) -> Arc<SidebarService> {
++    if AuthChannel::reads_remote_mail(channel.as_deref()) {
++        state.service.clone()
++    } else {
++        Arc::new(state.service.for_agent())
++    }
++}
++
+ /// `GET /api/sidebar?limit=5&win=project:P1:10&win=chats:20` — first screen.
+ async fn get_sidebar(
+     State(state): State<SidebarRouterState>,
+     Extension(user): Extension<CurrentUser>,
++    channel: Option<Extension<AuthChannel>>,
+     RawQuery(query): RawQuery,
+ ) -> Result<Json<ApiResponse<SidebarResponse>>, ApiError> {
+     let params = QueryParams::parse(query.as_deref());
+@@ -83,8 +93,7 @@ async fn get_sidebar(
+     }
+     let win = parse_win(&params.multi("win")).map_err(to_api_error)?;
+ 
+-    let response = state
+-        .service
++    let response = reading(&state, channel)
+         .first_screen(&user.id, limit, &win, params.archive_scope())
+         .await
+         .map_err(to_api_error)?;
+@@ -95,6 +104,7 @@ async fn get_sidebar(
+ async fn get_items(
+     State(state): State<SidebarRouterState>,
+     Extension(user): Extension<CurrentUser>,
++    channel: Option<Extension<AuthChannel>>,
+     RawQuery(query): RawQuery,
+ ) -> Result<Json<ApiResponse<SidebarItemsResponse>>, ApiError> {
+     let params = QueryParams::parse(query.as_deref());
+@@ -104,8 +114,7 @@ async fn get_items(
+     let cursor = params.single("cursor");
+     let limit = params.limit().map_err(to_api_error)?;
+ 
+-    let response = state
+-        .service
++    let response = reading(&state, channel)
+         .items(&user.id, &scope, cursor.as_deref(), limit, params.archive_scope())
+         .await
+         .map_err(to_api_error)?;
+@@ -169,14 +178,20 @@ async fn move_order(
+ async fn delete_project(
+     State(state): State<SidebarRouterState>,
+     Extension(user): Extension<CurrentUser>,
++    channel: Option<Extension<AuthChannel>>,
+     Path(project_id): Path<String>,
+     RawQuery(query): RawQuery,
+ ) -> Result<Json<ApiResponse<RemoveProjectResult>>, ApiError> {
+     let params = QueryParams::parse(query.as_deref());
+     let dry_run = params.flag("dry_run");
+ 
+-    let result = state
+-        .service
++    // only the preview: a removal has to see all there is
++    let service = if dry_run {
++        reading(&state, channel)
++    } else {
++        state.service.clone()
++    };
++    let result = service
+         .remove_project(&user.id, &project_id, dry_run)
+         .await
+         .map_err(to_api_error)?;
+diff --git a/crates/aionui-sidebar/src/service.rs b/crates/aionui-sidebar/src/service.rs
+index 5757b5b01223d15e11cccc144c0c6d2ae6449afc..338ede27f579310c8897bae2a796f89e55fae196 100644
+--- a/crates/aionui-sidebar/src/service.rs
++++ b/crates/aionui-sidebar/src/service.rs
+@@ -27,7 +27,7 @@ use aionui_conversation::{is_temp_session_workspace, row_to_response_with_extra}
+ use aionui_db::models::ConversationRow;
+ use aionui_db::{
+     ArchiveScope, ISidebarStore, IUserOrderStore, MoveOutcome, OrderItemRef, OrderItemType, OrderScene, PinnedCursor,
+-    SidebarConversationThin, SidebarProjectMeta, SidebarTeamThin,
++    SidebarConversationThin, SidebarHosted, SidebarProjectMeta, SidebarTeamThin,
+ };
+ use aionui_project::canonical;
+ 
+@@ -50,6 +50,8 @@ pub struct SidebarService {
+     /// Backend-managed data dir (conversation workspace root). Used both to
+     /// detect temp workspaces (classification) and as the hydration `data_dir`.
+     work_dir: PathBuf,
++    /// AionDX core-0056: see [`Self::for_agent`].
++    without_hosted: bool,
+     /// Deletion ports for `remove_project`, injected once after startup (the
+     /// team service they wrap is built after this service — see
+     /// `build_module_states`). Empty in the read/pin paths, which never touch it.
+@@ -67,11 +69,51 @@ impl SidebarService {
+             sidebar,
+             user_order,
+             work_dir,
++            without_hosted: false,
+             remove_project_ports: Arc::new(OnceLock::new()),
+             archive_teardown_ports: Arc::new(OnceLock::new()),
+         }
+     }
+ 
++    /// AionDX core-0056: the sidebar as an agent gets it: without the chats and teams that work for a team on another PC. For reading
++    /// only; what archives or deletes has to see all there is.
++    pub fn for_agent(&self) -> Self {
++        Self {
++            sidebar: self.sidebar.clone(),
++            user_order: self.user_order.clone(),
++            work_dir: self.work_dir.clone(),
++            without_hosted: true,
++            remove_project_ports: self.remove_project_ports.clone(),
++            archive_teardown_ports: self.archive_teardown_ports.clone(),
++        }
++    }
++
++    /// What this sidebar leaves out: nothing for the user.
++    async fn hidden(&self, user_id: &str) -> Result<SidebarHosted, SidebarError> {
++        if self.without_hosted {
++            Ok(self.sidebar.list_hosted(user_id).await?)
++        } else {
++            Ok(SidebarHosted::default())
++        }
++    }
++
++    /// The chats and teams of one archive slice, without what this sidebar leaves out.
++    async fn list_units(
++        &self,
++        user_id: &str,
++        scope: ArchiveScope,
++    ) -> Result<(Vec<SidebarConversationThin>, Vec<SidebarTeamThin>), SidebarError> {
++        let mut convs = self.sidebar.list_conversations_thin(user_id, scope).await?;
++        let mut teams = self.sidebar.list_teams_thin(user_id, scope).await?;
++        // read last: a seat made in between is in here
++        let hidden = self.hidden(user_id).await?;
++        convs.retain(|chat| {
++            !hidden.chats.contains(&chat.id) && !chat.team_id.as_ref().is_some_and(|team| hidden.teams.contains(team))
++        });
++        teams.retain(|team| !hidden.teams.contains(&team.id));
++        Ok((convs, teams))
++    }
++
+     /// Install the deletion ports `remove_project` drives. Called once, after the
+     /// conversation / team / project services exist; later calls are ignored
+     /// (set-once). Because the field is shared behind `Arc`, setting it on any
+@@ -248,8 +290,7 @@ impl SidebarService {
+         project_id: &str,
+         scope: ArchiveScope,
+     ) -> Result<(Vec<SidebarTeamThin>, Vec<SidebarConversationThin>), SidebarError> {
+-        let convs = self.sidebar.list_conversations_thin(user_id, scope).await?;
+-        let teams = self.sidebar.list_teams_thin(user_id, scope).await?;
++        let (convs, teams) = self.list_units(user_id, scope).await?;
+         // Projects are never archived; the full enumeration drives both id→meta
+         // binding and path-merge in either slice.
+         let projects = self.sidebar.list_user_projects(user_id).await?;
+@@ -861,10 +902,21 @@ impl SidebarService {
+         limit: i64,
+         team_by_id: &HashMap<String, TeamAgg>,
+     ) -> Result<PinnedPage, SidebarError> {
+-        let rows = self
++        // The pins an agent doesn't get go before the page is cut, or a short page would tell of them. Pins are few.
++        let read = if self.without_hosted { i64::MAX } else { limit + 1 };
++        let mut rows = self
+             .user_order
+-            .list_pinned(user_id, OrderScene::Pinned, after, limit + 1)
++            .list_pinned(user_id, OrderScene::Pinned, after, read)
+             .await?;
++        let hidden = self.hidden(user_id).await?;
++        rows.retain(|row| {
++            let ids = if row.item_type == OrderItemType::Conversation.as_str() {
++                &hidden.chats
++            } else {
++                &hidden.teams
++            };
++            !ids.contains(&row.item_id)
++        });
+         let has_more = rows.len() as i64 > limit;
+         let window = &rows[..(limit as usize).min(rows.len())];
+ 
+@@ -959,8 +1011,7 @@ impl SidebarService {
+         user_id: &str,
+         scope: ArchiveScope,
+     ) -> Result<HashMap<String, TeamAgg>, SidebarError> {
+-        let convs = self.sidebar.list_conversations_thin(user_id, scope).await?;
+-        let teams = self.sidebar.list_teams_thin(user_id, scope).await?;
++        let (convs, teams) = self.list_units(user_id, scope).await?;
+         Ok(aggregate_teams(convs, teams).0)
+     }
+ 
+@@ -968,8 +1019,7 @@ impl SidebarService {
+     /// into groups (5-case matrix), the ordered/truncated project area, and the
+     /// chats group.
+     async fn classify(&self, user_id: &str, scope: ArchiveScope) -> Result<Snapshot, SidebarError> {
+-        let convs = self.sidebar.list_conversations_thin(user_id, scope).await?;
+-        let teams = self.sidebar.list_teams_thin(user_id, scope).await?;
++        let (convs, teams) = self.list_units(user_id, scope).await?;
+         // Projects are never archived: the whole enumeration drives grouping and
+         // path-merge in both slices.
+         let projects = self.sidebar.list_user_projects(user_id).await?;
+diff --git a/crates/aionui-team/src/activity_mapping.rs b/crates/aionui-team/src/activity_mapping.rs
+index 15c5e2b078fab011493bc0efc3b570b17b392a48..5079930dcfe257b5d908a9a422e5400537b6581e 100644
+--- a/crates/aionui-team/src/activity_mapping.rs
++++ b/crates/aionui-team/src/activity_mapping.rs
+@@ -4,10 +4,12 @@
+ //! domain types) and out of the repository layer.
+ 
+ use aionui_api_types::{TeamActivityItemResponse, TeamActivityKind, TeamMailboxMessageResponse, TeamTaskResponse};
++use aionui_common::remote_delivery::REMOTE_MAIL_NOTE;
+ use aionui_db::PageDirection;
+ use aionui_db::models::{MailboxMessageRow, TeamTaskRow};
+ use tracing::warn;
+ 
++use crate::remote_mail::is_remote;
+ use crate::types::TeamTask;
+ 
+ /// Maps a `mailbox` row to its read-only response DTO.
+@@ -41,6 +43,16 @@ pub fn mailbox_row_to_response(row: &MailboxMessageRow) -> TeamMailboxMessageRes
+     }
+ }
+ 
++/// AionDX core-0056: what an agent reads of a mailbox row. A message from another PC reaches an agent only when it may, so the team's
++/// list has a note in its place, whether or not it was delivered.
++pub(crate) fn hide_remote_mail(message: &mut TeamMailboxMessageResponse) {
++    if is_remote(&message.from_agent_id) {
++        message.content = REMOTE_MAIL_NOTE.to_owned();
++        message.summary = None;
++        message.files.clear();
++    }
++}
++
+ /// Maps a parsed domain `TeamTask` to its read-only response DTO.
+ ///
+ /// `metadata` is intentionally dropped (not exposed by the v1 activity view).
+diff --git a/crates/aionui-team/src/provisioning.rs b/crates/aionui-team/src/provisioning.rs
+index d7d74fa71b5c768c66808c6d7417a31106337ff2..679d534441e1409fa9e4bec77c1df6d5e1716304 100644
+--- a/crates/aionui-team/src/provisioning.rs
++++ b/crates/aionui-team/src/provisioning.rs
+@@ -72,6 +72,9 @@ pub struct TeamConversationCreateRequest {
+     pub top_level_model: Option<ProviderWithModel>,
+     pub assistant_id: Option<String>,
+     pub extra: serde_json::Value,
++    /// AionDX core-0056: its agent works for a team on another PC. Then the chat is there with its mark or not at all, see
++    /// `IConversationRepository::create_hosted`.
++    pub hosted: bool,
+ }
+ 
+ #[derive(Debug, Clone, PartialEq, Eq)]
+@@ -124,13 +127,6 @@ pub trait TeamConversationProvisioningPort: Send + Sync {
+         Ok(None)
+     }
+ 
+-    /// AionDX core-0043: see `IConversationRepository::mark_hosted`.
+-    async fn mark_hosted(&self, _conversation_id: &str) -> Result<(), TeamError> {
+-        Err(TeamError::InvalidRequest(
+-            "members on other PCs are not supported here".into(),
+-        ))
+-    }
+-
+     /// AionDX core-0043: keeps which MCP servers a new hosted member's assistant has now.
+     async fn accept_servers(
+         &self,
+@@ -421,6 +417,7 @@ impl TeamAgentProvisioner {
+                 shared_workspace,
+                 None,
+                 Some(&leader_mcp_selection),
++                false,
+             )
+             .await?;
+ 
+@@ -479,6 +476,7 @@ impl TeamAgentProvisioner {
+                     Some(&team_workspace),
+                     None,
+                     Some(&mcp_selection),
++                    false,
+                 )
+                 .await?;
+             agents.push(TeamAgent {
+@@ -1064,12 +1062,9 @@ impl TeamAgentProvisioner {
+                 Some(folder),
+                 Some(&mode),
+                 Some(&mcp_selection),
++                true,
+             )
+             .await?;
+-        // before the team is there, so nothing of the other PC's can have reached it
+-        self.conversation_port
+-            .mark_hosted(&conversation.conversation_id)
+-            .await?;
+         self.conversation_port
+             .accept_servers(user_id, &conversation.conversation_id, &mcp_selection.selected_ids)
+             .await?;
+@@ -1107,6 +1102,7 @@ impl TeamAgentProvisioner {
+                 input.workspace.as_deref(),
+                 input.session_mode.as_deref(),
+                 mcp_selection,
++                false,
+             )
+             .await?;
+         Ok(TeamAgent {
+@@ -1139,6 +1135,7 @@ impl TeamAgentProvisioner {
+         workspace: Option<&str>,
+         session_mode: Option<&str>,
+         mcp_selection: Option<&TeamMcpSelection>,
++        hosted: bool,
+     ) -> Result<ProvisionedConversation, TeamError> {
+         let cli_metadata = cli_backend_metadata(&self.agent_metadata_repo, user_id, backend).await?;
+         let agent_type = agent_type_for_backend(cli_metadata.as_ref(), backend)?;
+@@ -1186,6 +1183,7 @@ impl TeamAgentProvisioner {
+                 top_level_model,
+                 assistant_id: assistant_id.map(str::to_owned),
+                 extra,
++                hosted,
+             })
+             .await?;
+         let conv_id = created.conversation_id;
+diff --git a/crates/aionui-team/src/routes.rs b/crates/aionui-team/src/routes.rs
+index 98570886bf00b990bdbf64d6ac3c8da8dffd8fcf..c4c90cd82887d4a0759a217d4b1ebb72e7ac990a 100644
+--- a/crates/aionui-team/src/routes.rs
++++ b/crates/aionui-team/src/routes.rs
+@@ -22,6 +22,7 @@ use aionui_auth::{AuthChannel, CurrentUser};
+ use aionui_common::ApiError;
+ use aionui_db::{ActivityCursor, DbError, PageDirection};
+ 
++use crate::activity_mapping::hide_remote_mail;
+ use crate::error::{TeamError, classify_public_error};
+ use crate::service::{ActivityKind, DEFAULT_ACTIVITY_LIMIT, TeamSessionService};
+ 
+@@ -280,8 +281,13 @@ async fn dissolve_team(
+ async fn list_teams(
+     State(state): State<TeamRouterState>,
+     Extension(user): Extension<CurrentUser>,
++    channel: Option<Extension<AuthChannel>>,
+ ) -> Result<Json<ApiResponse<TeamListResponse>>, ApiError> {
+-    let teams = state.service.list_teams(&user.id).await?;
++    let teams = if AuthChannel::reads_remote_mail(channel.as_deref()) {
++        state.service.list_teams(&user.id).await?
++    } else {
++        state.service.list_teams_for_agent(&user.id).await?
++    };
+     Ok(Json(ApiResponse::ok(teams)))
+ }
+ 
+@@ -339,11 +345,15 @@ fn parse_ids(raw: Option<&str>) -> Vec<String> {
+ async fn list_mailbox(
+     State(state): State<TeamRouterState>,
+     Extension(user): Extension<CurrentUser>,
++    channel: Option<Extension<AuthChannel>>,
+     Path(id): Path<String>,
+     Query(query): Query<ActivityQuery>,
+ ) -> Result<Json<ApiResponse<Vec<TeamMailboxMessageResponse>>>, ApiError> {
+     let limit = query.limit.unwrap_or(DEFAULT_ACTIVITY_LIMIT);
+-    let messages = state.service.list_team_mailbox(&user.id, &id, limit).await?;
++    let mut messages = state.service.list_team_mailbox(&user.id, &id, limit).await?;
++    if !AuthChannel::reads_remote_mail(channel.as_deref()) {
++        messages.iter_mut().for_each(hide_remote_mail);
++    }
+     Ok(Json(ApiResponse::ok(messages)))
+ }
+ 
+@@ -405,6 +415,7 @@ fn build_cursor(ts: Option<i64>, id: Option<String>) -> Option<ActivityCursor> {
+ async fn list_activity(
+     State(state): State<TeamRouterState>,
+     Extension(user): Extension<CurrentUser>,
++    channel: Option<Extension<AuthChannel>>,
+     Path(id): Path<String>,
+     Query(query): Query<ActivityFeedQuery>,
+ ) -> Result<Json<ApiResponse<TeamActivityPageResponse>>, ApiError> {
+@@ -412,10 +423,14 @@ async fn list_activity(
+     let direction = parse_direction(query.direction.as_deref());
+     let kind = parse_kind(query.kind.as_deref());
+     let cursor = build_cursor(query.cursor_ts, query.cursor_id.clone());
+-    let page = state
++    let mut page = state
+         .service
+         .list_team_activity(&user.id, &id, cursor, direction, kind, limit)
+         .await?;
++    if !AuthChannel::reads_remote_mail(channel.as_deref()) {
++        let messages = page.items.iter_mut().filter_map(|item| item.message.as_mut());
++        messages.for_each(hide_remote_mail);
++    }
+     Ok(Json(ApiResponse::ok(page)))
+ }
+ 
+diff --git a/crates/aionui-team/src/service.rs b/crates/aionui-team/src/service.rs
+index f6d0d7edcd38f5408b2ae6c29b23fde123af7f37..c7607ff769c08f7510b7d68013d6af1e89eb7619 100644
+--- a/crates/aionui-team/src/service.rs
++++ b/crates/aionui-team/src/service.rs
+@@ -1086,6 +1086,21 @@ impl TeamSessionService {
+         Ok(teams)
+     }
+ 
++    /// AionDX core-0056: [`Self::list_teams`] for an agent: without the teams that work for a team on another PC, or have a chat that
++    /// did.
++    pub async fn list_teams_for_agent(&self, user_id: &str) -> Result<Vec<TeamResponse>, TeamError> {
++        let mut teams = Vec::new();
++        'teams: for team in self.list_teams(user_id).await? {
++            for agent in &team.assistants {
++                if agent.hosted.is_some() || self.conversation_port.was_hosted(&agent.conversation_id).await? {
++                    continue 'teams;
++                }
++            }
++            teams.push(team);
++        }
++        Ok(teams)
++    }
++
+     pub async fn get_team(&self, user_id: &str, team_id: &str) -> Result<TeamResponse, TeamError> {
+         let lock = self
+             .add_agent_locks
+diff --git a/crates/aionui-team/src/session/remote.rs b/crates/aionui-team/src/session/remote.rs
+index fe5852b27258d7abf6fd75c26087ba227ce36bea..73d7287ddf2db68a24a56b7387e1b7877861c684 100644
+--- a/crates/aionui-team/src/session/remote.rs
++++ b/crates/aionui-team/src/session/remote.rs
+@@ -31,7 +31,6 @@ pub(crate) fn is_remote_batch(batch: &WorkBatch) -> bool {
+ #[derive(Debug, Clone)]
+ pub(crate) struct WithdrawnTurn {
+     from: RemoteSender,
+-    sender_name: String,
+     agent: TeamAgent,
+     turn_id: String,
+     team_run_id: Option<String>,
+@@ -454,13 +453,8 @@ impl TeamSession {
+         let Some(turn_id) = target.turn_id else {
+             return;
+         };
+-        let origin = messages
+-            .iter()
+-            .find(|message| target.batch.mailbox_message_ids.contains(&message.id))
+-            .and_then(|message| remote_mail::parse(&message.from_agent_id, &message.content));
+         withdrawn.push(WithdrawnTurn {
+             from: from.clone(),
+-            sender_name: remote_mail::sender_name(origin.as_ref()),
+             agent: agent.clone(),
+             turn_id,
+             team_run_id: target.batch.team_run_ids.first().cloned(),
+@@ -536,10 +530,11 @@ impl TeamSession {
+         self.tell_withdrawn(&turn, "Stopped: this turn was working on").await;
+     }
+ 
++    /// Without the sender's name: the notice is an ordinary row of the chat, so other agents read it too (core-0056). The message it's
++    /// about is in the chat, with the name, for the user.
+     async fn tell_withdrawn(&self, turn: &WithdrawnTurn, what: &str) {
+         let notice = format!(
+-            "{what} a message from {}, and that PC no longer has permission to write here.",
+-            turn.sender_name
++            "{what} a message from another PC, and that PC no longer has permission to write here."
+         );
+         self.project_team_system_message(
+             &turn.agent.slot_id,
+diff --git a/crates/aionui-team/tests/session_service_integration.rs b/crates/aionui-team/tests/session_service_integration.rs
+index c3a50a39f5d3c92fc8cbdb8fca3b71df84e7cb52..1767aada2ed0c5193d3534950cee8b21acf5d767 100644
+--- a/crates/aionui-team/tests/session_service_integration.rs
++++ b/crates/aionui-team/tests/session_service_integration.rs
+@@ -453,11 +453,6 @@ impl TeamConversationProvisioningPort for FakeConversationPorts {
+         Ok(self.lead_notify.lock().unwrap().clone())
+     }
+ 
+-    async fn mark_hosted(&self, conversation_id: &str) -> Result<(), aionui_team::TeamError> {
+-        self.hosted_chats.lock().unwrap().push(conversation_id.to_owned());
+-        Ok(())
+-    }
+-
+     async fn accept_servers(&self, _: &str, _: &str, _: &[String]) -> Result<(), aionui_team::TeamError> {
+         Ok(())
+     }
+@@ -520,6 +515,9 @@ impl TeamConversationProvisioningPort for FakeConversationPorts {
+             ));
+         }
+         let id = aionui_common::generate_id();
++        if request.hosted {
++            self.hosted_chats.lock().unwrap().push(id.clone());
++        }
+         let now = aionui_common::now_ms();
+         let workspace = request
+             .extra
+diff --git a/crates/aionui-team/tests/session_service_integration/remote_mail.rs b/crates/aionui-team/tests/session_service_integration/remote_mail.rs
+index 6b57aa61384844c37bf98c3dc21db8470d254e0b..bf3726d508fb1c20ca70db4993243dc6fc35f2ef 100644
+--- a/crates/aionui-team/tests/session_service_integration/remote_mail.rs
++++ b/crates/aionui-team/tests/session_service_integration/remote_mail.rs
+@@ -891,7 +891,9 @@ async fn a_revoke_ends_the_running_turn_and_says_why() {
+         .filter(|row| row.content.contains("Stopped: this turn was working on"))
+         .collect::<Vec<_>>();
+     assert_eq!(notices.len(), 1);
+-    assert!(notices[0].content.contains("Bob desktop (Bob's PC, remote)"));
++    // An ordinary row of the chat, which other agents read too: it doesn't name the sender (core-0056).
++    assert!(notices[0].content.contains("a message from another PC"));
++    assert!(!notices[0].content.contains("Bob"));
+     // The word the pages and QA look for (ADMIN-API-ADDENDUM-1.md).
+     assert!(notices[0].content.contains("permission"));
+     assert!(w.svc.get_run_state(USER, &w.team).await.unwrap().active_run.is_none());

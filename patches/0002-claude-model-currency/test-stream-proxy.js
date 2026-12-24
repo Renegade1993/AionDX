@@ -25,7 +25,7 @@ const scratch = fs.mkdtempSync(path.join(process.env.TEMP || '.', 'aiondx-proxy-
 const FAKE = path.join(scratch, 'fake-claude.js');
 fs.writeFileSync(FAKE, `
 // Stand-in Claude: one JSON frame per line in, one per line out.
-let buf = '';
+let buf = '', finishSlow = null;
 const out = (o) => process.stdout.write(JSON.stringify(o) + '\\n');
 process.stdin.on('data', (d) => {
   buf += d.toString('utf8');
@@ -69,10 +69,19 @@ process.stdin.on('data', (d) => {
       rq.end(JSON.stringify(j.body || { hello: 'world' }));
     }
     else if (j.type === 'ask') out({ type: 'control_request', request_id: j.id, request: { subtype: 'can_use_tool', tool_name: j.tool, input: j.input, decision_reason: j.reason } });
+    else if (j.type === 'asklater') setTimeout(() => { out({ type: 'control_request', request_id: j.id, request: { subtype: 'can_use_tool', tool_name: j.tool, input: j.input } }); out({ type: 'did', what: 'asked' }); }, j.ms);
+    else if (j.type === 'cancellater') setTimeout(() => { out({ type: 'control_cancel_request', request_id: j.id }); out({ type: 'did', what: 'cancelled' }); }, j.ms);
+    else if (j.type === 'slowline') setTimeout(() => {
+      const line = JSON.stringify({ type: 'slow', data: 'x'.repeat(2000) }) + '\\n';
+      out({ type: 'did', what: 'began' }); process.stdout.write(line.slice(0, 700));
+      // the rest goes out when the next mode switch has arrived
+      finishSlow = () => { finishSlow = null; process.stdout.write(line.slice(700) + (j.cancel ? JSON.stringify({ type: 'control_cancel_request', request_id: j.cancel }) + '\\n' : '')); };
+    }, j.ms);
     else if (j.type === 'env') out({ type: 'env', base: process.env.ANTHROPIC_BASE_URL || '' });
     else if (j.type === 'cancel') out({ type: 'control_cancel_request', request_id: j.id });
     else if (j.type === 'control_response' && j.response) out({ type: 'asked_answer', id: j.response.request_id, behavior: j.response.response && j.response.response.behavior, input: j.response.response && j.response.response.updatedInput });
     else if (j.type === 'control_request' && j.request && j.request.subtype === 'set_permission_mode') {
+      if (finishSlow) finishSlow();
       out({ type: 'mode_set', mode: j.request.mode, id: j.request_id });
       out({ type: 'control_response', response: { subtype: 'success', request_id: j.request_id, response: {} } });
     }
@@ -394,6 +403,18 @@ server.listen(0, '127.0.0.1', async () => {
     await sleep(500);
     check('the retraction of a request answered here is kept from AionCore; another retraction passes', !Y.json().some((x) => x.type === 'control_cancel_request' && x.request_id === 'req-1') &&
       Y.json().some((x) => x.type === 'control_cancel_request' && x.request_id === 'req-2'));
+    // AionCore's own question about a call for another person (core-0050). AionCore's test of ASKED_FOR_OTHERS has the same text.
+    const forOthers = 'Asked because this is work on a message from';
+    Y.input.write(frame({ type: 'ask', id: 'req-o1', tool: 'Bash', input: { command: 'ls' }, reason: forOthers + " Bob's PC." }));
+    Y.input.write(frame({ type: 'ask', id: 'req-o2', tool: 'Bash', input: { command: 'ls' }, reason: 'dangerous: ' + forOthers + " Bob's PC." }));
+    await waitFor(() => Y.json().some((x) => x.type === 'asked_answer' && x.id === 'req-o2'));
+    const o1 = Y.json().find((x) => x.type === 'control_request' && x.request_id === 'req-o1');
+    check("a call for another person's message goes on to AionCore unchanged, also in a YOLO chat", o1 && o1.request.decision_reason === forOthers + " Bob's PC." &&
+      !Y.json().some((x) => x.type === 'asked_answer' && x.id === 'req-o1'), JSON.stringify(o1));
+    check('only when the reason begins that way: any other question is answered here as before', !Y.json().some((x) => x.type === 'control_request' && x.request_id === 'req-o2'));
+    Y.input.write(frame({ type: 'cancel', id: 'req-o1' }));
+    await waitFor(() => Y.json().some((x) => x.type === 'control_cancel_request' && x.request_id === 'req-o1'));
+    check('and so does its retraction', Y.json().some((x) => x.type === 'control_cancel_request' && x.request_id === 'req-o1'));
     const long = { command: 'echo ' + 'x'.repeat(6000) };
     Y.input.write(frame({ type: 'ask', id: 'req-3', tool: 'Bash', input: long }));
     await waitFor(() => Y.json().some((x) => x.type === 'asked_answer' && x.id === 'req-3'));
@@ -451,6 +472,203 @@ server.listen(0, '127.0.0.1', async () => {
     await Promise.race([O.done, sleep(5000)]);
     setExtra({});
 
+    // ---- Which mode counts (2026-12-22). The values are the ones a real AionCore 0.2.2 left in its database after each switch
+    // (tools\test-live-ask-first.js): a picker switch changes acp_session only, the team-wide one also extra.session_mode.
+    {
+      const Y = 'bypassPermissions';
+      const made = { current_mode_id: Y, session_mode: Y };
+      const setLive = (file, live, extra) => {
+        const db = new DatabaseSync(file);
+        db.exec('CREATE TABLE IF NOT EXISTS conversations (id TEXT PRIMARY KEY, user_id TEXT, extra TEXT); CREATE TABLE IF NOT EXISTS acp_session (conversation_id TEXT PRIMARY KEY, session_config TEXT); CREATE TABLE IF NOT EXISTS client_preferences (user_id TEXT, key TEXT, value TEXT, updated_at INTEGER, PRIMARY KEY (user_id, key));');
+        db.prepare('INSERT OR REPLACE INTO conversations VALUES (?, ?, ?)').run('c1', 'u1', JSON.stringify(extra));
+        db.prepare('INSERT OR REPLACE INTO acp_session VALUES (?, ?)').run('c1', JSON.stringify(live ? { runtime: { current_mode_id: live } } : {}));
+        db.close();
+      };
+      let n = 0;
+      const chat = (startMode, live, extra) => {
+        const file = path.join(scratch, 'mode-' + (++n) + '.db');
+        if (extra) setLive(file, live, extra);
+        const p = run({ args: [FAKE, '--permission-mode', startMode], approveLog: alog, database: file });
+        let q = 0;
+        return { file, p,
+          core: (mode) => p.input.write(JSON.stringify({ type: 'control_request', request_id: 'core-' + (++q), request: { subtype: 'set_permission_mode', mode } }) + '\n'),
+          /** 'proxy' when it was approved here, 'user' when it went on to AionCore. */
+          async ask() {
+            const id = 'mode-' + n + '-' + (++q);
+            p.input.write(frame({ type: 'ask', id, tool: 'Bash', input: { command: 'ls' } }));
+            const proxy = () => p.json().some((x) => x.type === 'asked_answer' && x.id === id && x.behavior === 'allow');
+            const user = () => p.json().some((x) => x.type === 'control_request' && x.request_id === id);
+            await waitFor(() => proxy() || user());
+            await sleep(150);
+            return proxy() && !user() ? 'proxy' : user() && !proxy() ? 'user' : 'both or none';
+          },
+          repairs: () => p.json().filter((x) => x.type === 'mode_set' && /^aiondx-/.test(x.id)).length,
+          async end() { p.input.end(); await Promise.race([p.done, sleep(5000)]); } };
+      };
+      const cases = [
+        // a running Claude, switched away from bypass
+        ...[["the chat's or the lane's picker", made], ['the team-wide switch', { current_mode_id: Y, session_mode: 'default' }]].map(([how, extra]) => async () => {
+          const c = chat(Y, Y, made);
+          const before = await c.ask();
+          c.core('default');
+          const at0 = await c.ask();               // the database still says bypass here
+          setLive(c.file, 'default', extra);
+          await sleep(1700);
+          const later = await c.ask();
+          check(`${how}, bypass to default: approved before, the user is asked right after and later, nobody switches it back`,
+            before === 'proxy' && at0 === 'user' && later === 'user' && c.repairs() === 0, [before, at0, later, c.repairs()].join());
+          await c.end();
+        }),
+        // the next process of such a chat, which AionCore starts in default without a word on stdin
+        ...[["the chat's or the lane's picker", made], ['the team-wide switch', { current_mode_id: Y, session_mode: 'default' }]].map(([how, extra]) => async () => {
+          const c = chat('default', 'default', extra);
+          const got = await c.ask();
+          check(`${how}, the next Claude process: the user is asked and it isn't switched back`, got === 'user' && c.repairs() === 0, got + ',' + c.repairs());
+          await c.end();
+        }),
+        async () => {
+          const c = chat('default', 'default', { current_mode_id: 'default', session_mode: 'default' });
+          const before = await c.ask();
+          c.core(Y);
+          const at0 = await c.ask();
+          check('a chat made in default and switched up to bypass is approved at once, whatever extra says', before === 'user' && at0 === 'proxy' && c.repairs() === 0, [before, at0, c.repairs()].join());
+          await c.end();
+          const next = chat(Y, Y, { current_mode_id: 'default', session_mode: 'default' });
+          const again = await next.ask();
+          check('...and so is its next process', again === 'proxy', again);
+          await next.end();
+        },
+        async () => {
+          const c = chat(Y, Y, made);
+          const got = [await c.ask(), await c.ask()];
+          check('never switched: approved, with nothing to repair', got.join() === 'proxy,proxy' && c.repairs() === 0, got.join() + ',' + c.repairs());
+          await c.end();
+        },
+        async () => {
+          const c = chat('default', Y, made);
+          const got = [await c.ask(), await c.ask()];
+          check("AionCore's step was missed (the chat is on bypass, Claude started in default): approved, and repaired once", got.join() === 'proxy,proxy' && c.repairs() === 1, got.join() + ',' + c.repairs());
+          await c.end();
+        },
+        async () => {
+          const c = chat('default', Y, made);
+          c.core('default');
+          const got = await c.ask();
+          check('AionCore set default itself: no repair, even while the database still says bypass', got === 'user' && c.repairs() === 0, got + ',' + c.repairs());
+          await c.end();
+        },
+        async () => {
+          const a = chat(Y, null, {}), b = chat('default', null, {});
+          const got = [await a.ask(), await b.ask()];
+          check('nothing stored in either place: the mode the process was started in decides', got.join() === 'proxy,user', got.join());
+          await a.end(); await b.end();
+        },
+        async () => {
+          const c = chat(Y, Y, made);
+          const before = await c.ask();
+          fs.writeFileSync(c.file, 'not a database');
+          const soon = await c.ask();
+          check('the database can no longer be read: the user is asked from the next request on', [before, soon].join() === 'proxy,user', [before, soon].join());
+          c.core(Y);
+          const told = await c.ask();
+          check('...until AionCore sets bypass itself', told === 'proxy', told);
+          await c.end();
+        },
+        async () => {
+          const file = path.join(scratch, 'mode-' + (n + 1) + '.db');
+          fs.writeFileSync(file, 'not a database');
+          const c = chat(Y);
+          const got = await c.ask();
+          check('a database that could never be read: the user is asked', got === 'user', got);
+          await c.end();
+        },
+        async () => {
+          const c = chat(Y, Y, made);
+          const before = await c.ask();
+          setLive(c.file, 'default', made);
+          const got = await c.ask();
+          check('a switch that is only in the database counts for the very next request', before === 'proxy' && got === 'user' && c.repairs() === 0, [before, got, c.repairs()].join());
+          await c.end();
+        },
+        async () => {
+          const c = chat(Y, Y, made);
+          await c.ask();
+          const lock = new DatabaseSync(c.file); lock.exec('PRAGMA locking_mode = EXCLUSIVE; BEGIN EXCLUSIVE');
+          const got = await c.ask();
+          lock.exec('ROLLBACK'); lock.close();
+          const after = await c.ask();
+          check('a database that stays locked: the user is asked; free again: approved', got === 'user' && after === 'proxy', got + ',' + after);
+          await c.end();
+        },
+        async () => {
+          const file = path.join(scratch, 'mode-none.db');
+          const a = run({ args: [FAKE, '--permission-mode', Y], approveLog: alog, database: null }), b = run({ args: [FAKE, '--permission-mode', Y], approveLog: alog, database: null, convId: null });
+          for (const x of [a, b]) x.input.write(frame({ type: 'ask', id: 'nodb', tool: 'Bash', input: { command: 'ls' } }));
+          await waitFor(() => [a, b].every((x) => x.json().some((y) => y.request_id === 'nodb' || y.type === 'asked_answer')));
+          check('no database found: a chat asks the user; a launch that is no chat goes by its start mode', a.json().some((x) => x.request_id === 'nodb') && b.json().some((x) => x.type === 'asked_answer'), file);
+          a.input.end(); b.input.end(); await Promise.race([Promise.all([a.done, b.done]), sleep(5000)]);
+        },
+        // A line from AionCore that is only half here when Claude asks. 'default' start: the repair would be due as well.
+        ...[[Y, 'the allow'], ['default', 'the allow and the repair']].flatMap(([start, what]) => ['rest', 'end', 'other', 'cancel'].map((kind) => async () => {
+          const c = chat(start, Y, made), id = 'half-' + start + '-' + kind;
+          const sw = JSON.stringify(kind === 'other' ? { type: 'user', uuid: 'u-' + id, message: { content: 'hello' } }
+            : { type: 'control_request', request_id: 'core-half', request: { subtype: 'set_permission_mode', mode: 'default' } });
+          // Claude asks 300 ms after this frame, when half of the next line has already come in
+          c.p.input.write(frame({ type: 'asklater', ms: 300, id, tool: 'Bash', input: { command: 'ls' } }) + (kind === 'cancel' ? frame({ type: 'cancellater', ms: 600, id }) : '') + sw.slice(0, 40));
+          await waitFor(() => c.p.json().some((x) => x.type === 'did' && x.what === (kind === 'cancel' ? 'cancelled' : 'asked')), 200);
+          await sleep(200);
+          const waited = !c.p.json().some((x) => x.type === 'asked_answer' || x.request_id === id);
+          if (kind === 'end') c.p.input.end(sw.slice(40)); else c.p.input.write(sw.slice(40) + '\n');
+          if (kind === 'other') await waitFor(() => c.p.json().some((x) => x.type === 'asked_answer') && c.repairs() >= (start === Y ? 0 : 1), 200);
+          else if (kind !== 'cancel') await waitFor(() => c.p.json().some((x) => x.type === 'asked_answer' || x.request_id === id), 200);
+          await sleep(500);
+          const all = c.p.json(), user = all.some((x) => x.type === 'control_request' && x.request_id === id), proxy = all.some((x) => x.type === 'asked_answer' && x.id === id);
+          const bad = all.some((x) => x.type === 'bad_frame' || x.unparsable), sees = all.some((x) => x.type === 'control_cancel_request');
+          const got = JSON.stringify({ waited, user, proxy, repairs: c.repairs(), bad, sees });
+          if (kind === 'other') check(`half a message, then a request: ${what} waits for the rest of the line, and then goes out`, waited && proxy && !user && !bad && c.repairs() === (start === Y ? 0 : 1), got);
+          else if (kind === 'cancel') check(`half a switch, and Claude takes its request back meanwhile: nobody sees either (${start})`, waited && !user && !proxy && !sees && !bad && c.repairs() === 0, got);
+          else check(`half a switch to default, then a request, then ${kind === 'end' ? 'the rest with the end of input' : 'the rest'}: ${what} isn't written, the user is asked`, waited && user && !proxy && !bad && c.repairs() === 0, got);
+          await c.end();
+        })),
+        async () => {
+          const c = chat('default', Y, made);
+          const before = await c.ask();             // approved, and the process is put into bypass by the repair
+          setLive(c.file, null, {});
+          const got = await c.ask();
+          check('nothing stored any more after a repair: the mode it was started in counts, not the one the repair set', before === 'proxy' && c.repairs() === 1 && got === 'user', [before, c.repairs(), got].join());
+          await c.end();
+        },
+        async () => {
+          // the line it waits behind ends in the same piece that takes it back
+          const c = chat(Y, Y, made);
+          const sw = JSON.stringify({ type: 'control_request', request_id: 'core-half', request: { subtype: 'set_permission_mode', mode: 'default' } });
+          c.p.input.write(frame({ type: 'asklater', ms: 200, id: 'gone', tool: 'Bash', input: { command: 'ls' } }) + frame({ type: 'slowline', ms: 400, cancel: 'gone' }) + sw.slice(0, 40));
+          await waitFor(() => c.p.json().some((x) => x.type === 'did' && x.what === 'began'), 200);
+          await sleep(200);
+          c.p.input.write(sw.slice(40) + '\n');
+          await waitFor(() => c.p.json().some((x) => x.type === 'slow' || x.unparsable), 200);
+          await sleep(300);
+          const all = c.p.json();
+          check('...taken back while it waited behind that line: AionCore sees neither', all.some((x) => x.type === 'slow') && !all.some((x) => x.unparsable || x.request_id === 'gone' || x.type === 'asked_answer'), JSON.stringify(all.map((x) => x.type)));
+          await c.end();
+        },
+        async () => {
+          // the request that waited must not land inside a line that is passing through in pieces
+          const c = chat(Y, Y, made);
+          const sw = JSON.stringify({ type: 'control_request', request_id: 'core-half', request: { subtype: 'set_permission_mode', mode: 'default' } });
+          c.p.input.write(frame({ type: 'asklater', ms: 200, id: 'mid', tool: 'Bash', input: { command: 'ls' } }) + frame({ type: 'slowline', ms: 400 }) + sw.slice(0, 40));
+          await waitFor(() => c.p.json().some((x) => x.type === 'did' && x.what === 'began'), 200);
+          await sleep(200);
+          c.p.input.write(sw.slice(40) + '\n');
+          await waitFor(() => c.p.json().some((x) => x.type === 'slow' || x.unparsable), 200);
+          await sleep(300);
+          const all = c.p.json(), slow = all.findIndex((x) => x.type === 'slow' && x.data.length === 2000), at = all.findIndex((x) => x.request_id === 'mid');
+          check('...and it reaches AionCore after a line that was passing through, not inside it', !all.some((x) => x.unparsable) && slow >= 0 && at > slow, JSON.stringify({ slow, at, bad: all.filter((x) => x.unparsable).length }));
+          await c.end();
+        },
+      ];
+      await Promise.all(cases.map((f) => f()));
+    }
 
     // ---- The prompt cache, measured (2026-11-11): message_start of the main conversation's answers -> aiondx.cache.conv.<chat>.
     {

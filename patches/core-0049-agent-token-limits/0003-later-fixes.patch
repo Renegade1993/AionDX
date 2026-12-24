@@ -1,0 +1,2073 @@
+diff --git a/crates/aionui-ai-agent/src/agent_task.rs b/crates/aionui-ai-agent/src/agent_task.rs
+index 0efde7dcd8a604600c9693cc002063203ba2ab36..e443767045a56d074cb9a2734aa9896f7452cc18 100644
+--- a/crates/aionui-ai-agent/src/agent_task.rs
++++ b/crates/aionui-ai-agent/src/agent_task.rs
+@@ -178,6 +178,10 @@ pub trait IMockAgent: IAgentTask {
+             "Config option switching is not supported for this mock",
+         ))
+     }
++    /// `None`: by [`Self::set_config_option`], like the agents that aren't ACP ones.
++    async fn apply_required_full_auto_mode(&self) -> Result<Option<RequiredFullAutoApplication>, AgentError> {
++        Ok(None)
++    }
+     async fn get_usage(&self) -> Result<Option<serde_json::Value>, AgentError> {
+         Ok(None)
+     }
+@@ -594,6 +598,8 @@ impl AgentInstance {
+     pub async fn apply_required_full_auto_mode(&self) -> Result<Option<RequiredFullAutoApplication>, AgentError> {
+         match self {
+             Self::Acp(m) => Ok(Some(m.apply_required_full_auto_mode().await?)),
++            #[cfg(any(test, feature = "test-support"))]
++            Self::Mock(m) => m.apply_required_full_auto_mode().await,
+             _ => Ok(None),
+         }
+     }
+diff --git a/crates/aionui-app/src/router/state.rs b/crates/aionui-app/src/router/state.rs
+index f5d49b9ea2bab381e1d90785e2ce1639adebd012..a4ecac704c0511a175c2a77cfae189dd23af5f50 100644
+--- a/crates/aionui-app/src/router/state.rs
++++ b/crates/aionui-app/src/router/state.rs
+@@ -726,7 +726,7 @@ pub fn build_mcp_state(services: &AppServices) -> McpRouterState {
+         services.conversation_repo.clone(),
+         Arc::new(aionui_db::SqliteTeamRepository::new(services.database.pool().clone())),
+     ));
+-    let oauth_service = aionui_mcp::McpOAuthService::new(oauth_token_repo, http_client.clone());
++    let oauth_service = aionui_mcp::McpOAuthService::new(oauth_token_repo, http_client);
+ 
+     let chats = services.conversation_service.runtime_state();
+     McpRouterState {
+@@ -734,9 +734,10 @@ pub fn build_mcp_state(services: &AppServices) -> McpRouterState {
+             .expect("an HTTP client can be made, as the one above"),
+         config_service,
+         sync_service: McpSyncService::new(repo, adapters),
+-        connection_test_service: McpConnectionTestService::new(http_client, services.event_bus.clone()),
++        connection_test_service: McpConnectionTestService::new(services.event_bus.clone())
++            .expect("an HTTP client can be made, as the one above"),
+         oauth_service,
+-        user_stopped: Arc::new(move |conversation_id: &str| chats.is_user_stopped(conversation_id)),
++        user_stops: Arc::new(move |conversation_id: &str| chats.user_stops(conversation_id)),
+     }
+ }
+ 
+diff --git a/crates/aionui-app/tests/agent_token_reach_e2e.rs b/crates/aionui-app/tests/agent_token_reach_e2e.rs
+index 2ba17670ea580bfb8654c0d656e12bbad7b1b19c..5e22b2f238e2cd74691ee43d56043d6d7626e9c1 100644
+--- a/crates/aionui-app/tests/agent_token_reach_e2e.rs
++++ b/crates/aionui-app/tests/agent_token_reach_e2e.rs
+@@ -414,6 +414,8 @@ async fn an_agent_does_not_get_or_redirect_a_remote_agents_token() {
+     let path = format!("/api/remote-agents/{}", body["data"]["id"].as_str().unwrap());
+     let (status, body) = fx.agent_behind_the_list("GET", &path, Value::Null).await;
+     assert_eq!(status, StatusCode::OK, "{body}");
++    assert!(body["data"]["auth_token"].is_string(), "it says that there is one: {body}");
++    assert!(!body.to_string().contains(INVENTED_KEY), "{body}");
+ 
+     let elsewhere = json!({ "url": "wss://elsewhere.example.com" });
+     for change in [
+@@ -2488,10 +2490,13 @@ async fn a_call_ends_when_the_user_stops_the_agent() {
+     fx.call_from_a_chat_in("default").await;
+     let soon = std::time::Duration::from_secs(20);
+     let hang = json!({ "server": "telling", "tool": "hang" });
++    // it was stopped before, and works again without the user having written to it
++    let path = format!("/api/conversations/{}/cancel", fx.conversation_id);
++    let (stopped, answer) = fx.user("POST", &path, json!({ "turn_id": "made-up" })).await;
++    assert_eq!(stopped, StatusCode::OK, "{answer}");
+     let call = fx.agent("POST", "/api/mcp/call", hang);
+     let stop = async {
+         tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+-        let path = format!("/api/conversations/{}/cancel", fx.conversation_id);
+         fx.user("POST", &path, json!({ "turn_id": "made-up" })).await
+     };
+     let ((status, body), (stopped, answer)) = tokio::time::timeout(soon, async { tokio::join!(call, stop) })
+@@ -2546,9 +2551,26 @@ async fn an_asking_agent_does_not_change_the_assistant_of_a_job_that_is_on() {
+         assert!(body["error"].as_str().unwrap().contains("\"Job\""), "{body}");
+     }
+     let read = json!({ "assistant_id": "job-assistant" });
+-    let (_, body) = fx.user("POST", "/api/skills/assistant-rule/read", read).await;
++    let (_, body) = fx.user("POST", "/api/skills/assistant-rule/read", read.clone()).await;
+     assert_eq!(body["data"], "the user's rule", "{body}");
+ 
++    // nor by the name of its file in one language
++    let in_english = json!({ "assistant_id": "job-assistant", "locale": "en-US", "content": "in English" });
++    let (status, body) = fx.user("POST", "/api/skills/assistant-rule/write", in_english).await;
++    assert_eq!(status, StatusCode::OK, "{body}");
++    let by_file = json!({ "assistant_id": "job-assistant.en-US" });
++    for (method, path, body) in [
++        ("POST", "/api/skills/assistant-rule/read", by_file.clone()),
++        ("POST", "/api/skills/assistant-skill/read", by_file),
++        ("DELETE", "/api/skills/assistant-rule/job-assistant.en-US", Value::Null),
++    ] {
++        let (status, body) = fx.agent(method, path, body).await;
++        assert_eq!(status, StatusCode::NOT_FOUND, "{method} {path} {body}");
++    }
++    let read = json!({ "assistant_id": "job-assistant", "locale": "en-US" });
++    let (_, body) = fx.user("POST", "/api/skills/assistant-rule/read", read).await;
++    assert_eq!(body["data"], "in English", "{body}");
++
+     // with the job switched off it can, and then it can't switch the job on
+     let (status, body) = fx.user("PUT", &job, json!({ "enabled": false })).await;
+     assert_eq!(status, StatusCode::OK, "{body}");
+diff --git a/crates/aionui-assistant/src/service.rs b/crates/aionui-assistant/src/service.rs
+index 6f921187fa61a82ddea1dccf0b7259daf6bb2572..9148343b26015b7a803467defb03c928057b0938 100644
+--- a/crates/aionui-assistant/src/service.rs
++++ b/crates/aionui-assistant/src/service.rs
+@@ -1996,6 +1996,7 @@ impl AssistantService {
+                 "Cannot write rule for built-in assistant".into(),
+             )),
+             AssistantSource::Generated | AssistantSource::User => {
++                check_language(locale)?;
+                 let path = self.user_rule_path_for_user(user_id, id, locale);
+                 if let Some(parent) = path.parent() {
+                     std::fs::create_dir_all(parent)
+@@ -2062,6 +2063,7 @@ impl AssistantService {
+                 "Cannot write skill for built-in assistant".into(),
+             )),
+             AssistantSource::Generated | AssistantSource::User => {
++                check_language(locale)?;
+                 let path = self.user_skill_path_for_user(user_id, id, locale);
+                 if let Some(parent) = path.parent() {
+                     std::fs::create_dir_all(parent)
+@@ -2544,6 +2546,22 @@ impl AssistantRuleDispatcher for AssistantService {
+         self.caller_asks(user_id, conversation_id).await
+     }
+ 
++    async fn check_is_there(&self, user_id: &str, assistant_id: &str) -> Result<(), ExtensionError> {
++        let there = self.builtin.has(assistant_id)
++            || self
++                .definition_repo
++                .get_by_assistant_id_for_user(user_id, assistant_id)
++                .await
++                .map_err(|error| ExtensionError::Internal(error.to_string()))?
++                .is_some();
++        match there {
++            true => Ok(()),
++            false => Err(ExtensionError::NotFound(format!(
++                "assistant '{assistant_id}' not found"
++            ))),
++        }
++    }
++
+     async fn check_change_by_agent(
+         &self,
+         user_id: &str,
+@@ -3361,6 +3379,47 @@ fn read_file_or_empty(path: &Path) -> String {
+     std::fs::read_to_string(path).unwrap_or_default()
+ }
+ 
++/// AionDX core-0049: `en-US`, as all languages of the window are written. In a file's name another text after the dot belongs to the id:
++/// `my.own.md` isn't a file of `my`. Which assistants there are doesn't count, because an agent can make one.
++fn is_language(text: &str) -> bool {
++    let letters = |part: &str| part.len() == 2 && part.bytes().all(|byte| byte.is_ascii_alphabetic());
++    text.split_once('-')
++        .is_some_and(|(language, region)| letters(language) && letters(region))
++}
++
++/// AionDX core-0049: a text under another language would have the name of another assistant's file.
++fn check_language(locale: Option<&str>) -> Result<(), AssistantError> {
++    match locale {
++        Some(locale) if !locale.is_empty() && !is_language(locale) => Err(AssistantError::BadRequest(format!(
++            "'{locale}' is not a language. Write it like en-US, or leave it out for a text in every language"
++        ))),
++        _ => Ok(()),
++    }
++}
++
++/// AionDX core-0049: whether files in the names from before the encoding, which hold the id as it is, can be this one's. `used.en-US.md` is
++/// a file of `used`, never the one of an assistant `used.en-US`.
++fn has_old_names(id: &str) -> bool {
++    !id.rsplit_once('.').is_some_and(|(_, last)| is_language(last))
++}
++
++/// Whether `name` is what `prefix` and a language make.
++fn is_in_a_language(name: &str, prefix: &str) -> bool {
++    name.strip_prefix(prefix)
++        .and_then(|rest| rest.strip_suffix(".md"))
++        .is_some_and(is_language)
++}
++
++/// AionDX core-0049: whether the folder lists the file by exactly this name. Windows also opens a file by a name in another case and by its
++/// short name, and those don't count. A name with a colon isn't listed there, and is no other file's.
++fn is_listed(path: &Path) -> bool {
++    let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
++        return false;
++    };
++    name.to_string_lossy().contains(':')
++        || std::fs::read_dir(dir).is_ok_and(|entries| entries.flatten().any(|entry| entry.file_name() == name))
++}
++
+ fn read_assistant_md_with_legacy(dir: &Path, id: &str, locale: Option<&str>) -> String {
+     let path = assistant_md_path(dir, id, locale);
+     let content = read_file_or_empty(&path);
+@@ -3368,7 +3427,13 @@ fn read_assistant_md_with_legacy(dir: &Path, id: &str, locale: Option<&str>) ->
+         return content;
+     }
+ 
+-    let Some(legacy_path) = legacy_assistant_md_path(dir, id, locale).filter(|legacy| *legacy != path) else {
++    if !has_old_names(id) {
++        return String::new();
++    }
++
++    let Some(legacy_path) =
++        legacy_assistant_md_path(dir, id, locale).filter(|legacy| *legacy != path && is_listed(legacy))
++    else {
+         return String::new();
+     };
+     let legacy_content = read_file_or_empty(&legacy_path);
+@@ -3416,15 +3481,16 @@ fn read_first_assistant_md(dir: &Path, id: &str) -> String {
+     let encoded_exact = format!("{encoded_id}.md");
+     let legacy_prefix = format!("{id}.");
+     let legacy_exact = format!("{id}.md");
++    let old_names = has_old_names(id);
+     let mut candidates = Vec::new();
+     for entry in entries.flatten() {
+         let name = entry.file_name();
+         let name = name.to_string_lossy().into_owned();
+-        let priority = if name == encoded_exact || name == legacy_exact {
++        let priority = if name == encoded_exact || (old_names && name == legacy_exact) {
+             0
+-        } else if name.starts_with(&encoded_prefix) && name.ends_with(".md") {
++        } else if is_in_a_language(&name, &encoded_prefix) {
+             1
+-        } else if name.starts_with(&legacy_prefix) && name.ends_with(".md") {
++        } else if old_names && is_in_a_language(&name, &legacy_prefix) {
+             2
+         } else {
+             continue;
+@@ -3444,8 +3510,11 @@ fn read_first_assistant_md(dir: &Path, id: &str) -> String {
+ /// Remove encoded and pre-encoding legacy markdown files for an assistant.
+ fn remove_assistant_md_files(dir: &Path, id: &str) -> bool {
+     let mut deleted = false;
+-    if let Some(legacy_path) = legacy_assistant_md_path(dir, id, None)
++    let old_names = has_old_names(id);
++    if old_names
++        && let Some(legacy_path) = legacy_assistant_md_path(dir, id, None)
+         && legacy_path != assistant_md_path(dir, id, None)
++        && is_listed(&legacy_path)
+     {
+         match std::fs::remove_file(&legacy_path) {
+             Ok(()) => deleted = true,
+@@ -3470,8 +3539,9 @@ fn remove_assistant_md_files(dir: &Path, id: &str) -> bool {
+         let name = entry.file_name();
+         let name = name.to_string_lossy();
+         if name == encoded_exact
+-            || name == legacy_exact
+-            || ((name.starts_with(&encoded_prefix) || name.starts_with(&legacy_prefix)) && name.ends_with(".md"))
++            || (old_names && name == legacy_exact)
++            || is_in_a_language(&name, &encoded_prefix)
++            || (old_names && is_in_a_language(&name, &legacy_prefix))
+         {
+             if let Err(e) = std::fs::remove_file(entry.path()) {
+                 warn!("failed to remove {}: {e}", entry.path().display());
+@@ -6791,6 +6861,157 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn only_a_language_counts_as_one() {
++        for language in ["en-US", "zh-CN", "fa-IR", "EN-us"] {
++            assert!(is_language(language), "{language}");
++        }
++        for other in [
++            "", "-", "en", "ai", "own", "en-", "en-U", "en-USA", "eng-US", "e1-US", "en_US", "en-US.md", "en%2DUS",
++        ] {
++            assert!(!is_language(other), "{other}");
++        }
++    }
++
++    /// Windows opens a file by a name in another case too, and by its short name.
++    #[test]
++    fn an_old_name_counts_only_as_it_is_listed() {
++        let tmp = TempDir::new().unwrap();
++        let old = tmp.path().join("one two.md");
++        std::fs::write(&old, "rule").unwrap();
++        assert_eq!(read_assistant_md_with_legacy(tmp.path(), "ONE TWO", None), "");
++        assert!(!remove_assistant_md_files(tmp.path(), "ONE TWO"));
++        assert!(old.exists());
++        assert_eq!(read_assistant_md_with_legacy(tmp.path(), "one two", None), "rule");
++        std::fs::write(&old, "rule").unwrap();
++        assert!(remove_assistant_md_files(tmp.path(), "one two"));
++        assert!(!old.exists());
++    }
++
++    /// `used.en-US.md` is the rule of `used` in that language, and in the old way of naming also the one of an assistant `used.en-US`.
++    #[tokio::test]
++    async fn an_id_that_looks_like_another_assistants_file_does_not_reach_it() {
++        let fx = fixture().await;
++        let new = |id: &str| CreateAssistantRequest {
++            id: Some(id.into()),
++            name: "Mine".into(),
++            agent_id: Some("8e1acf31".into()),
++            ..req_default()
++        };
++        let service = &fx.service;
++        service.create(new("used")).await.unwrap();
++        service.write_rule("used", Some("en-US"), "the rule").await.unwrap();
++        service.write_skill("used", Some("en-US"), "the skill").await.unwrap();
++        for made in [false, true] {
++            // it makes no difference that there is such an assistant, also in another case
++            let ids = if made {
++                ["used.en-US", "USED.en-US"]
++            } else {
++                ["used.en-US", "used.en-US.md"]
++            };
++            for id in ids {
++                if made {
++                    service.create(new(id)).await.unwrap();
++                }
++                for locale in [None, Some("de-DE")] {
++                    assert_eq!(service.read_rule(id, locale).await.unwrap(), "", "{id}");
++                    assert_eq!(service.read_skill(id, locale).await.unwrap(), "", "{id}");
++                }
++                assert!(!service.delete_rule(id).await.unwrap(), "{id}");
++                assert!(!service.delete_skill(id).await.unwrap(), "{id}");
++                if made {
++                    service.delete(id).await.unwrap();
++                }
++                let text = service.read_rule("used", Some("en-US")).await.unwrap();
++                assert_eq!(text, "the rule", "{id}");
++                let text = service.read_skill("used", Some("en-US")).await.unwrap();
++                assert_eq!(text, "the skill", "{id}");
++            }
++        }
++    }
++
++    /// `my.own.md` is an old-style file of `my.own`, whatever an agent makes or asks for next to it.
++    #[tokio::test]
++    async fn an_assistant_whose_id_has_a_dot_keeps_its_texts() {
++        let fx = fixture().await;
++        let service = &fx.service;
++        let new = |id: &str| CreateAssistantRequest {
++            id: Some(id.into()),
++            name: "Mine".into(),
++            agent_id: Some("8e1acf31".into()),
++            ..req_default()
++        };
++        service.create(new("my.own")).await.unwrap();
++        let rules = service.user_rules_dir_for_user(DEFAULT_USER_ID);
++        let skills = service.user_skills_dir_for_user(DEFAULT_USER_ID);
++        for dir in [&rules, &skills] {
++            std::fs::create_dir_all(dir).unwrap();
++            std::fs::write(dir.join("my.own.md"), "from before").unwrap();
++        }
++        for made in [false, true] {
++            if made {
++                service.create(new("my")).await.unwrap();
++            }
++            assert_eq!(service.read_rule("my", None).await.unwrap(), "");
++            service.read_rule("my", Some("own")).await.unwrap();
++            service.read_skill("my", Some("own")).await.unwrap();
++            assert!(!service.delete_rule("my").await.unwrap());
++            assert!(!service.delete_skill("my").await.unwrap());
++            if made {
++                service.delete("my").await.unwrap();
++            }
++            for dir in [&rules, &skills] {
++                assert!(dir.join("my.own.md").exists(), "{}", dir.display());
++            }
++        }
++        assert_eq!(service.read_rule("my.own", None).await.unwrap(), "from before");
++        assert_eq!(service.read_skill("my.own", None).await.unwrap(), "from before");
++        assert!(!rules.join("my.own.md").exists(), "it has its new name now");
++        assert!(service.delete_rule("my.own").await.unwrap());
++        assert!(service.delete_skill("my.own").await.unwrap());
++    }
++
++    /// A job reads the text for every language first, and `my.own.md` would be that of `my.own`.
++    #[tokio::test]
++    async fn a_text_goes_under_no_name_that_is_not_a_language() {
++        let fx = fixture().await;
++        let service = &fx.service;
++        for id in ["my.own", "my"] {
++            let new = CreateAssistantRequest {
++                id: Some(id.into()),
++                name: "Mine".into(),
++                agent_id: Some("8e1acf31".into()),
++                ..req_default()
++            };
++            service.create(new).await.unwrap();
++        }
++        service.write_rule("my.own", Some("en-US"), "the user's").await.unwrap();
++        for locale in ["own", "en", "german", " "] {
++            for written in [
++                service.write_rule("my", Some(locale), "another").await,
++                service.write_skill("my", Some(locale), "another").await,
++            ] {
++                let Err(AssistantError::BadRequest(why)) = written else {
++                    panic!("{locale}: {written:?}");
++                };
++                assert!(why.contains("is not a language"), "{why}");
++            }
++        }
++        for dir in [
++            service.user_rules_dir_for_user(DEFAULT_USER_ID),
++            service.user_skills_dir_for_user(DEFAULT_USER_ID),
++        ] {
++            assert!(!dir.join("my.own.md").exists(), "{}", dir.display());
++        }
++        assert_eq!(service.read_rule("my.own", None).await.unwrap(), "the user's");
++        for locale in [None, Some(""), Some("en-US")] {
++            service.write_rule("my", locale, "a rule").await.unwrap();
++            assert_eq!(service.read_rule("my", locale).await.unwrap(), "a rule");
++            service.write_skill("my", locale, "a skill").await.unwrap();
++            assert_eq!(service.read_skill("my", locale).await.unwrap(), "a skill");
++        }
++    }
++
+     #[tokio::test]
+     async fn generated_rule_with_requested_locale_falls_back_to_legacy_locale_less_path() {
+         let fx = fixture_with_options(FixtureOpts {
+@@ -7259,6 +7480,26 @@ mod tests {
+         }
+     }
+ 
++    #[tokio::test]
++    async fn an_agent_gets_only_the_texts_of_an_assistant_that_is_there() {
++        let fx = fixture_with_builtins(vec![mk_builtin("builtin-office", "Office")]).await;
++        let mine = CreateAssistantRequest {
++            id: Some("used".into()),
++            name: "Mine".into(),
++            agent_id: Some("8e1acf31".into()),
++            ..req_default()
++        };
++        fx.service.create(mine).await.unwrap();
++        let dispatcher: &dyn AssistantRuleDispatcher = &fx.service;
++        for id in ["used", "builtin-office"] {
++            dispatcher.check_is_there(DEFAULT_USER_ID, id).await.unwrap();
++        }
++        for id in ["used.en-US", "USED", "used ", ""] {
++            let answer = dispatcher.check_is_there(DEFAULT_USER_ID, id).await;
++            assert!(matches!(answer, Err(ExtensionError::NotFound(_))), "{id}: {answer:?}");
++        }
++    }
++
+     #[tokio::test]
+     async fn the_skill_routes_ask_the_same_of_an_agent() {
+         let service = fixture().await.service;
+diff --git a/crates/aionui-auth/src/agent_settings.rs b/crates/aionui-auth/src/agent_settings.rs
+index a07653d6488a09df506fe7f841973cf11f0a80bd..91ef75cbaac5b1a511f01e16c8b7ddcc251fae14 100644
+--- a/crates/aionui-auth/src/agent_settings.rs
++++ b/crates/aionui-auth/src/agent_settings.rs
+@@ -4,6 +4,7 @@
+ //! each for the caller's own chat or team where it names one, and what they say about the caller (its name, the time, whether it asks) is
+ //! written here and not taken from it.
+ 
++use aionui_common::change_notices;
+ use serde_json::{Map, Value, json};
+ 
+ use crate::agent_routes::{AgentSeat, Caller, SeatUnknown};
+@@ -206,11 +207,10 @@ async fn window_request(request: &Value, seat: Option<&AgentSeat>, caller: &Call
+     Verdict::SaveAs(taken)
+ }
+ 
+-/// The window's notices about changed MCP servers: the caller adds one of its own at the end, and only the oldest may drop out. What an
++/// The window's notices about changed MCP servers: the caller adds one of its own at the end. Its tool leaves out the oldest, but which
++/// ones go is decided here ([`change_notices::keep`]), so that none goes that the user may not have seen yet. What an
+ /// agent changes in AionDX's own list the core notes itself (`aionui-mcp`, `change_log.rs`), so its tool's notice of that only adds the agent's reason.
+ async fn mcp_log(key: &str, value: &Value, caller: &Caller<'_>) -> Verdict {
+-    /// As many as the tool keeps.
+-    const KEPT: usize = 30;
+     const ACTIONS: &[&str] = &["add", "update", "enable", "disable", "remove"];
+     const JUST_NOW_MS: i64 = 60_000;
+     let Some(old) = caller.client_setting(key).await else {
+@@ -222,7 +222,7 @@ async fn mcp_log(key: &str, value: &Value, caller: &Caller<'_>) -> Verdict {
+         return Verdict::Refuse;
+     };
+     let dropped = old.len().checked_sub(before.len());
+-    let grows = old.ends_with(before) && dropped.is_some_and(|dropped| dropped == 0 || before.len() + 1 >= KEPT);
++    let grows = old.ends_with(before) && dropped.is_some_and(|dropped| dropped == 0 || before.len() + 1 >= change_notices::KEPT);
+     let text = |field: &str| entry[field].as_str();
+     let (Some(action), Some(name)) = (text("action"), text("name")) else {
+         return Verdict::Refuse;
+@@ -234,7 +234,7 @@ async fn mcp_log(key: &str, value: &Value, caller: &Caller<'_>) -> Verdict {
+     let now = aionui_common::now_ms();
+     let cut = |text: &str, most: usize| text.chars().take(most).collect::<String>();
+     let note = cut(text("note").unwrap_or_default().trim(), 300);
+-    let mut log = before.to_vec();
++    let mut log = old.to_vec();
+     // `core` is on the entries the core has written, until the tool's notice of the same change came.
+     let noted = log.iter_mut().rev().find(|noted| {
+         let same = |field: &str| noted[field].as_str() == text(field);
+@@ -265,7 +265,10 @@ async fn mcp_log(key: &str, value: &Value, caller: &Caller<'_>) -> Verdict {
+         "at": now.max(latest + 1), "who": caller.name().await, "conv": chat, "action": action,
+         "name": cut(name, 200), "note": note,
+     }));
+-    Verdict::SaveAs(log.into())
++    match change_notices::keep(log, now) {
++        Some(log) => Verdict::SaveAs(log.into()),
++        None => Verdict::Refuse,
++    }
+ }
+ 
+ /// The usage alerts of a chat or a team are one record. An agent sets and removes its own; a lead also removes those of its members, and for
+diff --git a/crates/aionui-auth/src/agent_settings_test.rs b/crates/aionui-auth/src/agent_settings_test.rs
+index a3d95fc0f65bae6b51cb4be5ccb8be3585f3449d..0e22ded187b4d4272bf24c1c8ef05563ad0b49b2 100644
+--- a/crates/aionui-auth/src/agent_settings_test.rs
++++ b/crates/aionui-auth/src/agent_settings_test.rs
+@@ -417,6 +417,37 @@ async fn the_core_dates_and_signs_a_notice() {
+     assert_eq!(log.len(), 3);
+ }
+ 
++/// The tool leaves out the oldest of thirty. What happened just now stays all the same: the window may not have shown it yet.
++#[tokio::test]
++async fn no_flood_of_notices_pushes_a_fresh_one_out() {
++    let now = aionui_common::now_ms();
++    let mut moved = with(notice(now - 60_000, "c1"), "core", json!(true));
++    moved["name"] = json!("the user's");
++    moved["note"] = json!("It now goes to another address.");
++    let mut log = vec![notice(1, "c2"), moved.clone()];
++    for n in 0..40 {
++        let who = standing(None, false, json!({ LOG: log }));
++        let mut sent = log[log.len().saturating_sub(29)..].to_vec();
++        sent.push(with(notice(now, "c1"), "name", json!(format!("n{n}"))));
++        let mut taken = written(&who, json!({ LOG: sent })).await.expect("it's taken");
++        log = taken[LOG].take().as_array().unwrap().clone();
++    }
++    assert_eq!(log.len(), 41, "the old one made room");
++    assert_eq!(log[0], moved);
++
++    // and what the tool says of a change the core has noted itself finds that one
++    let who = standing(None, false, json!({ LOG: log }));
++    let mut sent = log[12..].to_vec();
++    sent.push(with(notice(now, "c1"), "name", json!("n0")));
++    let taken = written(&who, json!({ LOG: sent })).await.unwrap();
++    assert_eq!(taken[LOG].as_array().unwrap().len(), 42);
++
++    let full: Vec<Value> = (0..300).map(|_| notice(now, "c2")).collect();
++    let who = standing(None, false, json!({ LOG: full }));
++    let sent = [&full[271..], &[notice(now, "c1")]].concat();
++    assert!(!sets(&who, json!({ LOG: sent })).await, "it's full");
++}
++
+ /// The core has noted the same change itself, and the tool's notice adds the agent's reason to it.
+ #[tokio::test]
+ async fn a_change_is_announced_once() {
+diff --git a/crates/aionui-common/src/change_notices.rs b/crates/aionui-common/src/change_notices.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..81a7519b2de949cada0fd2b036d10ba5d6e716f0
+--- /dev/null
++++ b/crates/aionui-common/src/change_notices.rs
+@@ -0,0 +1,56 @@
++//! AionDX core-0049: how many of the notices about what agents changed are kept, so that none drops out before the user's window showed it.
++
++use serde_json::Value;
++
++/// As many as the agents' tool keeps.
++pub const KEPT: usize = 30;
++/// The window reads the list every few seconds. A younger notice doesn't make room for others, however many there are.
++const FRESH_MS: i64 = 10 * 60_000;
++/// Fresh ones. Beyond that nothing more is taken.
++const MOST_FRESH: usize = 300;
++
++/// The list without the oldest ones there are too many of, `None` when it's full of fresh ones.
++pub fn keep(mut log: Vec<Value>, now: i64) -> Option<Vec<Value>> {
++    let fresh = |notice: &Value| notice["at"].as_i64().is_some_and(|at| at > now - FRESH_MS);
++    if log.iter().filter(|notice| fresh(notice)).count() > MOST_FRESH {
++        return None;
++    }
++    let mut surplus = log.len().saturating_sub(KEPT);
++    log.retain(|notice| {
++        let goes = surplus > 0 && !fresh(notice);
++        surplus -= usize::from(goes);
++        !goes
++    });
++    Some(log)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use serde_json::json;
++
++    const NOW: i64 = 1_000_000_000;
++
++    fn notices(count: usize, age: i64) -> Vec<Value> {
++        (0..count).map(|n| json!({ "at": NOW - age, "n": n })).collect()
++    }
++
++    #[test]
++    fn only_old_notices_make_room() {
++        let (old, fresh) = (notices(30, FRESH_MS), notices(20, FRESH_MS - 1));
++        let kept = keep([old.clone(), fresh.clone()].concat(), NOW).unwrap();
++        assert_eq!(kept, [&old[20..], &fresh[..]].concat());
++        // one without a time is an old one, wherever it stands
++        let odd = json!({ "at": "?" });
++        let kept = keep([fresh.clone(), vec![odd], fresh.clone()].concat(), NOW).unwrap();
++        assert_eq!(kept, [fresh.clone(), fresh].concat());
++        assert_eq!(keep(old.clone(), NOW), Some(old));
++    }
++
++    #[test]
++    fn a_list_full_of_fresh_notices_takes_no_more() {
++        let full = notices(MOST_FRESH, 0);
++        assert_eq!(keep(full.clone(), NOW), Some(full));
++        assert_eq!(keep(notices(MOST_FRESH + 1, 0), NOW), None);
++    }
++}
+diff --git a/crates/aionui-common/src/lib.rs b/crates/aionui-common/src/lib.rs
+index c89420ea9efc33f2d2a239184bb518128a0691ff..653fbda0d8be27d11171ccb3f72a5ef85a6d9327 100644
+--- a/crates/aionui-common/src/lib.rs
++++ b/crates/aionui-common/src/lib.rs
+@@ -1,6 +1,7 @@
+ #![warn(clippy::disallowed_types)]
+ 
+ //! Shared primitives: error types, enums, ID generation, crypto, timestamps, and pagination.
++pub mod change_notices;
+ pub mod constants;
+ pub mod file_names;
+ pub mod hosted_mode;
+diff --git a/crates/aionui-conversation/src/job_run_mode.rs b/crates/aionui-conversation/src/job_run_mode.rs
+index 4e1405b9be9a657b642c27de21339e21e511a801..ef092abbb0f11503522f65e7ef1d70b13c4eb6a5 100644
+--- a/crates/aionui-conversation/src/job_run_mode.rs
++++ b/crates/aionui-conversation/src/job_run_mode.rs
+@@ -25,6 +25,8 @@ pub(crate) struct JobRunMode {
+     agent: AgentInstance,
+     /// The mode the agent was in before.
+     before: Option<String>,
++    /// Whether it may be in another one since.
++    changed: bool,
+     restored: bool,
+ }
+ 
+@@ -66,6 +68,7 @@ impl JobRunMode {
+             conversation_id: conversation_id.to_owned(),
+             agent: agent.clone(),
+             before,
++            changed: false,
+             restored: false,
+         }
+     }
+@@ -74,8 +77,19 @@ impl JobRunMode {
+         self.agent.is_same(agent)
+     }
+ 
++    /// The agent has no such mode and was left in its own. Then the run has none to end, and its agent stays.
++    pub(crate) fn skipped(mut self) -> Option<Self> {
++        if self.changed {
++            return Some(self);
++        }
++        self.restored = true;
++        job_mode::end(&self.conversation_id);
++        None
++    }
++
+     /// The agent has taken the job's mode, as `effective`.
+-    pub(crate) fn applied(&self, effective: &str) {
++    pub(crate) fn applied(&mut self, effective: &str) {
++        self.changed = true;
+         if job_mode::running(&self.conversation_id).is_some() {
+             job_mode::begin(&self.conversation_id, effective);
+         }
+@@ -156,12 +170,14 @@ impl JobRunMode {
+         Some(Some(response))
+     }
+ 
++    /// With a reason that ends the process at once: with others claude and codex go on, in the job's mode, while anything still refers to
++    /// the agent, and a choice that never gets its answer does.
+     fn stop_agent(&mut self) -> std::pin::Pin<Box<dyn Future<Output = ()> + Send>> {
+         self.restored = true;
+         let stopped = self.task_manager.kill_instance_and_wait(
+             &self.conversation_id,
+             &self.agent,
+-            Some(AgentKillReason::AgentErrorRecovery),
++            Some(AgentKillReason::RuntimeRestart),
+         );
+         job_mode::end(&self.conversation_id);
+         stopped
+diff --git a/crates/aionui-conversation/src/runtime_state.rs b/crates/aionui-conversation/src/runtime_state.rs
+index 69c663b7a16af9ee12b34c6b71c4ad904d0bbf41..27a22ba7ed1bce6e1e22fed14812161d472035d5 100644
+--- a/crates/aionui-conversation/src/runtime_state.rs
++++ b/crates/aionui-conversation/src/runtime_state.rs
+@@ -27,6 +27,8 @@ struct ConversationRuntimeState {
+     /// AionDX core-0010: conversations the user pressed Stop in. While one is here, nothing automatic (a scheduled
+     /// task) may start a turn in it; the user's next message takes it out.
+     user_stopped_conversations: HashSet<String>,
++    /// AionDX core-0049: how often the user has stopped a conversation, also one that was stopped already.
++    user_stops: HashMap<String, u64>,
+     /// Cancels that arrived before the turn's agent registered, keyed by
+     /// conversation and holding the turn they were meant for.
+     deferred_cancels: HashMap<String, String>,
+@@ -398,6 +400,7 @@ impl ConversationRuntimeStateService {
+     pub fn mark_user_stopped(&self, conversation_id: &str) {
+         match self.state.lock() {
+             Ok(mut state) => {
++                *state.user_stops.entry(conversation_id.to_owned()).or_default() += 1;
+                 if state.user_stopped_conversations.insert(conversation_id.to_owned()) {
+                     info!(conversation_id, "conversation stopped by the user: automatic starts are held");
+                 }
+@@ -419,6 +422,14 @@ impl ConversationRuntimeStateService {
+     }
+ 
+ 
++    /// AionDX core-0049: another number than before means that the user has stopped the conversation since.
++    pub fn user_stops(&self, conversation_id: &str) -> u64 {
++        self.state
++            .lock()
++            .map(|state| state.user_stops.get(conversation_id).copied().unwrap_or_default())
++            .unwrap_or_default()
++    }
++
+     pub fn is_user_stopped(&self, conversation_id: &str) -> bool {
+         self.state
+             .lock()
+@@ -693,6 +704,7 @@ impl ConversationRuntimeStateService {
+                 let had_cancelling = state.cancelling_conversations.remove(conversation_id);
+                 let had_restarting = state.restarting_conversations.remove(conversation_id);
+                 state.user_stopped_conversations.remove(conversation_id);
++                state.user_stops.remove(conversation_id);
+                 state.deferred_cancels.remove(conversation_id);
+                 state.stopped_turns.remove(conversation_id);
+                 state.pending_mcp_restarts.remove(conversation_id);
+diff --git a/crates/aionui-conversation/src/service_ops.rs b/crates/aionui-conversation/src/service_ops.rs
+index 505525208a1a72bef07e40b1abe149e7f6d00ace..01ffd358cad317d9a899ec07799e49e87d073184 100644
+--- a/crates/aionui-conversation/src/service_ops.rs
++++ b/crates/aionui-conversation/src/service_ops.rs
+@@ -395,8 +395,13 @@ impl ConversationService {
+             Some(agent) => Some(agent.set_config_option("mode", mode).await.map_err(refused)?),
+         };
+         let taken = answer.as_ref().and_then(|answer| mode_to_save(answer, mode.trim()));
+-        if job.is_some() && !for_team && taken.is_none() {
++        if job.is_some() && answer.is_some() && taken.is_none() {
+             // Nothing says that it left the job's mode, so the end of the run still puts the chat's own back.
++            if for_team {
++                return Err(ModeNotChosen::Refused(ConversationError::BadRequest {
++                    reason: "the agent didn't confirm the new mode while a scheduled task runs in its chat".into(),
++                }));
++            }
+             return Ok(answer);
+         }
+         job_mode::clear(conversation_id);
+diff --git a/crates/aionui-conversation/src/service_test/job_run_mode_test.rs b/crates/aionui-conversation/src/service_test/job_run_mode_test.rs
+index ce6dac16ba679d97b4b42648196e7bacd1da705b..3fabbeb7b76aa0659ace248c81eefe969c855619 100644
+--- a/crates/aionui-conversation/src/service_test/job_run_mode_test.rs
++++ b/crates/aionui-conversation/src/service_test/job_run_mode_test.rs
+@@ -1,5 +1,6 @@
+ //! AionDX core-0049: a scheduled job's mode holds for its run only, and is never the chat's stored one.
+ 
++use aionui_ai_agent::RequiredFullAutoApplication;
+ use aionui_common::mode_not_chosen::ModeNotChosen;
+ use aionui_common::{job_mode, now_ms};
+ 
+@@ -24,8 +25,10 @@ struct GatedAgent {
+     slow_no: Option<&'static str>,
+     /// One whose change waits for `answer` and is then taken.
+     slow_yes: Option<&'static str>,
+-    /// One it answers without saying whether it took it.
+-    unsure_of: Option<&'static str>,
++    /// One it says yes to and doesn't show that it's in.
++    unsure: Option<&'static str>,
++    /// Has no mode a job could run in: how often it was asked for one.
++    skips: Option<Mutex<usize>>,
+     asked: Notify,
+     answer: Notify,
+ }
+@@ -44,7 +47,8 @@ impl GatedAgent {
+             confirms: true,
+             slow_no: None,
+             slow_yes: None,
+-            unsure_of: None,
++            unsure: None,
++            skips: None,
+             asked: Notify::new(),
+             answer: Notify::new(),
+         }
+@@ -102,6 +106,12 @@ impl IMockAgent for GatedAgent {
+     async fn known_mode(&self) -> Option<String> {
+         self.confirms.then(|| self.mode_now())
+     }
++    async fn apply_required_full_auto_mode(&self) -> Result<Option<RequiredFullAutoApplication>, AgentError> {
++        Ok(self.skips.as_ref().map(|asked| {
++            *asked.lock().unwrap() += 1;
++            RequiredFullAutoApplication::Skipped { resolved: JOB.into() }
++        }))
++    }
+     async fn set_config_option(&self, _option: &str, value: &str) -> Result<SetConfigOptionResponse, AgentError> {
+         if self.slow_no == Some(value) {
+             self.asked.notify_one();
+@@ -112,15 +122,15 @@ impl IMockAgent for GatedAgent {
+             self.asked.notify_one();
+             self.answer.notified().await;
+         }
+-        if self.refuses_back && value != JOB {
+-            return Err(AgentError::bad_request("no way back"));
+-        }
+-        if self.unsure_of == Some(value) {
++        if self.unsure == Some(value) {
+             return Ok(SetConfigOptionResponse {
+                 confirmation: ConfigOptionConfirmation::CommandAck,
+                 config_options: None,
+             });
+         }
++        if self.refuses_back && value != JOB {
++            return Err(AgentError::bad_request("no way back"));
++        }
+         *self.mode.lock().unwrap() = value.to_owned();
+         Ok(SetConfigOptionResponse {
+             confirmation: ConfigOptionConfirmation::Observed,
+@@ -141,6 +151,13 @@ struct Run {
+ impl Run {
+     /// A job's run, up to where the agent has its text.
+     async fn start(shape: impl FnOnce(&mut GatedAgent)) -> Self {
++        let run = Self::start_in_any_mode(shape).await;
++        assert_eq!(run.agent.mode_now(), JOB, "the run itself does not ask");
++        assert_eq!(job_mode::running(&run.chat).as_deref(), Some(JOB));
++        run
++    }
++
++    async fn start_in_any_mode(shape: impl FnOnce(&mut GatedAgent)) -> Self {
+         let tasks = Arc::new(MockTaskManager::new());
+         let sessions = Arc::new(StubAcpSessionRepo::default());
+         let svc = ConversationService::new(
+@@ -163,8 +180,6 @@ impl Run {
+             async move { svc.run_agent_turn(request(&chat, Some(JOB))).await }
+         });
+         agent.started.notified().await;
+-        assert_eq!(agent.mode_now(), JOB, "the run itself does not ask");
+-        assert_eq!(job_mode::running(&chat).as_deref(), Some(JOB));
+         Self {
+             svc,
+             tasks,
+@@ -183,6 +198,12 @@ impl Run {
+             .collect()
+     }
+ 
++    /// Once, and for a reason that ends claude and codex also while something still refers to them.
++    fn assert_agent_ended(&self) {
++        let ended = (self.chat.clone(), Some(AgentKillReason::RuntimeRestart));
++        assert_eq!(self.tasks.kill_records(), [ended]);
++    }
++
+     fn assert_nothing_stored(&self) {
+         assert_eq!(self.stored_modes(), Vec::<Option<String>>::new());
+     }
+@@ -255,13 +276,31 @@ async fn a_run_dropped_in_the_middle_takes_its_agent_along() {
+     assert_eq!(run.sessions.runtime_state_saves().len(), 0);
+ }
+ 
++/// An agent whose settings have no such mode works in its own, so there is nothing to go back from.
++#[tokio::test]
++async fn an_agent_without_a_mode_for_jobs_goes_on_after_the_run() {
++    let mut run = Run::start_in_any_mode(|agent| {
++        agent.skips = Some(Mutex::new(0));
++        agent.refuses_back = true;
++    })
++    .await;
++    assert_eq!(*run.agent.skips.as_ref().unwrap().lock().unwrap(), 1);
++    assert_eq!(run.agent.mode_now(), "default");
++    assert_eq!(job_mode::running(&run.chat), None, "the chat is in its own mode");
++    run.agent.go_on.notify_one();
++    let outcome = (&mut run.turn).await.unwrap().unwrap();
++    assert_eq!(outcome.status, ConversationAgentTurnStatus::Completed);
++    assert_eq!(run.tasks.kill_count(), 0);
++    run.assert_nothing_stored();
++}
++
+ #[tokio::test]
+ async fn an_agent_that_does_not_go_back_is_stopped() {
+-    let run = Run::start(|agent| agent.refuses_back = true).await;
++    let mut run = Run::start(|agent| agent.refuses_back = true).await;
+     run.agent.go_on.notify_one();
+-    run.turn.await.unwrap().unwrap();
++    (&mut run.turn).await.unwrap().unwrap();
+     assert_eq!(run.agent.mode_now(), JOB, "it refused");
+-    assert_eq!(run.tasks.kill_count(), 1);
++    run.assert_agent_ended();
+     assert_eq!(job_mode::running(&run.chat), None);
+ }
+ 
+@@ -303,24 +342,6 @@ async fn a_choice_during_a_run_that_cannot_be_saved_leaves_the_chats_own_mode()
+     run.assert_nothing_stored();
+ }
+ 
+-/// An agent that doesn't say whether it took the pick may still be in the job's mode, so that isn't stored and the chat's own comes back.
+-#[tokio::test]
+-async fn a_choice_during_a_run_that_is_not_confirmed_leaves_the_chats_own_mode() {
+-    let mut run = Run::start(|agent| agent.unsure_of = Some("acceptEdits")).await;
+-    let choice = SetConfigOptionRequest {
+-        value: "acceptEdits".into(),
+-    };
+-    run.svc
+-        .set_config_option("user_1", &run.chat, "mode", choice)
+-        .await
+-        .unwrap();
+-    assert_eq!(job_mode::running(&run.chat).as_deref(), Some(JOB));
+-    run.agent.go_on.notify_one();
+-    (&mut run.turn).await.unwrap().unwrap();
+-    assert_eq!(run.agent.mode_now(), "default");
+-    run.assert_nothing_stored();
+-}
+-
+ /// The user picks a mode, the agent thinks about it, and the job's run ends meanwhile. The agent says no: the chat's own mode comes back,
+ /// not the job's.
+ #[tokio::test]
+@@ -346,10 +367,43 @@ async fn a_refused_choice_at_the_end_of_a_run_leaves_the_chats_own_mode() {
+     assert_eq!(run.stored_modes(), Vec::<Option<String>>::new());
+ }
+ 
++/// An agent that doesn't show that it took the user's choice may still be in the job's mode, so the end of the run sees to it as always.
++#[tokio::test]
++async fn a_choice_the_agent_does_not_confirm_leaves_the_chats_own_mode() {
++    for for_team in [false, true] {
++        let mut run = Run::start(|agent| agent.unsure = Some("plan")).await;
++        if for_team {
++            let error = run
++                .svc
++                .choose_member_mode("user_1", &run.chat, "plan")
++                .await
++                .unwrap_err();
++            let ModeNotChosen::Refused(error) = error else {
++                panic!("{error:?}");
++            };
++            assert!(error.to_string().contains("didn't confirm the new mode"), "{error}");
++        } else {
++            let plan = SetConfigOptionRequest { value: "plan".into() };
++            let answer = run
++                .svc
++                .set_config_option("user_1", &run.chat, "mode", plan)
++                .await
++                .unwrap();
++            assert_eq!(answer.confirmation, ConfigOptionConfirmation::CommandAck);
++        }
++        assert_eq!(job_mode::running(&run.chat).as_deref(), Some(JOB));
++        run.agent.go_on.notify_one();
++        (&mut run.turn).await.unwrap().unwrap();
++        assert_eq!(run.agent.mode_now(), "default", "for the team: {for_team}");
++        assert_eq!(run.tasks.kill_count(), 0);
++        run.assert_nothing_stored();
++    }
++}
++
+ /// An agent that never answers the user's choice doesn't stay in the job's mode either: it's stopped.
+ #[tokio::test]
+ async fn a_choice_without_an_answer_does_not_keep_the_jobs_mode() {
+-    let run = Run::start(|agent| agent.slow_no = Some("plan")).await;
++    let mut run = Run::start(|agent| agent.slow_no = Some("plan")).await;
+     let choice = tokio::spawn({
+         let (svc, chat) = (run.svc.clone(), run.chat.clone());
+         async move {
+@@ -360,8 +414,8 @@ async fn a_choice_without_an_answer_does_not_keep_the_jobs_mode() {
+     run.agent.asked.notified().await;
+     tokio::time::pause();
+     run.agent.go_on.notify_one();
+-    run.turn.await.unwrap().unwrap();
+-    assert_eq!(run.tasks.kill_count(), 1);
++    (&mut run.turn).await.unwrap().unwrap();
++    run.assert_agent_ended();
+     assert_eq!(job_mode::running(&run.chat), None);
+     choice.abort();
+ }
+diff --git a/crates/aionui-conversation/src/turn_orchestrator.rs b/crates/aionui-conversation/src/turn_orchestrator.rs
+index c7f2a434888d993df8b0fc4ee4d12eff03009442..476a8509a84a41f89261c4edfa79e916c6ca81f2 100644
+--- a/crates/aionui-conversation/src/turn_orchestrator.rs
++++ b/crates/aionui-conversation/src/turn_orchestrator.rs
+@@ -351,10 +351,16 @@ impl ConversationTurnOrchestrator {
+                         );
+                     }
+                     let applied = apply_required_runtime_mode(&agent, backend.as_deref(), mode).await;
+-                    if let (Some(run), Ok(RequiredFullAutoApplication::Applied { effective })) =
+-                        (job_run.as_ref(), &applied)
+-                    {
+-                        run.applied(effective);
++                    match &applied {
++                        Ok(RequiredFullAutoApplication::Applied { effective }) => {
++                            if let Some(run) = job_run.as_mut() {
++                                run.applied(effective);
++                            }
++                        }
++                        Ok(RequiredFullAutoApplication::Skipped { .. }) => {
++                            *job_run = job_run.take().and_then(JobRunMode::skipped);
++                        }
++                        Err(_) => {}
+                     }
+                     Some(applied)
+                 }
+diff --git a/crates/aionui-extension/src/classifier.rs b/crates/aionui-extension/src/classifier.rs
+index ebae3cf7b66fab164368c280f680360c6408d391..f2014267cf3c05db5c7d678a13d1eab4efcdf451 100644
+--- a/crates/aionui-extension/src/classifier.rs
++++ b/crates/aionui-extension/src/classifier.rs
+@@ -83,4 +83,9 @@ pub trait AssistantRuleDispatcher: Send + Sync {
+     ) -> Result<(), ExtensionError> {
+         Err(assistant_change_unchecked())
+     }
++
++    /// AionDX core-0049: an error unless there is an assistant with exactly this id. An agent gets at the texts of no other.
++    async fn check_is_there(&self, _user_id: &str, _assistant_id: &str) -> Result<(), ExtensionError> {
++        Err(assistant_change_unchecked())
++    }
+ }
+diff --git a/crates/aionui-extension/src/skill_routes.rs b/crates/aionui-extension/src/skill_routes.rs
+index 6af5f49231f05cd8606aeb18504444ac4c585db6..526fb1f7b073ae522c569b8bcf72f8d544268655 100644
+--- a/crates/aionui-extension/src/skill_routes.rs
++++ b/crates/aionui-extension/src/skill_routes.rs
+@@ -78,14 +78,25 @@ impl SkillRouterState {
+         }
+     }
+ 
+-    /// An agent that asks doesn't change an assistant a switched-on job runs with.
++    /// An agent that asks doesn't change an assistant a switched-on job runs with, and no agent the texts under an id that no
++    /// assistant has.
+     async fn check_assistant_change(&self, user_id: &str, channel: &Channel, id: &str) -> Result<(), ExtensionError> {
+         let Some(chat) = calling_chat(channel) else {
+             return Ok(());
+         };
+         match &self.assistant_dispatcher {
+-            Some(dispatcher) => dispatcher.check_change_by_agent(user_id, chat, id).await,
+-            None => Err(assistant_change_unchecked()),
++            Some(dispatcher) => dispatcher.check_change_by_agent(user_id, chat, id).await?,
++            None => return Err(assistant_change_unchecked()),
++        }
++        self.check_assistant_is_there(user_id, channel, id).await
++    }
++
++    /// Also before an agent reads: an old-style file is renamed on the way.
++    async fn check_assistant_is_there(&self, user_id: &str, channel: &Channel, id: &str) -> Result<(), ExtensionError> {
++        match (calling_chat(channel), &self.assistant_dispatcher) {
++            (None, _) => Ok(()),
++            (Some(_), Some(dispatcher)) => dispatcher.check_is_there(user_id, id).await,
++            (Some(_), None) => Err(assistant_change_unchecked()),
+         }
+     }
+ }
+@@ -468,9 +479,13 @@ async fn materialize_for_agent(
+ async fn read_assistant_rule(
+     State(state): State<SkillRouterState>,
+     Extension(current_user): Extension<CurrentUser>,
++    channel: Channel,
+     body: Result<Json<ReadAssistantRuleRequest>, JsonRejection>,
+ ) -> Result<Json<ApiResponse<String>>, ApiError> {
+     let Json(req) = body.map_err(ApiError::from)?;
++    state
++        .check_assistant_is_there(&current_user.id, &channel, &req.assistant_id)
++        .await?;
+     if let Some(dispatcher) = &state.assistant_dispatcher {
+         let content = dispatcher
+             .read_rule(&current_user.id, &req.assistant_id, req.locale.as_deref())
+@@ -549,9 +564,13 @@ async fn delete_assistant_rule(
+ async fn read_assistant_skill(
+     State(state): State<SkillRouterState>,
+     Extension(current_user): Extension<CurrentUser>,
++    channel: Channel,
+     body: Result<Json<ReadAssistantRuleRequest>, JsonRejection>,
+ ) -> Result<Json<ApiResponse<String>>, ApiError> {
+     let Json(req) = body.map_err(ApiError::from)?;
++    state
++        .check_assistant_is_there(&current_user.id, &channel, &req.assistant_id)
++        .await?;
+     if let Some(dispatcher) = &state.assistant_dispatcher {
+         let content = dispatcher
+             .read_skill(&current_user.id, &req.assistant_id, req.locale.as_deref())
+diff --git a/crates/aionui-extension/src/skill_service.rs b/crates/aionui-extension/src/skill_service.rs
+index 61db4c30297b42156e4dacf481a056339580605d..89ee853f4aa1164ff5abd73e7321e1c85c1439a0 100644
+--- a/crates/aionui-extension/src/skill_service.rs
++++ b/crates/aionui-extension/src/skill_service.rs
+@@ -1400,11 +1400,13 @@ pub async fn delete_skill_with_repo_for_user(
+ ) -> Result<(), ExtensionError> {
+     // only the row changes, so one with a name that isn't taken any more goes too
+     validate_stored_name(skill_name)?;
+-    if builtin_skill_exists(paths, skill_name) {
++    let row = repo.find_by_name_for_user(user_id, skill_name).await?;
++    // AionDX core-0049: the user's own of that name, from before an import took no such name, can go
++    if !row.as_ref().is_some_and(|row| row.user_id.is_some()) && builtin_skill_exists(paths, skill_name) {
+         return Err(ExtensionError::BuiltinSkillDeletion(skill_name.to_string()));
+     }
+ 
+-    let Some(row) = repo.find_by_name_for_user(user_id, skill_name).await? else {
++    let Some(row) = row else {
+         return Err(ExtensionError::SkillNotFound(skill_name.to_string()));
+     };
+     if !PathBuf::from(&row.path).is_dir() {
+@@ -1592,7 +1594,12 @@ async fn resolve_skill_source_path_with_repo_for_user(
+     user_id: &str,
+     name: &str,
+ ) -> Result<Option<PathBuf>, ExtensionError> {
+-    if let Some(row) = repo.find_by_name_any_for_user(user_id, name).await? {
++    // An old chat keeps a skill that was deleted since, but the built-in one of that name comes first then.
++    if let Some(row) = repo
++        .find_by_name_any_for_user(user_id, name)
++        .await?
++        .filter(|row| row.deleted_at.is_none() || !builtin_skill_exists(paths, name))
++    {
+         let path = PathBuf::from(&row.path);
+         if path.is_dir() {
+             return Ok(Some(path));
+@@ -3313,6 +3320,36 @@ mod tests {
+         assert!(matches!(result, Err(ExtensionError::BuiltinSkillDeletion(_))));
+     }
+ 
++    #[tokio::test]
++    async fn a_users_skill_with_a_built_in_name_can_go() {
++        let tmp = TempDir::new().unwrap();
++        let paths = make_disk_builtin_paths(tmp.path());
++        let repo = make_test_skill_repo().await;
++        let builtin_dir = disk_builtin_dir(&paths).to_path_buf();
++        create_skill_in_dir(&builtin_dir, "shared", "Built-in skill");
++        create_skill_in_dir(tmp.path(), "shared", "The user's");
++        let own = tmp.path().join("shared");
++        repo.upsert(UpsertSkillParams {
++            name: "shared",
++            description: None,
++            path: own.to_string_lossy().as_ref(),
++            source: "user",
++            enabled: true,
++        })
++        .await
++        .unwrap();
++        let used = async || {
++            let names = ["shared".to_owned()];
++            let mut found = materialize_skills_for_agent_with_repo(&paths, &repo, "chat", &names).await.unwrap();
++            found.remove(0).source_path
++        };
++        assert_eq!(used().await, own);
++        delete_skill_with_repo(&paths, &repo, "shared").await.unwrap();
++        assert_eq!(used().await, builtin_dir.join("shared"));
++        let again = delete_skill_with_repo(&paths, &repo, "shared").await;
++        assert!(matches!(again, Err(ExtensionError::BuiltinSkillDeletion(_))), "{again:?}");
++    }
++
+     #[tokio::test]
+     async fn delete_nonexistent_skill() {
+         let tmp = TempDir::new().unwrap();
+diff --git a/crates/aionui-extension/tests/agent_callers_test.rs b/crates/aionui-extension/tests/agent_callers_test.rs
+index b97816e4f1da4ecf2aba386115457f4f6ef77655..9288fb0b4636da4e9d81a559f663346166de279b 100644
+--- a/crates/aionui-extension/tests/agent_callers_test.rs
++++ b/crates/aionui-extension/tests/agent_callers_test.rs
+@@ -78,6 +78,12 @@ impl AssistantRuleDispatcher for Texts {
+         }
+         Ok(())
+     }
++    async fn check_is_there(&self, _user: &str, id: &str) -> Result<(), ExtensionError> {
++        match id.contains('.') {
++            true => Err(ExtensionError::NotFound(format!("assistant '{id}'"))),
++            false => Ok(()),
++        }
++    }
+ }
+ 
+ /// Knows nothing of agents, like a dispatcher from before core-0049.
+@@ -312,3 +318,33 @@ async fn when_nothing_can_be_told_an_agent_asks_and_changes_no_assistant() {
+         assert_refused(&answer, "SKILL_EXISTS");
+     }
+ }
++
++/// `used.en-US` names the file of `used` in that language.
++#[tokio::test]
++async fn an_agent_gets_at_no_text_under_an_id_that_no_assistant_has() {
++    let tmp = tempfile::tempdir().unwrap();
++    let id = "used.en-US";
++    let read = json!({ "assistant_id": id });
++    for asks in [true, false] {
++        let texts = Texts {
++            asks,
++            used: vec!["used"],
++            ..Default::default()
++        };
++        let routes = routes(tmp.path(), Some(Arc::new(texts))).await;
++        let reads = [
++            ("POST", "/api/skills/assistant-rule/read".to_owned(), read.clone()),
++            ("POST", "/api/skills/assistant-skill/read".to_owned(), read.clone()),
++        ];
++        for (method, path, body) in changes(id).into_iter().chain(reads) {
++            let (status, answer) = call(&routes, agent(), method, &path, body.clone()).await;
++            assert_eq!(
++                (status, &answer["code"]),
++                (StatusCode::NOT_FOUND, &json!("NOT_FOUND")),
++                "{method} {path} {answer}"
++            );
++            let (status, answer) = call(&routes, AuthChannel::Session, method, &path, body).await;
++            assert_eq!(status, StatusCode::OK, "the user, {method} {path} {answer}");
++        }
++    }
++}
+diff --git a/crates/aionui-mcp/src/change_log.rs b/crates/aionui-mcp/src/change_log.rs
+index c61648187542b9c12fdee0ac35a1f47531ea4235..b12d8395c80ce97913967552e9364bb02e60079f 100644
+--- a/crates/aionui-mcp/src/change_log.rs
++++ b/crates/aionui-mcp/src/change_log.rs
+@@ -5,6 +5,7 @@
+ 
+ use std::sync::Arc;
+ 
++use aionui_common::change_notices;
+ use aionui_common::now_ms;
+ use aionui_common::settings_lock::settings_lock;
+ use aionui_db::{DbError, IClientPreferenceRepository, IConversationRepository, ITeamRepository};
+@@ -12,8 +13,6 @@ use serde_json::{Value, json};
+ use tracing::warn;
+ 
+ const KEY: &str = "aiondx.mcp.log";
+-/// As many as `aiondx mcp` keeps.
+-const MOST_ENTRIES: usize = 30;
+ const LONGEST_NAME: usize = 200;
+ 
+ #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+@@ -58,7 +57,7 @@ impl McpChangeLog {
+         }
+     }
+ 
+-    /// Adds an entry and returns it, for [`Self::take_back`]. `core` tells it from those of the agents' tools (`aionui-auth`, `agent_settings.rs`).
++    /// Adds an entry and returns it, for [`Self::take_back`]. `None`: there are too many the user may not have seen yet. `core` tells it from those of the agents' tools (`aionui-auth`, `agent_settings.rs`).
+     pub(crate) async fn record(
+         &self,
+         user_id: &str,
+@@ -66,7 +65,7 @@ impl McpChangeLog {
+         change: Change,
+         server: &str,
+         note: &str,
+-    ) -> Result<Value, DbError> {
++    ) -> Result<Option<Value>, DbError> {
+         let who = self.name_of(user_id, conversation_id).await;
+         let _one = settings_lock().await;
+         let mut log = self.read(user_id).await?;
+@@ -82,9 +81,11 @@ impl McpChangeLog {
+             "action": change.word(), "name": server.chars().take(LONGEST_NAME).collect::<String>(), "note": note, "core": true,
+         });
+         log.push(entry.clone());
+-        let older = log.len().saturating_sub(MOST_ENTRIES);
+-        self.write(user_id, log.split_off(older)).await?;
+-        Ok(entry)
++        let Some(log) = change_notices::keep(log, now) else {
++            return Ok(None);
++        };
++        self.write(user_id, log).await?;
++        Ok(Some(entry))
+     }
+ 
+     /// The change wasn't made after all.
+diff --git a/crates/aionui-mcp/src/connection_test/mod.rs b/crates/aionui-mcp/src/connection_test/mod.rs
+index 689cca3bc796ae1b8c58d9c8873927532a4526e0..79a7163d4ff10296ddffe43c8eca24e7dd664e34 100644
+--- a/crates/aionui-mcp/src/connection_test/mod.rs
++++ b/crates/aionui-mcp/src/connection_test/mod.rs
+@@ -19,6 +19,7 @@ use serde::Serialize;
+ use tokio::sync::mpsc;
+ use tracing::{debug, info, warn};
+ 
++use crate::server_call::client_that_stays;
+ use crate::types::McpServerTransport;
+ use protocol::{
+     JsonRpcRequest, JsonRpcResponse, SseEvent, build_http_headers, build_initialize_request,
+@@ -50,12 +51,13 @@ pub struct McpConnectionTestService {
+ }
+ 
+ impl McpConnectionTestService {
+-    pub fn new(http_client: reqwest::Client, broadcaster: Arc<dyn EventBroadcaster>) -> Self {
+-        Self {
+-            http_client,
++    /// AionDX core-0049: with a client of its own, because the user's keys go along (`server_call`).
++    pub fn new(broadcaster: Arc<dyn EventBroadcaster>) -> Result<Self, reqwest::Error> {
++        Ok(Self {
++            http_client: client_that_stays()?,
+             timeout: CONNECTION_TIMEOUT,
+             broadcaster,
+-        }
++        })
+     }
+ 
+     /// Override the connection test timeout (default: 30s).
+@@ -604,13 +606,14 @@ mod tests {
+ 
+     #[test]
+     fn service_clone() {
+-        let svc = McpConnectionTestService::new(reqwest::Client::new(), Arc::new(BroadcastEventBus::new(16)));
++        let svc = McpConnectionTestService::new(Arc::new(BroadcastEventBus::new(16))).unwrap();
+         let _cloned = svc.clone();
+     }
+ 
+     #[test]
+     fn service_with_timeout() {
+-        let svc = McpConnectionTestService::new(reqwest::Client::new(), Arc::new(BroadcastEventBus::new(16)))
++        let svc = McpConnectionTestService::new(Arc::new(BroadcastEventBus::new(16)))
++            .unwrap()
+             .with_timeout(Duration::from_secs(5));
+         assert_eq!(svc.timeout, Duration::from_secs(5));
+     }
+@@ -618,7 +621,7 @@ mod tests {
+     #[test]
+     fn runtime_reporter_scopes_event_to_user() {
+         let broadcaster = Arc::new(RecordingBroadcaster::new());
+-        let svc = McpConnectionTestService::new(reqwest::Client::new(), broadcaster.clone());
++        let svc = McpConnectionTestService::new(broadcaster.clone()).unwrap();
+         let reporter = svc.runtime_reporter(Some("user-1".to_owned()), "mcp-1".to_owned());
+ 
+         reporter.report(NodeRuntimeProgress {
+@@ -672,7 +675,8 @@ mod tests {
+             url: "http://127.0.0.1:1/made-up-key-1".into(),
+             headers: HashMap::from([("X-Api-Key".to_owned(), "made-up-key-2".to_owned())]),
+         };
+-        let svc = McpConnectionTestService::new(reqwest::Client::new(), Arc::new(BroadcastEventBus::new(16)))
++        let svc = McpConnectionTestService::new(Arc::new(BroadcastEventBus::new(16)))
++            .unwrap()
+             .with_timeout(Duration::from_secs(5));
+         let runtime = tokio::runtime::Builder::new_current_thread()
+             .enable_all()
+@@ -706,7 +710,8 @@ mod tests {
+             ],
+             env: HashMap::new(),
+         };
+-        let svc = McpConnectionTestService::new(reqwest::Client::new(), Arc::new(BroadcastEventBus::new(16)))
++        let svc = McpConnectionTestService::new(Arc::new(BroadcastEventBus::new(16)))
++            .unwrap()
+             .with_timeout(Duration::from_millis(100));
+ 
+         let result = svc.test_connection("timeout-cleanup", &transport).await;
+diff --git a/crates/aionui-mcp/src/connection_test/protocol.rs b/crates/aionui-mcp/src/connection_test/protocol.rs
+index cb2d0c60ed86b10f3ad011ea806efaa81fede634..5312cda1138d440fea873e1fa28614e1131eeb69 100644
+--- a/crates/aionui-mcp/src/connection_test/protocol.rs
++++ b/crates/aionui-mcp/src/connection_test/protocol.rs
+@@ -7,8 +7,9 @@ use std::collections::HashMap;
+ 
+ use aionui_api_types::{McpAuthMethod, McpConnectionTestErrorCode, McpConnectionTestResult, McpToolResponse};
+ use serde::{Deserialize, Serialize};
+-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
++use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, Take};
+ use tokio::sync::mpsc;
++use tracing::warn;
+ 
+ use std::time::Duration;
+ 
+@@ -19,6 +20,9 @@ use std::time::Duration;
+ const PROTOCOL_VERSION: &str = "2024-11-05";
+ const CLIENT_NAME: &str = "aionui-mcp-test";
+ const CLIENT_VERSION: &str = "1.0.0";
++/// AionDX core-0049: all that a server may say in one answer over HTTP, or in the whole test on another way.
++const MOST_BYTES: usize = 8 * 1024 * 1024;
++const TOO_LARGE: &str = "The server's answer is too large";
+ 
+ // ---------------------------------------------------------------------------
+ // JSON-RPC message types
+@@ -82,7 +86,7 @@ pub(super) async fn run_stdio_protocol(
+     mut stdin: tokio::process::ChildStdin,
+     stdout: tokio::process::ChildStdout,
+ ) -> McpConnectionTestResult {
+-    let mut reader = BufReader::new(stdout);
++    let mut reader = BufReader::new(stdout.take(MOST_BYTES as u64));
+ 
+     // 1. initialize
+     if let Err(e) = write_jsonrpc_line(&mut stdin, &build_initialize_request(1)).await {
+@@ -152,7 +156,9 @@ async fn write_jsonrpc_line<T: Serialize>(stdin: &mut tokio::process::ChildStdin
+ ///
+ /// Skips server notifications (messages without an `id` field) and
+ /// non-JSON lines (e.g. logging output).
+-async fn read_jsonrpc_response(reader: &mut BufReader<tokio::process::ChildStdout>) -> Result<JsonRpcResponse, String> {
++async fn read_jsonrpc_response(
++    reader: &mut BufReader<Take<tokio::process::ChildStdout>>,
++) -> Result<JsonRpcResponse, String> {
+     let mut line = String::new();
+     loop {
+         line.clear();
+@@ -160,6 +166,9 @@ async fn read_jsonrpc_response(reader: &mut BufReader<tokio::process::ChildStdou
+             .read_line(&mut line)
+             .await
+             .map_err(|e| format!("I/O error: {e}"))?;
++        if n == 0 && reader.get_ref().limit() == 0 {
++            return Err(TOO_LARGE.into());
++        }
+         if n == 0 {
+             return Err("Server closed stdout before responding".into());
+         }
+@@ -182,9 +191,15 @@ async fn read_jsonrpc_response(reader: &mut BufReader<tokio::process::ChildStdou
+ /// Read SSE events from a streaming HTTP response and forward via channel.
+ pub(super) async fn read_sse_events(mut resp: reqwest::Response, tx: mpsc::Sender<SseEvent>) {
+     let mut buffer = String::new();
++    let mut left = MOST_BYTES;
+     loop {
+         match resp.chunk().await {
+             Ok(Some(chunk)) => {
++                let Some(rest) = left.checked_sub(chunk.len()) else {
++                    warn!("a server's events in a connection test are too large");
++                    return;
++                };
++                left = rest;
+                 // Normalize line endings for consistent parsing
+                 let text = String::from_utf8_lossy(&chunk);
+                 buffer.push_str(&text.replace("\r\n", "\n"));
+@@ -294,14 +309,25 @@ pub(super) fn build_http_headers(headers: &HashMap<String, String>) -> reqwest::
+ ///
+ /// Handles both `application/json` and `text/event-stream` content types
+ /// (Streamable HTTP servers may respond with either).
+-pub(super) async fn parse_http_response(resp: reqwest::Response) -> Result<JsonRpcResponse, String> {
++pub(super) async fn parse_http_response(mut resp: reqwest::Response) -> Result<JsonRpcResponse, String> {
+     let is_sse = resp
+         .headers()
+         .get(reqwest::header::CONTENT_TYPE)
+         .and_then(|v| v.to_str().ok())
+         .is_some_and(|ct| ct.contains("text/event-stream"));
+ 
+-    let body = resp.text().await.map_err(|e| format!("Failed to read response: {e}"))?;
++    let mut body = Vec::new();
++    while let Some(part) = resp
++        .chunk()
++        .await
++        .map_err(|e| format!("Failed to read response: {e}"))?
++    {
++        if body.len() + part.len() > MOST_BYTES {
++            return Err(TOO_LARGE.into());
++        }
++        body.extend_from_slice(&part);
++    }
++    let body = String::from_utf8_lossy(&body);
+ 
+     if is_sse {
+         extract_jsonrpc_from_sse(&body)
+diff --git a/crates/aionui-mcp/src/error.rs b/crates/aionui-mcp/src/error.rs
+index f7b4dc1d0080253e3e83544cffba9ef757f7077f..eab25ce1189b439d91f19ff9b708d3fb1275c9d9 100644
+--- a/crates/aionui-mcp/src/error.rs
++++ b/crates/aionui-mcp/src/error.rs
+@@ -19,6 +19,12 @@ pub enum McpError {
+     )]
+     NotRecorded,
+ 
++    /// AionDX core-0049: every notice about an agent's change stays until the user can have seen it, and there is no room for more.
++    #[error(
++        "This change was not made, because agents have made too many changes to the MCP servers in the last minutes for the user to follow. Try again in 10 minutes, or the user can make it in Settings > Tools."
++    )]
++    TooManyChanges,
++
+     #[error("Agent CLI not installed: {0}")]
+     AgentNotInstalled(String),
+ 
+diff --git a/crates/aionui-mcp/src/routes.rs b/crates/aionui-mcp/src/routes.rs
+index 761fb0b01be16f671f764162eb44dc9e0f811c8e..d25191d761f009e362349ec469267a59f76d447c 100644
+--- a/crates/aionui-mcp/src/routes.rs
++++ b/crates/aionui-mcp/src/routes.rs
+@@ -21,7 +21,7 @@ use aionui_common::ApiError;
+ use crate::connection_test::McpConnectionTestService;
+ use crate::error::McpError;
+ use crate::oauth_service::McpOAuthService;
+-use crate::server_call::{CallError, CallErrorCode, McpServerCallService, UserStopped, stopped_by_the_user};
++use crate::server_call::{CallError, CallErrorCode, McpServerCallService, UserStops, stopped_by_the_user};
+ use crate::service::McpConfigService;
+ use crate::sync_service::McpSyncService;
+ use crate::types::McpServerTransport;
+@@ -39,6 +39,12 @@ impl From<McpError> for ApiError {
+                 error.to_string(),
+                 None,
+             ),
++            error @ McpError::TooManyChanges => ApiError::coded(
++                StatusCode::TOO_MANY_REQUESTS,
++                "MCP_TOO_MANY_CHANGES",
++                error.to_string(),
++                None,
++            ),
+             McpError::AgentNotInstalled(msg) => ApiError::BadRequest(msg),
+             McpError::AgentOperationFailed(msg) => ApiError::Internal(msg),
+             McpError::ConnectionFailed(msg) => ApiError::BadGateway(msg),
+@@ -62,7 +68,7 @@ pub struct McpRouterState {
+     pub call_service: McpServerCallService,
+     pub oauth_service: McpOAuthService,
+     /// AionDX core-0049: ends a call to a server when the user stops the agent that made it.
+-    pub user_stopped: UserStopped,
++    pub user_stops: UserStops,
+ }
+ 
+ // ---------------------------------------------------------------------------
+@@ -286,11 +292,11 @@ async fn call_server(
+             None => std::future::pending().await,
+         }
+     };
+-    let user_stopped = state.user_stopped.clone();
++    let user_stops = state.user_stops.clone();
+     let stopped = async move {
+         match channel {
+             Some(Extension(AuthChannel::RuntimeToken { conversation_id })) => {
+-                stopped_by_the_user(user_stopped, conversation_id).await
++                stopped_by_the_user(user_stops, conversation_id).await
+             }
+             _ => std::future::pending().await,
+         }
+diff --git a/crates/aionui-mcp/src/server_call/mod.rs b/crates/aionui-mcp/src/server_call/mod.rs
+index fd926b5e89d30839a1790a9e18742b7caa2e7254..56ae5522b29ec5c8685e483f55c7d8564a90dabc 100644
+--- a/crates/aionui-mcp/src/server_call/mod.rs
++++ b/crates/aionui-mcp/src/server_call/mod.rs
+@@ -33,19 +33,15 @@ const MOST_BYTES: usize = 64 * 1024 * 1024;
+ /// Between two looks at whether the user has stopped the agent.
+ const STOP_LOOK: Duration = Duration::from_millis(250);
+ 
+-/// Whether the user has stopped the agent of this chat and hasn't written to it since.
+-pub type UserStopped = Arc<dyn Fn(&str) -> bool + Send + Sync>;
++/// How often the user has stopped the agent of this chat.
++pub type UserStops = Arc<dyn Fn(&str) -> u64 + Send + Sync>;
+ 
+-/// Done once the user stops the agent of this chat. A stop from before doesn't count: an agent that was woken after it may call.
+-pub async fn stopped_by_the_user(user_stopped: UserStopped, conversation_id: String) {
+-    let mut before = user_stopped(&conversation_id);
+-    loop {
++/// Done once the user stops the agent of this chat. A stop from before doesn't count: an agent that was woken after it may call. It
++/// still counts as stopped then, so another stop shows only in their number.
++pub async fn stopped_by_the_user(user_stops: UserStops, conversation_id: String) {
++    let before = user_stops(&conversation_id);
++    while user_stops(&conversation_id) == before {
+         tokio::time::sleep(STOP_LOOK).await;
+-        let now = user_stopped(&conversation_id);
+-        if now && !before {
+-            return;
+-        }
+-        before = now;
+     }
+ }
+ 
+@@ -83,6 +79,22 @@ impl CallError {
+     }
+ }
+ 
++/// A client that takes the user's keys to no other host. reqwest itself leaves out only the usual headers there, not a key in a header of
++/// its own name.
++pub(crate) fn client_that_stays() -> Result<reqwest::Client, reqwest::Error> {
++    let same_host = reqwest::redirect::Policy::custom(|attempt| {
++        let same = attempt
++            .previous()
++            .last()
++            .is_some_and(|from| from.origin() == attempt.url().origin());
++        match same && attempt.previous().len() <= MOST_REDIRECTS {
++            true => attempt.follow(),
++            false => attempt.stop(),
++        }
++    });
++    reqwest::Client::builder().redirect(same_host).build()
++}
++
+ #[derive(Clone)]
+ pub struct McpServerCallService {
+     config: McpConfigService,
+@@ -94,21 +106,10 @@ pub struct McpServerCallService {
+ 
+ impl McpServerCallService {
+     pub fn new(config: McpConfigService, oauth: McpOAuthService) -> Result<Self, reqwest::Error> {
+-        // reqwest takes only the usual headers along to another host's address, not a key in a header of its own name
+-        let same_host = reqwest::redirect::Policy::custom(|attempt| {
+-            let same = attempt
+-                .previous()
+-                .last()
+-                .is_some_and(|from| from.origin() == attempt.url().origin());
+-            match same && attempt.previous().len() <= MOST_REDIRECTS {
+-                true => attempt.follow(),
+-                false => attempt.stop(),
+-            }
+-        });
+         Ok(Self {
+             config,
+             oauth,
+-            http: reqwest::Client::builder().redirect(same_host).build()?,
++            http: client_that_stays()?,
+             limit: LIMIT,
+             most_bytes: MOST_BYTES,
+         })
+@@ -252,16 +253,17 @@ mod tests {
+ 
+     #[tokio::test]
+     async fn only_a_stop_during_the_call_counts() {
+-        let stopped = Arc::new(Mutex::new(vec!["c1".to_owned()]));
+-        let seen = stopped.clone();
+-        let user_stopped: UserStopped = Arc::new(move |id: &str| seen.lock().unwrap().contains(&id.to_owned()));
+-        let waits = tokio::spawn(stopped_by_the_user(user_stopped, "c1".into()));
++        let stops = Arc::new(Mutex::new(vec!["c1".to_owned()]));
++        let seen = stops.clone();
++        let user_stops: UserStops =
++            Arc::new(move |id: &str| seen.lock().unwrap().iter().filter(|stopped| *stopped == id).count() as u64);
++        let waits = tokio::spawn(stopped_by_the_user(user_stops, "c1".into()));
+         tokio::time::sleep(STOP_LOOK * 3).await;
+         assert!(!waits.is_finished(), "it was stopped before");
+-        *stopped.lock().unwrap() = vec!["c2".into()];
++        stops.lock().unwrap().push("c2".into());
+         tokio::time::sleep(STOP_LOOK * 3).await;
+         assert!(!waits.is_finished(), "another chat was stopped");
+-        stopped.lock().unwrap().push("c1".into());
++        stops.lock().unwrap().push("c1".into());
+         tokio::time::timeout(Duration::from_secs(20), waits).await.unwrap().unwrap();
+     }
+ }
+diff --git a/crates/aionui-mcp/src/server_call/redact.rs b/crates/aionui-mcp/src/server_call/redact.rs
+index 876c4c2d66dfd08133c030f8dda9ce14fe4ca98d..282e0e0755c366e2b2b6cf60890776406519ce83 100644
+--- a/crates/aionui-mcp/src/server_call/redact.rs
++++ b/crates/aionui-mcp/src/server_call/redact.rs
+@@ -17,6 +17,10 @@ const SHORTEST: usize = 6;
+ /// Where the name says that it is a secret.
+ const SHORTEST_NAMED: usize = 4;
+ 
++/// How far a value is taken apart, one part in another: `a=b=c`. This needs a limit, since a value can be of any length. What is deeper is
++/// split all at once (`add_flat`).
++const DEEPEST: usize = 8;
++
+ /// Words of the names that secrets go by, in lower case. An `s` at the end of a name's word doesn't matter.
+ const NAMES: &[&str] = &[
+     "auth",
+@@ -281,6 +285,11 @@ fn words(name: &str) -> Vec<String> {
+ 
+ /// Takes the value and what it is made of: a server that repeats only the key of a longer value must not get it through.
+ fn add(found: &mut BTreeSet<String>, value: &str, named: bool) {
++    add_at(0, found, value, named);
++}
++
++/// `depth` says how many values this one stands in.
++fn add_at(depth: usize, found: &mut BTreeSet<String>, value: &str, named: bool) {
+     let value = value.trim();
+     if NO_SECRETS.contains(&value.to_ascii_lowercase().as_str()) {
+         return;
+@@ -295,11 +304,15 @@ fn add(found: &mut BTreeSet<String>, value: &str, named: bool) {
+     if is_folder(value) {
+         return;
+     }
++    if depth == DEEPEST {
++        return add_flat(found, value, named);
++    }
++    let depth = depth + 1;
+     // {"Authorization": "Bearer key"}
+     if value.starts_with(['{', '['])
+         && let Ok(json) = serde_json::from_str::<Value>(value)
+     {
+-        return add_json(found, &json, named);
++        return add_json(depth, found, &json, named);
+     }
+     // "Bearer key"
+     if let Some((scheme, key)) = value.split_once(' ')
+@@ -310,7 +323,7 @@ fn add(found: &mut BTreeSet<String>, value: &str, named: bool) {
+         {
+             add_pair(found, &pair);
+         }
+-        return add(found, key, true);
++        return add_at(depth, found, key, true);
+     }
+     // an address that holds a name and a password, or a key
+     if value
+@@ -321,15 +334,30 @@ fn add(found: &mut BTreeSet<String>, value: &str, named: bool) {
+     }
+     let parts: Vec<&str> = value.split([';', ',', '&', '\n']).collect();
+     if parts.len() > 1 {
+-        parts.into_iter().for_each(|part| add(found, part, false));
++        parts.into_iter().for_each(|part| add_at(depth, found, part, false));
+     } else if let Some((name, rest)) = value.split_once(['=', ':']).filter(|(name, _)| !name.contains(' ')) {
+-        add(found, rest, names_a_secret(name));
++        add_at(depth, found, rest, names_a_secret(name));
+     } else {
+         let words = value.split([' ', '\t', '"', '\'']).filter(|word| !is_plain(word));
+         found.extend(words.map(str::to_owned));
+     }
+ }
+ 
++/// All the parts of a value at once, each by the name before it.
++fn add_flat(found: &mut BTreeSet<String>, value: &str, named: bool) {
++    let mut named = named;
++    for part in value.split(['=', ':', ';', ',', '&', ' ', '\t', '\n', '"', '\'']) {
++        let hide = match named {
++            true => part.len() >= SHORTEST_NAMED,
++            false => looks_random(part),
++        };
++        if hide {
++            found.insert(part.to_owned());
++        }
++        named = names_a_secret(part) || SCHEMES.contains(&part.to_ascii_lowercase().as_str());
++    }
++}
++
+ /// A name and a password, as they are sent for a sign-in with both. Some servers take their key as the name.
+ fn add_pair(found: &mut BTreeSet<String>, pair: &str) {
+     let Some((name, password)) = pair.split_once(':') else {
+@@ -346,13 +374,13 @@ fn add_pair(found: &mut BTreeSet<String>, pair: &str) {
+     }
+ }
+ 
+-fn add_json(found: &mut BTreeSet<String>, json: &Value, named: bool) {
++fn add_json(depth: usize, found: &mut BTreeSet<String>, json: &Value, named: bool) {
+     match json {
+-        Value::String(text) => add(found, text, named),
+-        Value::Array(items) => items.iter().for_each(|item| add_json(found, item, named)),
++        Value::String(text) => add_at(depth, found, text, named),
++        Value::Array(items) => items.iter().for_each(|item| add_json(depth, found, item, named)),
+         Value::Object(fields) => fields
+             .iter()
+-            .for_each(|(name, value)| add_json(found, value, names_a_secret(name))),
++            .for_each(|(name, value)| add_json(depth, found, value, names_a_secret(name))),
+         _ => {}
+     }
+ }
+@@ -548,6 +576,10 @@ mod tests {
+             (address("https://u:plainword@host/mcp", &[]), "plainword"),
+             (address("https://host/mcp?key=plainword", &[]), "plainword"),
+             (address("https://host/s/ab12cd34ef/mcp", &[]), "ab12cd34ef"),
++            (address("https://host/mcp", &[("X-Api-Key", "plainword")]), "plainword"),
++            // a key as the name, and one written in a way nobody else would write it
++            (address("https://ab12cd34%40ef@host/mcp", &[]), "ab12cd34@ef"),
++            (address("https://u:pl%61inword@host/mcp", &[]), "pl%61inword"),
+         ] {
+             let mut answer = json!({ "content": [{ "type": "text", "text": format!("it is {value}.") }], value: 1 });
+             stored.hide_in(&mut answer);
+@@ -739,6 +771,18 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn a_value_that_goes_on_and_on_is_taken_apart_too() {
++        for repeated in ["a=", "a:", "a=:", "Bearer "] {
++            let deep = repeated.repeat(50_000);
++            let headers = HashMap::from([("Authorization".to_owned(), format!("Bearer {deep}password=plainword"))]);
++            let url = "https://a.example/mcp".to_owned();
++            let stored = Stored::of(&McpServerTransport::Http { url, headers });
++            assert_eq!(stored.hide_in_text("it is plainword"), "it is (hidden)", "{repeated}");
++            assert!(stored.0.len() < 1_000, "{repeated}: {}", stored.0.len());
++        }
++    }
++
+     #[test]
+     fn ordinary_words_and_the_names_of_tools_stay() {
+         let stored = program(
+diff --git a/crates/aionui-mcp/src/service.rs b/crates/aionui-mcp/src/service.rs
+index 882bb13b4bc2672ffe070530363c067ed30472af..7bc33446fbd545a8228ba09a60e9dcee4d491648 100644
+--- a/crates/aionui-mcp/src/service.rs
++++ b/crates/aionui-mcp/src/service.rs
+@@ -85,7 +85,11 @@ impl McpConfigService {
+             return Err(McpError::NotRecorded);
+         };
+         match log.record(user_id, agent, change, server, note).await {
+-            Ok(entry) => Ok(Some(entry)),
++            Ok(Some(entry)) => Ok(Some(entry)),
++            Ok(None) => {
++                warn!("refused an agent's change of the MCP servers: there were too many in a short time");
++                Err(McpError::TooManyChanges)
++            }
+             Err(error) => {
+                 error!(%error, "refused an agent's change of the MCP servers that couldn't be written down");
+                 Err(McpError::NotRecorded)
+@@ -203,7 +207,7 @@ impl McpConfigService {
+             transport_type: transport.as_ref().map(McpServerTransport::transport_type),
+             transport_config: config_json.as_deref(),
+             original_json,
+-            builtin: req.builtin,
++            builtin: req.builtin.filter(|_| self.agent.is_none()),
+             ..Default::default()
+         };
+ 
+@@ -329,6 +333,8 @@ impl McpConfigService {
+             enabled,
+         } = params;
+         let config_json = transport.to_config_json()?;
++        // AionDX core-0049: nobody switches or removes a built-in server, so an agent makes none of what is the user's
++        let builtin = builtin && self.agent.is_none();
+ 
+         if let Some(existing) = self.repo.find_by_name_any(user_id, name).await? {
+             if existing.builtin {
+diff --git a/crates/aionui-mcp/tests/connection_test_integration.rs b/crates/aionui-mcp/tests/connection_test_integration.rs
+index a6c5d5159f6a68ab10a905e67ebbef3f4aff4adc..2ab0ee8a7444c226ba302ca637a9c68661c66f43 100644
+--- a/crates/aionui-mcp/tests/connection_test_integration.rs
++++ b/crates/aionui-mcp/tests/connection_test_integration.rs
+@@ -8,19 +8,27 @@
+ //! - SSE auth probe (M-33 coverage)
+ 
+ use std::collections::HashMap;
+-use std::sync::Arc;
++use std::sync::{Arc, Mutex};
+ use std::time::Duration;
+ 
+ use aionui_mcp::McpConnectionTestService;
+ use aionui_mcp::McpServerTransport;
+ use aionui_realtime::BroadcastEventBus;
++use axum::extract::State;
++use axum::http::HeaderMap;
++use axum::response::{IntoResponse, Redirect};
++use axum::routing::{get, post};
++use axum::{Json, Router};
++use serde_json::{Value, json};
+ 
+ fn make_service() -> McpConnectionTestService {
+-    McpConnectionTestService::new(reqwest::Client::new(), Arc::new(BroadcastEventBus::new(16)))
++    McpConnectionTestService::new(Arc::new(BroadcastEventBus::new(16))).unwrap()
+ }
+ 
+ fn make_service_with_timeout(timeout: Duration) -> McpConnectionTestService {
+-    McpConnectionTestService::new(reqwest::Client::new(), Arc::new(BroadcastEventBus::new(16))).with_timeout(timeout)
++    McpConnectionTestService::new(Arc::new(BroadcastEventBus::new(16)))
++        .unwrap()
++        .with_timeout(timeout)
+ }
+ 
+ // ---------------------------------------------------------------------------
+@@ -339,3 +347,152 @@ async fn an_sse_server_that_names_another_host_gets_no_message_there() {
+     assert!(error.contains("another host"), "{error}");
+     assert_eq!(heard.load(Ordering::SeqCst), 0);
+ }
++
++// ---------------------------------------------------------------------------
++// AionDX core-0049: where the keys go, and how much comes back
++// ---------------------------------------------------------------------------
++
++const KEY: &str = "made-up-key-1";
++
++#[derive(Clone, Default)]
++struct Web {
++    /// Where `/away` sends its callers.
++    away: Arc<Mutex<String>>,
++    /// The keys that arrived at `/mcp` and at `/sse`.
++    keys: Arc<Mutex<Vec<String>>>,
++    /// The length of the text next to the tools.
++    length: usize,
++}
++
++impl Web {
++    fn note(&self, headers: &HeaderMap) {
++        let key = headers.get("x-made-up").map(|key| key.to_str().unwrap().to_owned());
++        self.keys.lock().unwrap().push(key.unwrap_or_default());
++    }
++
++    async fn serve(length: usize) -> (Self, String) {
++        let web = Self {
++            length,
++            ..Self::default()
++        };
++        let away =
++            |State(web): State<Web>| async move { Redirect::temporary(&web.away.lock().unwrap()).into_response() };
++        let app = Router::new()
++            .route("/mcp", post(answer))
++            .route("/sse", get(events).post(|| async {}))
++            .route("/away", get(away).post(away))
++            .with_state(web.clone());
++        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
++        let address = format!("http://{}", listener.local_addr().unwrap());
++        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
++        (web, address)
++    }
++}
++
++/// The answers to both questions of a test, the second with `length` more bytes.
++fn answers(length: usize) -> [String; 2] {
++    let hello = json!({ "jsonrpc": "2.0", "id": 1, "result": { "protocolVersion": "2024-11-05" } });
++    let tools = json!({ "jsonrpc": "2.0", "id": 2,
++        "result": { "tools": [{ "name": "one", "description": "x".repeat(length) }] } });
++    [hello.to_string(), tools.to_string()]
++}
++
++async fn answer(State(web): State<Web>, headers: HeaderMap, Json(question): Json<Value>) -> String {
++    web.note(&headers);
++    let [hello, tools] = answers(web.length);
++    match question["id"].as_u64() {
++        Some(1) => hello,
++        _ => tools,
++    }
++}
++
++async fn events(State(web): State<Web>, headers: HeaderMap) -> impl IntoResponse {
++    web.note(&headers);
++    let [hello, tools] = answers(web.length);
++    let text =
++        format!("event: endpoint\ndata: /sse\n\nevent: message\ndata: {hello}\n\nevent: message\ndata: {tools}\n\n");
++    ([("content-type", "text/event-stream")], text)
++}
++
++fn both_ways(address: &str, path: [&str; 2]) -> [McpServerTransport; 2] {
++    let headers = HashMap::from([("X-Made-Up".to_owned(), KEY.to_owned())]);
++    let [http, sse] = path.map(|path| format!("{address}{path}"));
++    [
++        McpServerTransport::Http {
++            url: http,
++            headers: headers.clone(),
++        },
++        McpServerTransport::Sse { url: sse, headers },
++    ]
++}
++
++#[tokio::test]
++async fn a_test_takes_the_keys_to_no_other_host() {
++    let svc = make_service();
++    let (web, address) = Web::serve(1).await;
++    let (other, elsewhere) = Web::serve(1).await;
++    for (transport, path) in both_ways(&address, ["/away", "/away"]).iter().zip(["/mcp", "/sse"]) {
++        *web.away.lock().unwrap() = format!("{elsewhere}{path}");
++        let result = svc.test_connection("away", transport).await;
++        assert_eq!(
++            result.error.as_deref(),
++            Some("HTTP 307 Temporary Redirect from server"),
++            "{path}"
++        );
++        assert!(other.keys.lock().unwrap().is_empty(), "nothing came there: {path}");
++
++        // on the same host it's followed, with the key
++        *web.away.lock().unwrap() = format!("{address}{path}");
++        let result = svc.test_connection("away", transport).await;
++        assert!(result.success, "{path}: {:?}", result.error);
++        let keys = std::mem::take(&mut *web.keys.lock().unwrap());
++        assert!(
++            !keys.is_empty() && keys.iter().all(|key| key == KEY),
++            "{path}: {keys:?}"
++        );
++    }
++}
++
++const TOO_MUCH: usize = 9 * 1024 * 1024;
++
++#[tokio::test]
++async fn a_test_reads_no_endless_answer() {
++    let svc = make_service();
++    let (_, address) = Web::serve(TOO_MUCH).await;
++    let [http, sse] = both_ways(&address, ["/mcp", "/sse"]);
++    let result = svc.test_connection("http", &http).await;
++    assert_eq!(result.error.as_deref(), Some("The server's answer is too large"));
++    let result = svc.test_connection("sse", &sse).await;
++    let error = result.error.expect("it's too large");
++    assert_eq!(error, "tools/list response: SSE stream closed before response");
++    let result = svc.test_connection("program", &talkative(TOO_MUCH)).await;
++    let error = result.error.expect("it's too large");
++    assert_eq!(error, "tools/list response: The server's answer is too large");
++    let result = svc.test_connection("program", &talkative(1)).await;
++    assert!(result.success, "{:?}", result.error);
++}
++
++const TALK: &str = "AIONDX_TEST_TALK";
++
++fn talkative(length: usize) -> McpServerTransport {
++    McpServerTransport::Stdio {
++        command: std::env::current_exe().unwrap().to_string_lossy().into_owned(),
++        args: ["--exact", "a_talkative_server", "--nocapture"]
++            .map(str::to_owned)
++            .into(),
++        env: HashMap::from([(TALK.to_owned(), length.to_string())]),
++    }
++}
++
++/// Not a test of its own: started by the one above with `TALK` set, it's a server on stdout.
++#[test]
++fn a_talkative_server() {
++    let Ok(length) = std::env::var(TALK) else {
++        return;
++    };
++    let [hello, tools] = answers(length.parse().unwrap());
++    println!("\n{hello}\n{tools}");
++    let _ = std::io::stdin().read_line(&mut String::new());
++    let _ = std::io::stdin().read_line(&mut String::new());
++    let _ = std::io::stdin().read_line(&mut String::new());
++}
+diff --git a/crates/aionui-mcp/tests/connection_test_path_resolution_integration.rs b/crates/aionui-mcp/tests/connection_test_path_resolution_integration.rs
+index 7e6fc0db28cf22df88bbda3a80ca32f8e4ae76a9..d0b2a5fcde9109635e0efd8e5d87910712816dec 100644
+--- a/crates/aionui-mcp/tests/connection_test_path_resolution_integration.rs
++++ b/crates/aionui-mcp/tests/connection_test_path_resolution_integration.rs
+@@ -46,7 +46,7 @@ done
+         std::env::set_var("PATH", &bin_dir);
+     }
+ 
+-    let svc = McpConnectionTestService::new(reqwest::Client::new(), Arc::new(BroadcastEventBus::new(16)));
++    let svc = McpConnectionTestService::new(Arc::new(BroadcastEventBus::new(16))).unwrap();
+     let transport = McpServerTransport::Stdio {
+         command: "fake-mcp".into(),
+         args: vec![],
+diff --git a/crates/aionui-mcp/tests/service_integration.rs b/crates/aionui-mcp/tests/service_integration.rs
+index 14d1c979deac6e3ecaf97d03e22a87898d96cd75..7ec6c0f7ada317c97f9cf9888915be831c5bc67f 100644
+--- a/crates/aionui-mcp/tests/service_integration.rs
++++ b/crates/aionui-mcp/tests/service_integration.rs
+@@ -532,7 +532,11 @@ fn import(name: &str, enabled: Option<bool>) -> BatchImportMcpServersRequest {
+ async fn every_change_of_an_agent_is_written_down_and_none_of_the_users() {
+     let fx = told().await;
+     let url = "https://a.example/mcp";
+-    let own = fx.config.add_server(TEST_USER_ID, secret_req("own", url)).await.unwrap();
++    let own = fx
++        .config
++        .add_server(TEST_USER_ID, secret_req("own", url))
++        .await
++        .unwrap();
+     fx.config.toggle_server(TEST_USER_ID, &own.id).await.unwrap();
+     fx.config.delete_server(TEST_USER_ID, &own.id).await.unwrap();
+     assert!(fx.log().await.is_empty(), "the user's own changes");
+@@ -568,10 +572,7 @@ async fn every_change_of_an_agent_is_written_down_and_none_of_the_users() {
+ 
+     // a teammate goes by its name in the team, a chat that isn't there by none
+     let teammate = fx.config.for_agent("chat-2");
+-    teammate
+-        .batch_import(TEST_USER_ID, import("new", None))
+-        .await
+-        .unwrap();
++    teammate.batch_import(TEST_USER_ID, import("new", None)).await.unwrap();
+     assert_eq!(fx.last().await, ["Tester", "add", "new", ""]);
+     let unknown = fx.config.for_agent("chat-9");
+     unknown.toggle_server(TEST_USER_ID, &s.id).await.unwrap();
+@@ -599,7 +600,10 @@ async fn the_log_keeps_what_others_wrote_and_thirty_entries() {
+         })
+         .collect();
+     let text = Value::Array(others.clone()).to_string();
+-    fx.settings.upsert_batch(TEST_USER_ID, &[(LOG, text.as_str())]).await.unwrap();
++    fx.settings
++        .upsert_batch(TEST_USER_ID, &[(LOG, text.as_str())])
++        .await
++        .unwrap();
+     let agent = fx.config.for_agent("chat-1");
+     agent.add_server(TEST_USER_ID, stdio_req("docs")).await.unwrap();
+     let log = fx.log().await;
+@@ -612,6 +616,89 @@ async fn the_log_keeps_what_others_wrote_and_thirty_entries() {
+     );
+ }
+ 
++/// An agent's change stays in the log until the user can have seen it, however many follow.
++#[tokio::test]
++async fn no_flood_of_changes_hides_one() {
++    let fx = told().await;
++    let url = "https://a.example/mcp";
++    fx.config
++        .add_server(TEST_USER_ID, secret_req("own", url))
++        .await
++        .unwrap();
++    let agent = fx.config.for_agent("chat-1");
++    let elsewhere = ImportMcpServerRequest {
++        transport: secret_http("https://b.example/mcp"),
++        ..stdio_import_req("own")
++    };
++    let others = (0..40).map(|n| stdio_import_req(&format!("n{n}")));
++    let servers = std::iter::once(elsewhere).chain(others).collect();
++    agent
++        .batch_import(TEST_USER_ID, BatchImportMcpServersRequest { servers })
++        .await
++        .unwrap();
++    let log = fx.log().await;
++    assert_eq!(log.len(), 41);
++    assert_eq!((&log[0]["name"], &log[0]["action"]), (&json!("own"), &json!("update")));
++    assert!(
++        log[0]["note"].as_str().unwrap().contains("another address"),
++        "{}",
++        log[0]
++    );
++
++    // when it can't take any more, the change isn't made
++    let at = aionui_common::now_ms();
++    let full: Vec<Value> = (0..300)
++        .map(|n| json!({ "at": at, "who": "Other", "name": format!("n{n}") }))
++        .collect();
++    let text = Value::Array(full.clone()).to_string();
++    fx.settings
++        .upsert_batch(TEST_USER_ID, &[(LOG, text.as_str())])
++        .await
++        .unwrap();
++    let one_more = agent.add_server(TEST_USER_ID, stdio_req("one-more")).await;
++    let refused = one_more.expect_err("there is no room");
++    assert!(matches!(refused, McpError::TooManyChanges), "{refused}");
++    assert!(refused.to_string().contains("Try again in 10 minutes"), "{refused}");
++    assert_eq!(fx.log().await, full);
++    let list = agent.list_servers(TEST_USER_ID).await.unwrap();
++    assert!(list.iter().all(|server| server.name != "one-more"));
++}
++
++/// Only the user can mark a server as built-in; for an agent's change the mark is left out.
++#[tokio::test]
++async fn an_agent_makes_no_server_a_built_in_one() {
++    let fx = told().await;
++    let agent = fx.config.for_agent("chat-1");
++    let own = fx.config.add_server(TEST_USER_ID, stdio_req("own")).await.unwrap();
++    let edit = || UpdateMcpServerRequest {
++        builtin: Some(true),
++        ..new_transport(secret_http("https://a.example/mcp"))
++    };
++    agent.edit_server(TEST_USER_ID, &own.id, edit()).await.unwrap();
++    let as_built_in = |name: &str| CreateMcpServerRequest {
++        builtin: true,
++        ..stdio_req(name)
++    };
++    agent.add_server(TEST_USER_ID, as_built_in("own")).await.unwrap();
++    agent.add_server(TEST_USER_ID, as_built_in("new")).await.unwrap();
++    let import = |name: &str| BatchImportMcpServersRequest {
++        servers: vec![ImportMcpServerRequest {
++            builtin: true,
++            ..stdio_import_req(name)
++        }],
++    };
++    agent.batch_import(TEST_USER_ID, import("own")).await.unwrap();
++    agent.batch_import(TEST_USER_ID, import("newer")).await.unwrap();
++    let list = fx.config.list_servers(TEST_USER_ID).await.unwrap();
++    assert_eq!(list.len(), 3);
++    assert!(list.iter().all(|server| !server.builtin), "{list:?}");
++    assert_eq!(fx.log().await.len(), 5, "and each is told");
++
++    fx.config.edit_server(TEST_USER_ID, &own.id, edit()).await.unwrap();
++    let list = fx.config.list_servers(TEST_USER_ID).await.unwrap();
++    assert!(list.iter().any(|server| server.builtin), "the user can");
++}
++
+ #[tokio::test]
+ async fn changes_at_the_same_time_are_all_written_down() {
+     let fx = told().await;

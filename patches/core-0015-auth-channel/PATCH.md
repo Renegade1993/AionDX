@@ -3,7 +3,7 @@
 Patch: `0001-auth-channel.patch` in this folder. Applies after core-0014-launch-skills (it was core-0014 until 0.27.0,
 when upstream took that number).
 Target: AionCore v0.2.2 (tag `v0.2.2`, commit `47e66d0d`). Written November 7th, 2026. Built with
-`tools\build-aioncore.ps1 -Patched`. Approved by Nathan on 2026-11-07 as a separate patch
+`tools\build-aioncore.ps1 -Patched`. Approved by the owner on 2026-11-07 as a separate patch
 (docs/mobile-bridge/CONTRACT.md §9 K1, §11 #5).
 
 ## Why

@@ -3,6 +3,9 @@
 Patch: `0001-open-path.patch` in this folder. Applies after core-0001 to core-0004.
 Target: AionCore v0.2.2 (tag `v0.2.2`, commit `47e66d0d`). Written October 9th, 2026.
 
+[core-0057](../core-0057-open-links/PATCH.md) changes this: a click opens only the types on a list (`opens_on_a_click`, which replaces
+`is_program_file`), and any other file is shown in its folder. The text below describes the state before it.
+
 ## Why
 
 a request of October 9th, from a report of October 3rd. A link to a folder in the chat answered 400, because `POST /api/shell/open-file` only

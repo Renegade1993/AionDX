@@ -1,0 +1,1120 @@
+diff --git a/crates/aionui-ai-agent/src/agent_task.rs b/crates/aionui-ai-agent/src/agent_task.rs
+index bf90b43faf1e2d8d96e6a78768884ccceba54b16..019702913f8df8b4061af10061e943c255d1162f 100644
+--- a/crates/aionui-ai-agent/src/agent_task.rs
++++ b/crates/aionui-ai-agent/src/agent_task.rs
+@@ -162,6 +162,9 @@ pub trait IMockAgent: IAgentTask {
+     async fn known_mode(&self) -> Option<String> {
+         self.mode().await.ok().map(|mode| mode.mode)
+     }
++    fn must_start_again(&self) -> bool {
++        false
++    }
+     async fn get_model(&self) -> Result<GetModelInfoResponse, AgentError> {
+         Ok(GetModelInfoResponse { model_info: None })
+     }
+@@ -522,6 +525,17 @@ impl AgentInstance {
+         mode.filter(|mode| !mode.trim().is_empty())
+     }
+ 
++    /// AionDX core-0047: whether this agent has to be replaced before its next turn, as it can't leave yolo completely. See
++    /// `AionrsAgentManager::must_start_again`.
++    pub fn must_start_again(&self) -> bool {
++        match self {
++            Self::Acp(_) | Self::Session(_) => false,
++            Self::Aionrs(m) => m.must_start_again(),
++            #[cfg(any(test, feature = "test-support"))]
++            Self::Mock(m) => m.must_start_again(),
++        }
++    }
++
+     /// Get the current session model info. Only ACP exposes a model
+     /// catalog; other variants report `model_info = None` so the UI can
+     /// hide the model picker without an error.
+diff --git a/crates/aionui-ai-agent/src/manager/aionrs/agent.rs b/crates/aionui-ai-agent/src/manager/aionrs/agent.rs
+index dbf38763e3510b60748921e10467f8ca7c65612e..cc7b499c6b2ac5207f40e8296c3c76da158cf371 100644
+--- a/crates/aionui-ai-agent/src/manager/aionrs/agent.rs
++++ b/crates/aionui-ai-agent/src/manager/aionrs/agent.rs
+@@ -62,16 +62,16 @@ fn drop_standalone_token_limits(config: &mut Config) {
+     config.compat.transport.model_max_tokens = default_transport.model_max_tokens;
+ }
+ 
+-/// AionDX core-0047: takes the engine's own approve-all setting off, so that the approval manager decides about every tool call. The engine
+-/// copies the setting when it's built and never asks the approval manager while it's on, so a later switch to Default changed nothing.
+-/// It has to happen after the settings are resolved, as the user's own aionrs settings can turn it on as well.
++/// AionDX core-0047: takes the engine's own approve-all setting off, so that the approval manager decides about every tool call, also after
++/// a later switch of the mode. The engine reads the setting only when it's built. This has to happen after the settings are resolved, as
++/// the user's own aionrs settings can turn it on as well.
+ ///
+-/// Returns whether it was on. If so, its skills stay allowed: the engine refuses a skill with hooks or allowed-tools instead of asking
+-/// about it, unless this setting or an allow rule covers it. Deny rules still win, and the call of the skill itself is asked about in
+-/// Default like any other tool's.
+-fn leave_approval_to_the_manager(config: &mut Config) -> bool {
++/// Returns whether it was on. An agent that starts in yolo keeps its skills allowed: the engine refuses a skill with hooks or allowed-tools
++/// instead of asking about it, unless this setting or an allow rule covers it. Deny rules still win. In every other mode the refusal has to
++/// stay, whatever the settings files say.
++fn leave_approval_to_the_manager(config: &mut Config, starts_in_yolo: bool) -> bool {
+     let approved_all = std::mem::take(&mut config.tools.auto_approve);
+-    if approved_all {
++    if starts_in_yolo {
+         config.tools.skills.allow.push("*".to_owned());
+     }
+     approved_all
+@@ -138,6 +138,10 @@ pub struct AionrsAgentManager {
+     approval_manager: Arc<ToolApprovalManager>,
+     /// AionDX core-0047: this agent was in yolo at some point, or was started with the approve-all setting. See [`Self::known_mode`].
+     ever_unguarded: AtomicBool,
++    /// AionDX core-0047: this agent was in yolo at some point. See [`Self::must_start_again`].
++    was_yolo: AtomicBool,
++    /// AionDX core-0047: the mode the user picked. The approval manager can be in a stricter one, see [`Self::set_mode`].
++    picked_mode: std::sync::Mutex<SessionMode>,
+     /// AionDX core-0042: puts a mode switch before or after the last check of a text that needs leave. The engine's own lock can't, as
+     /// it's held for the whole turn and a switch reaches a running one.
+     mode_order: Mutex<()>,
+@@ -243,7 +247,9 @@ impl AionrsAgentManager {
+         let is_resume = resume_session.is_some();
+         let provider_label = config.provider_label.clone();
+         // From the mode it starts in, or from the user's own aionrs settings (a project's don't count, core-0058).
+-        let ever_unguarded = AtomicBool::new(leave_approval_to_the_manager(&mut config));
++        let start_mode = parse_session_mode(config_extra.session_mode.as_deref().unwrap_or("default"));
++        let starts_in_yolo = matches!(start_mode, SessionMode::Yolo);
++        let ever_unguarded = AtomicBool::new(leave_approval_to_the_manager(&mut config, starts_in_yolo));
+ 
+         let mut bootstrap = AgentBootstrap::new(config, &workspace, sink).runtime_env(runtime_env);
+         if let Some(session) = resume_session {
+@@ -307,6 +313,8 @@ impl AionrsAgentManager {
+             mcp_managers: result.mcp_managers,
+             approval_manager,
+             ever_unguarded,
++            was_yolo: AtomicBool::new(starts_in_yolo),
++            picked_mode: std::sync::Mutex::new(start_mode),
+             mode_order: Mutex::new(()),
+             confirmations,
+             final_input_dump,
+@@ -620,7 +628,8 @@ impl AionrsAgentManager {
+                 },
+             );
+         } else {
+-            let scope = if always_allow {
++            // AionDX core-0047: after yolo an "always" counts for this one call only, see `set_mode`.
++            let scope = if always_allow && !self.was_yolo.load(Ordering::SeqCst) {
+                 ApprovalScope::Always
+             } else {
+                 ApprovalScope::Once
+@@ -640,7 +649,7 @@ impl AionrsAgentManager {
+ 
+     pub async fn mode(&self) -> Result<AgentModeResponse, AgentError> {
+         Ok(AgentModeResponse {
+-            mode: self.approval_manager.current_mode(),
++            mode: self.picked_mode().to_owned(),
+             initialized: true,
+         })
+     }
+@@ -653,20 +662,39 @@ impl AionrsAgentManager {
+         if self.ever_unguarded.load(Ordering::SeqCst) {
+             "yolo".to_owned()
+         } else {
+-            self.approval_manager.current_mode()
++            self.picked_mode().to_owned()
+         }
+     }
+ 
++    /// AionDX core-0047: whether the next turn needs a new agent: this one was in yolo and isn't any more. The engine keeps what its skills
++    /// brought along in yolo, and that they are allowed at all, for as long as it lives. A new one has the same conversation without them.
++    /// The task manager replaces it before the next turn; one that is running goes on to its end.
++    pub fn must_start_again(&self) -> bool {
++        self.was_yolo.load(Ordering::SeqCst) && self.picked_mode() != "yolo"
++    }
++
++    fn picked_mode(&self) -> &'static str {
++        let picked = self.picked_mode.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
++        session_mode_name(&picked)
++    }
++
+     pub async fn set_mode(&self, mode: &str) -> Result<(), AgentError> {
+         let _in_order = self.mode_order.lock().await;
+         // Not before the lock is held: the text it may wait for waits for this change to end.
+         let _change = ModeChange::begin();
+-        let prev = self.approval_manager.current_mode();
++        let prev = self.picked_mode();
+         let next = parse_session_mode(mode);
+         if matches!(next, SessionMode::Yolo) {
+             self.ever_unguarded.store(true, Ordering::SeqCst);
++            self.was_yolo.store(true, Ordering::SeqCst);
+         }
+-        self.approval_manager.set_mode(next);
++        // After yolo, Auto-edit works like Default in this engine: it asks about everything until the turn is over and a new agent takes
++        // its place. That one has nothing left of what was allowed in yolo.
++        self.approval_manager.set_mode(match &next {
++            SessionMode::AutoEdit if self.was_yolo.load(Ordering::SeqCst) => SessionMode::Default,
++            next => parse_session_mode(session_mode_name(next)),
++        });
++        *self.picked_mode.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = next;
+         info!(
+             conversation_id = %self.runtime.conversation_id(),
+             from = prev,
+@@ -678,7 +706,7 @@ impl AionrsAgentManager {
+ 
+     pub async fn config_options(&self) -> Result<GetConfigOptionsResponse, AgentError> {
+         Ok(GetConfigOptionsResponse {
+-            config_options: vec![aionrs_mode_config_option(self.approval_manager.current_mode())],
++            config_options: vec![aionrs_mode_config_option(self.picked_mode().to_owned())],
+         })
+     }
+ 
+@@ -749,6 +777,14 @@ fn parse_session_mode(s: &str) -> SessionMode {
+     }
+ }
+ 
++fn session_mode_name(mode: &SessionMode) -> &'static str {
++    match mode {
++        SessionMode::Default => "default",
++        SessionMode::AutoEdit => "auto_edit",
++        SessionMode::Yolo => "yolo",
++    }
++}
++
+ #[cfg(test)]
+ #[path = "agent_test.rs"]
+ mod agent_test;
+diff --git a/crates/aionui-ai-agent/src/manager/aionrs/agent_mode_test.rs b/crates/aionui-ai-agent/src/manager/aionrs/agent_mode_test.rs
+index dda4b18875b504852c84432a4829a2b1db170689..71e954f3ec9265e8cdbc23b9c86a7cf334ee94d3 100644
+--- a/crates/aionui-ai-agent/src/manager/aionrs/agent_mode_test.rs
++++ b/crates/aionui-ai-agent/src/manager/aionrs/agent_mode_test.rs
+@@ -139,6 +139,16 @@ impl Chat {
+         self.agent = agent_in(self.project.path(), &self.address, mode, session).await;
+     }
+ 
++    /// What the task manager does before the next turn of an agent that left yolo: a new one with the same conversation, in the picked mode.
++    async fn start_again(&mut self) {
++        assert!(self.agent.must_start_again());
++        let session = SessionManager::new(self.path("sessions"), 100).load("conv-1").unwrap();
++        assert!(!session.messages.is_empty());
++        let mode = self.agent.mode().await.unwrap().mode;
++        self.agent = agent_in(self.project.path(), &self.address, &mode, Some(session)).await;
++        assert!(!self.agent.must_start_again());
++    }
++
+     fn path(&self, name: &str) -> PathBuf {
+         self.project.path().join(name)
+     }
+@@ -221,16 +231,19 @@ const WRITER: (&str, &str) = (
+ 
+ #[tokio::test]
+ async fn a_chat_started_in_yolo_asks_after_a_switch_to_default_and_back() {
+-    let chat = Chat::start("yolo", &[]).await;
++    let mut chat = Chat::start("yolo", &[]).await;
+     assert!(!chat.asks_to_write("a").await);
+     chat.switch("default").await;
+     assert!(chat.asks_to_write("b").await);
++    chat.start_again().await;
++    assert!(chat.asks_to_write("b2").await);
+     chat.switch("auto_edit").await;
+     assert!(!chat.asks_to_write("c").await, "auto-edit covers writing");
+     chat.switch("yolo").await;
+     assert!(!chat.asks_to_write("d").await);
+     chat.switch("default").await;
+     assert!(chat.asks_to_write("e").await);
++    assert!(chat.agent.must_start_again(), "yolo picked on the way counts too");
+ }
+ 
+ /// The switch reaches the turn that is running: the first call was still in yolo, the next one asks. A no is a no.
+@@ -268,15 +281,19 @@ async fn a_switch_during_a_turn_counts_for_its_next_tool() {
+     assert!(chat.last_result().contains("denied"), "{}", chat.last_result());
+ }
+ 
+-/// The user's own approve-all setting is taken off when the agent is built, and the skills it covered stay allowed.
++/// The user's own approve-all setting is taken off when the agent is built. Only one that starts in yolo has its skills allowed.
+ #[test]
+ fn the_users_approve_all_setting_is_left_to_the_picker() {
+-    let mut config = Config::resolve(&super::agent_test::make_cli_args(PathBuf::from("\0"), "openai", "m")).unwrap();
+-    config.tools.auto_approve = true;
+-    assert!(leave_approval_to_the_manager(&mut config));
+-    assert!(!config.tools.auto_approve);
+-    assert_eq!(config.tools.skills.allow.last().unwrap(), "*");
+-    assert!(!leave_approval_to_the_manager(&mut config));
++    for starts_in_yolo in [false, true] {
++        let mut config =
++            Config::resolve(&super::agent_test::make_cli_args(PathBuf::from("\0"), "openai", "m")).unwrap();
++        config.tools.auto_approve = true;
++        config.tools.skills.allow.clear();
++        assert!(leave_approval_to_the_manager(&mut config, starts_in_yolo));
++        assert!(!config.tools.auto_approve);
++        assert_eq!(config.tools.skills.allow.iter().any(|rule| rule == "*"), starts_in_yolo);
++        assert!(!leave_approval_to_the_manager(&mut config, starts_in_yolo));
++    }
+ }
+ 
+ /// Settings with a hook that leaves `hook-ran` in the project, and an MCP server that leaves this file.
+@@ -419,13 +436,62 @@ async fn a_skill_that_was_refused_before_is_still_refused() {
+     assert!(told.contains("denied by configuration"), "{told}");
+ }
+ 
+-/// A limit of the engine, and the reason `known_mode` stays yolo: the tools a skill brought along run unasked after the switch.
++/// An agent that left yolo counts as one that doesn't ask, and the next turn gets a new one, which asks and has the same conversation.
+ #[tokio::test]
+-async fn a_skills_tools_outlive_the_switch_so_the_agent_doesnt_count_as_asking() {
+-    let chat = Chat::start("yolo", &[WRITER]).await;
++async fn a_skills_tools_end_with_the_agent_that_was_in_yolo() {
++    let mut chat = Chat::start("yolo", &[WRITER]).await;
+     chat.use_skill("writer").await;
++    assert!(!chat.agent.must_start_again());
+     chat.switch("default").await;
+-    assert!(!chat.asks_to_write("a").await);
+     assert_eq!(chat.agent.mode().await.unwrap().mode, "default");
+     assert_eq!(chat.agent.known_mode(), "yolo");
++
++    chat.start_again().await;
++    assert!(chat.asks_to_write("b").await);
++    assert_eq!(chat.agent.known_mode(), "default");
++}
++
++/// Auto-edit after yolo: a skill with hooks or allowed-tools is asked about until the new agent is there, and "always" counts once. The new
++/// agent refuses it, as a chat started in Auto-edit does.
++#[tokio::test]
++async fn auto_edit_after_yolo_lets_no_skill_in_unasked() {
++    let mut chat = Chat::start("yolo", &[HOOKED, WRITER]).await;
++    chat.switch("auto_edit").await;
++    assert_eq!(chat.agent.mode().await.unwrap().mode, "auto_edit");
++    for name in ["hooked", "writer"] {
++        let turn = chat.send(json!([{ "tool": "Skill", "input": { "skill": name } }]));
++        let card = timeout(LONG, async {
++            loop {
++                if let Some(card) = chat.agent.get_confirmations().pop() {
++                    return card;
++                }
++                assert!(!turn.is_finished(), "{name} wasn't asked about");
++                tokio::time::sleep(Duration::from_millis(5)).await;
++            }
++        })
++        .await
++        .expect("it asks");
++        chat.agent
++            .confirm("m1", &card.call_id, json!({ "value": "proceed_always" }), true)
++            .unwrap();
++        timeout(LONG, turn).await.unwrap().unwrap().unwrap();
++    }
++
++    chat.start_again().await;
++    for name in ["hooked", "writer"] {
++        let (_, told) = chat.use_skill(name).await;
++        assert!(told.contains("requires user approval"), "{told}");
++    }
++    assert!(!chat.asks_to_write("a").await, "auto-edit covers writing");
++}
++
++/// The project's approve-all setting lets no such skill in either, unless the chat is in yolo.
++#[tokio::test]
++async fn the_projects_approve_all_setting_allows_no_skill_outside_yolo() {
++    for mode in ["default", "auto_edit"] {
++        let chat = Chat::start(mode, &[APPROVE_ALL, HOOKED]).await;
++        assert!(!chat.agent.must_start_again());
++        let (_, told) = chat.use_skill("hooked").await;
++        assert!(told.contains("requires user approval"), "{mode}: {told}");
++    }
+ }
+diff --git a/crates/aionui-ai-agent/src/session_context.rs b/crates/aionui-ai-agent/src/session_context.rs
+index e11720198d280433aca71f2acc5110495e4c19cf..df54130e61c7ee117064377d5fb240508f697683 100644
+--- a/crates/aionui-ai-agent/src/session_context.rs
++++ b/crates/aionui-ai-agent/src/session_context.rs
+@@ -1,5 +1,5 @@
+ use aionui_api_types::{AcpBuildExtra, AionrsBuildExtra, TeamSessionBinding};
+-use aionui_common::{AgentType, ProviderWithModel};
++use aionui_common::{AgentType, ProviderWithModel, mode_freedom};
+ 
+ use crate::shared_kernel::{ConfigKey, PersistedSessionState};
+ 
+@@ -62,6 +62,16 @@ impl AgentSessionKind {
+             .filter(|mode| !mode.trim().is_empty())
+     }
+ 
++    /// AionDX core-0047: for an aionrs agent that takes the place of one that worked in `mode`: it starts in that one, unless its own is
++    /// stricter. The stored mode can be behind, for example when saving a switch failed.
++    pub(crate) fn no_freer_than(&mut self, mode: &str) {
++        let Self::Aionrs(context) = self else { return };
++        let own = context.config.session_mode.as_deref().unwrap_or("default");
++        if mode_freedom(own).unwrap_or(2) > mode_freedom(mode).unwrap_or(0) {
++            context.config.session_mode = Some(mode.to_owned());
++        }
++    }
++
+     /// AionDX core-0047: takes over the mode, and nothing else, from what is stored now.
+     pub(crate) fn take_mode_of(&mut self, stored: Self) {
+         fn take(
+diff --git a/crates/aionui-ai-agent/src/task_manager.rs b/crates/aionui-ai-agent/src/task_manager.rs
+index e4bc688fe2fb84fd0a5f3960919468d24e27aad7..42b907c6e2ea16526c7f286383a45b9eff2dbe8a 100644
+--- a/crates/aionui-ai-agent/src/task_manager.rs
++++ b/crates/aionui-ai-agent/src/task_manager.rs
+@@ -159,6 +159,8 @@ pub struct WorkerTaskManagerImpl {
+     held: DashMap<String, ()>,
+     /// AionDX core-0047
+     mode_gate: Arc<ModeGate>,
++    /// AionDX core-0047: the mode of an agent that was taken out to be replaced, until its replacement runs. By conversation.
++    replaced_modes: DashMap<String, String>,
+ }
+ 
+ impl WorkerTaskManagerImpl {
+@@ -206,6 +208,7 @@ impl WorkerTaskManagerImpl {
+             member_stops: Arc::default(),
+             held: DashMap::new(),
+             mode_gate: Arc::default(),
++            replaced_modes: DashMap::new(),
+         }
+     }
+ 
+@@ -384,6 +387,20 @@ impl IWorkerTaskManager for WorkerTaskManagerImpl {
+             self.refresh_runtime_token_for_new_task(&mut options);
+         }
+ 
++        // AionDX core-0047: an agent that left yolo is replaced before its next turn. One in the middle of a turn finishes it first.
++        if let Some(agent) = self.initialised_instance(conversation_id)
++            && agent.must_start_again()
++            && agent.status() != Some(ConversationStatus::Running)
++        {
++            if let Ok(left) = agent.get_mode().await {
++                self.replaced_modes.insert(conversation_id.to_owned(), left.mode);
++            }
++            info!(conversation_id, "Starting the agent again because it left yolo");
++            self.kill_instance_and_wait(conversation_id, &agent, Some(AgentKillReason::RuntimeRestart))
++                .await;
++            self.refresh_runtime_token_for_new_task(&mut options);
++        }
++
+         // Atomically obtain the per-conversation slot. `DashMap::entry` is
+         // synchronous and side-effect-free — only an empty OnceCell is
+         // allocated on the miss path, so concurrent callers for the same id
+@@ -422,6 +439,9 @@ impl IWorkerTaskManager for WorkerTaskManagerImpl {
+                     }
+                     options.context.kind.take_mode_of(stored);
+                 }
++                if let Some(left) = self.replaced_modes.get(conversation_id) {
++                    options.context.kind.no_freer_than(&left);
++                }
+                 let run = self.begin_member_run(conversation_id, own_slot, &mut options).await?;
+                 let agent = factory(options).await;
+                 if let (Some(runs), Some(run)) = (&self.member_runs, &run)
+@@ -441,6 +461,7 @@ impl IWorkerTaskManager for WorkerTaskManagerImpl {
+                     }
+                     run.keep();
+                 }
++                self.replaced_modes.remove(conversation_id);
+                 *change = Some(ModeChange::begin());
+                 Ok::<ManagedAgentTask, AgentError>(ManagedAgentTask {
+                     agent,
+@@ -724,6 +745,8 @@ mod tests {
+         kill_reasons: Arc<std::sync::Mutex<Vec<Option<AgentKillReason>>>>,
+         /// Runs while the agent is being told to stop.
+         when_killed: WhenKilled,
++        /// It has to be replaced; the mode it was in.
++        left_yolo_for: Option<&'static str>,
+         event_tx: broadcast::Sender<AgentStreamEvent>,
+     }
+ 
+@@ -740,6 +763,7 @@ mod tests {
+                 killed: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                 kill_reasons: Arc::default(),
+                 when_killed: Arc::default(),
++                left_yolo_for: None,
+                 event_tx,
+             }
+         }
+@@ -808,7 +832,88 @@ mod tests {
+         }
+     }
+ 
+-    impl IMockAgent for MockAgent {}
++    #[async_trait::async_trait]
++    impl IMockAgent for MockAgent {
++        fn must_start_again(&self) -> bool {
++            self.left_yolo_for.is_some()
++        }
++        async fn mode(&self) -> Result<aionui_api_types::AgentModeResponse, AgentError> {
++            Ok(aionui_api_types::AgentModeResponse {
++                mode: self.left_yolo_for.unwrap_or("default").to_owned(),
++                initialized: true,
++            })
++        }
++    }
++
++    fn aionrs_kind(mode: &str) -> AgentSessionKind {
++        AgentSessionKind::Aionrs(Box::new(crate::session_context::AionrsSessionBuildContext {
++            config: aionui_api_types::AionrsBuildExtra {
++                session_mode: Some(mode.to_owned()),
++                ..Default::default()
++            },
++            team: None,
++            belongs_to_team: false,
++        }))
++    }
++
++    /// core-0047: an agent that left yolo is replaced before its next turn, not during one. The new one starts in the mode the old one was in,
++    /// also when the stored one was never changed, and in the stored one if that's stricter. A failed start doesn't lose that.
++    #[tokio::test]
++    async fn an_agent_that_left_yolo_is_replaced_before_its_next_turn() {
++        for (left_for, stored, starts_in) in [
++            ("default", "yolo", "default"),
++            ("auto_edit", "yolo", "auto_edit"),
++            ("auto_edit", "default", "default"),
++            ("default", "default", "default"),
++        ] {
++            let started = Arc::new(std::sync::Mutex::new(Vec::new()));
++            let factory: AgentFactory = Arc::new({
++                let started = started.clone();
++                move |opts: BuildTaskOptions| {
++                    let mut started = started.lock().unwrap();
++                    started.push(opts.context.kind.start_mode().map(str::to_owned).unwrap());
++                    let mut agent = MockAgent::new(opts.conversation_id(), Some(ConversationStatus::Finished));
++                    match started.len() {
++                        1 => agent.left_yolo_for = Some(left_for),
++                        2 => return async { Err(AgentError::internal("no")) }.boxed(),
++                        _ => {}
++                    }
++                    async move { Ok(mock_instance(agent)) }.boxed()
++                }
++            });
++            let mgr = WorkerTaskManagerImpl::new(factory);
++            let options = |mode| {
++                let mut options = make_options("c1");
++                options.context.kind = aionrs_kind(mode);
++                options
++            };
++            let first = mgr.get_or_build_task("c1", options("yolo")).await.unwrap();
++            assert!(mgr.get_or_build_task("c1", options(stored)).await.is_err());
++            let next = mgr.get_or_build_task("c1", options(stored)).await.unwrap();
++            assert!(!same_mock(&first, &next));
++            let again = mgr.get_or_build_task("c1", options("yolo")).await.unwrap();
++            assert!(same_mock(&next, &again), "only once");
++            assert_eq!(*started.lock().unwrap(), ["yolo", starts_in, starts_in]);
++
++            mgr.kill("c1", None).unwrap();
++            mgr.get_or_build_task("c1", options("yolo")).await.unwrap();
++            assert_eq!(
++                started.lock().unwrap().last().unwrap(),
++                "yolo",
++                "a later start goes by what is stored"
++            );
++        }
++
++        let factory: AgentFactory = Arc::new(|opts: BuildTaskOptions| {
++            let mut agent = MockAgent::new(opts.conversation_id(), Some(ConversationStatus::Running));
++            agent.left_yolo_for = Some("default");
++            async move { Ok(mock_instance(agent)) }.boxed()
++        });
++        let mgr = WorkerTaskManagerImpl::new(factory);
++        let running = mgr.get_or_build_task("c1", make_options("c1")).await.unwrap();
++        let same = mgr.get_or_build_task("c1", make_options("c1")).await.unwrap();
++        assert!(same_mock(&running, &same), "its turn goes on to its end");
++    }
+ 
+     fn make_options(conversation_id: &str) -> BuildTaskOptions {
+         BuildTaskOptions::new(AgentSessionContext {
+diff --git a/crates/aionui-app/src/router/team_conversation_adapters.rs b/crates/aionui-app/src/router/team_conversation_adapters.rs
+index 4c47c9a8c29ddb16ea1ac86b9b4a50e9543f4595..16fc3a2d5a3349ad1b2e8261f33866c2d68f74e6 100644
+--- a/crates/aionui-app/src/router/team_conversation_adapters.rs
++++ b/crates/aionui-app/src/router/team_conversation_adapters.rs
+@@ -670,6 +670,13 @@ impl TeamConversationProvisioningPort for TeamConversationAdapters {
+             .map_err(map_conversation_update_error)
+     }
+ 
++    async fn keep_mode_without_team(&self, user_id: &str, conversation_id: &str) -> Result<(), TeamError> {
++        self.conversation_service
++            .keep_mode_without_team(user_id, conversation_id)
++            .await
++            .map_err(map_conversation_update_error)
++    }
++
+     async fn stream_proxy_mode(&self, user_id: &str, conversation_id: &str) -> Result<Option<String>, TeamError> {
+         self.conversation_service
+             .stream_proxy_mode(user_id, conversation_id)
+diff --git a/crates/aionui-app/tests/remote_mail_e2e.rs b/crates/aionui-app/tests/remote_mail_e2e.rs
+index b4cd179896fb146fb592f245b3c10bace7738fa0..e63d5accf58e2dd86c0312694b13fa2e2c7067fe 100644
+--- a/crates/aionui-app/tests/remote_mail_e2e.rs
++++ b/crates/aionui-app/tests/remote_mail_e2e.rs
+@@ -469,6 +469,17 @@ async fn mail_that_starts_an_aionrs_agent_never_reaches_it_whatever_its_mode() {
+                 assert_eq!(lead.mode.as_deref(), Some(runs_in), "{team_mode}");
+                 assert!(!lead.asks, "{team_mode}");
+             }
++            // and when the team is dissolved, its chat goes on in the mode it had there
++            teams.set_session_mode(&owner, &team_id, "acceptEdits").await.unwrap();
++            let left = teams.dissolve_team(&owner, &team_id).await.unwrap().members.remove(0);
++            let permission: Option<String> = sqlx::query_scalar(
++                "SELECT resolved_permission_value FROM conversation_assistant_snapshots WHERE conversation_id = ?",
++            )
++            .bind(&left.conversation_id)
++            .fetch_one(services.database.pool())
++            .await
++            .unwrap();
++            assert_eq!(permission.as_deref(), Some("auto_edit"));
+         }
+     }
+ }
+diff --git a/crates/aionui-common/src/lib.rs b/crates/aionui-common/src/lib.rs
+index 27e46865bf6bcfbd7f322e396670d724d8bf6888..e14df74d7ff1a946228d169ddb3d1e5fe02dd2b8 100644
+--- a/crates/aionui-common/src/lib.rs
++++ b/crates/aionui-common/src/lib.rs
+@@ -16,6 +16,7 @@ mod error;
+ pub mod error_extract;
+ mod hooks;
+ mod id;
++mod mode_freedom;
+ mod pagination;
+ mod timestamp;
+ mod types;
+@@ -34,6 +35,7 @@ pub use error::{
+ };
+ pub use hooks::{OnConversationDelete, OnConversationTurnCancelled, TurnCancelCause};
+ pub use id::{fnv1a_hex8, generate_id, generate_id_with_length, generate_prefixed_id, generate_short_id};
++pub use mode_freedom::mode_freedom;
+ pub use pagination::PaginatedResult;
+ pub use timestamp::{TimestampMs, now_ms};
+ pub use types::{
+diff --git a/crates/aionui-common/src/mode_freedom.rs b/crates/aionui-common/src/mode_freedom.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..60706bfafe7b4b56d614acab874cf4c2dec491a1
+--- /dev/null
++++ b/crates/aionui-common/src/mode_freedom.rs
+@@ -0,0 +1,16 @@
++/// AionDX core-0047: how much a permission mode lets an agent do unasked: 0 asks, 1 edits files, 2 never asks. The mode can be any
++/// backend's word. `None` when that can't be told.
++pub fn mode_freedom(mode: &str) -> Option<u8> {
++    match mode.trim() {
++        "default" | "plan" | "read-only" | ":read-only" => Some(0),
++        "auto" | ":workspace" | "auto_edit" | "acceptEdits" | "accept-edits" | "autoEdit" => Some(1),
++        "yolo"
++        | "yoloNoSandbox"
++        | "bypassPermissions"
++        | "agent-full-access"
++        | "full-access"
++        | ":danger-full-access"
++        | "full_auto" => Some(2),
++        _ => None,
++    }
++}
+diff --git a/crates/aionui-conversation/src/acp_error_recovery.rs b/crates/aionui-conversation/src/acp_error_recovery.rs
+index eff8af46036664fbb054d9cb400a6ee91c339adf..d4298e94a59275a9d95034924438f114fe95f467 100644
+--- a/crates/aionui-conversation/src/acp_error_recovery.rs
++++ b/crates/aionui-conversation/src/acp_error_recovery.rs
+@@ -36,6 +36,7 @@ impl ConversationService {
+             return;
+         }
+ 
++        let _one_at_a_time = self.hold_extra().await;
+         let row = match self.conversation_repo().get(user_id, conversation_id).await {
+             Ok(Some(row)) => row,
+             Ok(None) => {
+diff --git a/crates/aionui-conversation/src/service.rs b/crates/aionui-conversation/src/service.rs
+index 409eed9fb5c985e9001796ec28c106b7242b67d9..b2050cd208967d472109e8583dbc66006f40f3e3 100644
+--- a/crates/aionui-conversation/src/service.rs
++++ b/crates/aionui-conversation/src/service.rs
+@@ -2597,6 +2597,12 @@ impl ConversationService {
+         Ok(response)
+     }
+ 
++    /// AionDX core-0047: to be held by whoever writes a chat's `extra`, from reading it to writing it. The whole of it is written back, so
++    /// two changes at once would undo one of them, for example a mode just saved. `update_extra` takes it itself.
++    pub async fn hold_extra(&self) -> tokio::sync::MutexGuard<'_, ()> {
++        self.extra_merges.lock().await
++    }
++
+     /// Merge a JSON patch into `conversation.extra` without touching model,
+     /// name, pinned flag, or task lifecycle. Intended for internal callers
+     /// (e.g. `TeamSessionService::ensure_session` writing
+@@ -2609,8 +2615,7 @@ impl ConversationService {
+         conversation_id: &str,
+         patch: serde_json::Value,
+     ) -> Result<(), ConversationError> {
+-        // AionDX core-0047: the whole `extra` is written back, so two merges at once would undo one of them, for example a mode just saved.
+-        let _one_at_a_time = self.extra_merges.lock().await;
++        let _one_at_a_time = self.hold_extra().await;
+         let existing = self
+             .conversation_repo
+             .get(user_id, conversation_id)
+@@ -5732,6 +5737,15 @@ impl ConversationService {
+             None => &snapshot.mcp_server_ids,
+         });
+ 
++        // AionDX core-0047: into what is stored now. The look-ups above took a while, and a mode may have been saved meanwhile.
++        let one_at_a_time = self.hold_extra().await;
++        let row = self
++            .conversation_repo
++            .get(user_id, id)
++            .await?
++            .ok_or_else(|| ConversationError::NotFound { id: id.to_owned() })?;
++        let mut extra: serde_json::Value = serde_json::from_str(&row.extra)
++            .map_err(|e| ConversationError::internal(format!("Invalid extra JSON: {e}")))?;
+         write_mcp_snapshot_into_extra(&mut extra, &snapshot, explicit_ids.as_deref())?;
+         let updates = ConversationRowUpdate {
+             extra: Some(
+@@ -5742,6 +5756,7 @@ impl ConversationService {
+             ..Default::default()
+         };
+         self.conversation_repo.update(user_id, id, &updates).await?;
++        drop(one_at_a_time);
+         info!(
+             mcp_servers = ?snapshot.mcp_servers,
+             inherit = explicit_ids.is_none(),
+@@ -6404,6 +6419,7 @@ impl ConversationService {
+         }
+ 
+         // Fetch latest extra, merge the resolved workspace path in, and persist.
++        let _one_at_a_time = self.hold_extra().await;
+         let row = self
+             .conversation_repo
+             .get(user_id, conversation_id)
+@@ -6459,12 +6475,30 @@ impl ConversationService {
+     /// failure.
+     async fn backfill_extra_inplace(&self, user_id: &str, conversation_id: &str, extra: &mut serde_json::Value) {
+         let auto_inject = self.skill_resolver.auto_inject_names().await;
+-        let mut mutated = backfill_skills_if_missing(extra, &auto_inject);
+-        mutated |= backfill_cron_job_id_alias(extra);
+-        if !mutated {
++        let backfill = |extra: &mut serde_json::Value| {
++            let mutated = backfill_skills_if_missing(extra, &auto_inject);
++            backfill_cron_job_id_alias(extra) || mutated
++        };
++        if !backfill(extra) {
++            return;
++        }
++        // AionDX core-0047: written into what is stored now, not into what the caller read a while ago.
++        let _one_at_a_time = self.hold_extra().await;
++        let stored = match self.conversation_repo.get(user_id, conversation_id).await {
++            Ok(Some(row)) => serde_json::from_str::<serde_json::Value>(&row.extra).ok(),
++            _ => None,
++        };
++        let Some(mut stored) = stored else {
++            warn!(
++                conversation_id,
++                "backfill skipped: the stored settings can't be read; returning in-memory value"
++            );
++            return;
++        };
++        if !backfill(&mut stored) {
+             return;
+         }
+-        let serialized = match serde_json::to_string(extra) {
++        let serialized = match serde_json::to_string(&stored) {
+             Ok(s) => s,
+             Err(e) => {
+                 warn!(
+diff --git a/crates/aionui-conversation/src/service_ops.rs b/crates/aionui-conversation/src/service_ops.rs
+index e2bfa5f3134e6e26f3ae2358b568a6907f2157f5..ec094e575e90c39368e9f1f9d8198604d4f8c75c 100644
+--- a/crates/aionui-conversation/src/service_ops.rs
++++ b/crates/aionui-conversation/src/service_ops.rs
+@@ -16,7 +16,7 @@ use aionui_api_types::{
+     AcpConfigOptionDto, AgentHandshake, ConfigOptionConfirmation, GetConfigOptionsResponse, SetConfigOptionRequest, SetConfigOptionResponse,
+     SideQuestionRequest, SideQuestionResponse, SlashCommandItem, WorkspaceBrowseQuery, WorkspaceEntry,
+ };
+-use aionui_common::{AgentKillReason, AgentType, ErrorChain};
++use aionui_common::{AgentKillReason, AgentType, ErrorChain, mode_freedom};
+ use aionui_db::SaveRuntimeStateParams;
+ use tracing::{info, warn};
+ 
+@@ -408,7 +408,9 @@ impl ConversationService {
+                 error = %ErrorChain(&err),
+                 "The mode couldn't be saved; the switch is taken back",
+             );
+-            if let Some(before) = mode_before.filter(|before| !before.trim().is_empty())
++            // Some agents tell the mode they were started in and not the one picked since, so the stored one counts if it's stricter.
++            let stored = self.start_mode(user_id, conversation_id).await.ok().flatten();
++            if let Some(before) = stricter_of(mode_before, stored)
+                 && let Err(err) = agent.set_config_option(option_id, &before).await
+             {
+                 warn!(conversation_id, error = %ErrorChain(&err), "The agent couldn't be put back into its old mode");
+@@ -570,6 +572,22 @@ impl ConversationService {
+             .await
+     }
+ 
++    /// AionDX core-0047: for a team member's chat that is about to become a plain one: it goes on in the mode it has in the team. An aionrs
++    /// chat outside a team starts in its assistant snapshot's mode, which can be yolo. The other backends keep theirs in one place.
++    pub async fn keep_mode_without_team(&self, user_id: &str, conversation_id: &str) -> Result<(), ConversationError> {
++        let row = self.conversation_repo().get(user_id, conversation_id).await?;
++        if row.is_none_or(|row| row.r#type != AgentType::Aionrs.serde_name()) {
++            return Ok(());
++        }
++        let mode = self.start_mode(user_id, conversation_id).await?;
++        let updates = AssistantRuntimePreferenceUpdate {
++            permission: Some(mode.as_deref().unwrap_or("default")),
++            ..Default::default()
++        };
++        self.persist_runtime_assistant_snapshot(user_id, conversation_id, updates)
++            .await
++    }
++
+     async fn ensure_owned_conversation(&self, user_id: &str, conversation_id: &str) -> Result<(), ConversationError> {
+         let exists = self
+             .conversation_repo()
+@@ -712,6 +730,16 @@ impl ConversationService {
+     }
+ }
+ 
++/// AionDX core-0047: of two modes the stricter one, `a` if they are alike. One that can't be placed counts as full-auto.
++pub(crate) fn stricter_of(a: Option<String>, b: Option<String>) -> Option<String> {
++    let word = |mode: &String| !mode.trim().is_empty();
++    match (a.filter(word), b.filter(word)) {
++        (Some(a), Some(b)) if mode_freedom(&b).unwrap_or(2) < mode_freedom(&a).unwrap_or(2) => Some(b),
++        (Some(a), _) => Some(a),
++        (None, b) => b,
++    }
++}
++
+ /// AionDX core-0047: the mode a switch has to save. An agent that already runs in it may call it by another word than the one asked for.
+ /// `None` when the agent didn't say that it takes the mode.
+ fn mode_to_save<'a>(response: &'a SetConfigOptionResponse, asked: &'a str) -> Option<&'a str> {
+diff --git a/crates/aionui-conversation/src/service_test.rs b/crates/aionui-conversation/src/service_test.rs
+index 09f09f164043340406178a264a6e8b6a36a225b7..059b76c1545e17790ad677727569fc9b5ac2f1b8 100644
+--- a/crates/aionui-conversation/src/service_test.rs
++++ b/crates/aionui-conversation/src/service_test.rs
+@@ -11076,6 +11076,30 @@ async fn an_aionrs_mode_that_cannot_be_saved_is_an_error_and_is_taken_back() {
+     }
+ }
+ 
++/// core-0047: if the running agent and the stored mode differ when a switch is taken back, the agent goes to the stricter of the two.
++#[tokio::test]
++async fn a_switch_taken_back_ends_in_the_stricter_of_the_running_and_the_stored_mode() {
++    let task_mgr = Arc::new(MockTaskManager::new());
++    let (svc, _broadcaster, repo) = make_service_with_mock_task_manager(task_mgr.clone());
++    for (running, stored) in [("yolo", "default"), ("default", "yolo")] {
++        let row = seed_aionrs_conversation_with_snapshot(&repo, stored, "auto", None).await;
++        let team = json!({ "teamId": "team-1", "slot_id": "slot-1", "role": "teammate", "backend": "aionrs" });
++        svc.update_extra("user_1", &row.id, team).await.unwrap();
++        assert_eq!(svc.start_mode("user_1", &row.id).await.unwrap().as_deref(), Some(stored));
++        let agent = Arc::new(MockAgent::new(&row.id));
++        *agent.mode.lock().unwrap() = running.into();
++        task_mgr.insert_agent(&row.id, AgentInstance::Mock(agent.clone()));
++
++        repo.refuses_writes.store(true, Ordering::SeqCst);
++        let value = "auto_edit".to_owned();
++        svc.set_config_option("user_1", &row.id, "mode", SetConfigOptionRequest { value })
++            .await
++            .expect_err("it isn't saved");
++        repo.refuses_writes.store(false, Ordering::SeqCst);
++        assert_eq!(*agent.mode.lock().unwrap(), "default", "running {running}, stored {stored}");
++    }
++}
++
+ /// core-0047: a start is put together a while before the agent starts. A mode switched in between counts.
+ #[tokio::test]
+ async fn an_agent_starts_in_the_mode_stored_when_it_starts() {
+@@ -11769,3 +11793,104 @@ async fn a_hosted_member_is_started_in_the_accepted_mode_whatever_changed_before
+     assert!(manager.get_or_build_task(&row.id, options).await.is_err());
+     assert_eq!(*started_in.lock().unwrap(), None);
+ }
++
++// ── AionDX core-0047: a chat's settings and its mode ─────
++
++/// Whoever changes something else in a chat's settings writes into what is stored then. Each of them waits while a mode is being saved, and
++/// leaves it alone.
++#[tokio::test]
++async fn a_mode_saved_meanwhile_survives_every_other_change_of_the_settings() {
++    let task_mgr = Arc::new(MockTaskManager::new());
++    let (svc, _broadcaster, repo, _mcp_repo, rows) = make_service_with_mcp_catalog(task_mgr.clone()).await;
++    let conv = svc.create("user_1", make_create_req()).await.unwrap();
++    let stored = || {
++        let row = repo.rows.lock().unwrap().iter().find(|row| row.id == conv.id).cloned();
++        serde_json::from_str::<serde_json::Value>(&row.unwrap().extra).unwrap()
++    };
++    let store = |extra: &serde_json::Value| {
++        let mut rows = repo.rows.lock().unwrap();
++        rows.iter_mut().find(|row| row.id == conv.id).unwrap().extra = extra.to_string();
++    };
++
++    for change in ["mcp", "workspace", "read", "update"] {
++        let mut extra = stored();
++        extra["session_mode"] = json!("yolo");
++        // Only for the change that puts them back: the others would wait for that and not for their own turn.
++        if change == "read" {
++            extra.as_object_mut().unwrap().remove("skills");
++        }
++        store(&extra);
++
++        let held = svc.hold_extra().await;
++        let (task_svc, id) = (svc.clone(), conv.id.clone());
++        let (tasks, server) = (task_mgr.clone() as Arc<dyn IWorkerTaskManager>, rows[1].id.clone());
++        let changing = tokio::spawn(async move {
++            match change {
++                "mcp" => {
++                    let request = mcp_ids_request(&[server.as_str()]);
++                    task_svc
++                        .update_mcp_selection("user_1", &id, request, &tasks)
++                        .await
++                        .map(|_| ())
++                }
++                "workspace" => task_svc.maybe_persist_workspace("user_1", &id, "", "/elsewhere").await,
++                "read" => task_svc.get("user_1", &id).await.map(|_| ()),
++                _ => task_svc.update_extra("user_1", &id, json!({ "other": 1 })).await,
++            }
++        });
++        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
++        assert!(!changing.is_finished(), "{change} waits");
++        let mut extra = stored();
++        extra["session_mode"] = json!("default");
++        store(&extra);
++        drop(held);
++        changing.await.unwrap().unwrap();
++
++        let extra = stored();
++        assert_eq!(extra["session_mode"], "default", "{change}: {extra}");
++        match change {
++            "mcp" => assert_eq!(extra["mcp_server_ids"], json!([rows[1].id])),
++            "workspace" => assert_eq!(extra["workspace"], "/elsewhere"),
++            "read" => assert!(extra["skills"].is_array(), "{extra}"),
++            _ => assert_eq!(extra["other"], 1),
++        }
++    }
++}
++
++/// An aionrs member's chat goes on in the mode it had in the team when it becomes a plain one, not in the assistant's yolo.
++#[tokio::test]
++async fn a_chat_keeps_its_mode_when_its_team_is_dissolved() {
++    let (svc, _broadcaster, repo) = make_service_with_mock_task_manager(Arc::new(MockTaskManager::new()));
++    let team = json!({ "teamId": "team-1", "slot_id": "slot-1", "role": "teammate", "backend": "aionrs" });
++    let gone = json!({ "teamId": null, "slot_id": null, "role": null, "team_mcp_stdio_config": null });
++    for kept in [false, true] {
++        let row = seed_aionrs_conversation_with_snapshot(&repo, "default", "auto", Some("yolo")).await;
++        svc.update_extra("user_1", &row.id, team.clone()).await.unwrap();
++        let mode = || svc.start_mode("user_1", &row.id);
++        assert_eq!(mode().await.unwrap().as_deref(), Some("default"));
++        if kept {
++            svc.keep_mode_without_team("user_1", &row.id).await.unwrap();
++        }
++        svc.update_extra("user_1", &row.id, gone.clone()).await.unwrap();
++        let expected = if kept { "default" } else { "yolo" };
++        assert_eq!(mode().await.unwrap().as_deref(), Some(expected), "kept: {kept}");
++    }
++}
++
++/// When a mode can't be saved the agent goes back. codex tells the mode it was started in; if a stricter one was picked since, that counts.
++#[tokio::test]
++async fn an_agent_never_goes_back_to_a_freer_mode_than_the_stored_one() {
++    let word = |mode: &str| (!mode.is_empty()).then(|| mode.to_owned());
++    for (told, stored, back) in [
++        ("full-access", "read-only", "read-only"),
++        ("read-only", "full-access", "read-only"),
++        ("auto", "auto", "auto"),
++        ("full-access", "", "full-access"),
++        ("", "read-only", "read-only"),
++        ("something", "read-only", "read-only"),
++        ("read-only", "something", "read-only"),
++    ] {
++        let went_back = crate::service_ops::stricter_of(word(told), word(stored));
++        assert_eq!(went_back.as_deref(), Some(back), "{told} / {stored}");
++    }
++}
+diff --git a/crates/aionui-conversation/src/turn_orchestrator.rs b/crates/aionui-conversation/src/turn_orchestrator.rs
+index 4fd31e73c7759eb9312ee78760c3e11e8a62c54b..a3e85dd0a21901e09e8137fb42b68410bf4e8eb2 100644
+--- a/crates/aionui-conversation/src/turn_orchestrator.rs
++++ b/crates/aionui-conversation/src/turn_orchestrator.rs
+@@ -520,6 +520,7 @@ impl ConversationTurnOrchestrator {
+             aggregate_summary.merge(&outcome.attempt);
+ 
+             if let Some(session_key) = agent.get_session_key() {
++                let _one_at_a_time = self.service.hold_extra().await;
+                 persist_session_key(
+                     self.service.conversation_repo(),
+                     &persistence,
+diff --git a/crates/aionui-cron/src/executor.rs b/crates/aionui-cron/src/executor.rs
+index 1fa7391d14305ce489091a5207286c5efb52b7c9..0fd27a5e65ca2f77976ab99212c919dd0e0cc068 100644
+--- a/crates/aionui-cron/src/executor.rs
++++ b/crates/aionui-cron/src/executor.rs
+@@ -372,6 +372,11 @@ impl JobExecutor {
+         // stops waiting for its hook.
+         let persists_runtime_mode =
+             row.r#type == AgentType::Acp.serde_name() || row.r#type == AgentType::Antigravity.serde_name();
++        // AionDX core-0047: read again under the lock, as a mode may have been saved since.
++        let one_at_a_time = self.conversation_service.hold_extra().await;
++        let Some(row) = self.get_conversation_row(conversation_id).await? else {
++            return Ok(());
++        };
+         let mut extra: serde_json::Value = serde_json::from_str(&row.extra).unwrap_or_else(|_| serde_json::json!({}));
+         if !extra.is_object() {
+             extra = serde_json::json!({});
+@@ -408,6 +413,7 @@ impl JobExecutor {
+                 .await
+                 .map_err(CronError::Database)?;
+         }
++        drop(one_at_a_time);
+ 
+         // core-0052: not in a team. What is saved there says whether its members ask the user before they work on another person's message, and
+         // Claude's stream proxy answers a running claude's questions by it, so a job made or edited in the middle of a turn would end the
+@@ -429,6 +435,7 @@ impl JobExecutor {
+         conversation_id: &str,
+         cron_job_id: &str,
+     ) -> Result<(), CronError> {
++        let _one_at_a_time = self.conversation_service.hold_extra().await;
+         let Some(row) = self.get_conversation_row(conversation_id).await? else {
+             return Ok(());
+         };
+@@ -472,6 +479,7 @@ impl JobExecutor {
+             return Ok(());
+         }
+ 
++        let _one_at_a_time = self.conversation_service.hold_extra().await;
+         let Some(row) = self.get_conversation_row(conversation_id).await? else {
+             return Ok(());
+         };
+diff --git a/crates/aionui-cron/tests/service_integration.rs b/crates/aionui-cron/tests/service_integration.rs
+index 1908327d11c045479d949dde90210e9dcddfb4b6..9dde6b82fcc2833138576b68b943d9052a7daf88 100644
+--- a/crates/aionui-cron/tests/service_integration.rs
++++ b/crates/aionui-cron/tests/service_integration.rs
+@@ -3721,3 +3721,53 @@ async fn a_job_made_or_edited_leaves_a_team_members_saved_mode_alone() {
+         assert_eq!(bound["cron_job_id"], made.job_id, "{case}");
+     }
+ }
++
++/// core-0047: a job is tied to a chat, and untied, in what is stored then. A mode saved meanwhile stays.
++#[tokio::test]
++async fn tying_a_job_to_a_chat_leaves_a_mode_saved_meanwhile_alone() {
++    let (svc, _, _, conv_repo, conv_service) = setup_with_conv_runtime().await;
++    let mut request = make_create_req("Job", every_60s());
++    request.conversation_id = "conv_1".into();
++    request.execution_mode = Some("existing".into());
++    let stored = |mode: &str, job: Option<&str>| {
++        let mut extra = serde_json::json!({ "session_mode": mode });
++        if let Some(job) = job {
++            extra["cron_job_id"] = job.into();
++            extra["cronJobId"] = job.into();
++        }
++        extra
++    };
++    let now = || -> serde_json::Value {
++        serde_json::from_str(&conv_repo.rows.lock().unwrap().get("conv_1").unwrap().extra).unwrap()
++    };
++    let svc = Arc::new(svc);
++
++    conv_repo.set_conversation_extra("conv_1", stored("yolo", None));
++    let held = conv_service.hold_extra().await;
++    let adding = tokio::spawn({
++        let svc = svc.clone();
++        async move { svc.add_job("u1", request).await }
++    });
++    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
++    assert!(!adding.is_finished(), "it waits");
++    conv_repo.set_conversation_extra("conv_1", stored("default", None));
++    drop(held);
++    let job = adding.await.unwrap().unwrap().id;
++    assert_eq!(now()["session_mode"], "default");
++    assert_eq!(now()["cron_job_id"], job);
++
++    conv_repo.set_conversation_extra("conv_1", stored("yolo", Some(&job)));
++    let held = conv_service.hold_extra().await;
++    let untying = tokio::spawn({
++        let (svc, job) = (svc.clone(), job.clone());
++        let other_chat = serde_json::from_value(serde_json::json!({ "execution_mode": "new_conversation" })).unwrap();
++        async move { svc.update_job("u1", &job, other_chat).await }
++    });
++    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
++    assert!(!untying.is_finished(), "it waits");
++    conv_repo.set_conversation_extra("conv_1", stored("default", Some(&job)));
++    drop(held);
++    untying.await.unwrap().unwrap();
++    assert_eq!(now()["session_mode"], "default");
++    assert!(now()["cron_job_id"].is_null(), "{}", now());
++}
+diff --git a/crates/aionui-team/src/provisioning.rs b/crates/aionui-team/src/provisioning.rs
+index fe87b2460792dc58dc02a610ce0553d4c255cbc7..a7b488b5054e5c3bd7eb75da00c42a74148c81eb 100644
+--- a/crates/aionui-team/src/provisioning.rs
++++ b/crates/aionui-team/src/provisioning.rs
+@@ -173,6 +173,11 @@ pub trait TeamConversationProvisioningPort: Send + Sync {
+         Ok(None)
+     }
+ 
++    /// AionDX core-0047: before the conversation loses its team marks: it goes on in the mode it has in the team.
++    async fn keep_mode_without_team(&self, _user_id: &str, _conversation_id: &str) -> Result<(), TeamError> {
++        Ok(())
++    }
++
+     /// AionDX core-0042: the stored mode by which AionDX's Claude stream proxy decides whether to approve for the user. None when that
+     /// can't be told.
+     async fn stream_proxy_mode(&self, _user_id: &str, _conversation_id: &str) -> Result<Option<String>, TeamError> {
+diff --git a/crates/aionui-team/src/service.rs b/crates/aionui-team/src/service.rs
+index b921112f927769af0cedc3644045be6833f8b175..511344dde9c3dfc4209e53c67605ee4c8ffb28ab 100644
+--- a/crates/aionui-team/src/service.rs
++++ b/crates/aionui-team/src/service.rs
+@@ -1068,6 +1068,9 @@ impl TeamSessionService {
+                     .await?;
+                 continue;
+             }
++            self.conversation_port
++                .keep_mode_without_team(user_id, &agent.conversation_id)
++                .await?;
+             self.conversation_port
+                 .patch_runtime_config(
+                     &agent.conversation_id,
+@@ -4248,7 +4251,15 @@ mod tests {
+         assert_eq!(out.members[0].conversation_id, lead_conv);
+         let extra = conv_repo.get_extra(&lead_conv).expect("the conversation is kept");
+         assert!(extra["teamId"].is_null(), "the team marker is gone: {extra}");
+-        assert!(svc.get_team("user-test", &created.id).await.is_err(), "the team row is gone");
++        assert_eq!(
++            extra["mode_kept_in"],
++            created.id.as_str(),
++            "its mode was kept while it still had the marker"
++        );
++        assert!(
++            svc.get_team("user-test", &created.id).await.is_err(),
++            "the team row is gone"
++        );
+ 
+         let other = svc
+             .create_team_from_conversation(
+diff --git a/crates/aionui-team/src/service/spawn_support.rs b/crates/aionui-team/src/service/spawn_support.rs
+index d23c8989bcf87d8dd2bb73685b5da9a4338977b8..3b52a888c95e86cc4f31aad5fc88a30d19c4e595 100644
+--- a/crates/aionui-team/src/service/spawn_support.rs
++++ b/crates/aionui-team/src/service/spawn_support.rs
+@@ -1,5 +1,5 @@
+ use super::*;
+-use aionui_common::AgentType;
++use aionui_common::{AgentType, mode_freedom};
+ use aionui_db::models::AgentMetadataRow;
+ use aionui_db::{IAgentMetadataRepository, resolve_agent_binding_from_rows};
+ use std::sync::Arc;
+@@ -88,23 +88,6 @@ pub(crate) fn team_mode_for_aionrs(mode: &str) -> &'static str {
+     }
+ }
+ 
+-/// AionDX core-0047: how much a mode lets an agent do unasked: 0 asks, 1 edits files, 2 never asks. The team's mode can be any backend's
+-/// word. `None` when that can't be told.
+-fn freedom(mode: &str) -> Option<u8> {
+-    match mode.trim() {
+-        "default" | "plan" | "read-only" | ":read-only" => Some(0),
+-        "auto" | ":workspace" | "auto_edit" | "acceptEdits" | "accept-edits" | "autoEdit" => Some(1),
+-        "yolo"
+-        | "yoloNoSandbox"
+-        | "bypassPermissions"
+-        | "agent-full-access"
+-        | "full-access"
+-        | ":danger-full-access"
+-        | "full_auto" => Some(2),
+-        _ => None,
+-    }
+-}
+-
+ /// AionDX core-0047: the mode for a chat that comes back into its team or gets one: of its own last mode and the team's, the stricter
+ /// one, in the team's word if that's the team's. The chat's own if they are alike. A mode that can't be placed counts as full-auto when
+ /// it's the chat's own. When it's the team's, the chat gets it unless its own is known to ask: the other members work in it too.
+@@ -116,7 +99,7 @@ pub(crate) fn stricter_mode<'a>(backend: &str, own: Option<&'a str>, team: Optio
+         _ => mode,
+     });
+     match (own, team) {
+-        (Some(own), Some(team)) if freedom(own).unwrap_or(2) > freedom(team).unwrap_or(0) => Some(team),
++        (Some(own), Some(team)) if mode_freedom(own).unwrap_or(2) > mode_freedom(team).unwrap_or(0) => Some(team),
+         (Some(own), _) => Some(own),
+         (None, team) => team,
+     }
+diff --git a/crates/aionui-team/src/test_utils.rs b/crates/aionui-team/src/test_utils.rs
+index e4771e552553521a53e072aa511ab9920e242f87..837cc40b88e2cafb0077f3b6757da58e122f9aca 100644
+--- a/crates/aionui-team/src/test_utils.rs
++++ b/crates/aionui-team/src/test_utils.rs
+@@ -934,6 +934,13 @@ pub(crate) mod workspace_harness {
+ 
+     #[async_trait]
+     impl TeamConversationProvisioningPort for FakeConversationPorts {
++        /// Notes the team the chat still belongs to at that moment.
++        async fn keep_mode_without_team(&self, _user_id: &str, conversation_id: &str) -> Result<(), TeamError> {
++            let extra = self.repo.get_extra(conversation_id).unwrap();
++            let note = serde_json::json!({ "mode_kept_in": extra["teamId"] });
++            self.patch_runtime_config(conversation_id, note).await
++        }
++
+         async fn was_hosted(&self, _conversation_id: &str) -> Result<bool, TeamError> {
+             Ok(false)
+         }

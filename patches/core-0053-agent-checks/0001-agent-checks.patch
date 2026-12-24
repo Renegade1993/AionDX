@@ -1,0 +1,490 @@
+diff --git a/crates/aionui-ai-agent/src/registry.rs b/crates/aionui-ai-agent/src/registry.rs
+index 1d3d70d22b4c0d4e425b466b45b734fc397e0f51..527cf1e595787df66950a8f5890b8e2a90a3049e 100644
+--- a/crates/aionui-ai-agent/src/registry.rs
++++ b/crates/aionui-ai-agent/src/registry.rs
+@@ -267,6 +267,16 @@ impl AgentRegistry {
+     /// perform handshakes, fetch models, or overwrite persisted health-check
+     /// snapshots. User-facing health checks stay explicit.
+     pub async fn hydrate(&self) -> Result<(), AgentError> {
++        self.load(true).await
++    }
++
++    /// AionDX core-0053: the same without running anything: a command that is found counts as available, whatever its version check would
++    /// say. For tests of the app, which would otherwise start the agents installed on the PC they run on.
++    pub async fn hydrate_without_running(&self) -> Result<(), AgentError> {
++        self.load(false).await
++    }
++
++    async fn load(&self, run_version_checks: bool) -> Result<(), AgentError> {
+         let rows = self
+             .repo
+             .list_all()
+@@ -277,7 +287,14 @@ impl AgentRegistry {
+             .into_iter()
+             .filter_map(|row| decode_row(row, AvailabilityProjection::Probe))
+             .collect();
+-        let validated = validate_cli_candidates(candidates, self.probe_policy).await;
++        let validated = if run_version_checks {
++            validate_cli_candidates(candidates, self.probe_policy).await
++        } else {
++            candidates
++                .into_iter()
++                .map(|(meta, reason)| (meta, reason, InlineProbeOutcome::NotProbed))
++                .collect()
++        };
+ 
+         let mut map = HashMap::with_capacity(validated.len());
+         let mut reasons = HashMap::new();
+diff --git a/crates/aionui-ai-agent/src/registry_tests.rs b/crates/aionui-ai-agent/src/registry_tests.rs
+index 573ecf1957df03bcf7c865a6057ec2a3f7eb9ddf..961e91bc7c9aa024169c5fd4588f3007db286fc7 100644
+--- a/crates/aionui-ai-agent/src/registry_tests.rs
++++ b/crates/aionui-ai-agent/src/registry_tests.rs
+@@ -503,7 +503,6 @@ async fn management_rows_include_aionrs_builtin_mode_catalog() {
+ 
+ // ---- #675: adaptive slow-probe pipeline ----
+ 
+-#[cfg(unix)]
+ fn upsert_script_agent_params<'a>(
+     id: &'a str,
+     name: &'a str,
+@@ -788,3 +787,44 @@ async fn background_recheck_marks_corrupted_install_offline() {
+             .is_some_and(|message| message.contains("native binary missing"))
+     );
+ }
++
++/// AionDX core-0053: the tests of the app load the list this way, so that they don't start what is installed on the PC they run on.
++#[tokio::test]
++async fn an_agent_is_available_without_being_run_when_only_the_list_is_loaded() {
++    let db = init_database_memory().await.unwrap();
++    let repo: Arc<dyn IAgentMetadataRepository> = Arc::new(SqliteAgentMetadataRepository::new(db.pool().clone()));
++    let temp = tempfile::tempdir().unwrap();
++    let marker = temp.path().join("it-ran");
++    let command = temp.path().join(if cfg!(windows) { "agent.cmd" } else { "agent" });
++    let text = if cfg!(windows) {
++        format!("@echo off\r\necho x> \"{}\"\r\necho 1.0.0\r\n", marker.display())
++    } else {
++        format!("#!/bin/sh\ntouch '{}'\necho 1.0.0\n", marker.display())
++    };
++    std::fs::write(&command, text).unwrap();
++    #[cfg(unix)]
++    {
++        use std::os::unix::fs::PermissionsExt;
++        std::fs::set_permissions(&command, std::fs::Permissions::from_mode(0o755)).unwrap();
++    }
++    let command = command.to_string_lossy().into_owned();
++    let source_info = serde_json::json!({ "binary_name": command }).to_string();
++    repo.upsert(&upsert_script_agent_params(
++        "only-listed",
++        "Only listed",
++        &command,
++        &source_info,
++    ))
++    .await
++    .unwrap();
++    let registry = AgentRegistry::new(repo);
++
++    registry.hydrate_without_running().await.unwrap();
++    assert!(registry.get("only-listed").await.unwrap().available);
++    assert_eq!(registry.pending_slow_probe_rechecks().await, Vec::<String>::new());
++    assert!(!marker.exists(), "loading the list ran the agent");
++
++    registry.hydrate().await.unwrap();
++    assert!(registry.get("only-listed").await.unwrap().available);
++    assert!(marker.exists(), "the search has to run it");
++}
+diff --git a/crates/aionui-app/src/main.rs b/crates/aionui-app/src/main.rs
+index 9083301ab3e3dabec0a315a49250c39e46e5d0e7..d4da4a71635088887bd1d5ebb0831d2af54e693e 100644
+--- a/crates/aionui-app/src/main.rs
++++ b/crates/aionui-app/src/main.rs
+@@ -162,7 +162,7 @@ async fn async_main(
+ 
+             let listener = commands::bind_http_listener(&mut env.config).await?;
+             let database = bootstrap::init_data_layer(&env.config).await?;
+-            let services = AppServices::from_config(database, &env.config).await.map_err(|error| {
++            let services = AppServices::start(database, &env.config).await.map_err(|error| {
+                 bootstrap::BootstrapError::new(
+                     bootstrap::BootstrapErrorCode::ServiceInitFailed,
+                     "services.init",
+diff --git a/crates/aionui-app/src/services.rs b/crates/aionui-app/src/services.rs
+index dffbe1f2f4a1cd18c1be2c8e78940649b4318209..748d734394f7cbb7ebaaa7a457da8d8ecc35a570 100644
+--- a/crates/aionui-app/src/services.rs
++++ b/crates/aionui-app/src/services.rs
+@@ -126,6 +126,11 @@ fn must_refuse_startup_on_unreadable_system_user(
+     is_new && !system_user_present && existing_row_present
+ }
+ 
++/// The program that agents call back: this one.
++fn own_binary() -> PathBuf {
++    std::env::current_exe().unwrap_or_else(|_| PathBuf::from("aioncore"))
++}
++
+ impl AppServices {
+     pub(crate) fn backend_binary_path(&self) -> Arc<PathBuf> {
+         self.backend_binary_path.clone()
+@@ -155,20 +160,34 @@ impl AppServices {
+         self
+     }
+ 
++    /// For the server itself: also asks each agent installed on this PC for its version (AionDX core-0053). `main` is the only caller.
++    pub async fn start(database: Database, config: &AppConfig) -> anyhow::Result<Self> {
++        Self::build(database, config, own_binary(), true).await
++    }
++
++    /// The same without starting any program, for tests. An agent whose command is found counts as available.
+     pub async fn from_config(database: Database, config: &AppConfig) -> anyhow::Result<Self> {
+-        let backend_binary_path = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("aioncore"));
+-        Self::from_config_with_backend_binary_path(database, config, backend_binary_path).await
++        Self::build(database, config, own_binary(), false).await
+     }
+ 
+     /// Construct application services with an explicitly resolved backend binary.
+     ///
+-    /// Runtime entry points should use [`Self::from_config`]. This variant lets
++    /// The server uses [`Self::start`]. This variant lets
+     /// integration tests run the real `aioncore` MCP/helper subcommands instead
+     /// of accidentally respawning the test harness returned by `current_exe()`.
+     pub async fn from_config_with_backend_binary_path(
+         database: Database,
+         config: &AppConfig,
+         backend_binary_path: PathBuf,
++    ) -> anyhow::Result<Self> {
++        Self::build(database, config, backend_binary_path, false).await
++    }
++
++    async fn build(
++        database: Database,
++        config: &AppConfig,
++        backend_binary_path: PathBuf,
++        ask_agents_for_versions: bool,
+     ) -> anyhow::Result<Self> {
+         // `dunce`, not `std::fs`: this path is embedded into agent-facing config
+         // files (e.g. antigravity's `.agents/hooks.json` command line, executed
+@@ -291,10 +310,12 @@ impl AppServices {
+         let agent_metadata_repo: Arc<dyn IAgentMetadataRepository> =
+             Arc::new(SqliteAgentMetadataRepository::new(database.pool().clone()));
+         let agent_registry = AgentRegistry::new(agent_metadata_repo);
+-        agent_registry
+-            .hydrate()
+-            .await
+-            .map_err(|e| anyhow::anyhow!("Failed to hydrate agent registry: {e}"))?;
++        let hydrated = if ask_agents_for_versions {
++            agent_registry.hydrate().await
++        } else {
++            agent_registry.hydrate_without_running().await
++        };
++        hydrated.map_err(|e| anyhow::anyhow!("Failed to hydrate agent registry: {e}"))?;
+         // Settle any slow version probes off the readiness path (#675):
+         // hydrate never waits beyond the inline budget per agent.
+         agent_registry.spawn_slow_probe_recheck();
+diff --git a/crates/aionui-app/tests/child_environment_e2e.rs b/crates/aionui-app/tests/child_environment_e2e.rs
+index 12b6ef4f890886c2a30ced9aae42c03368381ee0..81d3ecbf3ae052581ec78e6c58bf9a9b5d70dc45 100644
+--- a/crates/aionui-app/tests/child_environment_e2e.rs
++++ b/crates/aionui-app/tests/child_environment_e2e.rs
+@@ -567,6 +567,20 @@ async fn no_process_the_server_starts_finds_its_secrets_or_reads_files_unasked()
+     assert_eq!(secrets_in(&server.printed.lock().unwrap()), BTreeSet::new());
+ }
+ 
++/// AionDX core-0053: `AppServices::from_config` runs no agent, for the tests' sake. The server itself has to ask each one.
++#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++async fn the_server_asks_the_agents_it_finds_for_their_version() {
++    let place = Place::new();
++    for name in known_agents().await {
++        place.script(&place.dir("bin"), &name);
++    }
++    let mut server = Server::start(&place).await;
++    for agent in ["claude", "codex", "agy"] {
++        server.ran(&place, agent, None).await;
++    }
++    server.process.kill().await.unwrap();
++}
++
+ #[tokio::test]
+ async fn an_empty_bootstrap_secret_is_still_none() {
+     let place = Place::new();
+diff --git a/crates/aionui-runtime/Cargo.toml b/crates/aionui-runtime/Cargo.toml
+index 51bc583ca23dc6d029b250c85cd9cda4ef479f9e..02720361bf87abf0a52410370d7b9a859202a01d 100644
+--- a/crates/aionui-runtime/Cargo.toml
++++ b/crates/aionui-runtime/Cargo.toml
+@@ -13,7 +13,7 @@ fs2.workspace = true
+ serde = { workspace = true }
+ serde_json.workspace = true
+ tracing.workspace = true
+-tokio = { workspace = true, features = ["process", "io-util"] }
++tokio = { workspace = true, features = ["process", "io-util", "net"] }
+ semver.workspace = true
+ reqwest.workspace = true
+ zip.workspace = true
+diff --git a/crates/aionui-runtime/src/lib.rs b/crates/aionui-runtime/src/lib.rs
+index e6848d5ab60e322118f860c651b3a1a02251c798..571d6aa217dddb5bd5ce12ac34f81a6aaf7fafc0 100644
+--- a/crates/aionui-runtime/src/lib.rs
++++ b/crates/aionui-runtime/src/lib.rs
+@@ -9,6 +9,7 @@ mod hosted_env;
+ mod http_client;
+ pub mod managed_resources;
+ pub mod managed_resources_contract;
++mod output;
+ pub use managed_resources_contract::current_runtime_key;
+ pub mod node_runtime;
+ mod registry_npx_lock;
+diff --git a/crates/aionui-runtime/src/output.rs b/crates/aionui-runtime/src/output.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..d3c3bb21c6e0a0fe1caf323abf70dccf880972a1
+--- /dev/null
++++ b/crates/aionui-runtime/src/output.rs
+@@ -0,0 +1,89 @@
++//! AionDX core-0053: runs a child to its end and collects what it printed, without keeping anything when the caller stops waiting.
++//!
++//! On Windows, tokio reads a child's pipe with a blocking read on a thread of its pool (tokio 1.52.3, `process/windows.rs`,
++//! `ChildStdio`). A read that has begun can't be taken back: when a time limit drops the future, the thread waits on until the last
++//! program that holds the other end is gone. A program that stays for ever then costs a thread for ever, and the runtime can't
++//! shut down. Here the pipes are read with overlapped reads, which are cancelled when they are dropped.
++
++use std::io;
++use std::process::Output;
++
++use tokio::io::{AsyncRead, AsyncReadExt};
++use tokio::process::Child;
++
++use crate::spawn::kill_process_tree;
++
++/// A child that isn't through yet. Dropped, it ends together with everything it started: `kill_on_drop` alone ends only the child
++/// itself, which on Windows is often just the `cmd` round the program.
++struct Running(Option<Child>);
++
++impl Drop for Running {
++    fn drop(&mut self) {
++        let Some(mut child) = self.0.take() else { return };
++        // The caller doesn't wait for it. Without a runtime, or while one shuts down, `kill_on_drop` still ends the child.
++        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
++            runtime.spawn(async move {
++                if let Err(error) = kill_process_tree(&mut child).await {
++                    tracing::warn!(%error, "a command nobody waits for any more could not be ended");
++                }
++            });
++        }
++    }
++}
++
++/// The child's stdout and stderr have to be piped.
++pub(crate) async fn collect(child: Child) -> io::Result<Output> {
++    let mut running = Running(Some(child));
++    let child = running.0.as_mut().expect("set just above");
++    let stdout = child.stdout.take().map(reader).transpose()?;
++    let stderr = child.stderr.take().map(reader).transpose()?;
++    let (status, stdout, stderr) = tokio::try_join!(child.wait(), read_all(stdout), read_all(stderr))?;
++    running.0 = None;
++    Ok(Output { status, stdout, stderr })
++}
++
++async fn read_all(pipe: Option<impl AsyncRead + Unpin>) -> io::Result<Vec<u8>> {
++    let mut all = Vec::new();
++    if let Some(mut pipe) = pipe {
++        pipe.read_to_end(&mut all).await?;
++    }
++    Ok(all)
++}
++
++#[cfg(windows)]
++fn reader<P: IntoHandle>(pipe: P) -> io::Result<tokio::net::windows::named_pipe::NamedPipeServer> {
++    use std::os::windows::io::IntoRawHandle;
++
++    let handle = pipe.into_handle()?.into_raw_handle();
++    // SAFETY: the handle is owned, and nothing else uses it. It is this process's end of a pipe that the standard library opened as
++    // the server of a named pipe, for overlapped use.
++    unsafe { tokio::net::windows::named_pipe::NamedPipeServer::from_raw_handle(handle) }
++}
++
++#[cfg(windows)]
++trait IntoHandle {
++    fn into_handle(self) -> io::Result<std::os::windows::io::OwnedHandle>;
++}
++
++#[cfg(windows)]
++impl IntoHandle for tokio::process::ChildStdout {
++    fn into_handle(self) -> io::Result<std::os::windows::io::OwnedHandle> {
++        self.into_owned_handle()
++    }
++}
++
++#[cfg(windows)]
++impl IntoHandle for tokio::process::ChildStderr {
++    fn into_handle(self) -> io::Result<std::os::windows::io::OwnedHandle> {
++        self.into_owned_handle()
++    }
++}
++
++#[cfg(not(windows))]
++fn reader<P: AsyncRead + Unpin>(pipe: P) -> io::Result<P> {
++    Ok(pipe)
++}
++
++#[cfg(test)]
++#[path = "output_tests.rs"]
++mod tests;
+diff --git a/crates/aionui-runtime/src/output_tests.rs b/crates/aionui-runtime/src/output_tests.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..0e705866847edf594bdc9bab13b14f8c73a34239
+--- /dev/null
++++ b/crates/aionui-runtime/src/output_tests.rs
+@@ -0,0 +1,142 @@
++use std::path::{Path, PathBuf};
++use std::time::Duration;
++
++use crate::Builder;
++
++/// A script for this system: `cmd` on Windows, `sh` elsewhere.
++fn script(dir: &Path, name: &str, windows: &str, unix: &str) -> PathBuf {
++    let (file, text) = if cfg!(windows) {
++        (
++            format!("{name}.cmd"),
++            format!("@echo off\r\n{}\r\n", windows.replace('\n', "\r\n")),
++        )
++    } else {
++        (name.to_owned(), format!("{unix}\n"))
++    };
++    let path = dir.join(file);
++    std::fs::write(&path, text).unwrap();
++    path
++}
++
++fn command(path: &Path) -> Builder {
++    if cfg!(windows) {
++        return Builder::clean_cli(path);
++    }
++    let mut command = Builder::clean_cli("sh");
++    command.arg(path);
++    command
++}
++
++/// A program that the command left behind holds its pipes, so the output never ends. The runtime here has one thread for blocking
++/// work: a read that stayed on it would leave none.
++#[test]
++fn a_command_that_ran_out_of_time_keeps_no_thread() {
++    let dir = tempfile::tempdir().unwrap();
++    let leaves_one = script(dir.path(), "leaves", "start \"\" /b ping -n 15 127.0.0.1", "sleep 15 &");
++    let runtime = tokio::runtime::Builder::new_multi_thread()
++        .worker_threads(1)
++        .max_blocking_threads(1)
++        .enable_all()
++        .build()
++        .unwrap();
++    let (timed_out, free) = runtime.block_on(async {
++        let timed_out = tokio::time::timeout(Duration::from_secs(3), command(&leaves_one).output())
++            .await
++            .is_err();
++        let free = tokio::time::timeout(Duration::from_secs(4), tokio::task::spawn_blocking(|| ()))
++            .await
++            .is_ok();
++        (timed_out, free)
++    });
++    runtime.shutdown_background();
++    assert!(timed_out, "the program left behind should have held the output open");
++    assert!(free, "a read is still waiting on the only thread");
++}
++
++/// The command starts a second program, which would write a file after three seconds.
++#[tokio::test]
++async fn a_command_that_ran_out_of_time_ends_with_what_it_started() {
++    let dir = tempfile::tempdir().unwrap();
++    let (began, wrote) = (dir.path().join("began"), dir.path().join("wrote"));
++    let inner = script(
++        dir.path(),
++        "inner",
++        &format!(
++            "echo x> \"{}\"\nping -n 4 127.0.0.1 >nul\necho x> \"{}\"",
++            began.display(),
++            wrote.display()
++        ),
++        &format!(
++            "echo x > '{}'\nsleep 3\necho x > '{}'",
++            began.display(),
++            wrote.display()
++        ),
++    );
++    let outer = script(
++        dir.path(),
++        "outer",
++        &format!("cmd /d /c \"{}\"", inner.display()),
++        &format!("sh '{}'\ntrue", inner.display()),
++    );
++    {
++        let run = command(&outer).output();
++        tokio::pin!(run);
++        let begins = async {
++            while !began.exists() {
++                tokio::time::sleep(Duration::from_millis(20)).await;
++            }
++        };
++        tokio::select! {
++            done = &mut run => panic!("it was through before its time: {done:?}"),
++            _ = tokio::time::timeout(Duration::from_secs(20), begins) => {}
++        }
++    }
++    assert!(began.exists(), "the second program never began");
++    tokio::time::sleep(Duration::from_secs(5)).await;
++    assert!(!wrote.exists(), "the second program ran on");
++}
++
++#[tokio::test]
++async fn all_output_and_the_exit_code_arrive() {
++    let dir = tempfile::tempdir().unwrap();
++    let much = script(
++        dir.path(),
++        "much",
++        "for /l %%i in (1,1,3000) do (\necho out %%i 0123456789012345678901234567890123456789\necho err %%i 0123456789012345678901234567890123456789 1>&2\n)\nexit /b 7",
++        "i=1\nwhile [ $i -le 3000 ]; do echo \"out $i 0123456789012345678901234567890123456789\"; echo \"err $i 0123456789012345678901234567890123456789\" >&2; i=$((i+1)); done\nexit 7",
++    );
++    let output = command(&much).output().await.unwrap();
++    assert_eq!(output.status.code(), Some(7));
++    for (what, bytes) in [("out", &output.stdout), ("err", &output.stderr)] {
++        let text = String::from_utf8_lossy(bytes);
++        let lines: Vec<_> = text.lines().map(str::trim_end).collect();
++        assert_eq!(lines.len(), 3000, "{what}");
++        assert_eq!(lines[0], format!("{what} 1 0123456789012345678901234567890123456789"));
++        assert_eq!(
++            lines[2999],
++            format!("{what} 3000 0123456789012345678901234567890123456789")
++        );
++    }
++}
++
++/// The command itself is through at once; the program it started writes its line two seconds later.
++#[tokio::test]
++async fn output_is_whole_when_a_program_it_started_holds_the_pipe_longer() {
++    let dir = tempfile::tempdir().unwrap();
++    let late = script(
++        dir.path(),
++        "late",
++        "ping -n 3 127.0.0.1 >nul\necho late",
++        "sleep 2\necho late",
++    );
++    let first = script(
++        dir.path(),
++        "first",
++        &format!("start \"\" /b cmd /d /c \"{}\"\necho first", late.display()),
++        &format!("sh '{}' &\necho first", late.display()),
++    );
++    let output = command(&first).output().await.unwrap();
++    assert!(output.status.success());
++    let text = String::from_utf8_lossy(&output.stdout);
++    assert_eq!(text.lines().map(str::trim_end).collect::<Vec<_>>(), ["first", "late"]);
++}
+diff --git a/crates/aionui-runtime/src/spawn.rs b/crates/aionui-runtime/src/spawn.rs
+index 1c7a5c8808c599333dddd0956546af203c407dd3..cd782d54a3fc0f4dc120adfcad079637a6c5b49a 100644
+--- a/crates/aionui-runtime/src/spawn.rs
++++ b/crates/aionui-runtime/src/spawn.rs
+@@ -227,10 +227,11 @@ impl Builder {
+         self.inner.spawn()
+     }
+ 
+-    /// Run to completion and collect stdout/stderr.
++    /// Run to completion and collect stdout/stderr. If the caller stops waiting (a time limit), the command is ended with everything
++    /// it started, and nothing goes on waiting for its output.
+     pub async fn output(mut self) -> io::Result<std::process::Output> {
+-        self.last_env();
+-        self.inner.output().await
++        self.inner.stdout(Stdio::piped()).stderr(Stdio::piped());
++        crate::output::collect(self.spawn()?).await
+     }
+ 
+     /// AionDX core-0048: set last, so that it's there whatever the caller has cleared or set.

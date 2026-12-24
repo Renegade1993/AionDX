@@ -8,7 +8,7 @@
  *
  *   node patches\0007-loop-tool\test-loop-tool.js     exit 0 only if every check passes
  *
- * Hard 90 s deadline; every child process is killed on every exit path.
+ * Hard 5 min deadline (a busy PC needs more than the usual minute); every child process is killed on every exit path.
  */
 'use strict';
 
@@ -34,7 +34,7 @@ function finish(code, msg) {
   try { server && server.close(); } catch { /* closed */ }
   process.exit(code);
 }
-setTimeout(() => finish(2, 'DEADLINE: suite did not finish within 180 s'), 180000).unref();
+setTimeout(() => finish(2, 'DEADLINE: suite did not finish within 5 min'), 300000).unref();
 
 const results = [];
 const check = (name, ok, detail) => results.push({ name, ok: !!ok, detail: detail === undefined ? '' : String(detail).slice(0, 400) });
@@ -53,7 +53,9 @@ const teams = [{
     { slot_id: 'slotV', name: 'Viewer', role: 'teammate', conversation_id: 'convV', backend: 'devin' },
   ],
 }];
-const modes = {};   // a chat's permission mode (extra.session_mode), set by a check
+const modes = {};   // the mode a chat was made with (extra.current_mode_id and session_mode; an object: exactly those), set by a check
+let optsAnswer = 'ok';   // what the options routes answer: 'ok', 'fail', 'empty', 'no-mode' (an agent that offers no modes), 'started' (solo: it wasn't running)
+const answered = (list) => (optsAnswer === 'empty' ? [] : optsAnswer === 'no-mode' ? list.filter((o) => o.id !== 'mode') : list);
 const conversations = { convS: 'Solo chat', convL: 'Lead chat', convW: 'Worker chat', convV: 'Viewer chat', convG: 'Gemini chat', convN: 'No-compact chat' };
 const slash = {
   convS: ['compact', 'clear', 'context'], convL: ['compact'], convW: ['compact'], convV: [],
@@ -129,11 +131,12 @@ server = http.createServer((req, res) => {
       return reply(res, 200, { success: true, data: { id: 'team1', name: 'Team One', assistants: teams[0].assistants.map((a) => ({ ...a, assistant_name: a.name + ' agent', assistant_id: 'bare:' + a.slot_id, model: memberModels[a.slot_id] || 'default' })) } });
     }
     if (req.method === 'GET' && (m = url.pathname.match(/^\/api\/teams\/team1\/conversations\/([^/]+)\/config-options$/))) {
+      if (optsAnswer === 'fail') return reply(res, 500, { success: false, message: 'boom' });
       if (m[1] === 'convV' && !viewerStarted) return reply(res, 409, { success: false, error_code: 'TEAM_RUNTIME_NOT_READY', message: 'Team agent runtime is not ready' });
-      return reply(res, 200, { success: true, data: { config_options: [
+      return reply(res, 200, { success: true, data: { config_options: answered([
         { id: 'model', category: 'model', type: 'select', current_value: memberOpts.model, options: [{ value: 'default' }, { value: 'haiku', name: 'Haiku' }, { value: 'sonnet' }, { value: 'opus' }] },
         { id: 'mode', type: 'select', current_value: memberOpts.mode, options: [{ value: 'default' }, { value: 'acceptEdits' }, { value: 'bypassPermissions' }] },
-        { id: 'reasoning_effort', type: 'select', current_value: memberOpts.effort, options: [{ value: 'low' }, { value: 'medium' }, { value: 'high' }] }] } });
+        { id: 'reasoning_effort', type: 'select', current_value: memberOpts.effort, options: [{ value: 'low' }, { value: 'medium' }, { value: 'high' }] }]) } });
     }
     if (req.method === 'PUT' && (m = url.pathname.match(/^\/api\/teams\/team1\/conversations\/([^/]+)\/config-options\/([^/]+)$/))) {
       if (m[2] === 'mode') memberOpts.mode = entry.body.value; else if (m[2] === 'model') memberOpts.model = entry.body.value; else memberOpts.effort = entry.body.value;
@@ -142,10 +145,11 @@ server = http.createServer((req, res) => {
     if (req.method === 'POST' && url.pathname === '/api/teams/team1/agents/slotV/attach') { viewerStarted = true; return reply(res, 200, { success: true }); }
     if (req.method === 'POST' && url.pathname === '/api/conversations/convS/runtime/ensure') {
       soloOpts.ensured++;
-      return reply(res, 200, { success: true, data: { recovered: false, runtime: { has_task: true }, config_options: [
+      if (optsAnswer === 'fail') return reply(res, 500, { success: false, message: 'boom' });
+      return reply(res, 200, { success: true, data: { recovered: optsAnswer === 'started', runtime: { has_task: true }, config_options: answered([
         { id: 'model', category: 'model', type: 'select', current_value: soloOpts.model, options: [{ value: 'default', name: 'Default' }, { value: 'opus', name: 'Opus' }, { value: 'sonnet', name: 'Sonnet' }] },
         { id: 'effort', category: 'thought_level', type: 'select', current_value: soloOpts.thought_level, options: [{ value: 'low' }, { value: 'high' }, { value: 'xhigh' }] },
-        { id: 'mode', category: 'mode', type: 'select', current_value: soloOpts.mode, options: [{ value: 'default' }, { value: 'plan' }] }] } });
+        { id: 'mode', category: 'mode', type: 'select', current_value: soloOpts.mode, options: [{ value: 'default' }, { value: 'plan' }] }]) } });
     }
     if (req.method === 'PUT' && (m = url.pathname.match(/^\/api\/conversations\/convS\/config-options\/([^/]+)$/))) {
       if (m[1] === 'model') soloOpts.model = entry.body.value; else if (m[1] === 'effort') soloOpts.thought_level = entry.body.value; else soloOpts.mode = entry.body.value;
@@ -217,7 +221,7 @@ server = http.createServer((req, res) => {
       // The solo chat was started with aiondx-loop, and (as AionDX's AionCore build keeps it) its agent reported it connected.
       const more = m[1] === 'convS' ? { extra: { mcp_server_ids: ['mcp-1'], mcp_servers: [{ id: 'mcp-1', name: 'aiondx-loop' }] },
         runtime: { mcp_servers: [{ name: 'aiondx-loop', status: 'connected' }] } } : {};
-      if (modes[m[1]]) more.extra = Object.assign({}, more.extra || {}, { session_mode: modes[m[1]] });
+      if (modes[m[1]]) more.extra = Object.assign({}, more.extra || {}, typeof modes[m[1]] === 'object' ? modes[m[1]] : { current_mode_id: modes[m[1]], session_mode: modes[m[1]] });
       return conversations[m[1]] ? reply(res, 200, { success: true, data: { id: m[1], name: conversations[m[1]], status: 'finished', ...more } })
                                  : reply(res, 404, { success: false, message: 'not found' });
     }
@@ -1130,6 +1134,8 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     const live = path.join(projRoot, '.claude', 'skills', 'build');
     fs.rmSync(path.join(projRoot, '.claude', 'skills-pending'), { recursive: true, force: true });
     modes.convW = 'bypassPermissions';
+    const modeBefore = [memberOpts.mode, soloOpts.mode];
+    memberOpts.mode = 'bypassPermissions';
     pr = await run(CLI, ['skills', 'propose', 'build', '--from', draft], penv('convW'));
     check('auto, a chat in bypassPermissions: the change goes straight in, the old version kept in skills-history', pr.status === 0 && /^Your change to build is in place in /.test(pr.stdout) &&
       fs.readFileSync(path.join(live, 'SKILL.md'), 'utf8').endsWith('new') && fs.existsSync(path.join(live, 'scripts', 'b.ps1')) && !fs.existsSync(path.join(projRoot, '.claude', 'skills-pending', 'build')) &&
@@ -1145,11 +1151,39 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
         pr.status === 1 && /--from is the live skill itself .*Nothing was changed\./.test(pr.stdout + pr.stderr) && fs.readFileSync(path.join(live, 'SKILL.md'), 'utf8') === liveBefore &&
         fs.readdirSync(histDir).length === histBefore, pr.stdout + pr.stderr);
     }
+    // December 22nd, 2026: the running agent's mode counts, not the one the chat was made with (a switch in the picker leaves extra as it was)
+    {
+      const YOLO = 'bypassPermissions';
+      const reviewed = async (conv, liveMode, made, answer) => {
+        if (conv === 'convW') memberOpts.mode = liveMode; else soloOpts.mode = liveMode;
+        if (made) modes[conv] = made; else delete modes[conv];
+        optsAnswer = answer || 'ok';
+        const p = await run(CLI, ['skills', 'propose', 'modecheck', '--from', path.join(draft, 'SKILL.md'), '--project', 'atlas'], penv(conv));
+        optsAnswer = 'ok';
+        for (const d of ['skills', 'skills-pending', 'skills-history']) fs.rmSync(path.join(projRoot, '.claude', d, 'modecheck'), { recursive: true, force: true });
+        return p.status !== 0 ? 'failed: ' + p.stdout + p.stderr : /is waiting for the user's approval/.test(p.stdout) ? 'review' : /is in place in/.test(p.stdout) ? 'in place' : p.stdout;
+      };
+      for (const [conv, who] of [['convW', 'a team member'], ['convS', 'a solo chat']]) {
+        const is = async (what, want, ...a) => { const got = await reviewed(conv, ...a); check('auto, ' + who + ': ' + what, got === want, got); };
+        await is('made in bypass, switched to default: review', 'review', 'default', YOLO);
+        await is('made in default, switched to bypass: put in place', 'in place', YOLO, 'default');
+        await is('the route fails: review', 'review', YOLO, YOLO, 'fail');
+        await is('the route answers without any options: review', 'review', YOLO, YOLO, 'empty');
+        await is('an agent that offers no modes, made in bypass: put in place', 'in place', YOLO, YOLO, 'no-mode');
+        await is('an agent that offers no modes, one of the two places says default: review', 'review', YOLO, { current_mode_id: YOLO, session_mode: 'default' }, 'no-mode');
+        await is('a mode option without a current value: review', 'review', null, YOLO);
+        await is('an agent that offers no modes, only the start mode stored: review', 'review', YOLO, { current_mode_id: YOLO }, 'no-mode');
+        await is('an agent that offers no modes, only the team mode stored: review', 'review', YOLO, { session_mode: YOLO }, 'no-mode');
+        await is('an agent that offers no modes, nothing stored: review', 'review', YOLO, null, 'no-mode');
+        if (conv === 'convS') await is('its agent was not running: review', 'review', YOLO, YOLO, 'started');
+      }
+      delete modes.convS; modes.convW = memberOpts.mode = YOLO; soloOpts.mode = modeBefore[1]; soloOpts.ensured = 0;
+    }
     fs.writeFileSync(path.join(pd, 'aiondx-skills.json'), JSON.stringify({ review: 'always' }));
     pr = await run(CLI, ['skills', 'propose', 'build', '--from', draft], penv('convW'));
     check('always: even a bypassPermissions chat\'s change waits for approval', pr.status === 0 && /waiting for the user's approval/.test(pr.stdout) && fs.existsSync(path.join(projRoot, '.claude', 'skills-pending', 'build', 'SKILL.md')), pr.stdout);
     fs.rmSync(path.join(projRoot, '.claude', 'skills-pending'), { recursive: true, force: true });
-    delete modes.convW;
+    delete modes.convW; memberOpts.mode = modeBefore[0];
     fs.writeFileSync(path.join(pd, 'aiondx-skills.json'), JSON.stringify({ review: 'off' }));
     pr = await run(CLI, ['skills', 'propose', 'lint', '--from', path.join(draft, 'SKILL.md')], penv('convW'));
     check('off: a chat that asks before acting still has its new skill put in place, no approval', pr.status === 0 && /^Your new skill lint is in place/.test(pr.stdout) && fs.existsSync(path.join(projRoot, '.claude', 'skills', 'lint', 'SKILL.md')), pr.stdout);

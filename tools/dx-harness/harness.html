@@ -308,14 +308,16 @@
       window.__calls.push({ method: method, path: path, url: String(url), body: body });
       if (path === '/api/settings/client' && !noStore) {
         if (method === 'PUT') {
-          Object.keys(body || {}).forEach(function (k) { if (body[k] === null) delete store[k]; else store[k] = body[k]; });
-          return json(200, { success: true });
+          var put = function () { Object.keys(body || {}).forEach(function (k) { if (body[k] === null) delete store[k]; else store[k] = body[k]; }); return json(200, { success: true }); };
+          var slow = window.__stub.settingsSlowPut;   // written and answered so many ms later
+          return slow ? new Promise(function (r) { setTimeout(function () { r(put()); }, slow); }) : put();
         }
         var km = /[?&]keys=([^&]*)/.exec(String(url));
         var keys = km ? decodeURIComponent(km[1]).split(',') : Object.keys(store);
         var out = {};
         keys.forEach(function (k) { if (k in store) out[k] = store[k]; });
-        return json(200, { success: true, data: out });
+        var read = json(200, { success: true, data: out }), late = window.__stub.settingsLate;   // late: what was read now, answered so many ms later
+        return late ? new Promise(function (r) { setTimeout(function () { r(read); }, late); }) : read;
       }
       var m;
       if (method === 'POST' && (m = path.match(/^\/api\/conversations\/([^/]+)\/messages$/)) && body) recordSent(m[1], body.content);
