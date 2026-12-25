@@ -179,11 +179,48 @@ function boxNames(text) {
   return names.map((n) => n[0]);
 }
 
-/** Says at the bottom of a box how much of its text is below, until its end has been in view. Runs in the page. */
+/**
+ * Says at the bottom of a box how much of its text is below, until its end has been in view. The boxes of a card share the height the chat
+ * has, so that the beginning of each and the buttons are in view together. Where that can't be, a line at the buttons says so. Runs in the page.
+ */
 function moreLines(names) {
-  const boxes = names.map((n) => document.getElementsByClassName(n)), known = new WeakMap(), NOTE = 'data-aiondx-more';
+  const boxes = names.map((n) => document.getElementsByClassName(n)), known = new WeakMap(), NOTE = 'data-aiondx-more', UP = 'data-aiondx-up';
+  const STRIP = 17, LINE = 22, UNDER = 48, LEAST = 64, hash = names[0].split('_')[2];   // pixels: the note, the line at the buttons, the free place under a card, the smallest box
   let asked = false;
   const below = (e) => e.scrollHeight - e.scrollTop - e.clientHeight;
+  /** Each box gets what it needs or an equal part of what is there, the short ones first. */
+  const share = ({ card, list, field, parts }) => {
+    const most = Math.max(LEAST, Math.min(innerHeight * 0.3, 320)), rest = parts.slice(1);
+    let room = list.clientHeight - UNDER - card.offsetHeight + (field.hasAttribute(UP) ? LINE : 0) + rest.reduce((n, e) => n + e.offsetHeight, 0), left = rest.length, spare = 16;   // the card's own edge may go before a last line does
+    for (const [e, needs] of rest.map((e) => [e, e.scrollHeight - (e.hasAttribute(NOTE) ? STRIP : 0)]).sort((a, b) => a[1] - b[1])) {
+      const own = e.classList.contains(names[2]) ? STRIP : 0;   // a detail's note has a place of its own
+      const gets = Math.max(LEAST, Math.min(Math.floor(room / left--), most + own)), whole = needs <= Math.min(gets + spare, most);
+      if (whole) spare -= Math.max(0, needs - gets);
+      room -= whole ? needs : gets;
+      const high = (whole ? Math.max(needs, LEAST) : gets - own) + 'px';
+      if (e.style.getPropertyValue('--aiondx-high') !== high) e.style.setProperty('--aiondx-high', high);
+    }
+  };
+  const all = () => {
+    if (boxes.every((l) => !l.length)) return;
+    const cards = [];
+    for (const field of document.querySelectorAll('[class*="_optionsFieldset_' + hash + '_"]')) {
+      const card = field.closest('[class*="_card_' + hash + '_"]'), list = card && card.closest('[data-testid="message-list-scroller"]');
+      if (!list || !card.clientHeight) continue;
+      if (!known.has(list)) { known.set(list, {}); sizes.observe(list); }
+      cards.push({ card, list, field, end: below(list) <= 2, parts: [...card.querySelectorAll(names.slice(0, 3).map((n) => '.' + n).join())] });
+    }
+    // a chat that shows its end goes on showing it when something grows here
+    const stay = () => { for (const { list, end } of cards) if (end && below(list) > 2) list.scrollTop = list.scrollHeight; };
+    cards.forEach(share);
+    for (const l of boxes) for (const e of l) look(e);
+    stay();
+    for (const { list, field, parts } of cards) {   // at the end of the chat all of it stands lower once the line is gone
+      const top = list.getBoundingClientRect().top - (field.hasAttribute(UP) && below(list) <= 2 ? LINE : 0);
+      field.toggleAttribute(UP, parts.some((e) => e.getBoundingClientRect().top < top - 1));
+    }
+    stay();
+  };
   const look = (e) => {
     if (!e.clientHeight) return;   // not laid out
     let k = known.get(e);
@@ -197,10 +234,12 @@ function moreLines(names) {
     const says = n + (n === 1 ? ' more line' : ' more lines') + ', scroll to read';
     if (e.getAttribute(NOTE) !== says) e.setAttribute(NOTE, says);
   };
-  const soon = () => { if (!asked) { asked = true; requestAnimationFrame(() => { asked = false; for (const list of boxes) for (const e of list) look(e); }); } };
+  const soon = () => { if (!asked) { asked = true; requestAnimationFrame(() => { asked = false; all(); }); } };
   const sizes = new ResizeObserver(soon);
   new MutationObserver(soon).observe(document.documentElement, { childList: true, subtree: true, characterData: true });
-  document.addEventListener('scroll', (ev) => { if (known.has(ev.target)) look(ev.target); }, { capture: true, passive: true });
+  // a box, or the chat itself
+  document.addEventListener('scroll', (ev) => { if (!known.has(ev.target)) return; if (known.get(ev.target).text === undefined) soon(); else look(ev.target); }, { capture: true, passive: true });
+  addEventListener('resize', soon);
   soon();
 }
 
@@ -242,7 +281,10 @@ function standStill() {
 function patchStyle(css) {
   if (css.includes(STYLE_DONE)) return css;
   const [title, description, detail, option] = boxNames(css).map((n) => '.' + n), all = [title, description, detail, option];
-  return css + '\n' + STYLE_DONE + title + ',' + description + '{white-space:pre-wrap;overflow:auto}' + title + '{max-height:102px}' + description + '{max-height:min(30vh,320px)}' + option + '{max-height:58px;overflow:auto}'
+  return css + '\n' + STYLE_DONE + title + ',' + description + '{white-space:pre-wrap;overflow:auto}' + title + '{max-height:102px}' + description + '{max-height:var(--aiondx-high,min(30vh,320px))}' + option + '{max-height:58px;overflow:auto}'
+    // a detail gets as high as a description, so a small change can be seen whole; its note about what is below has 17 pixels of its own and covers no line
+    + detail + '{max-height:var(--aiondx-high,min(30vh,320px))}' + detail + '[data-aiondx-more]{max-height:calc(var(--aiondx-high,min(30vh,320px)) + 17px)}'
+    + '[data-aiondx-up]::before{content:"The beginning of this question is further up. Scroll up to read it.";display:block;height:22px;overflow:hidden;font:600 12px/16px var(--font-sans,system-ui,sans-serif);color:var(--color-text-1)}'
     // three times the name: stronger than the app's own rule for a hovered box in the dark theme
     + all.map((n) => n + n + n + '::-webkit-scrollbar-thumb').join() + '{background:rgba(127,127,127,.6)}'
     + all.map((n) => n + '[data-aiondx-more]::after').join() + '{content:attr(data-aiondx-more);display:block;position:sticky;bottom:0;padding-top:1px;font:600 11px/16px var(--font-sans,system-ui,sans-serif);'

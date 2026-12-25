@@ -21,7 +21,7 @@
 # until the next build, for tools\smoke-standalone.js. Research: ! LLM Files\Research\
 # 2026-09-26_installer-and-breadcrumbs.md.
 param(
-  [string]$Version = '0.28.19',
+  [string]$Version = '0.28.20',
   [string]$AionUiDir = 'C:\Program Files\AionUi',
   # Ship AionDX's own AionCore build (vendor\aioncore) in place of the stock binary. Off unless given: a patched
   # AionCore goes to another PC only after it has passed its tests here (September 26th).

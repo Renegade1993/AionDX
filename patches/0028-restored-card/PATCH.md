@@ -25,8 +25,16 @@ is written.
 
 **What goes on below says so.** Title and description keep their line breaks; stock joins all lines into one, so a question about several
 commands reads like a single one. Long lines wrap, and a long text scrolls in its own place: the title from about 100 pixels on, the
-description from 320 pixels or 30% of the window's height, whichever is less, and each detail as before. As long as the end of a box hasn't
-been in view, a line at its bottom says how much is left: "12 more lines, scroll to read". The scrollbar can be seen without the pointer.
+description and each detail from 320 pixels or 30% of the window's height on, whichever is less. So the path, the old and the new text of a
+small change are in view together, and a new file's first lines. As long as the end of a box hasn't been in view, a line at its bottom says
+how much is left: "12 more lines, scroll to read". On a detail this line has a place of its own below the text. The scrollbar can be seen
+without the pointer.
+
+**The beginning and the buttons stay together.** The boxes of a card share the height the chat has: a short one gets what it needs, the long
+ones equal parts of the rest, 64 pixels at least. So a card arrives with its title, the beginning of each box and the buttons in view. Where
+the chat is too low for that, as with two long texts in a window 600 pixels high, a line above the buttons says: "The beginning of this
+question is further up. Scroll up to read it." It goes when the beginning is in view. A chat that shows its end goes on showing it when a
+card's boxes change. While no question is open, none of this looks at the page.
 
 **Each question has its own row.** Stock finds a card's row by the message id, which all rows of a turn share. So the card took the place of the
 tool it asks about, and a second question the place of the first one, which stayed open unseen. Now it goes by the id of the request.
@@ -43,11 +51,15 @@ in it. A question without `raw_input` from an older core keeps `command_type` as
 
 ## Verify
 
-`node patches/0028-restored-card/test-page.js <stock asar extraction>`: 109 checks in two to three minutes, in the real page in headless Edge, with
-0027 applied as well. `--part 1`, `2` and `3` run it in thirds, which can go side by side.
+`node patches/0028-restored-card/test-page.js <stock asar extraction>`: 228 checks in about eight minutes, in the real page in headless Edge, with
+0027 applied as well. `--part 1` to `4` run parts of it, which can go side by side.
 26 kinds of question are drawn as the first card and as the restored one, compared as text and as markup, and every field of each input has
 to be on both. Then one turn with a tool, two questions about tools and one of the agent's own: all four rows have to stay. The rest is about
 answers from elsewhere, a change that is updated while its card is open, an answer the core refuses, the click that comes too early, "always", and long texts in the light and the dark theme.
+Part 4 looks at what can be seen without scrolling, for changes, files, commands and questions of Claude, ChatGPT and Aion CLI: in a window of
+1200 x 800, in one of 800 x 600 and in a team's column, also with three cards at once, whose buttons all have to be within reach. Cards with one to four long boxes have to arrive with every
+beginning and the buttons in view, or with the line that says where the beginning is; where there is room, the line is no excuse. Three long
+boxes have to stay still while text comes in below them and while the window gets lower, and without a question the script must not run.
 With `--stock` the checks fail. With `--stock-style`, which leaves only the style sheet as it was, those about long texts fail.
 
 A PC with this patch and a core without core-0051, or the other way round, shows what each of them can.

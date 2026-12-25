@@ -5040,15 +5040,17 @@ async function pageTarget() {
           hows: [...c.querySelectorAll('.aiondx-whatsnew-how')].map((e) => e.textContent) }; })()`);
       await load('theme=light');
       await sleep(2600);
-      check(sc, 'a brand-new install (nothing saved yet) shows no card, and marks this release seen', !(await card()) && (await js(`localStorage.getItem('aionui.dx.whatsnew.seen')`)) === '0.28.19');
+      check(sc, 'a brand-new install (nothing saved yet) shows no card, and marks this release seen', !(await card()) && (await js(`localStorage.getItem('aionui.dx.whatsnew.seen')`)) === '0.28.20');
       await js(`(() => { localStorage.removeItem('aionui.dx.whatsnew.seen'); localStorage.setItem('aionui.dx.someSetting', '1'); return 0; })()`);
       await load('theme=light&keepls=1');
       await sleep(2600);
       const c18 = await card();
-      const NEW2819 = ['Undo after moving a chat', 'Your own PCs'];
+      const NEW2820 = ['The card on which you allow a change'];
+      const NEW2819 = NEW2820.concat(['Undo after moving a chat', 'Your own PCs']);
       const NEW2818 = NEW2819.concat(['The Remote label on a team page']);
-      check(sc, 'the update card of 0.28.19 says what is right now', c18 && c18.title === 'New in AionDX 0.28.19' && JSON.stringify(c18.names) === JSON.stringify(NEW2819) && c18.hows[0].length > 20, JSON.stringify(c18));
+      check(sc, 'the update card of 0.28.20 says what is right now', c18 && c18.title === 'New in AionDX 0.28.20' && JSON.stringify(c18.names) === JSON.stringify(NEW2820) && c18.hows[0].length > 20, JSON.stringify(c18));
       await clogShot('0.28.18', 'The Remote label on a team page', '[data-testid="aiondx-whatsnew"]');
+      await clogShot('0.28.20', 'The card on which you allow a change', '[data-testid="aiondx-whatsnew"]');
       await clogShot('0.28.19', 'Your own PCs', '[data-testid="aiondx-whatsnew"]');
       await clogShot('0.28.19', 'Undo after moving a chat', '[data-testid="aiondx-whatsnew"]');
       await js(`(() => { localStorage.setItem('aionui.dx.whatsnew.seen', '0.28.16'); return 0; })()`);
@@ -5073,7 +5075,7 @@ async function pageTarget() {
       const NEW284 = ['Settings, made over', 'The Changelog', 'Tab colours in your docs', 'Pictures full screen', 'Fixes'];
       const NEW283 = ['AionDX settings', 'Chats that share a folder move together', 'Docs go where the chat goes', 'Request notes you can check', 'Ask-first chats are guarded', 'Fixes'];
       const how = (name) => c.hows[c.names.indexOf(name)];
-      check(sc, 'the update card explains pairing, permissions, teams and shared members on other PCs, what archiving a project stops, and what asks you now', c && c.title === 'New in AionDX 0.28.19' && JSON.stringify(c.names) === JSON.stringify(NEW2818.concat(NEWNEXT)) &&
+      check(sc, 'the update card explains pairing, permissions, teams and shared members on other PCs, what archiving a project stops, and what asks you now', c && c.title === 'New in AionDX 0.28.20' && JSON.stringify(c.names) === JSON.stringify(NEW2818.concat(NEWNEXT)) &&
         /Add a member from another PC/.test(how(NEWNEXT[3])) && /Requested until the owner of that PC accepts/.test(how(NEWNEXT[3])) && /only Claude agents/.test(how(NEWNEXT[3])) &&
         /Settings > Federation/.test(how(NEWNEXT[4])) && /Nothing runs until you accept/.test(how(NEWNEXT[4])) && /mode stays as you accepted it/.test(how(NEWNEXT[4])) && /press End under Members working here/.test(how(NEWNEXT[4])) &&
         /stops its agents at once/.test(how(NEWNEXT[5])) && /ends for good/.test(how(NEWNEXT[5])) &&
@@ -7721,7 +7723,7 @@ async function pageTarget() {
           date: c ? (c.querySelector('.aiondx-clog-date') || {}).textContent : '', hidAgents: getComputedStyle(document.getElementById('aionui-agents')).display }; })()`);
       check(sc, 'Settings > About > Changelog: the group renamed About, Changelog after About and marked, every release newest first with all its items, each asking for its picture',
         cl.group === 'About' && cl.next && cl.on && cl.page && JSON.stringify(cl.rels) === JSON.stringify(cl.want) && cl.items === cl.wantItems && cl.items >= 30 &&
-        cl.firstName === 'Undo after moving a chat' && /^\.\/aiondx-changelog\/v0-28-19-undo-after-moving-a-chat-(light|dark)\.png$/.test(cl.pic) && /^(January|February|March|April|May|June|July|August|September|October|November|December) \d+(st|nd|rd|th), 20\d\d$/.test(cl.date), JSON.stringify(cl));
+        cl.firstName === 'The card on which you allow a change' && /^\.\/aiondx-changelog\/v0-28-20-the-card-on-which-you-allow-a-change-(light|dark)\.png$/.test(cl.pic) && /^(January|February|March|April|May|June|July|August|September|October|November|December) \d+(st|nd|rd|th), 20\d\d$/.test(cl.date), JSON.stringify(cl));
       await shot('changelog-light');
       await clogShot("0.28.4", "The Changelog", '[data-testid="aiondx-setnav-changelog"]');
       await page('agents');
