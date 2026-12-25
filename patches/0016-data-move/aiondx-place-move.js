@@ -25,7 +25,7 @@
  *                                                                       get their own names back (AionUi listed "workspace" ones under Projects);
  *                                                                       with no items, chats marked with a gone team are cleared (R-176)
  *   rename { items: [...] }                                             each package's folder named after its chat or team now (R-176)
- *   undo   { journal: <file> }                                          a move undone from its journal
+ *   undo   { journal: <file> } or { journals: [<file>, ...] }           a move undone from its journal (all journals of one call, oldest first)
  *   status {}                                                           every chat and team: its working folder, whether it is there, placed
  * Common: --db <chats database> --home <user folder> --work <folder for journals and backups>. Prints one JSON line; exit 0 ok, 1 refused
  * or failed (and undone), 2 failed and not fully undone. Only counts, ids and paths are logged; no message text.
@@ -195,7 +195,7 @@ function moveClaudeHistory(dirs, oldWs, newWs, journal) {
     if (from === to || !exists(from)) continue;
     if (exists(to)) { journal.notes.push('history folder already at the new name: ' + to); continue; }
     fs.renameSync(from, to);
-    journal.steps.push({ kind: 'rename', from, to });
+    journal.steps.push({ kind: 'rename', from, to, agent: true });
     n++;
   }
   return n;
@@ -228,7 +228,7 @@ function moveOtherHistory(home, pairs, journal, budgetMs) {
     fs.writeFileSync(p + '.aiondx-tmp', u);
     fs.renameSync(p + '.aiondx-tmp', p);
     try { fs.utimesSync(p, st.atime, st.mtime); } catch { /* a nicety */ }
-    journal.steps.push({ kind: 'file', file: p, backup: bk });
+    journal.steps.push({ kind: 'file', file: p, backup: bk, after: hash('sha256', u), p: journalPairs(journal, pairs) });
     files++;
   };
   const walk = (dir, depth, isClaude) => {
@@ -239,7 +239,7 @@ function moveOtherHistory(home, pairs, journal, budgetMs) {
       if (e.isDirectory()) {
         if (AGENT_SKIP.test(e.name) || (isClaude && depth === 0 && e.name === 'projects')) continue;
         let q = p;
-        if (!isClaude && names.has(e.name) && !exists(path.join(dir, names.get(e.name)))) { const to = path.join(dir, names.get(e.name)); fs.renameSync(p, to); journal.steps.push({ kind: 'rename', from: p, to }); dirs++; q = to; }
+        if (!isClaude && names.has(e.name) && !exists(path.join(dir, names.get(e.name)))) { const to = path.join(dir, names.get(e.name)); fs.renameSync(p, to); journal.steps.push({ kind: 'rename', from: p, to, agent: true }); dirs++; q = to; }
         walk(q, depth + 1, isClaude);
       } else if (AGENT_FILE.test(e.name)) doFile(p);
     }
@@ -256,8 +256,8 @@ function moveOtherHistory(home, pairs, journal, budgetMs) {
 function moveFolder(from, to, journal) {
   fs.mkdirSync(path.dirname(to), { recursive: true });
   if (exists(to)) throw new Error('Something is already at ' + to + '.');
-  if (!exists(from)) { fs.mkdirSync(to, { recursive: true }); journal.steps.push({ kind: 'mkdir', dir: to }); return 'made'; }
-  if (sameVolume(from, to)) { fs.renameSync(from, to); journal.steps.push({ kind: 'rename', from, to }); return 'renamed'; }
+  if (!exists(from)) { fs.mkdirSync(to, { recursive: true }); journal.steps.push({ kind: 'mkdir', dir: to, from }); return 'made'; }
+  if (sameVolume(from, to)) { fs.renameSync(from, to); journal.steps.push({ kind: 'rename', from, to, agent: false }); return 'renamed'; }
   const before = tally(from);
   fs.cpSync(from, to, { recursive: true, preserveTimestamps: true, errorOnExist: true, force: false });
   journal.steps.push({ kind: 'copy', from, to });
@@ -299,37 +299,247 @@ function journalPairs(journal, pairs) {
   if (i < 0) { journal.pairSets.push(pairs); i = journal.pairSets.length - 1; }
   return i;
 }
-/** Undo the steps of a journal, newest first; the rows' old values back (the paths rewritten back, or the value kept). */
-function undoJournal(j, db) {
-  const left = [];
-  if (j.rows && j.rows.length && db) {
+/** The path pairs a file step was rewritten with. Journals written before 0.28.18 do not name them: there they are the sets of the rows and the
+ *  folders that moved. */
+function stepPairs(j, s) {
+  const sets = j.pairSets || [];
+  if (s.p !== undefined) return sets[s.p] || [];
+  return sets.flat().concat((j.steps || []).filter((x) => x.kind === 'rename' || x.kind === 'copy').map((x) => [x.from, x.to]));
+}
+/** An agent's file as it was before the move. The agent may have gone on in it since (a Codex session, say), so the backup is used only for a
+ *  file that is still as the move left it; otherwise the paths are rewritten back in the file as it is now. A file that is gone stays gone. */
+function undoFile(j, s, file) {
+  const pairs = stepPairs(j, s);
+  for (let i = 0; i < 5; i++) {
+    let st; try { st = fs.statSync(file); } catch (e) { if (e.code === 'ENOENT') return; throw e; }
+    const buf = fs.readFileSync(file), text = buf.toString('utf8');
+    const backup = exists(s.backup) ? fs.readFileSync(s.backup) : null;
+    const untouched = backup && (s.after ? crypto.createHash('sha256').update(buf).digest('hex') === s.after : rewrite(backup.toString('utf8'), pairs) === text);
+    if (!untouched && !pairs.length) throw new Error('changed since the move, and the journal does not say which paths to put back');
+    if (!untouched && !Buffer.from(text, 'utf8').equals(buf)) throw new Error('changed since the move, and not UTF-8');
+    const back = untouched ? backup : rewrite(text, inversePairs(pairs).reverse());
+    if (back === text) return;
+    if (!untouched && /\.json$/i.test(file)) { let ok = true; try { JSON.parse(text); } catch { ok = false; } if (ok) JSON.parse(back); }
+    const tmp = file + '.aiondx-tmp';
     try {
-      db.exec('BEGIN IMMEDIATE');
-      for (const r of j.rows.slice().reverse()) {
-        let v = r.v;
-        if (v === undefined) {
-          const cur = db.prepare('SELECT "' + r.c + '" AS v FROM "' + r.t + '" WHERE "' + r.pk + '" = ?').get(r.id);
-          if (!cur || typeof cur.v !== 'string') continue;
-          v = rewrite(cur.v, inversePairs((j.pairSets || [])[r.p] || []));
-        }
-        db.prepare('UPDATE "' + r.t + '" SET "' + r.c + '" = ? WHERE "' + r.pk + '" = ?').run(v, r.id);
+      fs.writeFileSync(tmp, back);
+      try { fs.utimesSync(tmp, st.atime, st.mtime); } catch { /* a nicety */ }
+      if (!sameFile(file, st)) continue;   // written to meanwhile: read again
+      fs.renameSync(tmp, file);
+      return;
+    } finally { fs.rmSync(tmp, { force: true }); }
+  }
+  throw new Error('it is being written to');
+}
+/** Whether every file under one folder is in another as well, with the same size and time. */
+function covers(all, part) {
+  return fs.readdirSync(part, { withFileTypes: true }).every((e) => {
+    const a = path.join(all, e.name), b = path.join(part, e.name);
+    try {
+      if (e.isDirectory()) return covers(a, b);
+      if (e.isSymbolicLink()) return !!fs.lstatSync(a);
+      const x = fs.statSync(a), y = fs.statSync(b);
+      return x.size === y.size && Math.abs(x.mtimeMs - y.mtimeMs) <= 2000;
+    } catch { return false; }
+  });
+}
+/** Whether every file under one folder is, by its name, in another as well. */
+function names(all, part) { return fs.readdirSync(part, { withFileTypes: true }).every((e) => { const a = path.join(all, e.name); return e.isDirectory() ? names(a, path.join(part, e.name)) : exists(a); }); }
+/** What a folder holds, as one value: every file's name, size and time. */
+function print(dir) {
+  const h = crypto.createHash('sha256');
+  const walk = (d, rel) => { for (const e of fs.readdirSync(d, { withFileTypes: true }).sort((x, y) => (x.name < y.name ? -1 : 1))) { const p = path.join(d, e.name); if (e.isDirectory()) { h.update(rel + e.name + '/\n'); walk(p, rel + e.name + '/'); } else { const st = fs.lstatSync(p); h.update(rel + e.name + '|' + st.size + '|' + st.mtimeMs + '\n'); } } };
+  walk(dir, '');
+  return h.digest('hex');
+}
+/** A folder the move made. After a finished move it goes only when nothing but AionDX's own package files is in it. */
+function undoMkdir(dir, strict, stuck) {
+  if (!exists(dir)) return;
+  const own = (n) => n === 'agents' || [MANIFEST, ROWS].some((f) => n === f || [f + '.tmp', f + '-wal', f + '-shm'].includes(n));
+  const others = () => fs.readdirSync(dir).filter((n) => !own(n)).some((n) => { const p = path.join(dir, n); return !fs.statSync(p).isDirectory() || tally(p).files > 0; });
+  if (stuck.some((p) => normDir(p) === normDir(dir) || inside(p, dir)) || (strict && others())) throw new Error('it still holds files of the chat, so it was kept');
+  fs.rmSync(dir, { recursive: true, force: true });
+}
+const UNDO = '.aiondx-undo';   // beside a folder: a copy on its way back, or the copy on the other drive on its way out
+const NOTHING = ' Nothing was changed.';
+const isOpen = (e) => ['EBUSY', 'EPERM', 'EACCES', 'EPIPE', 'ENOTEMPTY', 'ETXTBSY'].includes(e.code);
+/** A step that renamed an agent's own folder (Claude Code's history, or one named after the path or its hash), not a chat's folder. Journals
+ *  written before 0.28.19 do not say which: there the folder's name tells. */
+const isAgents = (s) => s.kind === 'rename' && (s.agent !== undefined ? s.agent : /^([a-z]--.*|[0-9a-f]{32}|[0-9a-f]{40}|[0-9a-f]{64})$/i.test(path.basename(s.from)));
+// a test hook: AIONDX_PLACE_UNDO_STOP=<n> ends Undo at its n-th step, as when the PC goes off
+let undoSteps = 0;
+function step() { if (++undoSteps === Number(process.env.AIONDX_PLACE_UNDO_STOP)) process.exit(77); }
+
+/** Undo of a journal, or of the journals of one call put together. The folders go first. After a finished move all of them come back, or none
+ *  does and nothing else changes, so the chat goes on where it is and Undo can be pressed again. Then the rows and files follow, and a copy on
+ *  another drive goes last. at: how far an earlier Undo came (kept by the caller, saved as it goes), so one that was cut off can go on.
+ *  A move that failed midway is put back as far as it goes. Returns { left: what could not be undone, changed, back }. */
+function undoMoves(j, db, at, save) {
+  const strict = j.state === 'done', left = [], stuck = [];
+  at.steps = at.steps || {};
+  const steps = (j.steps || []).map((s, k) => {
+    const my = at.steps[k] = at.steps[k] || {};
+    // a working folder that was not there when the chat moved, and has been used since, goes back like one that was
+    if (!my.as && s.kind === 'mkdir' && s.from && strict && exists(s.dir) && tally(s.dir).files) my.as = sameVolume(s.dir, s.from) ? 'rename' : 'copy';
+    return my.as ? { kind: my.as, from: s.from, to: s.dir, my, k } : Object.assign({}, s, { my, k });
+  });
+  const moves = steps.filter((s) => s.kind === 'rename' || s.kind === 'copy').reverse();
+  /** Where a path of step k is once the folders are back: later folders took it along, earlier ones are undone too. */
+  const now = (p, k) => { for (const s of moves) if (s.k < k && s.my.back && p) { if (normDir(p) === normDir(s.to)) p = s.from; else if (inside(p, s.to)) p = path.join(s.from, path.relative(s.to, p)); } return p; };
+  const missing = (s) => new Error('The folder is not at ' + s.to + '. If it is on a drive that is not connected, connect it and press Undo again.' + NOTHING);
+  const other = (s) => new Error('There is another folder at ' + s.from + ' already. Move it away and press Undo again.' + NOTHING);
+  const both = (s) => new Error('There are two folders of the chat, ' + s.from + ' and ' + s.to + ', and neither has everything. Both were kept. Put together what you need in the second one, move the first one away and press Undo again.');
+  const parents = (s) => { const made = fs.mkdirSync(path.dirname(s.from), { recursive: true }); if (made) s.my.made = made; };
+  const bring = (s) => {
+    const aside = s.to + UNDO, tmp = s.from + UNDO;
+    if (s.kind === 'copy' && !exists(s.to) && exists(aside)) fs.renameSync(aside, s.to);   // cut off while it was being looked at
+    if (!exists(s.to)) {
+      if (exists(s.from) || isAgents(s)) { s.my.back = exists(s.from); return; }
+      throw missing(s);
+    }
+    if (s.kind === 'rename') {
+      if (exists(s.from)) {
+        if (!tally(s.from).files) fs.rmSync(s.from, { recursive: true, force: true });
+        else if (!isAgents(s)) throw other(s);
+        else { s.my.both = true; return; }   // the agent has a folder for the old place again: what is missing there comes in at the end
       }
-      db.exec('COMMIT');
-    } catch (e) { try { db.exec('ROLLBACK'); } catch { /* none */ } left.push('rows: ' + e.message); }
+      parents(s);
+      s.my.moved = true; save();
+      try { fs.renameSync(s.to, s.from); } catch (e) { s.my.moved = false; throw e; }
+      step();
+      s.my.back = true; save();
+      return;
+    }
+    // renamed to its own name in another letter case and back, which fails while a program has it, or a file in it, open; it is there throughout
+    const same = path.join(path.dirname(s.to), path.basename(s.to).replace(/[a-z]/i, (c) => (c === c.toLowerCase() ? c.toUpperCase() : c.toLowerCase())));
+    fs.renameSync(s.to, same); step(); fs.renameSync(same, s.to);
+    const was = print(s.to);
+    // brought back by an Undo that was cut off, not touched since, and the chat went on in the other one: brought again
+    if (s.my.mine && exists(s.from) && !covers(s.from, s.to)) {
+      if (print(s.from) !== s.my.mine || !names(s.to, s.from)) throw both(s);
+      fs.rmSync(s.from, { recursive: true, force: true });
+    }
+    if (exists(s.from) && tally(s.from).files) { if (!covers(s.from, s.to)) throw other(s); } else {
+      try {
+        fs.rmSync(tmp, { recursive: true, force: true });
+        parents(s);
+        fs.cpSync(s.to, tmp, { recursive: true, preserveTimestamps: true }); step();
+        if (!covers(tmp, s.to) || print(s.to) !== was) throw Object.assign(new Error('changed'), { code: 'EBUSY' });
+        fs.rmSync(s.from, { recursive: true, force: true });
+        s.my.mine = print(tmp); save(); step();
+        fs.renameSync(tmp, s.from); step();
+      } catch (e) { fs.rmSync(tmp, { recursive: true, force: true }); throw e; }
+    }
+    s.my.print = was; s.my.back = true; save();
+  };
+  /** The folders brought back by this Undo, to where the chat still looks for them. */
+  const forth = (refused) => {
+    const wrong = [];
+    for (const s of moves.slice().reverse()) {
+      try {
+        if (s.my.moved && !exists(s.to) && exists(s.from)) fs.renameSync(s.from, s.to);
+        if (s.my.mine && exists(s.from)) {   // only while the other one has all of it
+          if (!exists(s.to) || print(s.from) !== s.my.mine || !covers(s.to, s.from)) { if (s === refused) continue; throw both(s); }
+          fs.rmSync(s.from, { recursive: true, force: true });
+        }
+        if (s.my.made && exists(s.my.made) && !tally(s.my.made).files) fs.rmSync(s.my.made, { recursive: true, force: true });
+        at.steps[s.k] = s.my.as ? { as: s.my.as } : {};
+      } catch (e) { wrong.push(e.message); }
+    }
+    save();
+    return wrong;
+  };
+  const refuse = (e, s) => {
+    const wrong = forth(s);
+    const text = s && isOpen(e) ? (isAgents(s) ? 'The chat\'s agent has its history open' : 'The chat\'s folder is open in another program') + ' (' + s.to + ').' + NOTHING + (isAgents(s) ? ' Stop the agent and press Undo again.' : ' Close it there, or stop the chat\'s agent, and press Undo again.') : e.message;
+    return wrong.length ? { left: [text.replace(NOTHING, ''), ...wrong], changed: true, back: false } : { left: [text], changed: false, back: false };
+  };
+  if (!at.back) {
+    for (const s of moves) {
+      if (s.my.back && !(s.kind === 'copy' && exists(s.to) && print(s.to) !== s.my.print)) continue;   // brought back already, and the chat did not go on in the other one
+      s.my.back = false;
+      try { bring(s); } catch (e) {
+        if (strict) return refuse(e, s);
+        stuck.push(s.to); left.push(s.kind + ' ' + s.from + ': ' + e.message);
+      }
+    }
+    if (j.rows && j.rows.length && db) {
+      try {
+        db.exec('BEGIN IMMEDIATE');
+        for (const r of j.rows.slice().reverse()) {
+          let v = r.v;
+          if (v === undefined) {
+            const cur = db.prepare('SELECT "' + r.c + '" AS v FROM "' + r.t + '" WHERE "' + r.pk + '" = ?').get(r.id);
+            if (!cur || typeof cur.v !== 'string') continue;
+            v = rewrite(cur.v, inversePairs((j.pairSets || [])[r.p] || []));
+          }
+          db.prepare('UPDATE "' + r.t + '" SET "' + r.c + '" = ? WHERE "' + r.pk + '" = ?').run(v, r.id);
+        }
+        step();
+        db.exec('COMMIT');
+      } catch (e) {
+        try { db.exec('ROLLBACK'); } catch { /* none */ }
+        if (strict) return refuse(new Error('The chats could not be changed (' + e.message + ').' + NOTHING + ' Press Undo again.'));
+        left.push('rows: ' + e.message);
+      }
+    }
+    step();
+    at.back = true; save(); step();
   }
-  for (const s of (j.steps || []).slice().reverse()) {
-    try {
-      if (s.kind === 'rename') fs.renameSync(s.to, s.from);
-      else if (s.kind === 'copy') { if (!exists(s.from)) fs.cpSync(s.to, s.from, { recursive: true, preserveTimestamps: true }); fs.rmSync(s.to, { recursive: true, force: true }); }   // the original was removed once the move was done: copied back first
-      else if (s.kind === 'saved') fs.cpSync(s.saved, s.file, { recursive: true, preserveTimestamps: true });
-      else if (s.kind === 'rmdir') fs.mkdirSync(s.dir, { recursive: true });
-      else if (s.kind === 'index') indexOnDrive(s.pkg, { id: s.id, kind: s.ikind, name: s.name }, !s.remove);
-      else if (s.kind === 'mkdir') fs.rmSync(s.dir, { recursive: true, force: true });
-      else if (s.kind === 'file') fs.copyFileSync(s.backup, s.file);
-      else if (s.kind === 'write') { if (s.backup && exists(s.backup)) fs.copyFileSync(s.backup, s.file); else fs.rmSync(s.file, { force: true }); }
-    } catch (e) { left.push(s.kind + ' ' + (s.from || s.file || s.dir || s.to) + ': ' + e.message); }
+  const each = (kinds, f) => {
+    for (const s of steps.slice().reverse()) {
+      if (s.my.done || !kinds.includes(s.kind)) continue;
+      try { f(s); step(); s.my.done = true; save(); } catch (e) { if (e.once) { s.my.done = true; save(); } left.push((s.kind === 'copy' ? 'the copy at ' + s.to : s.kind + ' ' + (s.from || s.file || s.dir || s.to)) + ': ' + (isOpen(e) ? 'open in another program' : e.message)); }
+    }
+  };
+  each(['saved', 'rmdir', 'index', 'file', 'write'], (s) => {
+    const file = now(s.file, s.k);
+    if (s.kind === 'saved' && path.basename(file) === 'agents') {   // history another PC may have gone on with there
+      fs.cpSync(s.saved, file, { recursive: true, preserveTimestamps: true, force: false });
+      syncTree(s.saved, file);
+    } else if (s.kind === 'saved') fs.cpSync(s.saved, file, { recursive: true, preserveTimestamps: true });
+    else if (s.kind === 'rmdir') fs.mkdirSync(s.dir, { recursive: true });
+    else if (s.kind === 'index') indexOnDrive(s.pkg, { id: s.id, kind: s.ikind, name: s.name }, !s.remove);
+    else if (s.kind === 'file') undoFile(j, s, file);
+    else if (s.backup && exists(s.backup)) fs.copyFileSync(s.backup, file); else fs.rmSync(file, { force: true });
+  });
+  each(['rename'], (s) => { if (s.my.both && exists(s.to)) syncTree(s.to, s.from); });
+  // what is kept on purpose is said once; pressing Undo again then finishes
+  const once = (text) => Object.assign(new Error(text), { once: strict });
+  each(['copy', 'mkdir'], (s) => {
+    if (s.kind === 'mkdir') { try { undoMkdir(now(s.dir, s.k), strict, stuck); } catch (e) { throw e.code || stuck.length ? e : once(e.message); } return; }
+    if (!s.my.back) return;
+    const aside = s.to + UNDO;
+    if (exists(s.to) && !(s.my.out && exists(aside))) {   // (one made there after the copy was on its way out is not ours)
+      if (!exists(s.from) || print(s.to) !== s.my.print) throw once('it was changed since it was copied back, so it was kept');
+      s.my.out = true; save();
+      try { fs.renameSync(s.to, aside); } catch (e) { stuck.push(s.to); throw e; }
+      step();
+    }
+    fs.rmSync(aside, { recursive: true, force: true });
+  });
+  return { left, changed: true, back: true };
+}
+/** Undo of a journal within the call that wrote it. */
+function undoJournal(j, db) { return undoMoves(j, db, {}, () => {}).left; }
+/** Undo from the journals of one call (the oldest first: a shared folder, then the chats), and how far it came kept beside the last one. */
+function cmdUndo(db, a) {
+  const files = a.journals || [a.journal];
+  const all = files.map((f) => { const j = readJson(f); if (!j) throw new Error('No journal at ' + f + '.'); return j; });
+  const j = { state: 'done', steps: [], rows: [], pairSets: [] };
+  for (const x of all) {
+    const o = j.pairSets.length, move = (s) => (s.p === undefined ? s : Object.assign({}, s, { p: s.p + o }));
+    j.steps.push(...(x.steps || []).map(move)); for (const r of x.rows || []) j.rows.push(move(r)); j.pairSets.push(...(x.pairSets || []));
   }
-  return left;
+  if (all.some((x) => x.state !== 'done')) throw new Error('That move did not finish, so there is nothing to undo.');
+  const f = path.join(path.dirname(files[files.length - 1]), 'undo.json');
+  let at = readJson(f);
+  if (!at || JSON.stringify(at.journals) !== JSON.stringify(files)) at = { journals: files };
+  if (at.undone) return { undone: true, left: [], changed: false, back: true };
+  const save = () => { fs.writeFileSync(f + '.tmp', JSON.stringify(at)); fs.renameSync(f + '.tmp', f); };
+  const r = undoMoves(j, db, at, save);
+  if (!r.left.length) { at.undone = true; save(); }
+  return Object.assign({ undone: !r.left.length }, r);
 }
 
 // ---------------------------------------------------------------- packages
@@ -550,7 +760,8 @@ function importHistory(userHome, pkg, m, pairs) {
   let n = 0;
   const folded = [];
   const root = path.join(pkg, 'agents');
-  if (!exists(root)) return { files: 0, folded };
+  takeKept();
+  if (!exists(root)) return { files: 0, folded, kept: 0 };
   for (const cfg of fs.readdirSync(root)) {
     const cfgHere = exists(path.join(userHome, cfg)) ? path.join(userHome, cfg) : path.join(userHome, '.claude');
     const seen = new Set();
@@ -567,24 +778,100 @@ function importHistory(userHome, pkg, m, pairs) {
     // so, only when files were copied (December 15th, 2026: the log said it on every import, with nothing copied)
     if (copied && cfgHere !== path.join(userHome, cfg) && cfg !== '.claude') folded.push(cfg);
   }
-  return { files: n, folded };
+  return { files: n, folded, kept: takeKept() };
 }
-/** Files under one folder copied to another when missing there, or different and not newer there (paths in text files rewritten when
- *  pairs are given). A newer file is never replaced: a history that has grown here, or in the newer of two config folders that end up in
- *  one, was overwritten by an older, smaller copy (December 22nd, 2026). */
+// A history file about to be replaced that holds something the new one may lack is put aside under this name, in its own folder. Agents do not
+// read it and it is not copied to other places.
+const KEPT = '.aiondx-kept', KEPT_COPIES = 3;
+let keptFiles = 0;
+/** How many history files were put aside since the last call. */
+function takeKept() { const n = keptFiles; keptFiles = 0; return n; }
+/** Whether a file still has the time and size it had. */
+function sameFile(file, st) { try { const now = fs.statSync(file); return now.mtimeMs === st.mtimeMs && now.size === st.size; } catch { return false; } }
+/** A file in pieces of at most 1 MB: histories can be larger than one string may be. */
+function* pieces(file) {
+  const fd = fs.openSync(file, 'r');
+  try { for (;;) { const b = Buffer.allocUnsafe(1 << 20); const n = fs.readSync(fd, b, 0, b.length, null); if (!n) return; yield b.subarray(0, n); } } finally { fs.closeSync(fd); }
+}
+/** The ids of a history's messages: the "uuid" at the top level of each finished line. Paths in the lines differ from PC to PC, ids do not. */
+function historyIds(file) {
+  const ids = new Set();
+  const line = (b) => { if (!b.includes('"uuid"')) return; try { const id = JSON.parse(b.toString('utf8')).uuid; if (typeof id === 'string' && id) ids.add(id); } catch { /* not finished */ } };
+  let rest = [];
+  for (const b of pieces(file)) {
+    let at = 0;
+    for (let i = b.indexOf(10); i >= 0; i = b.indexOf(10, at)) { line(rest.length ? Buffer.concat(rest.concat(b.subarray(at, i))) : b.subarray(at, i)); rest = []; at = i + 1; }
+    if (at < b.length) rest.push(b.subarray(at));
+  }
+  if (rest.length) line(Buffer.concat(rest));
+  return ids;
+}
+/** Whether a history file goes over the one there: false, true, or 'keep' (the one there may hold something the new one lacks). The clocks of
+ *  two PCs differ, so what the files hold decides, and the time only when both have messages of their own, or none. */
+function replaces(a, sa, b, sb) {
+  const newer = sa.mtimeMs - sb.mtimeMs;
+  if (Math.abs(newer) <= 1000 && sa.size === sb.size) return false;
+  let keep = true;
+  if (/\.jsonl$/i.test(a)) {
+    const here = historyIds(b), there = historyIds(a);
+    const added = [...there].some((id) => !here.has(id)), missing = [...here].some((id) => !there.has(id));
+    if (missing && !added) return false;
+    if (added && !missing && here.size) return true;
+    keep = missing || !here.size;
+  }
+  return newer > 1000 ? (keep ? 'keep' : true) : false;
+}
+/** Whether a file begins with all of another one: it only grew, and nothing of the shorter one is lost. */
+function beginsWith(file, start) {
+  const size = fs.statSync(start).size;
+  if (fs.statSync(file).size < size) return false;
+  const fd = fs.openSync(file, 'r');
+  try { for (const b of pieces(start)) { const c = Buffer.allocUnsafe(b.length); let n = 0; while (n < c.length) { const r = fs.readSync(fd, c, n, c.length - n, null); if (!r) return false; n += r; } if (!c.equals(b)) return false; } return true; } finally { fs.closeSync(fd); }
+}
+/** A history file put aside in its own folder, named after its contents, so the same one only once. One with message ids is never deleted; of
+ *  others (notes, say) the newest few are kept. */
+function putAside(file) {
+  const dir = path.dirname(file), name = path.basename(file);
+  const h = crypto.createHash('sha256');
+  const tmp = path.join(dir, name + '.' + crypto.randomBytes(4).toString('hex') + '.aiondx-tmp');
+  try {
+    const st = fs.statSync(file);
+    fs.copyFileSync(file, tmp);
+    for (const b of pieces(tmp)) h.update(b);
+    const kept = path.join(dir, name + '.' + h.digest('hex').slice(0, 16) + KEPT);
+    if (exists(kept)) return;
+    try { fs.utimesSync(tmp, st.atime, st.mtime); } catch { /* a nicety */ }
+    fs.renameSync(tmp, kept);
+    keptFiles++;
+  } finally { fs.rmSync(tmp, { force: true }); }
+  const others = fs.readdirSync(dir).filter((n) => n.startsWith(name + '.') && /^[0-9a-f]{16}\.aiondx-kept$/.test(n.slice(name.length + 1))).map((n) => path.join(dir, n));
+  if (others.length <= KEPT_COPIES) return;
+  const plain = others.filter((f) => !/\.jsonl$/i.test(name) || !historyIds(f).size).map((f) => [f, fs.statSync(f).mtimeMs]).sort((x, y) => y[1] - x[1]);
+  for (const [f] of plain.slice(KEPT_COPIES)) fs.rmSync(f, { force: true });
+}
+/** Files under one folder copied to another when missing there, or when what is there may be replaced (see replaces; paths in text files
+ *  rewritten when pairs are given). A history that has grown here was overwritten by an older, smaller copy (December 22nd, 2026), and, when
+ *  both PCs had gone on or their clocks differed, by one that lacked its messages (December 24th, 2026). */
 function syncTree(from, to, pairs) {
   let n = 0;
   for (const e of fs.readdirSync(from, { withFileTypes: true })) {
     const a = path.join(from, e.name), b = path.join(to, e.name);
     if (e.isDirectory()) { n += syncTree(a, b, pairs); continue; }
+    if (e.name.endsWith(KEPT)) continue;
     const sa = fs.statSync(a);
     let sb = null; try { sb = fs.statSync(b); } catch { /* not there */ }
-    if (sb && (sb.mtimeMs > sa.mtimeMs + 1000 || (sb.mtimeMs >= sa.mtimeMs - 1000 && sb.size === sa.size))) continue;
+    const how = !sb || replaces(a, sa, b, sb);
+    if (!how) continue;
     fs.mkdirSync(to, { recursive: true });
-    if (pairs && pairs.length && /\.(jsonl?|md|txt)$/i.test(e.name) && sa.size < 50 * 1048576) fs.writeFileSync(b + '.aiondx-tmp', rewrite(fs.readFileSync(a, 'utf8'), pairs));
-    else fs.copyFileSync(a, b + '.aiondx-tmp');
-    fs.renameSync(b + '.aiondx-tmp', b);
-    try { fs.utimesSync(b, sa.atime, sa.mtime); } catch { /* a nicety */ }
+    const tmp = b + '.aiondx-tmp';
+    try {
+      if (pairs && pairs.length && /\.(jsonl?|md|txt)$/i.test(e.name) && sa.size < 50 * 1048576) fs.writeFileSync(tmp, rewrite(fs.readFileSync(a, 'utf8'), pairs));
+      else fs.copyFileSync(a, tmp);
+      try { fs.utimesSync(tmp, sa.atime, sa.mtime); } catch { /* a nicety */ }
+      if (how === 'keep' && sameFile(b, sb) && !beginsWith(tmp, b)) putAside(b);
+      if (sb ? !sameFile(b, sb) : exists(b)) continue;   // an agent wrote to it meanwhile: the next round compares again
+      fs.renameSync(tmp, b);
+    } finally { fs.rmSync(tmp, { force: true }); }
     n++;
   }
   return n;
@@ -659,8 +946,9 @@ function followProjects(ctx, pairs, journal) {
   const saved = path.join(journal.dir, 'projects', 'aiondx-projects.json');
   fs.mkdirSync(path.dirname(saved), { recursive: true });
   fs.copyFileSync(f, saved);
-  journal.steps.push({ kind: 'saved', file: f, saved });
-  fs.writeFileSync(f + '.aiondx-tmp', JSON.stringify(j, null, 2));
+  const text = JSON.stringify(j, null, 2);
+  journal.steps.push({ kind: 'file', file: f, backup: saved, after: crypto.createHash('sha256').update(text).digest('hex'), p: journalPairs(journal, pairs) });   // projects made since stay on Undo
+  fs.writeFileSync(f + '.aiondx-tmp', text);
   fs.renameSync(f + '.aiondx-tmp', f);
   return n;
 }
@@ -1015,7 +1303,7 @@ function cmdRename(db, a, ctx) {
       if (exists(want) && path.resolve(want).toLowerCase() !== path.resolve(at.dir).toLowerCase()) throw new Error('Something is already at ' + want + '.');
       for (const f of [MANIFEST, ROWS]) { const p = path.join(at.dir, f); if (exists(p)) { const saved = path.join(journal.dir, 'package', f); fs.mkdirSync(path.dirname(saved), { recursive: true }); fs.copyFileSync(p, saved); journal.steps.push({ kind: 'saved', file: p, saved }); } }   // undone last, once the folder has its old name back
       fs.renameSync(at.dir, want);
-      journal.steps.push({ kind: 'rename', from: at.dir, to: want });
+      journal.steps.push({ kind: 'rename', from: at.dir, to: want, agent: false });
       journal.save();
       const pairs = (at.m.workspaces || []).map((w) => [path.join(at.dir, w.rel), path.join(want, w.rel)]);
       const cdirs = claudeDirs(ctx.home, db);
@@ -1347,12 +1635,12 @@ function cmdImport(db, a, ctx) {
     let version = null, convIds = mode === 'chats' ? here : m.convIds;
     if (mode !== 'chats') { try { const inf = itemInfo(db, { kind: m.kind, id: m.id }); version = localVersion(db, inf); convIds = inf.convIds; } catch { /* counted next time */ } }
     // a journal of the import: what came in and for whom (ids and counts only), so support can tell when and how it ran
-    try { const j = newJournal(ctx.work, 'import ' + m.kind + ':' + m.id); j.state = 'imported'; j.info = { id: m.id, kind: m.kind, mode, owner: user.u, added, updated, kept, skipped, agentsAdded, history: hist.files, tookOver, foldersMade, package: pkg, at: Date.now() }; j.save(); } catch { /* no journal: the import stands */ }
+    try { const j = newJournal(ctx.work, 'import ' + m.kind + ':' + m.id); j.state = 'imported'; j.info = { id: m.id, kind: m.kind, mode, owner: user.u, added, updated, kept, skipped, agentsAdded, history: hist.files, historyKept: hist.kept, tookOver, foldersMade, package: pkg, at: Date.now() }; j.save(); } catch { /* no journal: the import stands */ }
     // the agents the chats need that are on neither PC as custom agents nor built in here (a missing record makes a chat fail on its first message)
     const needs = agentIdsOf({ conversations: rows.conversations || [], acp_session: rows.acp_session || [], teams: rows.teams || [] })
       .filter((id) => hasTable(db, 'agent_metadata') && !db.prepare('SELECT 1 FROM agent_metadata WHERE agent_id = ? AND (user_id IS NULL OR user_id = ?)').get(id, user.u));
     return { imported: { id: m.id, from: m.id, kind: m.kind, name: m.name, mode, rows: added + updated, added, updated, kept, skipped, owner: user.u, convIds, agentsAdded, agentsMissing: needs,
-      history: hist.files, historyFolded: hist.folded, foldersMade, tookOver, version, exportedAt: m.exportedAt, group: m.group || null, archived: !!m.archived } };
+      history: hist.files, historyFolded: hist.folded, historyKept: hist.kept, foldersMade, tookOver, version, exportedAt: m.exportedAt, group: m.group || null, archived: !!m.archived } };
   } catch (e) { try { db.exec('ROLLBACK'); } catch { /* none */ } throw e; }
 }
 
@@ -1409,7 +1697,7 @@ if (require.main === module) {
     const r = cmd === 'move' ? cmdMove(db, args, ctx) : cmd === 'back' ? cmdBack(db, args, ctx) : cmd === 'relink' ? cmdRelink(db, args, ctx)
       : cmd === 'status' ? cmdStatus(db) : cmd === 'export' ? cmdExport(db, args, ctx) : cmd === 'import' ? cmdImport(db, args, ctx)
       : cmd === 'tidy' ? cmdTidy(db, args, ctx) : cmd === 'rename' ? cmdRename(db, args, ctx)
-      : cmd === 'undo' ? (() => { const j = readJson(args.journal); if (!j) throw new Error('No journal at ' + args.journal + '.'); const left = undoJournal(j, db); return { undone: !left.length, left }; })()
+      : cmd === 'undo' ? cmdUndo(db, args)
       : null;
     if (!r) done({ ok: false, error: 'Commands: status, move, back, relink, export, import, tidy, rename, undo.' }, 1);
     db.close(); db = null;

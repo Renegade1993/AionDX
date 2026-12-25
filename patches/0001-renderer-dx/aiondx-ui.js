@@ -256,7 +256,7 @@
     '"Delivery retry limit reached" notice; those can be stale.';
 
   // Shared with agents; see the header.
-  var BUILD = '2026-12-24.2';
+  var BUILD = '2026-12-24.3';
   var PAGE_LOADED_AT = /[?&]dxopen=0(&|$)/.test(String(location.search || '')) ? 0 : Date.now();   // (the test harness passes dxopen=0) 2026-10-31: nothing the Loop does starts within a minute of the page opening, and a resume time that passed before it opened is dropped
   var SHARED_PREFIX = 'aiondx.loop.';
   var STATUS_PREFIX = 'aiondx.loopstatus.';
@@ -5057,8 +5057,12 @@
   async function placesUndo() {
     var last = chatPlaces.last;
     if (!last) return;
-    var items = (chatPlaces.items || []).filter(function (i) { return (last.names || []).indexOf(i.name) >= 0; });
-    var ok = await placesAsk('Undo the last ' + placesOpWord(last.op) + ' (' + (last.names || []).join(', ') + ')?', 'Undo');
+    // by their ids: one renamed since was not found by its name, and its agent, left running in the folder, stopped the Undo (December 24th, 2026)
+    var ids = last.items || [];
+    var items = ids.length ? ids.map(function (i) { return placeItem(placeKey(i)); }).filter(Boolean)
+      : (chatPlaces.items || []).filter(function (i) { return (last.names || []).indexOf(i.name) >= 0; });
+    var names = ids.length && items.length === ids.length ? items.map(function (i) { return i.name; }) : (last.names || []);
+    var ok = await placesAsk('Undo the last ' + placesOpWord(last.op) + ' (' + names.join(', ') + ')?', 'Undo');
     if (!ok) return;
     var r = await placesDo('undo', items, {}, 'undo');
     if (!r) return;
@@ -16437,12 +16441,15 @@
   var WHATS_NEW = {
     // the release being built: its date is set the day it is released (the Changelog shows it). NEXT stands for a number not decided yet;
     // github-release.js refuses to publish it. The number goes here, in click-test.js, click-fed.js and the names of its pictures.
-    release: '0.28.18', date: '2026-12-24',
+    release: '0.28.19', date: '2026-12-24',
     items: [
-      ['The Remote label on a team page', 'On a team page, the steps, changed files and scheduled tasks of your own agents no longer get the label for messages from another PC.'],
+      ['Undo after moving a chat', 'Undo after moving a chat keeps what was said since. If the chat\u2019s folder can\u2019t be moved back, for example because another program has it open, nothing changes and you can press Undo again.'],
+      ['Your own PCs', 'When you pair PCs, AionDX asks you clearly before another PC becomes one of your own.'],
     ],
     // the releases before; their items follow for anyone updating from earlier
-    earlier: [{ release: '0.28.17', date: '2026-12-24', items: [
+    earlier: [{ release: '0.28.18', date: '2026-12-24', items: [
+      ['The Remote label on a team page', 'On a team page, the steps, changed files and scheduled tasks of your own agents no longer get the label for messages from another PC.'],
+    ] }, { release: '0.28.17', date: '2026-12-24', items: [
       ['Pair PCs on your home network', 'On both PCs, open Settings > Federation, turn on Work with other PCs and select the address on your home network. Choose Pair with a PC on one and Enter a code on the other. Paste the whole code. Confirm on both PCs only if all six words match in order. A new PC is not announced to your other PCs. Pair it with each of them.'],
       ['Messages and task handoffs', 'Under Permissions, pick which teams can exchange messages or hand off tasks. Choose Service teams to receive tasks. Review requests under Waiting for you. Quiet mode holds messages and handoffs from other people until you turn it off.'],
       ['See teams on your other PCs', 'Settings > People shows the PCs and teams shared with you.'],

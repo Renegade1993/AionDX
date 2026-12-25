@@ -371,6 +371,7 @@
       '.aiondx-fed-dialog input[type=text]{width:100%;box-sizing:border-box}',
       '.aiondx-fed-form{display:flex;flex-direction:column;gap:8px;margin:8px 0}',
       '.aiondx-fed-form label{display:flex;flex-direction:column;gap:4px;font-size:12px;color:var(--color-text-2)}',
+      '.aiondx-fed-dialog button:disabled{opacity:.45;cursor:not-allowed}',
       '.aiondx-fed-keywarn{border:1px solid rgba(var(--danger-6),.5);background:rgba(var(--danger-6),.08);border-radius:8px;padding:8px 12px;font-size:13px;color:var(--color-text-1);margin:8px 0}',
       '.aiondx-fed-counts{display:flex;gap:14px;font-size:12px;color:var(--color-text-2);margin-top:4px}',
       '.aiondx-fed-hidden{background:rgba(var(--danger-6),.18);color:rgb(var(--danger-6));border-radius:3px;font-family:ui-monospace,Consolas,monospace;font-size:11px;padding:0 2px}',
@@ -2270,8 +2271,10 @@
       var peer = st.peer || {}, names = pairNames(peer);
       // on a PC joining as one of your own, the core can't say so until it has joined: the tick says it
       var who = peer.samePerson || opts.own
-        ? 'Your PC "' + (names.pc || 'unnamed') + '" wants to pair.'
-        : personName(names.person) + (names.pc ? ' ("' + names.pc + '")' : '') + ' wants to pair.';
+        ? 'Your PC ' + named(names.pc, '"unnamed"') + ' wants to pair.'
+        : personNamed(names.person) + (names.pc ? ' (' + named(names.pc) + ')' : '') + ' wants to pair.';
+      // this PC showed the code, and the other one asks to be one of this user's own: that is asked here by itself
+      var asksOwn = !!(opts.offer && peer.samePerson);
       var whoP = tid(el('p', null, who), 'aiondx-fed-sas-peer');
       var words = tid(el('div', 'aiondx-fed-sas'), 'aiondx-fed-sas');
       var six = Array.isArray(st.sasWords) ? st.sasWords : [];
@@ -2283,7 +2286,8 @@
         words.appendChild(s);
       });
       words.setAttribute('data-words', complete ? six.join(' ') : '');
-      var hint = el('p', null, 'Check that the other PC shows the same six words, in the same order: ask the person there by voice or chat. If they differ, someone else may be trying to pair.');
+      var hint = tid(el('p', null, (asksOwn ? 'Check that your other PC shows the same six words, in the same order.'
+        : 'Check that the other PC shows the same six words, in the same order: ask the person there by voice or chat.') + ' If they differ, someone else may be trying to pair.'), 'aiondx-fed-sas-hint');
       var err = tid(el('p', 'aiondx-fed-error'), 'aiondx-fed-sas-error');
       err.hidden = true;
       var cd = el('div', 'aiondx-fed-countdown');
@@ -2291,18 +2295,24 @@
       if (!complete) { err.textContent = 'The core did not send six words and the name of the other PC, so this can\'t be confirmed. Cancel, and pair again.'; err.hidden = false; }
       var changedP = tid(el('div', 'aiondx-fed-warn', 'This pairing changed. Compare the words again, from the start.'), 'aiondx-fed-changed');
       changedP.hidden = !changed;
-      var ackBox = el('div'), ack = null;
+      var ackBox = el('div'), ack = null, ticks = [];   // every tick made here has to be set; a pairing that changed is drawn anew, with none set
+      function askTick(text, warnId, label, ackId) {
+        ackBox.appendChild(tid(el('div', 'aiondx-fed-keywarn', text), warnId));
+        var lab = el('label', 'aiondx-fed-inline'), t = el('input');
+        t.type = 'checkbox';
+        t.setAttribute('data-testid', ackId);
+        t.addEventListener('change', function () { paintYes(); });
+        lab.appendChild(t); lab.appendChild(document.createTextNode(label));
+        ackBox.appendChild(lab);
+        ticks.push(t);
+        return t;
+      }
       function askAck() {
         if (ack) return;
         // the core's flag: the OTHER person's key is not the one stored from last time (never this PC's own: that it refuses)
         var them = personName(names.person || names.pc, 'The other person');
-        ackBox.appendChild(tid(el('div', 'aiondx-fed-keywarn', them + '\'s person key is not the one from when you last paired. Go on only if they told you they replaced it, and check the six words with them by voice: otherwise someone may be posing as them.'), 'aiondx-fed-replaces-warning'));
-        var lab = el('label', 'aiondx-fed-inline');
-        ack = el('input'); ack.type = 'checkbox';
-        ack.setAttribute('data-testid', 'aiondx-fed-replaces-ack');
-        ack.addEventListener('change', function () { paintYes(); });
-        lab.appendChild(ack); lab.appendChild(document.createTextNode('Accept their new key'));
-        ackBox.appendChild(lab);
+        ack = askTick(them + '\'s person key is not the one from when you last paired. Go on only if they told you they replaced it, and check the six words with them by voice: otherwise someone may be posing as them.', 'aiondx-fed-replaces-warning',
+          'Accept their new key', 'aiondx-fed-replaces-ack');
         paintYes();
       }
       var no = tid(button("They don't match", 'danger', function () {
@@ -2355,9 +2365,11 @@
       /** the one place that lets it be confirmed: six words, a peer, an offer that hasn't run out, and nothing on its way */
       paintYes = function () {
         var end = when(expires);
-        yes.disabled = submitting || cancelling || confirmedHere || !complete || end == null || end <= Date.now() || !!(ack && !ack.checked);
-        if (ack) ack.disabled = submitting || cancelling || confirmedHere;
+        yes.disabled = submitting || cancelling || confirmedHere || !complete || end == null || end <= Date.now() || ticks.some(function (t) { return !t.checked; });
+        ticks.forEach(function (t) { t.disabled = submitting || cancelling || confirmedHere; });
       };
+      if (asksOwn) askTick('The other PC asks to become one of YOUR OWN PCs. It will act as you, see all your teams and may start their agents. If it belongs to somebody else, press "They don\'t match".', 'aiondx-fed-own-pc-warning',
+        'Yes, the other PC is my own', 'aiondx-fed-own-pc-ack');
       if (st.replacesPersonKey) askAck();
       paintYes();
       show([changedP, whoP, words, hint, ackBox, wait, err, cd, buttons([no, yes])]);
@@ -2433,8 +2445,8 @@
       top.appendChild(buttons([copy, tid(button('Hide', null, function () { hideCode('pressed'); }), 'aiondx-fed-code-hide')]));
       var inst = (status && status.instance) || {};
       body.appendChild(tid(el('p', 'aiondx-fed-hint', inst.isPersonKeyHolder || !inst.personId
-        ? 'Adding another PC of your own? Tick "This is my own PC" there.'
-        : 'A PC that is not one of yours yet is added from the PC that holds your person key. One that already is pairs with this one as it is: leave "This is my own PC" unticked there.'), 'aiondx-fed-offer-own'));
+        ? 'Adding another PC of your own? Tick "This is my own PC" there. Another person leaves it empty.'
+        : 'A PC that is not one of yours yet is added from the PC that holds your person key. One that already is pairs with this one as it is: leave "This is my own PC" unticked there. Another person leaves it empty too.'), 'aiondx-fed-offer-own'));
       body.appendChild(tid(el('p', 'aiondx-fed-hint', 'This pairs these two PCs only. Pair every two PCs that should work together, also your own.'), 'aiondx-fed-offer-two'));
       var qr = qrText ? qrCanvas(qrText) : null;
       if (qr) { top.appendChild(el('p', 'aiondx-fed-hint', 'Or scan it, where the other PC has a camera:')); top.appendChild(qr); }
@@ -2498,7 +2510,7 @@
       mine.disabled = shared;
       if (shared) mine.checked = false;
       ownHint.textContent = shared ? 'This PC already has a federation identity, so there is nothing to tick. If both PCs are already yours, they will see that by themselves.'
-        : 'Tick it to add this PC to your own PCs. That works only while no PC is paired to this one.';
+        : 'Tick it only if the PC that shows the code is yours too. This PC then acts as you there. If that PC belongs to somebody else, leave it empty. It works only while no PC is paired to this one.';
       ownWarn.hidden = !needsOwnAck();
     }
     paintOwn();

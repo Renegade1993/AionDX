@@ -4378,6 +4378,19 @@ async function pageTarget() {
       const a4 = await askYes(/^Undo the last move \(Chat one\)\?$/);
       await sleep(900);
       check(sc, 'Undo: asked, then undone', a4.ok && (await js('window.__pl.calls.some((c) => c[0] === "undo")')), JSON.stringify(a4));
+      // the chats of the last move were renamed since: found by their ids, their agents stopped before the Undo and released after it
+      await load('theme=dark&keepls=1');
+      await bridge({ op: 'move', names: ['Its first name', 'Old notes'], items: [{ kind: 'c', id: 'c1' }, { kind: 't', id: 'team1' }], at: 1 });
+      await addCards();
+      await sleep(1200);
+      await humanClick('[data-testid="aiondx-places-open"]');
+      await sleep(700);
+      await humanClick('[data-testid="aiondx-places-undo"]');
+      await sleep(300);
+      const a5 = await askYes(/^Undo the last move \(Chat one, Review team\)\?$/);
+      await sleep(900);
+      const s5 = await js('window.__pl.seq.filter((s) => s !== "status" && s !== "sync")');
+      check(sc, 'Undo after a renaming: the agents of the chats that moved are stopped, by id, and no others', a5.ok && JSON.stringify(s5) === '["hold:c1","hold:m1","hold:m2","undo","release:c1","release:m1","release:m2"]', JSON.stringify([a5, s5]));
       // chats from a drive land in the group their package names (November 16th, 2026: "placed in the correct group on the laptop side")
       await js(`(() => { const old = window.aiondxPlaces.call; window.aiondxPlaces.call = (op, a) => {
         if (op === 'sync') { window.__pl.calls.push([op, a || {}]); return Promise.resolve({ ok: true, exported: 0, changed: [], relink: [], incoming: [{ kind: 'c', id: 'newc', name: 'From laptop', package: 'W:\\\\x\\\\newc' }, { kind: 'c', id: 'newd', name: 'Another', package: 'W:\\\\x\\\\newd' }] }); }
@@ -5027,14 +5040,17 @@ async function pageTarget() {
           hows: [...c.querySelectorAll('.aiondx-whatsnew-how')].map((e) => e.textContent) }; })()`);
       await load('theme=light');
       await sleep(2600);
-      check(sc, 'a brand-new install (nothing saved yet) shows no card, and marks this release seen', !(await card()) && (await js(`localStorage.getItem('aionui.dx.whatsnew.seen')`)) === '0.28.18');
+      check(sc, 'a brand-new install (nothing saved yet) shows no card, and marks this release seen', !(await card()) && (await js(`localStorage.getItem('aionui.dx.whatsnew.seen')`)) === '0.28.19');
       await js(`(() => { localStorage.removeItem('aionui.dx.whatsnew.seen'); localStorage.setItem('aionui.dx.someSetting', '1'); return 0; })()`);
       await load('theme=light&keepls=1');
       await sleep(2600);
       const c18 = await card();
-      const NEW2818 = ['The Remote label on a team page'];
-      check(sc, 'the update card of 0.28.18 says what is right now', c18 && c18.title === 'New in AionDX 0.28.18' && JSON.stringify(c18.names) === JSON.stringify(NEW2818) && c18.hows[0].length > 20, JSON.stringify(c18));
+      const NEW2819 = ['Undo after moving a chat', 'Your own PCs'];
+      const NEW2818 = NEW2819.concat(['The Remote label on a team page']);
+      check(sc, 'the update card of 0.28.19 says what is right now', c18 && c18.title === 'New in AionDX 0.28.19' && JSON.stringify(c18.names) === JSON.stringify(NEW2819) && c18.hows[0].length > 20, JSON.stringify(c18));
       await clogShot('0.28.18', 'The Remote label on a team page', '[data-testid="aiondx-whatsnew"]');
+      await clogShot('0.28.19', 'Your own PCs', '[data-testid="aiondx-whatsnew"]');
+      await clogShot('0.28.19', 'Undo after moving a chat', '[data-testid="aiondx-whatsnew"]');
       await js(`(() => { localStorage.setItem('aionui.dx.whatsnew.seen', '0.28.16'); return 0; })()`);
       await load('theme=light&keepls=1');
       await sleep(3600);
@@ -5057,7 +5073,7 @@ async function pageTarget() {
       const NEW284 = ['Settings, made over', 'The Changelog', 'Tab colours in your docs', 'Pictures full screen', 'Fixes'];
       const NEW283 = ['AionDX settings', 'Chats that share a folder move together', 'Docs go where the chat goes', 'Request notes you can check', 'Ask-first chats are guarded', 'Fixes'];
       const how = (name) => c.hows[c.names.indexOf(name)];
-      check(sc, 'the update card explains pairing, permissions, teams and shared members on other PCs, what archiving a project stops, and what asks you now', c && c.title === 'New in AionDX 0.28.18' && JSON.stringify(c.names) === JSON.stringify(NEW2818.concat(NEWNEXT)) &&
+      check(sc, 'the update card explains pairing, permissions, teams and shared members on other PCs, what archiving a project stops, and what asks you now', c && c.title === 'New in AionDX 0.28.19' && JSON.stringify(c.names) === JSON.stringify(NEW2818.concat(NEWNEXT)) &&
         /Add a member from another PC/.test(how(NEWNEXT[3])) && /Requested until the owner of that PC accepts/.test(how(NEWNEXT[3])) && /only Claude agents/.test(how(NEWNEXT[3])) &&
         /Settings > Federation/.test(how(NEWNEXT[4])) && /Nothing runs until you accept/.test(how(NEWNEXT[4])) && /mode stays as you accepted it/.test(how(NEWNEXT[4])) && /press End under Members working here/.test(how(NEWNEXT[4])) &&
         /stops its agents at once/.test(how(NEWNEXT[5])) && /ends for good/.test(how(NEWNEXT[5])) &&
@@ -7705,7 +7721,7 @@ async function pageTarget() {
           date: c ? (c.querySelector('.aiondx-clog-date') || {}).textContent : '', hidAgents: getComputedStyle(document.getElementById('aionui-agents')).display }; })()`);
       check(sc, 'Settings > About > Changelog: the group renamed About, Changelog after About and marked, every release newest first with all its items, each asking for its picture',
         cl.group === 'About' && cl.next && cl.on && cl.page && JSON.stringify(cl.rels) === JSON.stringify(cl.want) && cl.items === cl.wantItems && cl.items >= 30 &&
-        cl.firstName === 'The Remote label on a team page' && /^\.\/aiondx-changelog\/v0-28-18-the-remote-label-on-a-team-page-(light|dark)\.png$/.test(cl.pic) && /^(January|February|March|April|May|June|July|August|September|October|November|December) \d+(st|nd|rd|th), 20\d\d$/.test(cl.date), JSON.stringify(cl));
+        cl.firstName === 'Undo after moving a chat' && /^\.\/aiondx-changelog\/v0-28-19-undo-after-moving-a-chat-(light|dark)\.png$/.test(cl.pic) && /^(January|February|March|April|May|June|July|August|September|October|November|December) \d+(st|nd|rd|th), 20\d\d$/.test(cl.date), JSON.stringify(cl));
       await shot('changelog-light');
       await clogShot("0.28.4", "The Changelog", '[data-testid="aiondx-setnav-changelog"]');
       await page('agents');

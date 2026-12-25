@@ -131,6 +131,64 @@ module.exports = async function clickFed({ sc, js, send, load, sleep, humanClick
   await escape();
   check(sc, 'Escape closes the dialog', await noDialog());
 
+  // ---- this PC shows the code, and the other one asks to be one of its user's own PCs ----
+  {
+    const T = (id) => `[data-testid="aiondx-fed-${id}"]`, OWN = { instanceId: 'iown1', personId: await js('window.__fedMock.status.instance.personId'), personLabel: 'Me', label: 'Sam" of Mainz', samePerson: true };
+    const confirms = async () => (await calls('^POST /pair/[^/]+/confirm$')).length, off = () => q(T('sas-match'), 'e.disabled'), pale = () => q(T('sas-match'), 'Number(getComputedStyle(e).opacity) < 0.6'), ticked = (id) => q(T(id), 'e.checked');
+    const joins = async (peer) => {
+      await press(T('pair'));
+      await pairing('aiondx-fed-pairing', 'waiting');
+      const said = await text(T('offer-own')), id = await q(T('pairing'), `e.getAttribute('data-offer-id')`);
+      await js(`window.__fedMock.peerJoin(${JSON.stringify(id)}, ${JSON.stringify(peer)}); 0`);
+      return { id, said, sas: await pairing('aiondx-fed-pairing', 'sas') };
+    };
+    const change = async (id, code) => { await js(`(() => { const p = window.__fedMock.pairs[${JSON.stringify(id)}]; ${code}; return 0; })()`); return waitFor(`(document.querySelector('${T('changed')}') || {}).hidden === false`); };
+    const look = async (name) => {
+      const theme = (t) => js(`document.documentElement.setAttribute('data-theme', '${t}'); document.body.setAttribute('arco-theme', '${t}'); 0`);
+      for (const [part, w, h] of [['', 1500, 1000], ['-narrow', 420, 800]]) { await size(w, h); for (const t of ['dark', 'light']) { await theme(t); await sleep(150); await shot(name + part + '-' + t); } }
+      const inside = await fits();
+      await size(1500, 1000);
+      return inside;
+    };
+    const WARNS = 'The other PC asks to become one of YOUR OWN PCs. It will act as you, see all your teams and may start their agents. If it belongs to somebody else, press "They don\'t match".';
+    const sent = await confirms(), one = await joins(OWN);
+    check(sc, 'the PC with the code says that another person leaves "This is my own PC" empty', /Another person leaves it empty\.$/.test(one.said), one.said);
+    const said = [await text(T('own-pc-warning')), await off(), await ticked('own-pc-ack'), await text(T('sas-peer')), await text(T('sas-hint'))], greyed = await pale();
+    await js(`document.querySelector('${T('sas-match')}').click(); 0`);
+    await sleep(300);
+    check(sc, 'a PC that asks to be one of your own: a warning of its own, and "The words match" is off until it is ticked', one.sas && said[0] === WARNS && said[1] === true && said[2] === false && greyed && (await confirms()) === sent, JSON.stringify(said));
+    check(sc, 'the warning speaks of the other PC and names the button that says no, and the tick speaks of the same PC', (await text(T('sas-mismatch'))) === (/press "([^"]+)"\.$/.exec(said[0]) || [])[1]
+      && (await js(`document.querySelector('${T('own-pc-ack')}').parentNode.textContent`)) === 'Yes, the other PC is my own', said[0]);
+    check(sc, 'its name stands in quotes it can\'t close, and nothing speaks of another person there', said[3] === 'Your PC "Sam\u2019 of Mainz" wants to pair.' && /your other PC shows the same six words/.test(said[4]) && !/person there/.test(said[4]), JSON.stringify(said.slice(3)));
+    check(sc, 'the question fits a narrow window', await look('click-test-fed-own-pc'));
+    await press(T('own-pc-ack'));
+    const on = await off() || await pale();
+    const anew = await change(one.id, `p.sasWords = p.sasWords.slice().reverse()`);
+    check(sc, 'ticked, it can be confirmed; when the pairing changes, the tick is empty again', on === false && anew && (await ticked('own-pc-ack')) === false && (await off()) === true, JSON.stringify([on, anew]));
+    await press(T('own-pc-ack'));
+    await press(T('sas-match'));
+    const held = await pairing('aiondx-fed-pairing', 'sas-confirmed');
+    const body = (await calls('^POST /pair/[^/]+/confirm$')).pop();
+    check(sc, 'confirmed with the tick, the core is sent what it knows, and nothing else', held && body.status === 200 && JSON.stringify(body.body) === '{}', JSON.stringify(body));
+    await escape(); await noDialog();
+    const both = await joins(Object.assign({ replacesPersonKey: true }, OWN));
+    const none = await off(), twoBoxes = await there(T('replaces-warning')) && await there(T('own-pc-warning'));
+    await press(T('replaces-ack'));
+    const keyOnly = await off();
+    await press(T('own-pc-ack'));
+    const all = await off();
+    await press(T('replaces-ack'));
+    const ownOnly = await off();
+    check(sc, 'with a replaced key as well, both ticks are needed', both.sas && twoBoxes && none === true && keyOnly === true && all === false && ownOnly === true, JSON.stringify([none, keyOnly, all, ownOnly]));
+    await escape(); await noDialog();
+    const theirs = await joins({ instanceId: 'iother1', personId: 'pother1', personLabel: 'Kim " Lee', label: 'Kim" PC', samePerson: false });
+    const plain = [!(await q(T('own-pc-warning'))), await off(), await text(T('sas-peer')), /ask the person there/.test(await text(T('sas-hint')))];
+    check(sc, 'another person\'s PC: no such question, and the names in quotes they can\'t close', theirs.sas && plain[0] && plain[1] === false && plain[2] === '"Kim \u2019 Lee" ("Kim\u2019 PC") wants to pair.' && plain[3], JSON.stringify(plain));
+    const turned = await change(theirs.id, `p.peer = Object.assign({}, p.peer, { samePerson: true })`);
+    check(sc, 'a pairing that turns into one with a PC of your own asks then', turned && await there(T('own-pc-warning')) && (await off()) === true);
+    await escape(); await noDialog();
+  }
+
   // ---- a button is held down while the list changes: the list waits for the click ----
   {
     const alex = '[data-testid="aiondx-fed-person"][data-person-id="palex"] ', alexPermissions = alex + '[data-testid="aiondx-fed-open-grants"]';
@@ -1222,8 +1280,11 @@ module.exports = async function clickFed({ sc, js, send, load, sleep, humanClick
   for (const other of [false, true]) {
     await nobody();
     await enter('kjoin', true);
+    const joinHint = await text('[data-testid="aiondx-fed-code-own-hint"]');
     await press('[data-testid="aiondx-fed-code-submit"]');
     const words = await pairing('aiondx-fed-accept', 'sas');
+    if (!other) check(sc, 'where the code is entered, "This is my own PC" says when to tick it, and nothing is asked twice', joinHint === 'Tick it only if the PC that shows the code is yours too. This PC then acts as you there. If that PC belongs to somebody else, leave it empty. It works only while no PC is paired to this one.'
+      && words && !(await q('[data-testid="aiondx-fed-own-pc-warning"]')) && (await q('[data-testid="aiondx-fed-sas-match"]', 'e.disabled')) === false, joinHint);
     await press('[data-testid="aiondx-fed-sas-match"]');
     const held2 = await pairing('aiondx-fed-accept', 'sas-confirmed');
     if (other) {

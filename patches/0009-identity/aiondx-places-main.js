@@ -134,7 +134,7 @@ function install(electron, opts) {
     for (const id of Object.keys(rec.placed)) if (!items.some((it) => it.id === id)) { delete rec.placed[id]; changed = true; }
     if (changed) writeRec(rec);
     const failed = Object.keys(rec.held).filter((id) => rec.held[id].error).map((id) => Object.assign({ id }, rec.held[id]));
-    return { ok: true, items, places: rec.places, groups: rec.groups, home: userData(), last: rec.last ? { op: rec.last.op, names: rec.last.names || [], at: rec.last.at } : null, failed };
+    return { ok: true, items, places: rec.places, groups: rec.groups, home: userData(), last: rec.last ? { op: rec.last.op, names: rec.last.names || [], items: rec.last.items || [], at: rec.last.at } : null, failed };
   }
 
   async function choose(title, start) {
@@ -257,14 +257,15 @@ function install(electron, opts) {
       const rec = readRec();
       const last = rec.last;
       if (!last || !last.journals || !last.journals.length) return { ok: false, error: 'There is nothing to undo.' };
-      const left = [];
-      for (const j of last.journals.slice().reverse()) { const r = await run('undo', { journal: j }); if (!r.ok || !r.undone) left.push((r.left || [r.error]).join('; ')); }
+      const r = await run('undo', { journals: last.journals }, 12 * 3600000);   // a large folder from a slow drive takes as long as it takes
+      const done = r.ok && r.undone;
+      if (!done && !r.back) return { ok: false, error: r.left && !r.changed ? r.left[0] : 'Not everything could be undone: ' + (r.left || [r.error]).join(' | ') };   // the move stays known, so Undo can be pressed again
       const rec2 = readRec();
       if (last.op === 'move') for (const it of last.items) { delete rec2.placed[it.id]; delete rec2.sync[it.id]; }
       if (last.op === 'rename') for (const it of last.items) delete rec2.placed[it.id];   // found again where it is by the next status
-      rec2.last = null;
+      if (done) rec2.last = null;
       writeRec(rec2);
-      return left.length ? { ok: false, error: 'Not everything could be undone: ' + left.join(' | ') } : { ok: true, undone: last.op, names: last.names };
+      return !done ? { ok: false, error: 'The chat is back, but something is left over: ' + r.left.join(' | ') + '. Press Undo again to finish.' } : { ok: true, undone: last.op, names: last.names };
     }
     if (op === 'sync') return sync(req.groupOf || undefined);
     if (op === 'import') {
