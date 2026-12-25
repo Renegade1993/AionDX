@@ -2,7 +2,7 @@
 // node patches/0028-restored-card/test-page.js <stock asar extraction> [--stock | --stock-style] [--shots <folder>]
 // Draws each question twice in the real page, in headless Edge against a small stand-in for the core: as the first card (the live event) and
 // as it comes back after a reload (GET confirmations), and compares the two. --stock leaves the page unpatched (the comparison must fail),
-// --part 1, 2 or 3 runs a third of it (1 and 2: the kinds of question, 3: the rest), so that the three can run side by side.
+// --part 1, 2, 3 or 4 runs a part of it (1 and 2: the kinds of question, 3: the rest, 4: what can be seen without scrolling), so that they can run side by side.
 // --stock-style only the card's styles (the checks of long and many lines must fail).
 // --patched: the folder holds the whole app with every window patch in it; it is served as it is, AionDX's own scripts included.
 const assert = require('node:assert/strict');
@@ -174,7 +174,7 @@ const OPTIONS = [['allow', 'Allow', 'allow_once'], ['allow_always', 'Always allo
     const readable = (name, q, which, l) => check(name + ', ' + which + ': its lines are kept, all of it can be read, and the buttons are in view', () => {
       for (const [part, text] of [['title', q.title], ['description', q.input.description], ['detail', q.input.command]]) {
         same(l[part].text.trimEnd(), text.trimEnd(), part);
-        assert.ok(l[part].high <= (part === 'description' ? 320 : 104) && l[part].wide && l[part].end, part + ' ' + JSON.stringify({ ...l[part], text: '' }));
+        assert.ok(l[part].high <= { title: 104, description: 320, detail: 337 }[part] && l[part].wide && l[part].end, part + ' ' + JSON.stringify({ ...l[part], text: '' }));
       }
       assert.equal(l.description.scrolls, name !== 'someLines');
       // the pointer is nowhere near: what is below is said until its end has been in view, and never where all of it can be seen
@@ -194,8 +194,10 @@ const OPTIONS = [['allow', 'Allow', 'allow_once'], ['allow_always', 'Always allo
       questions: Array.isArray(q.input?.questions) && q.input.questions.length && q.input.questions.every((x) => 'question' in x && 'options' in x) ? q.input.questions : undefined,   // as to_confirmation does it
       options: OPTIONS.map(([value, label]) => ({ value, label })), ...more });
 
-    for (const [name, q] of Object.entries(QUESTIONS).filter((q, i) => !part || i % 2 === part - 1)) {
+    for (const [name, q] of part === 4 ? [] : Object.entries(QUESTIONS).filter((q, i) => !part || i % 2 === part - 1)) {
       waiting = [];
+      // the app's window as it opens: there all of this one has room beside its title and the buttons
+      if (name === 'someLines') await cmd('Emulation.setDeviceMetricsOverride', { width: 1200, height: 800, deviceScaleFactor: 1, mobile: false }); else await cmd('Emulation.clearDeviceMetricsOverride');
       await load();
       await until('the chat', `!!document.querySelector('[data-testid=message-list-scroller]')`);
       for (let i = 0; i < 100 && !sockets.size; i++) await sleep(50);
@@ -309,7 +311,9 @@ const OPTIONS = [['allow', 'Allow', 'allow_once'], ['allow_always', 'Always allo
     refuse = true; const at2 = await js(`(() => { const r = document.querySelector('${V2}').getBoundingClientRect(); return [r.left + r.width / 2, r.top + r.height / 2]; })()`);
     await click(at2); await until('the refusal', `!!document.querySelector('[data-testid="message-acp-permission-error"]')`);
     const kept = await js(`(() => { const b = document.querySelector('${V2}'); return !!b && !b.disabled && !b.closest('fieldset').disabled; })()`);
-    refuse = false; await click(at2); for (let i = 0; i < 60 && answered.length < 2; i++) await sleep(50);
+    const at3 = await js(`(() => { const r = document.querySelector('${V2}').getBoundingClientRect(); return [r.left + r.width / 2, r.top + r.height / 2]; })()`);   // the line about the refusal can move it
+    await until('it to wake', `!document.querySelector('[data-aiondx-soon]')`);
+    refuse = false; await click(at3); for (let i = 0; i < 60 && answered.length < 2; i++) await sleep(50);
     check('an answer the core refuses leaves the card open, and the choice goes out as it came', () => assert.deepEqual([kept, answered.map((a) => a[1].data)], [true, ['allow@2', 'allow@2']]));
     answered = [];
     // answering still works
@@ -327,6 +331,108 @@ const OPTIONS = [['allow', 'Allow', 'allow_once'], ['allow_always', 'Always allo
     const beside = await js(`(() => { const n = [...document.querySelectorAll('[data-testid="aiondx-channel-approve-note"]')], row = n[0]?.closest('.justify-between'); if (row) row.scrollIntoView({ block: 'center' }); const r = n[0]?.getBoundingClientRect(); return { count: n.length, text: n[0]?.innerText, row: row?.innerText ?? '', seen: !!r && r.width > 100 && r.height > 0 }; })()`);
     check('letting a person into a chat channel says what they can do, beside the button', () => { assert.equal(beside.count, 1); assert.match(beside.text, /can make the agent act on this PC\. You won't be asked/); assert.match(beside.row, /Somebody[^]*Approve[^]*Reject/); assert.ok(beside.seen); });
     if (process.argv.includes('--shots')) fs.writeFileSync(path.join(process.argv[process.argv.indexOf('--shots') + 1], 'channel.png'), Buffer.from((await cmd('Page.captureScreenshot', {})).data, 'base64'));
+    }
+    await cmd('Emulation.clearDeviceMetricsOverride');
+    if (!part || part === 4) {
+    // what the card shows before anybody scrolls: `sees` are the texts of which every line stands in its box, above the note, and on the page
+    const seen = (which, texts, nth = 0) => js(`(async () => { await new Promise((r) => setTimeout(r, 400)); const card = document.querySelectorAll('[data-testid="${PREFIX[which]}-card"]')[${nth}], codes = [...card.querySelectorAll('code')];
+      const strip = (e) => (e.hasAttribute('data-aiondx-more') ? parseFloat(getComputedStyle(e, '::after').height) + parseFloat(getComputedStyle(e, '::after').paddingTop) : 0), lists = document.querySelector('[data-testid=message-list-scroller]').getBoundingClientRect();
+      const sees = ${JSON.stringify(texts)}.filter((t) => codes.some((e) => { const n = e.firstChild, at = n ? n.data.indexOf(t) : -1; if (at < 0) return false; const r = document.createRange(); r.setStart(n, at); r.setEnd(n, at + t.length);
+        const box = e.getBoundingClientRect(); return [...r.getClientRects()].every((l) => l.top >= box.top - 1 && l.bottom <= box.top + e.clientHeight - strip(e) + 1); }));
+      // as the card arrives, before anything is scrolled: the beginning of the title and of each box, the buttons, and the line at the buttons
+      const chat = document.querySelector('[data-testid=message-list-scroller]'), low = Math.min(lists.bottom, innerHeight), parts = [...card.querySelectorAll('[class*="_title_"],[class*="_description_"],code')].filter((x) => x.clientHeight);
+      const begins = parts.map((x) => { const r = document.createRange(); r.selectNodeContents(x); const l = r.getClientRects()[0]; return x.scrollTop === 0 && l.top >= lists.top - 1 && l.bottom <= low + 1; });
+      const at = [...card.querySelectorAll('[data-testid^="${PREFIX[which]}-option-"]')].map((b) => b.getBoundingClientRect()), field = card.querySelector('fieldset'), told = getComputedStyle(field, '::before').content;
+      const least = card.offsetHeight - parts.reduce((n, x) => n + x.offsetHeight - Math.min(x.offsetHeight, x.matches('[class*="_title_"]') ? 104 : 64), 0) - (/further up/.test(told) ? 22 : 0);
+      const arrive = { begins, buttons: at.length === 3 && at.every((r) => r.top >= lists.top - 1 && r.bottom <= low + 1), told: /further up/.test(told), toldSeen: field.getBoundingClientRect().top >= lists.top - 1, least, list: lists.height, below: Math.round(chat.scrollHeight - chat.scrollTop - chat.clientHeight), under: Math.round(lists.bottom - card.getBoundingClientRect().bottom), highs: parts.map((x) => x.offsetHeight) };
+      const e = codes.at(-1), line = parseFloat(getComputedStyle(e).lineHeight), all = document.createRange(); all.selectNodeContents(e);
+      const rows = Math.round(all.getBoundingClientRect().height / line), buttons = [...card.querySelectorAll('[data-testid^="${PREFIX[which]}-option-"]')];
+      const press = []; for (const b of buttons) { b.scrollIntoView({ block: 'center' }); await new Promise((r) => setTimeout(r, 30)); const r = b.getBoundingClientRect(); press.push(r.top >= lists.top - 1 && r.bottom <= lists.bottom + 1 && b.contains(document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2))); }
+      return { arrive, sees, note: e.getAttribute('data-aiondx-more') ?? '', rows, text: (e.clientHeight - strip(e)) / line, card: card.offsetHeight, list: lists.height, press: press.length === 3 && press.every(Boolean), wide: document.documentElement.scrollWidth <= innerWidth }; })()`);
+    const put = (id, q) => push('message.stream', { conversation_id: 'c1', msg_id: 'm-' + id, turn_id: 't1', type: 'acp_permission', hidden: false, data: { session_id: 's1',
+      tool_call: { tool_call_id: id, title: q.title, kind: q.kind, raw_input: q.input, content: q.content, locations: q.locations }, options: OPTIONS.map(([option_id, label, kind]) => ({ option_id, name: label, kind })) } });
+    const fresh = async () => { waiting = []; await load(); await until('the chat', `!!document.querySelector('[data-testid=message-list-scroller]')`); for (let i = 0; i < 100 && !sockets.size; i++) await sleep(50); await sleep(400); };
+    const picture = async (name) => { if (process.argv.includes('--shots')) fs.writeFileSync(path.join(process.argv[process.argv.indexOf('--shots') + 1], name + '.png'), Buffer.from((await cmd('Page.captureScreenshot', {})).data, 'base64')); };
+    const EDIT = { title: 'Edit', kind: 'edit', input: { file_path: 'C:/work/a.ts', old_string: 'const a = 1;', new_string: 'const a = 2;' } }, PARTS = ['C:/work/a.ts', '"old_string": "const a = 1;"', '"new_string": "const a = 2;"'];
+    const WRITE = { title: 'Write', kind: 'edit', input: { file_path: 'C:/work/b.txt', content: 'first words of it ' + LONG } };
+    const SEE = {   // a question, and what of it has to be in view
+      'a small edit': [EDIT, PARTS],
+      'a long file': [WRITE, ['C:/work/b.txt', 'first words of it']],
+      'a command': [{ title: 'Bash', kind: 'execute', input: { command: 'npm test\nnpm run build\nnpm run lint\nnpm run pack\nnpm publish', description: 'Build it' } }, ['npm test', 'npm publish']],
+      'a question about the network (ChatGPT)': [{ title: 'Network access', kind: 'execute', input: { command: 'curl https://example.com', cwd: 'C:\\work', host: 'example.com', protocol: 'https', reason: 'to read a page' } }, ['curl https://example.com', '"host": "example.com"', '"reason": "to read a page"']],
+      'a change sent with the question (ChatGPT)': [{ title: 'Edit', kind: 'edit', input: { reason: 'fix' }, content: [{ type: 'diff', path: 'a.txt', old_text: 'old words', new_text: 'new words' }] }, ['old words', 'new words']],
+      'a file tool of Aion CLI': [{ title: 'edit_file', kind: 'edit', input: { path: 'C:/work/a.ts', old_text: 'one', new_text: 'two', replace_all: false } }, ['"old_text": "one"', '"new_text": "two"', '"replace_all": false']]
+    };
+    // cards with one, two, three and four long boxes; `reason` stands for any field an agent may add
+    const TALL = Array.from({ length: 60 }, (_, i) => 'const line' + i + ' = ' + i + ';').join('\n'), text = (t) => [{ type: 'content', content: { type: 'text', text: t } }];
+    const MANY = {
+      'one long box': { title: 'Bash', kind: 'execute', input: { command: 'git push --force', reason: LONG } },
+      'two long boxes': { title: 'Bash', kind: 'execute', input: { command: 'git push --force', reason: LONG }, content: text(LONG) },
+      'a larger edit with its diff': { title: 'Edit', kind: 'edit', input: { file_path: 'C:/work/a.ts', old_string: TALL, new_string: TALL + '\n// more' }, content: [{ type: 'diff', path: 'C:/work/a.ts', old_text: TALL, new_text: TALL + '\n// more' }] },
+      'three long boxes': { title: 'Bash', kind: 'execute', input: { command: 'echo start\n' + LONG, reason: LONG }, content: text(LONG) },
+      'four long boxes': { title: 'Bash', kind: 'execute', input: { command: 'echo start\n' + LONG, description: LONG, reason: LONG }, content: text(LONG) }
+    };
+    const arrives = (says, v, height) => check(says, () => {
+      const a = v.arrive, whole = a.begins.every(Boolean);
+      assert.ok(a.buttons, 'the buttons ' + JSON.stringify(a));
+      assert.equal(a.told, !whole, 'the line at the buttons ' + JSON.stringify(a));
+      if (a.told) assert.ok(a.toldSeen, JSON.stringify(a));
+      if (a.least + 48 <= a.list) assert.ok(whole, 'there is room for all of it ' + JSON.stringify(a));
+    });
+    // the app's window as it opens, a small one, and a column of a team
+    for (const [size, width, height, column] of [['1200 x 800', 1200, 800], ['800 x 600', 800, 600], ['a team\'s column', 1200, 800, 380]]) {
+      await cmd('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: false });
+      for (const [name, [q, texts]] of Object.entries(SEE)) for (const which of ['first', 'back']) {
+        await fresh();
+        if (which === 'back') { waiting = [restored('see', q)]; await load(); } else put('see', q);
+        await drawn(which);
+        if (column) await js(`(() => { document.querySelector('[data-testid=message-list-scroller]').style.maxWidth = '${column}px'; return 0; })()`);
+        const v = await seen(which, texts), says = size + ', ' + name + ', ' + which + ': ';
+        arrives(says + 'it arrives with its beginning and its buttons in view', v);
+        await picture(('see-' + size + '-' + name + '-' + which).replace(/[^a-z0-9]+/gi, '-'));
+        check(says + 'what it is about can be seen without scrolling, and the buttons can be pressed', () => { assert.deepEqual(v.sees, texts, JSON.stringify(v)); assert.ok(v.press && v.wide, JSON.stringify(v)); });
+        if (name === 'a long file') check(says + 'the note says how much is left, and covers none of it', () => { assert.ok(v.text * 16 >= Math.min(height * 0.3, 320) - 1 || v.card >= v.list - 64, 'it is as high as it may be, or the card fills the chat ' + JSON.stringify(v)); assert.ok(Math.abs(Number(/^(\d+) more lines, scroll to read$/.exec(v.note)?.[1]) - (v.rows - v.text)) <= 1, JSON.stringify(v)); });
+      }
+      for (const [name, q] of Object.entries(MANY)) for (const which of ['first', 'back']) {
+        await fresh();
+        if (which === 'back') { waiting = [restored('see', q)]; await load(); } else put('see', q);
+        await drawn(which);
+        if (column) await js(`(() => { document.querySelector('[data-testid=message-list-scroller]').style.maxWidth = '${column}px'; return 0; })()`);
+        await sleep(500);
+        await picture(('many-' + size + '-' + name + '-' + which).replace(/[^a-z0-9]+/gi, '-'));
+        const v = await seen(which, []);
+        if (process.argv.includes('--say')) console.log(size, name, which, JSON.stringify(v.arrive));
+        arrives(size + ', ' + name + ', ' + which + ': the beginning of each box and the buttons are in view as it arrives, or a line at the buttons says where it is', v);
+      }
+      await fresh(); put('three-1', EDIT); put('three-2', WRITE); put('three-3', EDIT); await until('three cards', `document.querySelectorAll('[data-testid="message-acp-permission-card"]').length === 3`);
+      if (column) await js(`(() => { document.querySelector('[data-testid=message-list-scroller]').style.maxWidth = '${column}px'; return 0; })()`);
+      const three = [await seen('first', PARTS, 0), await seen('first', ['first words of it'], 1), await seen('first', PARTS, 2)];
+      await picture('three-' + size.replace(/[^a-z0-9]+/gi, '-'));
+      check(size + ', three cards at once: each can be read, and each of its buttons reached and pressed', () => { assert.deepEqual(three.map((v) => [v.sees.length, v.press]), [[3, true], [1, true], [3, true]], JSON.stringify(three)); });
+    }
+    // while no question is open the card's script looks at nothing, however much the page changes
+    await cmd('Emulation.setDeviceMetricsOverride', { width: 1200, height: 800, deviceScaleFactor: 1, mobile: false });
+    await fresh();
+    await js(`(() => { const was = Document.prototype.querySelectorAll; window.__asked = 0; Document.prototype.querySelectorAll = function (q) { if (/_optionsFieldset_/.test(q)) window.__asked++; return was.call(this, q); }; return 0; })()`);
+    const busy = () => js(`(async () => { window.__asked = 0; const d = document.body.appendChild(document.createElement('div')); for (let i = 0; i < 20; i++) { d.textContent = 'x' + i; await new Promise((r) => requestAnimationFrame(r)); } d.remove(); return window.__asked; })()`);
+    const none = await busy();
+    put('still', MANY['three long boxes']); await drawn('first'); await sleep(300);
+    const some = await busy();
+    check('without a question the page\'s changes cost the card nothing', () => { assert.equal(none, 0); assert.ok(some > 0, 'with one it looks: ' + some); });
+    // heights that change wake what watches them: the card has to come to rest at once, and stay so
+    const still = (does) => js(`(async () => { const card = document.querySelector('[data-testid="message-acp-permission-card"]'), at = [], frame = () => new Promise((r) => requestAnimationFrame(r));
+      let writes = 0; const under = () => { const rows = [...document.querySelectorAll('[id^="message-"]')]; return rows.at(-1).contains(card) ? 0 : rows.at(-1).offsetHeight; }, from = under(); const o = new MutationObserver((l) => { writes += l.length; }); o.observe(card, { attributes: true, subtree: true, attributeFilter: ['style', 'data-aiondx-more', 'data-aiondx-up'] });
+      ${does ?? ''}; for (let i = 0; i < 4; i++) await frame(); writes = 0;
+      for (let i = 0; i < 40; i++) { at.push([card.offsetHeight, ...[...card.querySelectorAll('code')].map((e) => e.offsetHeight)].join()); await frame(); } o.disconnect(); return { sizes: [...new Set(at)], writes, under: [from, under()] }; })()`);
+    const rests = (says, v) => check('three long boxes stay still ' + says, () => { assert.equal(v.sizes.length, 1, JSON.stringify(v)); assert.equal(v.writes, 0, JSON.stringify(v)); });
+    rests('once they are there', await still());
+    const stream = (async () => { for (let i = 0; i < 30; i++) { push('message.stream', { conversation_id: 'c1', msg_id: 'm-below', turn_id: 't1', type: 'content', hidden: false, data: { content: 'some words below the card\n\n' } }); await sleep(30); } })();
+    await sleep(100);
+    const streaming = await still(); await stream;
+    rests('while text comes in below them', streaming);
+    check('and that text did come in while they were watched', () => { assert.ok(streaming.under[1] > streaming.under[0] + 50, JSON.stringify(streaming)); });
+    for (const height of [760, 700, 640, 600]) { await cmd('Emulation.setDeviceMetricsOverride', { width: 1200, height, deviceScaleFactor: 1, mobile: false }); await sleep(60); rests('in a window made ' + height + ' high', await still()); }
+    await cmd('Emulation.clearDeviceMetricsOverride');
     }
     check('the page raised no error of its own', () => assert.deepEqual(faults.filter((f) => /aionDxAbout|raw_input/.test(f)), []));
     check('a piece the core can\'t pass on is named', () => { const t = about({ input: { command: 'x' }, shown: [], content: [{ type: 'not_shown', kind: 'terminal' }, { type: 'not_shown', kind: 'image' }, { type: 'not_shown', kind: 'other' }] }).dxMore[0][1]; assert.deepEqual(t.split('\n\n').map((l) => l.replace(/\. The agent sent it with this question\.$/, '')), ['Not shown here: what a terminal of the agent says', 'Not shown here: a picture', 'Not shown here: something this card can\'t show']); });

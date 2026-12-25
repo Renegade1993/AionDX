@@ -256,7 +256,7 @@
     '"Delivery retry limit reached" notice; those can be stale.';
 
   // Shared with agents; see the header.
-  var BUILD = '2026-12-24.3';
+  var BUILD = '2026-12-24.4';
   var PAGE_LOADED_AT = /[?&]dxopen=0(&|$)/.test(String(location.search || '')) ? 0 : Date.now();   // (the test harness passes dxopen=0) 2026-10-31: nothing the Loop does starts within a minute of the page opening, and a resume time that passed before it opened is dropped
   var SHARED_PREFIX = 'aiondx.loop.';
   var STATUS_PREFIX = 'aiondx.loopstatus.';
@@ -16441,13 +16441,15 @@
   var WHATS_NEW = {
     // the release being built: its date is set the day it is released (the Changelog shows it). NEXT stands for a number not decided yet;
     // github-release.js refuses to publish it. The number goes here, in click-test.js, click-fed.js and the names of its pictures.
-    release: '0.28.19', date: '2026-12-24',
+    release: '0.28.20', date: '2026-12-24',
     items: [
-      ['Undo after moving a chat', 'Undo after moving a chat keeps what was said since. If the chat\u2019s folder can\u2019t be moved back, for example because another program has it open, nothing changes and you can press Undo again.'],
-      ['Your own PCs', 'When you pair PCs, AionDX asks you clearly before another PC becomes one of your own.'],
+      ['The card on which you allow a change', 'When an agent asks to make a small change, the card shows the old and the new text without scrolling.'],
     ],
     // the releases before; their items follow for anyone updating from earlier
-    earlier: [{ release: '0.28.18', date: '2026-12-24', items: [
+    earlier: [{ release: '0.28.19', date: '2026-12-24', items: [
+      ['Undo after moving a chat', 'Undo after moving a chat keeps what was said since. If the chat\u2019s folder can\u2019t be moved back, for example because another program has it open, nothing changes and you can press Undo again.'],
+      ['Your own PCs', 'When you pair PCs, AionDX asks you clearly before another PC becomes one of your own.'],
+    ] }, { release: '0.28.18', date: '2026-12-24', items: [
       ['The Remote label on a team page', 'On a team page, the steps, changed files and scheduled tasks of your own agents no longer get the label for messages from another PC.'],
     ] }, { release: '0.28.17', date: '2026-12-24', items: [
       ['Pair PCs on your home network', 'On both PCs, open Settings > Federation, turn on Work with other PCs and select the address on your home network. Choose Pair with a PC on one and Enter a code on the other. Paste the whole code. Confirm on both PCs only if all six words match in order. A new PC is not announced to your other PCs. Pair it with each of them.'],
