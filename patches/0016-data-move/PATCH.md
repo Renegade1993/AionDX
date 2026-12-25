@@ -103,3 +103,40 @@ Claude's own folders, and the manifest says so (`agentHistory: "pc"`, otherwise 
 history then. An `agents` folder already there is left alone; deleting it is safe once the manifest says `"pc"`.
 
 Tests: `test-place-move.js` (121).
+
+## December 24th, 2026: an agent's own history never goes back to an older state
+
+**Copying between two PCs** (`syncTree`, packages on a drive or in a cloud folder). What the files hold decides, not only their dates:
+
+- `.jsonl`: the message ids (the `uuid` at the top level of each finished line) of both files are compared. Only the new one adds messages: it is
+  copied, whatever the dates. Only the one here has more: it stays. Both have messages of their own, or neither: the newer one goes on.
+- Before a file is replaced that holds something the new one lacks, it is put aside in its own folder as `<name>.<16 hex digits>.aiondx-kept`, once
+  per content. Put-aside files are not copied to other places. Those with message ids are never deleted; of others (notes) the newest three
+  are kept. A file that only grew is replaced without that.
+- A file written to during the copy is left for the next round.
+- The import's result and its journal say how many were put aside (`historyKept`). No page shows that yet.
+
+**Undo** (`undo` here, `rollback` in `aiondx-data-move.js`) keeps what the agents wrote since the move. A backup is used only while the file is still as the move left it (its SHA-256 is in the journal). Otherwise
+the paths are rewritten back in the file as it is now, with its own time. `rollback` does the same with the agents' databases and the chats
+database. A file that is gone stays gone. Journals written by earlier versions work too.
+
+**Undo brings a move back whole, or changes nothing:**
+
+1. The folders come first (`undoMoves`), all those of one call together, a shared folder and the chats' own. If one cannot come back, those already
+   brought back go to where the chats look for them, and nothing else has changed. Undo names the folder and says what to do.
+2. Then the chats' rows, then the agents' files, the drive's list and the package's own files.
+3. A copy on another drive is deleted last, and only if it is as it was when it was copied back.
+
+How far it came is kept in `undo.json` beside the last journal, so an Undo that was cut off (AionDX closed, PC off) can be pressed again and finishes;
+one that has finished changes nothing when run again. On one drive the folder and the chat's row change one after the other: cut off exactly between
+them, the chat names a folder that is not there until Undo is pressed again. From another drive the chat always names a whole folder.
+Moves made with earlier versions can be undone too. `rollback` of a finished move to another drive keeps the folder there and says so in its log.
+A folder brought back by an Undo that was cut off is taken away again only while the other one has every file of it; otherwise both are kept and Undo
+names them. AionDX (patch 0009) forgets a move only once its Undo has finished, hands all journals of one call to the mover together, and gives it
+twelve hours. The page finds the chats of the last move by their ids: by name, the agent of a chat renamed since kept running in the folder.
+
+Not covered: files an agent made after the move, and messages written after it, keep the new path in their text after Undo.
+
+- `test-history-goes-on.js`: 50 checks.
+- `test-second-drive.js <new folder on another drive> [tools to test] [earlier tools]`: 70 checks with a real second drive. Without a second drive it says so and runs the checks on one drive. It keeps AionDX-chats.json
+  out of the drive's root, where an AionDX running on the PC would read it.

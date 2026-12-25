@@ -61,7 +61,8 @@ order holds with no moves for 2.5 s).
   second: the whole `aiondx-fed://pair?...` address (Copy, and its QR) and a countdown; the accepting side takes only that whole
   address (spaces and line breaks removed; anything else is said, nothing sent) and has **"This is my own PC"**, off by default
   and disabled once this PC has an identity; the **six words, numbered, in order**; "The words match" (`confirm`) then waits for
-  the other human; "They don't match" (`cancel`; if the cancel fails nothing is called cancelled, and if the PCs paired before it
+  the other human. When the PC that entered the code asks to be one of this user's own, the PC that shows the code says so in a red box, and
+  "The words match" needs its tick. "They don't match" (`cancel`; if the cancel fails nothing is called cancelled, and if the PCs paired before it
   arrived the dialog says to unpair). Closing or Escape before `confirmed` cancels it. A pair view's `error` is shown.
 - **Ran out without your answer** (addendum 1, "Questions that ran out"; `GET askfirst/expired`, read together with the waiting ones). Each
   row says what it was, for which team, from or to which PC and person, and when it ran out. It never has a text, and nothing can be answered.

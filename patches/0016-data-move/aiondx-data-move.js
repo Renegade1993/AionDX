@@ -159,22 +159,54 @@ class Journal {
   save() { fs.mkdirSync(path.dirname(this.file), { recursive: true }); fs.writeFileSync(this.file, JSON.stringify({ roaming: ROAMING, home: HOME, old: OLD, new: NEW, state: this.state, steps: this.steps }, null, 2)); }
   add(step) { this.steps.push(step); this.save(); }
 }
+function shaOf(f) {   // in pieces: a chats database can be larger than one buffer
+  const h = require('crypto').createHash('sha256'), b = Buffer.allocUnsafe(1 << 20), fd = fs.openSync(f, 'r');
+  try { for (let n; (n = fs.readSync(fd, b, 0, b.length, null)) > 0;) h.update(b.subarray(0, n)); } finally { fs.closeSync(fd); }
+  return h.digest('hex');
+}
+/** A file the move rewrote, as it was before. Undo can run long after the move, when an agent has gone on in the file: the backup is used only
+ *  while the file is as the move left it; otherwise the paths are rewritten back in the file as it is now. A file that is gone stays gone. */
+function undoFile(s, was, now) {
+  for (let i = 0; i < 5; i++) {
+    let st; try { st = fs.statSync(s.file); } catch (e) { if (e.code === 'ENOENT') return; throw e; }
+    const buf = fs.readFileSync(s.file), text = buf.toString('utf8');
+    const backup = exists(s.backup) ? fs.readFileSync(s.backup) : null;
+    const untouched = backup && (s.after ? sha('sha256', buf) === s.after : rewriteText(backup.toString('utf8'), was, now) === text);
+    if (!untouched && !Buffer.from(text, 'utf8').equals(buf)) throw new Error('changed since the move, and not UTF-8: ' + s.file);
+    const back = untouched ? backup : rewriteText(text, now, was);
+    if (back === text) return;
+    if (!untouched && /\.json$/i.test(s.file) && validJson('.json', text) && !validJson('.json', back)) throw new Error('would no longer parse: ' + s.file);
+    const tmp = s.file + '.aiondx-tmp';
+    try {
+      fs.writeFileSync(tmp, back);
+      try { fs.utimesSync(tmp, st.atime, untouched && s.mtime ? new Date(s.mtime) : st.mtime); } catch (e) { /* a nicety */ }
+      const again = fs.statSync(s.file);
+      if (again.mtimeMs !== st.mtimeMs || again.size !== st.size) continue;   // written to meanwhile: read again
+      fs.renameSync(tmp, s.file);
+      return;
+    } finally { fs.rmSync(tmp, { force: true }); }
+  }
+  throw new Error('it is being written to: ' + s.file);
+}
+/** A database the move rewrote: its backup while it is as the move left it, otherwise the paths rewritten back in it as it is now. */
+function undoDb(s, was, now) {
+  if (!exists(s.db)) return;
+  let wal = 0; try { wal = fs.statSync(s.db + '-wal').size; } catch (e) { /* none */ }
+  if (!s.after || wal || shaOf(s.db) !== s.after || !exists(s.backup)) { rewriteDatabase(s.db, now, was); return; }
+  for (const x of ['', '-wal', '-shm']) { try { fs.rmSync(s.db + x, { force: true }); } catch (e) { /* none */ } }
+  fs.copyFileSync(s.backup, s.db);
+}
 function undo(journal) {
   let clean = true;
+  const was = journal.old || OLD, now = journal.new || NEW;
   for (const s of journal.steps.slice().reverse()) {
     try {
-      if (s.kind === 'file-rewrite') { if (exists(s.backup)) { fs.copyFileSync(s.backup, s.file); } }
-      else if (s.kind === 'agent-file') { if (exists(s.backup)) { fs.copyFileSync(s.backup, s.file); try { fs.utimesSync(s.file, new Date(), new Date(s.mtime)); } catch (e) { /* nicety */ } } }
+      if (s.kind === 'file-rewrite' || s.kind === 'agent-file') undoFile(s, was, now);
       else if (s.kind === 'agent-dir') { if (exists(s.to) && !exists(s.from)) fs.renameSync(s.to, s.from); }
-      else if (s.kind === 'agent-db') { if (exists(s.backup) && exists(s.db)) { for (const x of ['', '-wal', '-shm']) { try { fs.rmSync(s.db + x, { force: true }); } catch (e) { /* none */ } } fs.copyFileSync(s.backup, s.db); } }
+      else if (s.kind === 'agent-db' || s.kind === 'db-rewrite') undoDb(s, was, now);
       else if (s.kind === 'history-rename') { if (exists(s.to) && !exists(s.from)) fs.renameSync(s.to, s.from); }
-      else if (s.kind === 'db-rewrite') {
-        // the rewrite is one transaction; if it committed, the backup copy is the way back
-        if (s.backup && exists(s.backup) && exists(s.db)) {
-          for (const x of ['', '-wal', '-shm']) { try { fs.rmSync(s.db + x, { force: true }); } catch (e) { /* none */ } }
-          fs.copyFileSync(s.backup, s.db);
-        }
-      } else if (s.kind === 'folder-rename') { if (exists(s.to) && !exists(s.from)) fs.renameSync(s.to, s.from); }
+      else if (s.kind === 'folder-rename') { if (exists(s.to) && !exists(s.from)) fs.renameSync(s.to, s.from); }
+      else if (s.kind === 'folder-copy' && journal.state === 'done') { log('the folder on the other drive is kept, with what was done there since the move: ' + s.to); continue; }
       else if (s.kind === 'folder-copy') { if (exists(s.to)) fs.rmSync(s.to, { recursive: true, force: true, maxRetries: 5, retryDelay: 400 }); }
       else if (s.kind === 'marker') { for (const f of s.files || []) { try { if (f.before === null) fs.rmSync(f.file, { force: true }); else fs.writeFileSync(f.file, f.before); } catch (e) { /* best effort */ } } }
       else if (s.kind === 'stub-removed') { /* the empty start-up folder is not worth restoring */ }
@@ -216,9 +248,9 @@ function planAndBaseline(oldDb) {
 }
 
 // ---------------------------------------------------------------- the move
-function rewriteDatabase(dbFile) {
+function rewriteDatabase(dbFile, from = OLD, to = NEW) {
   const db = openDb(dbFile, false);
-  const pairs = swapPrefixes(OLD, NEW);
+  const pairs = swapPrefixes(from, to);
   const changed = {};
   try {
     db.exec('PRAGMA busy_timeout = 60000');
@@ -234,10 +266,10 @@ function rewriteDatabase(dbFile) {
         if (Number(r.changes)) changed[t + '.' + c] = Number(r.changes);
       }
       // anything left in another spelling of the case (Windows paths are not case-sensitive): rewritten row by row
-      const left = countLeftover(db, OLD);
+      const left = countLeftover(db, from);
       for (const key of Object.keys(left)) {
         const [t, c] = key.split('.');
-        const rows = db.prepare('SELECT rowid AS rid, "' + c + '" AS v FROM "' + t + '" WHERE instr(lower("' + c + '"), ?) > 0 OR instr(lower("' + c + '"), ?) > 0 OR instr(lower("' + c + '"), ?) > 0').all(...SPELLINGS(OLD).map((s) => s.toLowerCase()));
+        const rows = db.prepare('SELECT rowid AS rid, "' + c + '" AS v FROM "' + t + '" WHERE instr(lower("' + c + '"), ?) > 0 OR instr(lower("' + c + '"), ?) > 0 OR instr(lower("' + c + '"), ?) > 0').all(...SPELLINGS(from).map((s) => s.toLowerCase()));
         const upd = db.prepare('UPDATE "' + t + '" SET "' + c + '" = ? WHERE rowid = ?');
         for (const row of rows) {
           let v = String(row.v);
@@ -302,8 +334,8 @@ function nameMap(workspacesOld) {
   for (const w of workspacesOld) { const w2 = swapPath(w); for (const f of variants) { const a = f(w), b = f(w2); if (a !== b && !m.has(a)) m.set(a, b); } }
   return m;
 }
-function rewriteText(text) {
-  const pairs = swapPrefixes(OLD, NEW);
+function rewriteText(text, from = OLD, to = NEW) {
+  const pairs = swapPrefixes(from, to);
   let u = text;
   for (const [o, n] of pairs) u = u.split(o).join(n);
   for (const [o, n] of pairs) u = u.replace(new RegExp(o.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'gi'), () => n);   // another letter case
@@ -351,7 +383,7 @@ function relocateAgents(journal, ctx) {
       fs.renameSync(tmp, p);
       try { fs.utimesSync(p, st.atime, st.mtime); } catch (e) { /* the time is a nicety */ }
     } catch (e) { try { fs.rmSync(tmp, { force: true }); } catch (x) { /* none */ } stats.skipped.push(p + ' (' + e.code + ')'); return; }
-    journal.add({ kind: 'agent-file', file: p, backup: bk, mtime: st.mtimeMs });
+    journal.add({ kind: 'agent-file', file: p, backup: bk, mtime: st.mtimeMs, after: sha('sha256', u) });
     // checked from the disk, not from memory
     const again = fs.readFileSync(p);
     if (holdsOld(again) || (wasJson && !validJson(ext, again.toString('utf8')))) throw new Error('an agent file did not come out right: ' + p);
@@ -373,7 +405,7 @@ function relocateAgents(journal, ctx) {
     try { db.exec("VACUUM INTO '" + bk.replace(/'/g, "''") + "'"); } catch (e) { db.close(); stats.skipped.push(p + ' (backup: ' + e.message + ')'); return; }
     db.close();
     try { rewriteDatabase(p); } catch (e) { stats.skipped.push(p + ' (rewrite: ' + e.message + ')'); return; }
-    journal.add({ kind: 'agent-db', db: p, backup: bk });
+    journal.add({ kind: 'agent-db', db: p, backup: bk, after: shaOf(p) });
     const v = openDb(p, true);
     try {
       if (Object.values(v.prepare('PRAGMA quick_check').get())[0] !== 'ok') throw new Error('an agent database fails its integrity check after the rewrite: ' + p);
@@ -490,7 +522,7 @@ function run(dry) {
     // 3. the database
     const newDb = dbIn(NEW);
     const changed = rewriteDatabase(newDb);   // one transaction: a failure inside it leaves the file as it was
-    journal.add({ kind: 'db-rewrite', db: newDb, backup });   // from here on, the backup copy is the way back
+    journal.add({ kind: 'db-rewrite', db: newDb, backup, after: shaOf(newDb) });   // from here on, the backup copy is the way back
     log('rewrote the old path in ' + Object.keys(changed).length + ' columns: ' + JSON.stringify(changed));
     inject('db');
 
@@ -533,7 +565,7 @@ function run(dry) {
           fs.mkdirSync(path.dirname(bk), { recursive: true });
           fs.writeFileSync(bk, s);
           fs.writeFileSync(p, u);
-          journal.add({ kind: 'file-rewrite', file: p, backup: bk });
+          journal.add({ kind: 'file-rewrite', file: p, backup: bk, after: sha('sha256', u) });
         }
       }
     };
@@ -602,7 +634,7 @@ function rollbackLatest() {
   if (!last) throw Object.assign(new Refused('no move to undo'), { code: 3 });
   const j = JSON.parse(fs.readFileSync(path.join(root, last, 'journal.json'), 'utf8'));
   log('undoing the move recorded in ' + last + ' (state ' + j.state + ')');
-  const clean = undo({ steps: j.steps });
+  const clean = undo(j);
   return clean ? 0 : 8;
 }
 

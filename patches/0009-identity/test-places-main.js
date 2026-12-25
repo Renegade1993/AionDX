@@ -114,6 +114,18 @@ process.env.AIONDX_PORTABLE_ROOTS = ROOT;
     check('together: two chats sharing a folder move in one go, the folder beside their packages', r.ok && r.moved.length === 2 && r.shared && fs.existsSync(path.join(place3, 'sa', 'a.txt')) && !fs.existsSync(wsA), JSON.stringify(r));
     r = await c.call('status');
     check('together: both placed; one Undo names both', r.items.every((i) => i.placed) && r.last && r.last.names.length === 2, JSON.stringify(r));
+    // one of them renamed since: the page finds the chats whose agents it stops by their ids
+    { const d = new DatabaseSync(pc3.dbFile); d.prepare("UPDATE conversations SET name = 'Another name' WHERE id = 'sa'").run(); d.close(); }
+    r = await c.call('status');
+    check('together: after a renaming the last move still names both chats by their ids', JSON.stringify(r.last.items) === JSON.stringify([{ kind: 'c', id: 'sa' }, { kind: 'c', id: 'sb' }]) && r.items.some((i) => i.id === 'sa' && i.name === 'Another name'), JSON.stringify(r.last));
+    // its agent is at work in the folder (or another program has it open): nothing changes, both chats stay placed, and Undo is offered again
+    const holder = require('child_process').spawn(process.execPath, ['-e', "console.log('held'); setTimeout(() => {}, 60000)"], { cwd: path.join(place3, 'sa'), windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] });
+    await new Promise((ok) => holder.stdout.once('data', ok));
+    r = await c.call('undo');
+    const st = await c.call('status');
+    check('together: Undo while the folder is open says so and changes nothing', !r.ok && /^The chat's folder is open in another program .*Nothing was changed\. Close it there, or stop the chat's agent, and press Undo again\.$/.test(r.error) && fs.existsSync(path.join(place3, 'sa', 'a.txt')) && !fs.existsSync(wsA), JSON.stringify(r));
+    check('together: ... both chats are there and placed, and Undo is still offered', st.items.every((i) => i.exists && i.placed && !i.missing) && st.last && st.last.names.length === 2, JSON.stringify(st));
+    await new Promise((ok) => { holder.once('exit', ok); holder.kill(); });   // stopped, as the page does with every chat of last.items
     r = await c.call('undo');
     const d = new DatabaseSync(pc3.dbFile, { readOnly: true }); const wsNow = d.prepare("SELECT extra FROM conversations WHERE id = 'sb'").get(); d.close();
     check('together: Undo puts the shared folder and both chats back', r.ok && fs.existsSync(path.join(wsA, 'a.txt')) && !fs.existsSync(path.join(place3, 'sa')) && JSON.parse(wsNow.extra).workspace === wsA, JSON.stringify(r));
