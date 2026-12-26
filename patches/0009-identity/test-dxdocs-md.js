@@ -14,6 +14,21 @@ check('lines of one paragraph keep their breaks', H('one\ntwo'), '<p>one<br>two<
 check('raw HTML is shown as text, never run', H('<script>alert(1)</script> <img src=x onerror=y>'), '<p>&lt;script&gt;alert(1)&lt;/script&gt; &lt;img src=x onerror=y&gt;</p>');
 check('links: http kept; javascript: refused (text only)', H('[a](https://x.example/p?q=1&r=2) [b](javascript:alert(1))'), '<p><a href="https://x.example/p?q=1&amp;r=2">a</a> b)</p>');
 check('an address on its own becomes a link', H('see https://example.com/a now'), '<p>see <a href="https://example.com/a">https://example.com/a</a> now</p>');
+{ // pictures from the internet: a box, its Markdown kept
+  const box = (md) => H(md).match(/<span class="dx-atom dx-netpic"[^>]*>[^<]*<\/span>/g) || [];
+  const src = (md) => box(md).map((b) => /data-src="([^"]*)"/.exec(b)[1].replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&')).join('|');
+  check('an image from the internet is a box that names the site', H('![chart](https://example.com/a.png?x=1&y=2 "Q1")'), '<p><span class="dx-atom dx-netpic" contenteditable="false" data-src="![chart](https://example.com/a.png?x=1&amp;y=2 &quot;Q1&quot;)" data-url="https://example.com/a.png?x=1&amp;y=2" data-alt="chart" data-title="Q1">Picture from example.com: chart</span></p>');
+  for (const md of ['![a](https://example.com/a.png)', '![](HTTP://EXAMPLE.com/a.png)', '![a `b` c](https://example.com/a_b_c*d*.png "x **z**")', '![$x^2$ and [[date:2026-11-20]]](https://example.com/a.png)', '![<b> & "q"](https://example.com/a.png?a=1&b=2)', '| a |\n| --- |\n| ![c](https://example.com/c.png) |', '- ![c](https://example.com/c.png)', '> ![c](https://example.com/c.png)'])
+    check('its Markdown is kept, and no address is loaded: ' + md.slice(0, 50), [src(md), /<img|<a /.test(H(md))].join(), [/!\[[^\n]*\)/.exec(md)[0], false].join());
+  check('one in a link', [src('[![a](https://example.com/a.png)](https://example.com/)'), /<a href="https:\/\/example\.com\/"><span class="dx-atom dx-netpic"/.test(H('[![a](https://example.com/a.png)](https://example.com/)'))].join(), '![a](https://example.com/a.png),true');
+  const D = require('./dxdocs-md.js').diagramPictures, stand = (u) => 'data:' + u.length;
+  check('a diagram\'s picture from the internet gets a stand-in, one beside it doesn\'t', D('a@{ img: "https://example.com/a.png", label: "x" }\nb@{ img: \'http://e.com/b\' }\nc@{ img: https://e.com/c, w: 1 }\nd@{ img: "./d.png" }', stand), 'a@{ img: "data:25", label: "x" }\nb@{ img: "data:14" }\nc@{ img: "data:15", w: 1 }\nd@{ img: "./d.png" }');
+  const same = 'A[Load img: https://e.com/a.png] --> B["see img: https://e.com/a.png"]\nA->>B: img: https://e.com/a.png';
+  check('the same words in a label or a message stay', D(same, stand), same);
+  check('its name in quotes, over several lines, beside a bracket in quotes', D('a@{ "img": "http://e.com/a" }\nb@{\n  label: "}"\n  img: http://e.com/b\n}', stand), 'a@{ "img": "data:14" }\nb@{\n  label: "}"\n  img: "data:14"\n}');
+  const at = (md) => /(?:data-url|href)="([^"]*)"/.exec(H(md))[1].replace(/&#39;/g, "'").replace(/&amp;/g, '&');
+  check('an address is the one that was written', ["![r](https://e.com/R's.png)", '![r](https://e.com/i?p=$u$&q=1)', "[r](https://e.com/R's)", '[r](https://e.com/?a=&amp;b)'].map(at).join(' '), "https://e.com/R's.png https://e.com/i?p=$u$&q=1 https://e.com/R's https://e.com/?a=&amp;b");
+}
 check('an image', H('![chart](./chart.png "Q1")'), '<p><img src="./chart.png" alt="chart" title="Q1"></p>');
 check('a bullet list, nested', H('- a\n  - a1\n- b'), '<ul><li>a<ul><li>a1</li></ul></li><li>b</li></ul>');
 check('a numbered list', H('1. one\n2. two'), '<ol><li>one</li><li>two</li></ol>');

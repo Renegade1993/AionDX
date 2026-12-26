@@ -7,6 +7,8 @@
  * that, with a second preview open too; a PDF still shows. The page's script rule stops none of AionDX's own scripts on a walk through a chat, DX Docs and the settings; a web page in a
  * preview tab and an Office preview are in the browser's session; only AionDX's own window gets the microphone (a made-up one), and the voice
  * button records with it; the app's page runs no script file from another folder.
+ * What comes from the internet waits for a click (a server of this test on this PC plays the internet): a picture in a chat and in a DX Doc, links
+ * in a previewed page, in a frame of it, in a PDF and in an Office file, one for each click, and nothing a page does by itself.
  *
  * The stage needs the recorder of this file in place of the browser, Explorer and the native menu, so nothing opens on the desktop:
  *   node tools\test-live-window-guard.js --prepare-copy <stage> <new folder>   copies a finished stage and puts the recorder into the copy
@@ -71,6 +73,16 @@ const D = require(path.join(__dirname, '..', 'patches', '0009-identity', 'dxdocs
 let pass = 0, fail = 0;
 const check = (name, ok, detail) => { if (ok) pass++; else fail++; console.log((ok ? 'PASS  ' : 'FAIL  ') + name + (ok || detail === undefined ? '' : '   [' + JSON.stringify(detail).slice(0, 500) + ']')); };
 const PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==', 'base64');
+// WEB stands for the test's server; the link covers the whole page
+const LINKED = (web) => {
+  const parts = ['<</Type/Catalog/Pages 2 0 R>>', '<</Type/Pages/Kids[3 0 R]/Count 1>>', '<</Type/Page/Parent 2 0 R/MediaBox[0 0 600 800]/Contents 4 0 R/Annots[5 0 R]>>', '<</Length 32>>stream\n0.2 0.6 0.9 rg 0 0 600 800 re f  \nendstream', '<</Type/Annot/Subtype/Link/Rect[0 0 600 800]/Border[0 0 0]/A<</S/URI/URI(' + web + '/pdf)>>>>'];
+  let t = '%PDF-1.7\n'; const at = parts.map((x, i) => { const n = t.length; t += (i + 1) + ' 0 obj\n' + x + '\nendobj\n'; return n; }), x = t.length;
+  return t + 'xref\n0 6\n0000000000 65535 f \n' + at.map((n) => String(n).padStart(10, '0') + ' 00000 n \n').join('') + 'trailer\n<</Size 6/Root 1 0 R>>\nstartxref\n' + x + '\n%%EOF\n';
+};
+const OUT = (web) => `<!doctype html><link rel="stylesheet" href="${web}/s.css"><link rel="preconnect" href="${web}"><style>body{margin:0}a,button,iframe,p{display:block;box-sizing:border-box;width:280px;height:40px;margin:0;border:0}div{background:url(${web}/css.png)}</style>
+<a id="plain" href="${web}/plain">plain</a><a id="blank" target="_blank" href="${web}/blank">blank</a><button id="two" onclick="window.open('${web}/w1');window.open('${web}/w2')">two</button>
+<iframe id="frame" sandbox="allow-scripts allow-popups allow-top-navigation-by-user-activation" srcdoc="<style>body{margin:0}a{display:block;height:40px}</style><a target='_blank' href='${web}/framed'>framed</a>"></iframe>
+<p id="words">words</p><div>x</div><img src="${web}/i.png" srcset="${web}/i2.png 2x"><iframe src="${web}/f"></iframe><script>fetch('${web}/fetch').catch(() => 0); try { new WebSocket('${web.replace('http', 'ws')}/ws'); } catch (e) {} navigator.sendBeacon('${web}/beacon'); setInterval(() => { if (window.go) open('${web}/self'); }, 200);</script>`;
 const PDF = '%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj\n3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 200 200]>>endobj\ntrailer<</Root 1 0 R>>\n%%EOF\n';
 const SEED = `
 import json, sqlite3, sys, time
@@ -108,12 +120,13 @@ onload = async () => {
   const file = path.join(root, 'guard-test.png'), program = path.join(root, 'guard-test.exe');
   fs.writeFileSync(file, PNG); fs.writeFileSync(program, 'not a program'); fs.writeFileSync(log, '');
   const said = (what) => fs.readFileSync(log, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)).filter((l) => !what || l[0] === what);
-  const srv = http.createServer((q, r) => { r.writeHead(200, { 'content-type': q.url.endsWith('.png') ? 'image/png' : 'text/html' }); r.end(q.url.endsWith('.png') ? PNG : 'foreign'); });
+  const asked = [];
+  const srv = http.createServer((q, r) => { asked.push(q.url); r.writeHead(200, { 'content-type': q.url.endsWith('.png') ? 'image/png' : 'text/html' }); r.end(q.url.endsWith('.png') ? PNG : 'foreign'); });
   await new Promise((r) => srv.listen(0, '127.0.0.1', r));
   const web = 'http://127.0.0.1:' + srv.address().port;
   let app = null;
   try {
-    app = await launch({ port: 9604, profile, stage: arg('--stage') || undefined, deadlineMs: 240000, env: { AIONDX_GUARD_TEST_FILE: log }, args: ['--use-fake-device-for-media-stream'] });
+    app = await launch({ port: 9604, profile, stage: arg('--stage') || undefined, deadlineMs: 400000, env: { AIONDX_GUARD_TEST_FILE: log }, args: ['--use-fake-device-for-media-stream'] });
     const ready = async () => { for (let i = 0; i < 90; i++) { if (await app.js('!!(window.__aionDx && window.__backendPort)').catch(() => false)) return true; await sleep(1000); } return false; };
     check('the app is up', await ready());
     // everything the script rule stops, from here on
@@ -127,9 +140,11 @@ onload = async () => {
     const near = [pathToFileURL(file).href, web + '/guard-test.png', 'data:image/png;base64,' + PNG.toString('base64')];
     const widths = await app.js(`Promise.all(${JSON.stringify(far.concat(near))}.map((s) => new Promise((r) => { const i = new Image(); i.onload = i.onerror = () => r(i.naturalWidth); setTimeout(() => r(-1), 8000); i.src = s; })))`);
     check('three spellings of a picture on another PC: none shows', JSON.stringify(widths.slice(0, 3)) === '[0,0,0]', widths);
-    check('a picture on this PC, one from the web and one in the page show', JSON.stringify(widths.slice(3)) === '[1,1,1]', widths);
-    const asked = said('request').filter((r) => /server\.invalid/.test(r[1]));
-    check('the hook cancelled every request to the other PC', asked.length > 0 && asked.every((r) => r[3] === true), asked);
+    check('a picture on this PC and one in the page show, one from the web doesn\'t, and its site isn\'t asked', JSON.stringify(widths.slice(3)) === '[1,0,1]' && asked.length === 0, [widths, asked]);
+    await app.js(`(() => { for (let i = 0; i < 20; i++) { const f = document.createElement('iframe'); document.body.append(f); const w = f.contentWindow; w.fetch(${JSON.stringify(web)} + '/frame' + i).catch(() => 0); w.fetch(${JSON.stringify(web)} + '/keep' + i, { keepalive: true, mode: 'no-cors' }).catch(() => 0); w.navigator.sendBeacon(${JSON.stringify(web)} + '/beacon' + i, 'x'); f.remove(); } return 0; })()`); await sleep(1500);
+    check('nor does a frame that is taken away while it asks', asked.length === 0, asked);
+    const toOther = said('request').filter((r) => /server\.invalid/.test(r[1]));
+    check('the hook cancelled every request to the other PC', toOther.length > 0 && toOther.every((r) => r[3] === true), toOther);
 
     // the same through a message's own picture component: the core is asked for the path first
     const asks = await app.js(`(async () => { const csrf = window.__coreCsrfToken || (document.cookie.match(/aionui-csrf-token=([^;]+)/) || [])[1] || ''; const r = await fetch('http://127.0.0.1:' + window.__backendPort + '/api/system/info', { credentials: 'include', headers: { 'x-csrf-token': csrf } }); return r.status; })()`).catch(() => 0);
@@ -190,7 +205,7 @@ onload = async () => {
     // a web page opened from the file list
     const work = path.join(root, 'work', 'proj'); fs.mkdirSync(path.join(work, 'sub'), { recursive: true });
     const elsewhere = pathToFileURL(path.join(root, 'work')).href;
-    for (const [name, text] of [['style.css', '#p{color:rgb(255,0,0)}'], ['own.js', 'window.ownScript = 1;'], ['own.png', PNG], ['key.env', 'KEY="made up"\n'], ['sub/inner.html', '<p>inner</p>'], ['../note.txt', 'made up'], ['../other.png', PNG], ['guard-doc.pdf', PDF], ['guard-page.html', PAGE.replace('ELSEWHERE', elsewhere).replace('PORT', await app.js('window.__backendPort'))]]) fs.writeFileSync(path.join(work, name), text);
+    for (const [name, text] of [['style.css', '#p{color:rgb(255,0,0)}'], ['own.js', 'window.ownScript = 1;'], ['own.png', PNG], ['key.env', 'KEY="made up"\n'], ['sub/inner.html', '<p>inner</p>'], ['../note.txt', 'made up'], ['../other.png', PNG], ['guard-doc.pdf', PDF], ['guard-link.pdf', LINKED(web)], ['guard-page.html', PAGE.replace('ELSEWHERE', elsewhere).replace('PORT', await app.js('window.__backendPort'))]]) fs.writeFileSync(path.join(work, name), text);
     const made = await app.js(`(async () => { const h = { 'Content-Type': 'application/json', 'x-csrf-token': window.__coreCsrfToken || (document.cookie.match(/aionui-csrf-token=([^;]+)/) || [])[1] || '' }, base = 'http://127.0.0.1:' + window.__backendPort;
       const call = (m, p, b) => fetch(base + p, { method: m, credentials: 'include', headers: h, body: b && JSON.stringify(b) }).then((r) => r.json());
       const list = (await call('GET', '/api/assistants')).data || [], a = list.find((x) => /claude/i.test(x.id + ' ' + (x.name || ''))) || list[0];
@@ -199,10 +214,10 @@ onload = async () => {
     await app.js(`(() => { const s = document.createElement('style'); s.textContent = '.aiondx-welcome-backdrop,.aiondx-coach,.aiondx-whatsnew{display:none !important}'; document.head.append(s); document.getElementById('gp')?.remove(); return 0; })()`);
     // only what is on screen: the entries of a closed panel lie outside the window
     // the chat gets a message with a formula, a diagram and a wave block before it's opened, and a doc with a chart
-    const words = 'A formula $x^2 + 1$ here.\n\n$$\\frac{a}{b}$$\n\n```mermaid\nflowchart LR\n  A[Plan] --> B[Build]\n```\n\n```wavedrom\n{ signal: [{ name: "clk", wave: "p..." }] }\n```\n\n```js\nconst a = 1;\nconst b = 2;\n```\n';
+    const words = 'A formula $x^2 + 1$ here.\n\n$$\\frac{a}{b}$$\n\n```mermaid\nflowchart LR\n  A[Plan] --> B[Build]\n```\n\n```wavedrom\n{ signal: [{ name: "clk", wave: "p..." }] }\n```\n\n```js\nconst a = 1;\nconst b = 2;\n```\n\n![net](' + web + '/chat.png)\n';
     fs.writeFileSync(path.join(root, 'seed.py'), SEED);
     const seeded = spawnSync('py', ['-I', path.join(root, 'seed.py'), path.join(profile, 'aionui', 'aiondx-backend.db'), made, words], { encoding: 'utf8', windowsHide: true, timeout: 60000 });
-    const docsDir = await app.js(`window.aiondxDx.call('where', { convId: ${JSON.stringify(made)}, teamId: '', workspace: ${JSON.stringify(work)} }).then((w) => window.aiondxDx.call('create', { docsDir: w.docsDir, title: 'Walk', sections: [{ heading: 'Numbers', body: '\`\`\`chart\\n{"type":"bar","title":"Sales","x":["Q1","Q2"],"series":[{"name":"2026","values":[3,5]}]}\\n\`\`\`\\n\\n\`\`\`mermaid\\nflowchart LR\\n  A --> B\\n\`\`\`\\n\\nA formula: $x^2$.' }] }).then((d) => d.ok ? w.docsDir : JSON.stringify(d)))`);
+    const docsDir = await app.js(`window.aiondxDx.call('where', { convId: ${JSON.stringify(made)}, teamId: '', workspace: ${JSON.stringify(work)} }).then((w) => window.aiondxDx.call('create', { docsDir: w.docsDir, title: 'Walk', sections: [{ heading: 'Numbers', body: '\`\`\`chart\\n{"type":"bar","title":"Sales","x":["Q1","Q2"],"series":[{"name":"2026","values":[3,5]}]}\\n\`\`\`\\n\\n\`\`\`mermaid\\nflowchart LR\\n  A --> B\\n\`\`\`\\n\\nA formula: $x^2$.\\n\\n![docnet](${web}/doc.png)' }] }).then((d) => d.ok ? w.docsDir : JSON.stringify(d)))`);
     await app.js(`location.hash = '#/conversation/${made}'; 0`);
     const click = async (find) => { const p = await app.js(`(() => { const seen = (x) => { const b = x.getBoundingClientRect(), at = document.elementFromPoint(b.left + b.width / 2, b.top + b.height / 2); return !!at && (x.contains(at) || at.contains(x)); }; const e = ${find}; if (!e) return null; const b = e.getBoundingClientRect(); return b.width ? { x: b.left + b.width / 2, y: b.top + b.height / 2 } : null; })()`); if (!p) return false; for (const type of ['mouseMoved', 'mousePressed', 'mouseReleased']) await app.send('Input.dispatchMouseEvent', { type, ...p, button: type === 'mouseMoved' ? 'none' : 'left', clickCount: 1 }); return true; };
     const inList = (name) => `[...document.querySelectorAll('span,div')].find((x) => !x.children.length && x.textContent.trim() === ${JSON.stringify(name)} && seen(x))`;
@@ -212,11 +227,24 @@ onload = async () => {
     let d = {};
     for (let i = 0; i < 20 && !(d.formula && d.diagram && d.waveText); i++) { await sleep(1000); d = await drawn2(); }
     check('a chat still draws a formula and a diagram', d.formula > 0 && d.diagram > 0, [d, seeded.stdout, seeded.stderr]);
+    // everything on the page, chat bubbles included; the button in the box of one picture, by its words
+    const netBox = (alt) => `(() => { const all = (r) => [r, ...[...r.querySelectorAll('*')].filter((e) => e.shadowRoot).flatMap((e) => all(e.shadowRoot))]; return all(document).flatMap((r) => [...r.querySelectorAll('[data-testid=aiondx-outside-load]')]).find((b) => b.parentElement.innerText.includes(${JSON.stringify(alt)})); })()`;
+    const press = async (x, y, more) => { for (const type of ['mouseMoved', 'mousePressed', 'mouseReleased']) await app.send('Input.dispatchMouseEvent', { type, x, y, button: type === 'mouseMoved' ? 'none' : 'left', clickCount: type === 'mouseMoved' ? 0 : 1, ...(type === 'mouseMoved' ? {} : more) }); await sleep(900); };
+    const spot = (find) => app.js(`(() => { const e = ${find}; if (!e) return null; e.scrollIntoView({ block: 'center' }); const b = e.getBoundingClientRect(); return b.width ? [b.left + b.width / 2, b.top + b.height / 2] : null; })()`);
+    const netPicture = async (where, alt, file) => {
+      let at = null; for (let i = 0; i < 15 && !at; i++) { await sleep(700); at = await spot(netBox(alt)); }
+      check(where + ': a picture from the internet waits in a box, and its site isn\'t asked', !!at && !asked.includes(file), [at, asked]);
+      if (at) await press(...at);
+      const shows = await app.js(`(() => { const all = (r) => [r, ...[...r.querySelectorAll('*')].filter((e) => e.shadowRoot).flatMap((e) => all(e.shadowRoot))]; return all(document).flatMap((r) => [...r.querySelectorAll('img')]).some((i) => i.alt === ${JSON.stringify(alt)} && i.naturalWidth > 0 && i.src.startsWith('data:image/png')); })()`);
+      check(where + ': one press loads it, once', shows && asked.filter((a) => a === file).length === 1, [shows, asked]);
+    };
+    await netPicture('chat', 'net', '/chat.png');
     check('a wave block shows as code', d.waveText && !d.wave, d);
     await app.js(`(() => { const b = document.querySelector('[data-testid="aiondx-dx-open"]'); if (b) b.click(); return !!b; })()`); await sleep(2500);
     for (let i = 0; i < 10 && !(await click(inList('Walk'))); i++) await sleep(1000);
     for (let i = 0; i < 12 && !d.chart; i++) { await sleep(1000); d = await drawn2(); }
     check('DX Docs still draws a chart', d.chart > 0, [d, docsDir]);
+    await netPicture('DX Docs', 'docnet', '/doc.png');
     await app.js(`(() => { const b = document.querySelector('[data-testid="aiondx-dx-open"]'); if (b) b.click(); return 0; })()`);
     // the voice button itself, with the made-up microphone
     const mic1 = `[...document.querySelectorAll('[data-testid="aiondx-voice-mic"] [data-state]')].find(seen)`, micSays = () => app.js(`(() => { const b = document.querySelector('[data-testid="aiondx-voice-mic"] [data-state]'); return b ? b.getAttribute('data-state') + ' ' + b.getAttribute('aria-label') : null; })()`);
@@ -261,6 +289,31 @@ onload = async () => {
     check('a page that changes its own address keeps its folder', JSON.stringify(wide[0]) === '["refused","shows"]', wide);
     console.log('      (its address after that: ' + String(wide[1]).replace(/.*\//, '.../') + ')');
     await app.js(`document.getElementById('gt2').remove(); document.getElementById('gt5').remove(); 0`);
+    // links: one for each click goes to the system browser, and what the page does by itself stays here
+    fs.writeFileSync(path.join(work, 'guard-out.html'), OUT(web)); asked.length = 0;
+    await app.js(`(() => { const v = document.createElement('webview'); v.setAttribute('webpreferences', 'allowRunningInsecureContent, javascript=yes'); v.src = ${JSON.stringify('file://' + path.join(work, 'guard-out.html'))}; v.id = 'gt6'; v.style.cssText = 'position:fixed;left:0;top:0;width:300px;height:400px;z-index:99999'; document.body.append(v); return 0; })()`); await sleep(3500);
+    const inView = (code) => app.js(`document.getElementById('gt6').executeJavaScript(${JSON.stringify(code)})`).catch((e) => String(e));
+    const browser = async (does) => { const n = said('openExternal').length; await does(); return said('openExternal').slice(n).map((l) => l[1].replace(web, '')).join(); };
+    const onIt = async (id, more) => { const r = await inView(`(() => { const b = document.getElementById(${JSON.stringify(id)}).getBoundingClientRect(); return [b.left + b.width / 2, b.top + b.height / 2]; })()`); return browser(() => press(r[0], r[1], more)); };
+    const got = {};
+    for (const [name, id, more] of [['left', 'plain', {}], ['middle', 'plain', { button: 'middle' }], ['Ctrl', 'plain', { modifiers: 2 }], ['Shift', 'plain', { modifiers: 8 }], ['new window', 'blank', {}], ['in a frame', 'frame', {}], ['two windows', 'two', {}]]) got[name] = await onIt(id, more);
+    check('a web link in a preview opens the system browser once, however it is pressed', ['left', 'middle', 'Ctrl', 'Shift'].every((k) => got[k] === '/plain') && got['new window'] === '/blank', got);
+    check('so does one in a frame', got['in a frame'] === '/framed', got);
+    check('a page that wants two windows after one press gets one', got['two windows'] === '/w1', got);
+    // an ordinary link works every time: ten presses in a row, and ten each right after the page has loaded
+    const each = [];
+    for (let i = 0; i < 20; i++) {
+      if (i >= 10) await app.js(`new Promise((r) => { const v = document.getElementById('gt6'); const done = () => { v.removeEventListener('did-stop-loading', done); r(1); }; v.addEventListener('did-stop-loading', done); v.reload(); setTimeout(done, 8000); })`);
+      each.push(await onIt('plain', {}));
+    }
+    check('an ordinary link opens the browser 20 times out of 20', each.every((e) => e === '/plain'), each);
+    await sleep(1200); const self = await browser(async () => { await inView('window.go = 1'); await sleep(1500); });
+    const right = await onIt('words', { button: 'right' }); await inView('window.go = 0');
+    check('a page that opens one by itself gets none, not after the right button either', self === '' && right === '', [self, right]);
+    const still = await inView('location.protocol + document.title + !!document.getElementById("plain")');
+    check('the preview stays where it is', still === 'file:true', still);
+    check('nothing in it asked the internet', asked.length === 0, asked);
+    await app.js(`document.getElementById('gt6').remove(); 0`);
     // a PDF comes from the core and needs the sign-in
     check('(setup) the PDF is in the file list and opens', await openFile('guard-doc.pdf'));
     await sleep(5000);
@@ -268,12 +321,32 @@ onload = async () => {
     const kind = await guest('document.contentType + " " + !!document.querySelector("embed")');
     check('a PDF still shows', !!pdf && /^http:.*\/api\/fs\/stream$/.test(pdf.at) && !pdf.loading && kind === 'application/pdf true' && views().pop()[2] === true, [pdf, kind, views()]);
 
+    // its tab is closed first: a PDF opened from the tab of another one isn't what this is about
+    const first = await spot(`document.querySelector('span.truncate[title="guard-doc.pdf"]')`); if (first) await press(...first, { button: 'middle' }); await sleep(1000);
+    check('(setup) the PDF with a link opens', await openFile('guard-link.pdf'));
+    let over = null, seenViews = null;
+    for (let i = 0; i < 20 && !over; i++) {
+      await sleep(1000);
+      [over, seenViews] = await app.js(`(() => { const all = [...document.querySelectorAll('webview')], v = all.filter((x) => x.getBoundingClientRect().width).pop(), b = v && v.getBoundingClientRect(); return [b && b.width ? [b.left + b.width / 2, b.top + b.height / 2] : null, all.map((x) => x.src.replace(/^.*[\\/=]/, ''))]; })()`);
+    }
+    if (!over && process.env.GUARD_SHOT) fs.writeFileSync(process.env.GUARD_SHOT, Buffer.from(((x) => x.data || (x.result && x.result.data) || '')(await app.send('Page.captureScreenshot', {})), 'base64'));
+    check('(setup) its web view is there', !!over, [seenViews, over ? '' : await app.js('document.body.innerText.slice(-500)')]); await sleep(4000);
+    const linked = over ? await browser(() => press(...over)) : 'not pressed';
+    check('a link in a PDF opens the system browser, once', linked === '/pdf', linked);
+
     // the built-in browser's session: a web page in a preview tab, and an Office preview from another program's port
     const add = (src, id) => app.js(`(() => { const v = document.createElement('webview'); v.src = ${JSON.stringify(src)}; v.id = ${JSON.stringify(id)}; v.style.cssText = 'position:fixed;left:0;top:0;width:300px;height:200px'; document.body.append(v); return 0; })()`);
     await add(web + '/page', 'gt3'); await sleep(2500);
     const micIn = await guest(`navigator.mediaDevices.getUserMedia({ audio: true }).then((s) => { s.getTracks().forEach((t) => t.stop()); return 'granted'; }, (e) => e.name)`);
     check('a web page in a preview tab is in the browser\'s session', JSON.stringify(views().pop().slice(2)) === '[false,true,true]', views());
     check('it doesn\'t get the microphone', micIn === 'NotAllowedError', micIn);
+    // the same web view sent to another server's port, as when an Office file is opened again
+    const srv2 = http.createServer((q, r) => { r.writeHead(200, { 'content-type': 'text/html' }); r.end('<p>second server</p>'); }); await new Promise((r) => srv2.listen(0, '127.0.0.1', r));
+    await app.js(`(() => { document.getElementById('gt3').src = ${JSON.stringify('http://127.0.0.1:' + srv2.address().port + '/')}; return 0; })()`); await sleep(2000);
+    const second2 = await guest('document.body.innerText');
+    const moves = await guest(`(() => { location.href = ${JSON.stringify(web + '/page')}; return 1; })()`); await sleep(1200); const after2 = await guest('document.body.innerText');
+    check('a web view AionDX sends to another port shows it, and the page in it can\'t go back by itself', /second server/.test(second2) && moves === 1 && /second server/.test(after2), [second2, after2]);
+    srv2.closeAllConnections(); srv2.close();
     await app.js(`document.getElementById('gt3').remove(); 0`);
     const mic = await app.js(`navigator.mediaDevices.getUserMedia({ audio: true }).then((s) => { s.getTracks().forEach((t) => t.stop()); return 'granted'; }, (e) => e.name)`);
     check('AionDX\'s own window gets it, for voice', mic === 'granted', mic);
@@ -299,8 +372,15 @@ onload = async () => {
       // not counted: a change made by officecli outside the app didn't reach the open view before this patch either
       console.log('      (a change by officecli outside the app shows in the open view: ' + (second === true ? 'yes' : 'no') + ')');
       const before2 = said('openExternal').length;
-      await guest(`(() => { const a = document.createElement('a'); a.href = ${JSON.stringify(web + '/office')}; a.textContent = 'x'; document.body.append(a); a.click(); return 1; })()`); await sleep(1500);
+      await guest(`(() => { const a = document.createElement('a'); a.href = ${JSON.stringify(web + '/office')}; a.textContent = 'x'; a.id = 'gl'; a.style.cssText = 'position:fixed;left:0;top:0;width:200px;height:60px;z-index:99999'; document.body.append(a); a.click(); return 1; })()`); await sleep(1500);
+      check('a press in it that nobody made opens nothing', said('openExternal').length === before2, said('openExternal').slice(before2));
+      const corner = await app.js(`(() => { const b = [...document.querySelectorAll('webview')].pop().getBoundingClientRect(); return [b.left + 40, b.top + 25]; })()`); await press(...corner);
       check('a web link in it opens the system browser, once', JSON.stringify(said('openExternal').slice(before2).map((l) => l[1])) === JSON.stringify([web + '/office']), said('openExternal').slice(before2));
+      // closed and opened again: officecli serves it anew
+      const tab = await spot(`document.querySelector('span.truncate[title="guard-doc.docx"]')`); if (tab) await press(...tab, { button: 'middle' }); await sleep(1500);
+      const gone = await app.js(`!document.querySelector('span.truncate[title="guard-doc.docx"]')`);
+      const back = await openFile('guard-doc.docx'), again = await says('First words');
+      check('the Office file closed and opened again shows', !!tab && gone && back && again === true, [tab, gone, back, again]);
       cli('unwatch', doc);
     } else console.log('      (no officecli on this PC: the Office preview was not checked)');
 

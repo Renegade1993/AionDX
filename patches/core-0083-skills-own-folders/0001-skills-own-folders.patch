@@ -1,0 +1,1354 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index f153a5789fd8331b61509cb4a2df5f2944a7310d..72837fd6531454a09b74c2c99020fb9dda91aa33 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -563,9 +563,11 @@ dependencies = [
+  "semver",
+  "serde",
+  "serde_json",
++ "tempfile",
+  "thiserror 2.0.18",
+  "tokio",
+  "uuid",
++ "windows-sys 0.61.2",
+ ]
+ 
+ [[package]]
+diff --git a/crates/aionui-common/Cargo.toml b/crates/aionui-common/Cargo.toml
+index d18fb5559c6b0db148203875274a3a235a5ecf1a..ec00145ee4b4555f3248f13b637ada2962abb99f 100644
+--- a/crates/aionui-common/Cargo.toml
++++ b/crates/aionui-common/Cargo.toml
+@@ -16,5 +16,12 @@ getrandom.workspace = true
+ semver.workspace = true
+ tokio = { workspace = true, features = ["sync"] }
+ 
++[target.'cfg(windows)'.dependencies]
++windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
++
+ [dev-dependencies]
++tempfile.workspace = true
+ tokio = { workspace = true, features = ["macros", "rt"] }
++
++[target.'cfg(windows)'.dev-dependencies]
++windows-sys = { version = "0.61", features = ["Win32_System_IO", "Win32_System_Ioctl"] }
+diff --git a/crates/aionui-common/src/lib.rs b/crates/aionui-common/src/lib.rs
+index 9f23ae85e126085ed0023844589c55dd73e71ffb..a79b6512f056afe7bafd4442d49f9a4e18ed0837 100644
+--- a/crates/aionui-common/src/lib.rs
++++ b/crates/aionui-common/src/lib.rs
+@@ -9,6 +9,7 @@ pub mod job_mode;
+ pub mod member_slots;
+ pub mod mode_level;
+ pub mod mode_not_chosen;
++pub mod real_folders;
+ pub mod remote_delivery;
+ pub mod remote_member;
+ pub mod seat_terms;
+diff --git a/crates/aionui-common/src/real_folders.rs b/crates/aionui-common/src/real_folders.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..54c9689569b3d4267df3971e5e3308a34ff37787
+--- /dev/null
++++ b/crates/aionui-common/src/real_folders.rs
+@@ -0,0 +1,545 @@
++//! AionDX core-0083: writing and removing below a folder without following a link there.
++//!
++//! The folder itself may be a link or lie behind one, as with a project on another drive. Below it, a link (on Windows a junction too)
++//! is an error, and a file is replaced instead of written to, as its name can be a link to another file.
++//!
++//! On Windows each folder on the way is held open as long as its [`RealDir`] lives, so it can't be renamed or deleted, and before
++//! anything is written it gets a file that is held as well: only an empty folder can be turned into a junction. Elsewhere the folders
++//! are only checked right before each step.
++
++use std::ffi::OsStr;
++use std::fs::{self, File, OpenOptions};
++use std::io;
++use std::path::{Component, Path, PathBuf};
++use std::sync::Arc;
++
++/// Whether `path` is itself a folder, not a link to one.
++pub fn is_real_dir(path: &Path) -> bool {
++    path.symlink_metadata().is_ok_and(|m| m.is_dir())
++}
++
++/// Whether `path` is itself a file, not a link to one.
++pub fn is_real_file(path: &Path) -> bool {
++    path.symlink_metadata().is_ok_and(|m| m.is_file())
++}
++
++/// A folder that is no link, as none is between it and the folder it began with.
++#[derive(Clone)]
++pub struct RealDir(Arc<Inner>);
++
++struct Inner {
++    path: PathBuf,
++    held: held::Held,
++    parent: Option<RealDir>,
++}
++
++impl RealDir {
++    /// The folder `below` in `base`, which may be a link. All of them are made if they're missing.
++    pub fn made(base: &Path, below: impl AsRef<Path>) -> io::Result<Self> {
++        let there = Self::base(base, true)?.map(|b| b.below(below.as_ref(), true));
++        there.transpose()?.flatten().ok_or(io::ErrorKind::NotFound.into())
++    }
++
++    /// The same if all of them are there, else `None`.
++    pub fn there(base: &Path, below: impl AsRef<Path>) -> io::Result<Option<Self>> {
++        let there = Self::base(base, false)?.map(|b| b.below(below.as_ref(), false));
++        Ok(there.transpose()?.flatten())
++    }
++
++    /// The folder to begin with. It may be a link. `None` if it isn't there.
++    fn base(path: &Path, make: bool) -> io::Result<Option<Self>> {
++        if make {
++            fs::create_dir_all(path)?;
++        }
++        Self::open(path.to_path_buf(), None)
++    }
++
++    /// The folder `name` in this one. With `make` it's made if it's missing, else that is `None`.
++    pub fn dir(&self, name: impl AsRef<Path>, make: bool) -> io::Result<Option<Self>> {
++        let path = self.path_of(name.as_ref())?;
++        let there = Self::open(path.clone(), Some(self.clone()))?;
++        if there.is_some() || !make {
++            return Ok(there);
++        }
++        self.keep()?;
++        match fs::create_dir(&path) {
++            Err(e) if e.kind() != io::ErrorKind::AlreadyExists => Err(e),
++            _ => Self::open(path, Some(self.clone())),
++        }
++    }
++
++    /// The folder `name` in this one, made if it's missing.
++    pub fn make_dir(&self, name: impl AsRef<Path>) -> io::Result<Self> {
++        self.dir(name, true)?.ok_or(io::ErrorKind::NotFound.into())
++    }
++
++    /// The same for several folders, one in the other.
++    fn below(&self, path: &Path, make: bool) -> io::Result<Option<Self>> {
++        let mut at = self.clone();
++        for part in path.components() {
++            match at.dir(part, make)? {
++                Some(next) => at = next,
++                None => return Ok(None),
++            }
++        }
++        Ok(Some(at))
++    }
++
++    pub fn path(&self) -> &Path {
++        &self.0.path
++    }
++
++    /// Puts a new file in the place of `name`. `fill` writes its content.
++    pub fn replace(&self, name: impl AsRef<Path>, fill: impl FnOnce(&mut File) -> io::Result<()>) -> io::Result<()> {
++        let path = self.path_of(name.as_ref())?;
++        self.keep()?;
++        let new = self.0.path.join(own_name("new"));
++        let mut file = held::unshared(OpenOptions::new().write(true))
++            .create_new(true)
++            .open(&new)?;
++        let filled = fill(&mut file);
++        drop(file);
++        let done = filled.and_then(|()| self.keep()).and_then(|()| rename(&new, &path));
++        if done.is_err() && self.keep().is_ok() {
++            let _ = fs::remove_file(&new);
++        }
++        done
++    }
++
++    /// Removes the folder `name` with all that's in it. Of a link only the link goes.
++    pub fn remove_dir(&self, name: impl AsRef<Path>) -> io::Result<()> {
++        let path = self.path_of(name.as_ref())?;
++        self.keep()?;
++        fs::remove_dir_all(path)
++    }
++
++    fn open(path: PathBuf, parent: Option<Self>) -> io::Result<Option<Self>> {
++        match held::Held::open(&path, parent.as_ref().map(|p| &p.0.held)) {
++            Ok(held) => Ok(Some(Self(Arc::new(Inner { path, held, parent })))),
++            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
++            Err(e) => Err(e),
++        }
++    }
++
++    /// Windows drops spaces and dots from the end of a path, but not from a name within it: "a " would be held as "a" and written as "a ".
++    fn path_of(&self, name: &Path) -> io::Result<PathBuf> {
++        let trimmed = |name: &OsStr| cfg!(windows) && matches!(name.as_encoded_bytes().last(), Some(b'.' | b' '));
++        let mut parts = name.components();
++        match (parts.next(), parts.next()) {
++            (Some(Component::Normal(name)), None) if !trimmed(name) => Ok(self.0.path.join(name)),
++            _ => Err(io::Error::other("not the plain name of a file or folder")),
++        }
++    }
++
++    /// From here on nobody can put a link in the place of this folder.
++    fn keep(&self) -> io::Result<()> {
++        self.0.held.keep(&self.0.path, self.0.parent.as_ref())
++    }
++}
++
++/// Whether a file with this name is one a [`RealDir`] made for itself. None stays unless the program ends in the middle.
++pub fn is_own_name(name: &OsStr) -> bool {
++    let name = name.to_string_lossy();
++    name.starts_with(".aiondx-new-") || name.starts_with(".aiondx-held-")
++}
++
++fn own_name(what: &str) -> String {
++    format!(".aiondx-{what}-{}", crate::generate_id_with_length(Some(32)))
++}
++
++/// A virus scanner may have the new file open for a moment: access denied, or a sharing violation.
++fn rename(from: &Path, to: &Path) -> io::Result<()> {
++    let mut tries = 0;
++    loop {
++        match fs::rename(from, to) {
++            Err(e) if cfg!(windows) && matches!(e.raw_os_error(), Some(5 | 32)) && tries < 10 => {
++                tries += 1;
++                std::thread::sleep(std::time::Duration::from_millis(20));
++            }
++            done => return done,
++        }
++    }
++}
++
++fn not_a_folder(path: &Path) -> io::Error {
++    io::Error::other(format!("{} is a link or a file, not a folder", path.display()))
++}
++
++#[cfg(windows)]
++mod held {
++    use std::os::windows::ffi::OsStringExt;
++    use std::os::windows::fs::OpenOptionsExt;
++    use std::os::windows::io::AsRawHandle;
++    use std::sync::OnceLock;
++
++    use windows_sys::Win32::Storage::FileSystem::{
++        BY_HANDLE_FILE_INFORMATION, DELETE, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_DELETE_ON_CLOSE,
++        FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_WRITE, FILE_SHARE_READ, FILE_SHARE_WRITE,
++        GetFileInformationByHandle, GetFinalPathNameByHandleW, VOLUME_NAME_NONE,
++    };
++
++    use super::*;
++
++    /// Without FILE_SHARE_DELETE nobody else can rename or delete what is open.
++    const HELD: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE;
++
++    pub(super) struct Held {
++        _dir: File,
++        place: Place,
++        keeper: OnceLock<File>,
++    }
++
++    impl Held {
++        pub(super) fn open(path: &Path, parent: Option<&Self>) -> io::Result<Self> {
++            let no_link = if parent.is_some() {
++                FILE_FLAG_OPEN_REPARSE_POINT
++            } else {
++                0
++            };
++            // to read, as nothing is held for whoever only asks for attributes
++            let dir = OpenOptions::new()
++                .read(true)
++                .share_mode(HELD)
++                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | no_link)
++                .open(path)?;
++            if !dir.metadata()?.is_dir() {
++                return Err(not_a_folder(path));
++            }
++            let place = Place::of(&dir)?;
++            if parent.is_some_and(|parent| !place.is_in(&parent.place)) {
++                return Err(not_a_folder(path));
++            }
++            Ok(Self {
++                _dir: dir,
++                place,
++                keeper: OnceLock::new(),
++            })
++        }
++
++        pub(super) fn keep(&self, path: &Path, _parent: Option<&RealDir>) -> io::Result<()> {
++            if self.keeper.get().is_some() {
++                return Ok(());
++            }
++            // Windows deletes it when it's closed, wherever it is
++            let keeper = OpenOptions::new()
++                .access_mode(FILE_GENERIC_WRITE | DELETE)
++                .share_mode(HELD)
++                .custom_flags(FILE_FLAG_DELETE_ON_CLOSE)
++                .create_new(true)
++                .write(true)
++                .open(path.join(own_name("held")))?;
++            if !Place::of(&keeper)?.is_in(&self.place) {
++                return Err(not_a_folder(path));
++            }
++            let _ = self.keeper.set(keeper);
++            Ok(())
++        }
++    }
++
++    pub(super) fn unshared(options: &mut OpenOptions) -> &mut OpenOptions {
++        options.share_mode(HELD)
++    }
++
++    /// Where an open file or folder really is: its volume, and its path there.
++    struct Place(u32, PathBuf);
++
++    impl Place {
++        fn of(file: &File) -> io::Result<Self> {
++            let handle = file.as_raw_handle();
++            // SAFETY: all fields are numbers, and the handle stays open during both calls.
++            let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
++            if unsafe { GetFileInformationByHandle(handle, &mut info) } == 0 {
++                return Err(io::Error::last_os_error());
++            }
++            let mut path = vec![0u16; 512];
++            loop {
++                // SAFETY: the buffer is as long as said.
++                let size = unsafe {
++                    GetFinalPathNameByHandleW(handle, path.as_mut_ptr(), path.len() as u32, VOLUME_NAME_NONE)
++                } as usize;
++                if size == 0 {
++                    return Err(io::Error::last_os_error());
++                }
++                if size < path.len() {
++                    path.truncate(size);
++                    let path = std::ffi::OsString::from_wide(&path);
++                    return Ok(Self(info.dwVolumeSerialNumber, path.into()));
++                }
++                path.resize(size + 1, 0);
++            }
++        }
++
++        fn is_in(&self, folder: &Self) -> bool {
++            self.0 == folder.0 && self.1.parent() == Some(folder.1.as_path())
++        }
++    }
++}
++
++#[cfg(not(windows))]
++mod held {
++    use super::*;
++
++    pub(super) struct Held;
++
++    impl Held {
++        pub(super) fn open(path: &Path, parent: Option<&Self>) -> io::Result<Self> {
++            let there = if parent.is_some() {
++                path.symlink_metadata()?
++            } else {
++                path.metadata()?
++            };
++            if there.is_dir() {
++                Ok(Self)
++            } else {
++                Err(not_a_folder(path))
++            }
++        }
++
++        pub(super) fn keep(&self, path: &Path, parent: Option<&RealDir>) -> io::Result<()> {
++            let Some(parent) = parent else { return Ok(()) };
++            parent.keep()?;
++            if is_real_dir(path) {
++                Ok(())
++            } else {
++                Err(not_a_folder(path))
++            }
++        }
++    }
++
++    pub(super) fn unshared(options: &mut OpenOptions) -> &mut OpenOptions {
++        options
++    }
++}
++
++/// Somebody who swaps the folder for a junction again and again while files are written there.
++#[cfg(all(test, windows))]
++mod tests {
++    use std::io::Write;
++    use std::os::windows::ffi::OsStrExt;
++    use std::os::windows::fs::OpenOptionsExt;
++    use std::os::windows::io::AsRawHandle;
++    use std::sync::atomic::{AtomicUsize, Ordering};
++    use std::time::{Duration, Instant};
++
++    use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT};
++    use windows_sys::Win32::System::IO::DeviceIoControl;
++    use windows_sys::Win32::System::Ioctl::{FSCTL_DELETE_REPARSE_POINT, FSCTL_SET_REPARSE_POINT};
++
++    use super::*;
++
++    const MOUNT_POINT: u32 = 0xA000_0003;
++
++    fn control(dir: &Path, code: u32, data: &[u8]) -> io::Result<()> {
++        let dir = OpenOptions::new()
++            .write(true)
++            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
++            .open(dir)?;
++        let mut got = 0;
++        // SAFETY: the handle is open, and the buffer as long as said.
++        let done = unsafe {
++            DeviceIoControl(
++                dir.as_raw_handle(),
++                code,
++                data.as_ptr().cast(),
++                data.len() as u32,
++                std::ptr::null_mut(),
++                0,
++                &mut got,
++                std::ptr::null_mut(),
++            )
++        };
++        if done == 0 {
++            Err(io::Error::last_os_error())
++        } else {
++            Ok(())
++        }
++    }
++
++    /// Turns the empty folder `dir` into a junction to `to`.
++    fn to_junction(dir: &Path, to: &Path) -> io::Result<()> {
++        let name = |s: &std::ffi::OsStr| s.encode_wide().flat_map(u16::to_le_bytes).collect::<Vec<u8>>();
++        let shown = name(to.as_os_str());
++        let mut real = name(r"\??\".as_ref());
++        real.extend(&shown);
++        let mut data = Vec::new();
++        data.extend(MOUNT_POINT.to_le_bytes());
++        for n in [
++            real.len() + shown.len() + 12,
++            0,
++            0,
++            real.len(),
++            real.len() + 2,
++            shown.len(),
++        ] {
++            data.extend((n as u16).to_le_bytes());
++        }
++        data.extend(real);
++        data.extend([0, 0]);
++        data.extend(shown);
++        data.extend([0, 0]);
++        control(dir, FSCTL_SET_REPARSE_POINT, &data)
++    }
++
++    fn to_folder(junction: &Path) -> io::Result<()> {
++        let mut data = MOUNT_POINT.to_le_bytes().to_vec();
++        data.extend([0; 4]);
++        control(junction, FSCTL_DELETE_REPARSE_POINT, &data)
++    }
++
++    /// Writes `dir/file` for two seconds, or until it was both written and swapped, while `swap` runs beside it. `swap` tells whether the
++    /// folder was a junction for a moment.
++    fn write_while(swap: impl Fn(&Path, &Path) -> bool + Sync) {
++        let tmp = tempfile::tempdir().unwrap();
++        let [ws, outside] = ["ws", "outside"].map(|n| tmp.path().join(n));
++        let dir = ws.join("dir");
++        fs::create_dir_all(&dir).unwrap();
++        fs::create_dir_all(&outside).unwrap();
++        let (written, swapped) = (AtomicUsize::new(0), AtomicUsize::new(0));
++        // for the other thread, with the folder held and not
++        let moment = Duration::from_millis(1);
++        let begun = Instant::now();
++        let going = || {
++            let both = [&written, &swapped].iter().all(|n| n.load(Ordering::Relaxed) > 0);
++            begun.elapsed() < Duration::from_secs(if both { 2 } else { 60 })
++        };
++        let no_content_outside = || {
++            let names = fs::read_dir(&outside).unwrap().flatten().map(|e| e.file_name());
++            // the empty file that holds a folder may be there for a moment
++            let names: Vec<_> = names
++                .filter(|n| !n.to_string_lossy().starts_with(".aiondx-held-"))
++                .collect();
++            if names.is_empty() {
++                Ok(())
++            } else {
++                Err(format!("{names:?}"))
++            }
++        };
++        let mut arrived = Ok(());
++        std::thread::scope(|s| {
++            s.spawn(|| {
++                while going() {
++                    swapped.fetch_add(swap(&dir, &outside).into(), Ordering::Relaxed);
++                }
++            });
++            while going() && arrived.is_ok() {
++                std::thread::sleep(moment);
++                let base = RealDir::base(&ws, false).unwrap().unwrap();
++                let done = base.dir("dir", false).and_then(|dir| {
++                    let dir = dir.ok_or(io::ErrorKind::NotFound)?;
++                    dir.replace("file", |new| {
++                        std::thread::sleep(moment);
++                        arrived = no_content_outside();
++                        new.write_all(b"content")
++                    })
++                });
++                if arrived.is_ok() {
++                    arrived = no_content_outside();
++                }
++                if done.is_ok() {
++                    written.fetch_add(1, Ordering::Relaxed);
++                    // empty again, for the next junction
++                    let _ = fs::remove_file(dir.join("file"));
++                }
++            }
++        });
++        let (written, swapped) = (written.into_inner(), swapped.into_inner());
++        println!("{written} times written, {swapped} times a junction");
++        arrived.unwrap();
++        assert!(written > 0 && swapped > 0, "{written} {swapped}");
++    }
++
++    #[test]
++    fn nothing_arrives_outside_while_the_folder_is_turned_into_a_junction_in_place() {
++        write_while(|dir, outside| {
++            let done = to_junction(dir, outside).is_ok();
++            let _ = to_folder(dir);
++            done
++        });
++    }
++
++    #[test]
++    fn nothing_arrives_outside_while_the_folder_is_swapped_for_a_junction() {
++        write_while(|dir, outside| {
++            let [away, link] = ["away", "link"].map(|n| dir.with_file_name(n));
++            if !link.exists() {
++                fs::create_dir(&link).unwrap();
++                to_junction(&link, outside).unwrap();
++            }
++            if fs::rename(dir, &away).is_err() {
++                return false;
++            }
++            let done = fs::rename(&link, dir).is_ok();
++            while done && fs::rename(dir, &link).is_err() {}
++            while fs::rename(&away, dir).is_err() {}
++            done
++        });
++    }
++
++    #[test]
++    fn a_folder_that_is_written_to_cannot_be_moved_emptied_or_turned_into_a_junction() {
++        let tmp = tempfile::tempdir().unwrap();
++        let [ws, outside] = ["ws", "outside"].map(|n| tmp.path().join(n));
++        fs::create_dir_all(&outside).unwrap();
++        let base = RealDir::base(&ws, true).unwrap().unwrap();
++        let dir = base.below(Path::new("a/b"), true).unwrap().unwrap();
++        dir.replace("file", |new| {
++            for held in [&ws, &ws.join("a"), &ws.join("a/b")] {
++                assert!(fs::rename(held, tmp.path().join("away")).is_err());
++                assert!(to_junction(held, &outside).is_err());
++            }
++            for file in fs::read_dir(ws.join("a/b")).unwrap().flatten() {
++                assert!(fs::remove_file(file.path()).is_err());
++            }
++            new.write_all(b"content")
++        })
++        .unwrap();
++        drop((base, dir));
++        let left: Vec<_> = fs::read_dir(ws.join("a/b"))
++            .unwrap()
++            .flatten()
++            .map(|e| e.file_name())
++            .collect();
++        assert_eq!(left, ["file"]);
++        fs::rename(ws.join("a"), tmp.path().join("away")).unwrap();
++    }
++
++    /// One scanner after the other has the files open without letting anyone rename them, but only for a moment.
++    #[test]
++    fn a_file_that_is_open_elsewhere_for_a_moment_is_still_replaced() {
++        let tmp = tempfile::tempdir().unwrap();
++        let file = tmp.path().join("file");
++        fs::write(&file, "old").unwrap();
++        let base = RealDir::base(tmp.path(), false).unwrap().unwrap();
++        let open = OpenOptions::new().read(true).share_mode(3).open(&file).unwrap();
++        std::thread::scope(|s| {
++            s.spawn(move || {
++                std::thread::sleep(Duration::from_millis(60));
++                drop(open);
++            });
++            base.replace("file", |new| new.write_all(b"new")).unwrap();
++        });
++        assert_eq!(fs::read_to_string(file).unwrap(), "new");
++    }
++
++    #[test]
++    fn a_folder_that_is_there_needs_no_file_in_the_one_above() {
++        let tmp = tempfile::tempdir().unwrap();
++        fs::create_dir(tmp.path().join("a")).unwrap();
++        let _a = RealDir::made(tmp.path(), "a").unwrap();
++        assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 1);
++    }
++
++    #[test]
++    fn only_plain_names_are_taken() {
++        let tmp = tempfile::tempdir().unwrap();
++        let base = RealDir::base(tmp.path(), false).unwrap().unwrap();
++        for name in ["..", ".", "", "a/b", r"C:\a", r"\a", "sub ", "sub.", "sub..", "sub. "] {
++            assert!(base.dir(name, true).is_err(), "{name}");
++            assert!(base.replace(name, |_| Ok(())).is_err(), "{name}");
++            assert!(base.remove_dir(name).is_err(), "{name}");
++        }
++        assert!(base.dir("missing", false).unwrap().is_none());
++        drop(base);
++        assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 0);
++    }
++}
+diff --git a/crates/aionui-conversation/src/skill_layers.rs b/crates/aionui-conversation/src/skill_layers.rs
+index 44ca31c26a14dc86ee72410904484aa0b1c66783..5369510a8eda7315525e8921aabd23c7f929c22e 100644
+--- a/crates/aionui-conversation/src/skill_layers.rs
++++ b/crates/aionui-conversation/src/skill_layers.rs
+@@ -7,12 +7,15 @@
+ //! copied where it is missing or older, and a mirrored skill whose source is gone removed (only folders this mirror made, marked with
+ //! `.aiondx-mirror`). A skill of the same name in a nearer layer wins: the project's over the shared ones, the shared ones over personal.
+ //! Any trouble is logged and the launch goes on.
++//!
++//! core-0083: nothing below the working folder is written or removed through a link; a skill that can't be copied is left out.
+ 
+ use std::collections::BTreeMap;
+ use std::fs;
+-use std::io;
++use std::io::{self, Write};
+ use std::path::{Path, PathBuf};
+ 
++use aionui_common::real_folders::{RealDir, is_own_name, is_real_dir, is_real_file};
+ use tracing::{info, warn};
+ 
+ /// The marker a mirrored skill folder carries (its source folder inside), so only those are ever removed.
+@@ -108,34 +111,62 @@ fn skills_by_name(roots: &[PathBuf]) -> BTreeMap<String, PathBuf> {
+     by
+ }
+ 
+-/// A folder copied file by file where the copy is missing, older or a different size. Returns the files written.
+-fn sync_dir(from: &Path, to: &Path) -> io::Result<usize> {
+-    fs::create_dir_all(to)?;
++/// A folder copied file by file where the copy is missing, older or a different size. Returns the files written, or the first error once
++/// everything else is copied.
++fn sync_dir(from: &Path, to: &RealDir) -> io::Result<usize> {
+     let mut n = 0;
++    let mut failed = None;
+     for e in fs::read_dir(from)?.flatten() {
+-        let name = e.file_name();
+-        let name_s = name.to_string_lossy();
+-        let a = e.path();
+-        let b = to.join(&name);
+-        let ft = e.file_type()?;
+-        if ft.is_dir() {
+-            if SKIP.contains(&name_s.as_ref()) {
+-                continue;
+-            }
+-            n += sync_dir(&a, &b)?;
+-        } else if ft.is_file() {
+-            let ma = e.metadata()?;
+-            let fresh = match fs::metadata(&b) {
+-                Ok(mb) => mb.len() == ma.len() && mb.modified().ok() >= ma.modified().ok(),
+-                Err(_) => false,
+-            };
+-            if !fresh {
+-                fs::copy(&a, &b)?;
+-                n += 1;
+-            }
++        match sync_entry(&e, to) {
++            Ok(written) => n += written,
++            Err(e) => failed = failed.or(Some(e)),
+         }
+     }
+-    Ok(n)
++    failed.map_or(Ok(n), Err)
++}
++
++fn sync_entry(e: &fs::DirEntry, to: &RealDir) -> io::Result<usize> {
++    let name = e.file_name();
++    let name_s = name.to_string_lossy();
++    let a = e.path();
++    let b = to.path().join(&name);
++    let ft = e.file_type()?;
++    if ft.is_dir() {
++        if SKIP.contains(&name_s.as_ref()) {
++            return Ok(0);
++        }
++        return sync_dir(&a, &to.make_dir(&name)?);
++    }
++    // a marker in the source, as in a folder that was mirrored itself, isn't this copy's
++    if ft.is_file() && name != MARKER {
++        let ma = e.metadata()?;
++        let fresh = match fs::symlink_metadata(&b) {
++            Ok(mb) => mb.is_file() && mb.len() == ma.len() && mb.modified().ok() >= ma.modified().ok(),
++            Err(_) => false,
++        };
++        if !fresh {
++            to.replace(&name, |new| {
++                io::copy(&mut fs::File::open(&a)?, new)?;
++                #[cfg(unix)]
++                new.set_permissions(ma.permissions())?;
++                new.set_modified(ma.modified()?)
++            })?;
++            return Ok(1);
++        }
++    }
++    Ok(0)
++}
++
++/// One skill copied into its folder in `into`. The marker comes first, so the next launch goes on with a copy that was cut off.
++/// Returns the files written.
++fn mirror_skill(src: &Path, into: &RealDir, name: &str) -> io::Result<usize> {
++    let dest = into.make_dir(name)?;
++    let mark = src.to_string_lossy();
++    let marker = dest.path().join(MARKER);
++    if !is_real_file(&marker) || fs::read_to_string(&marker).ok().as_deref() != Some(&*mark) {
++        dest.replace(MARKER, |new| new.write_all(mark.as_bytes()))?;
++    }
++    sync_dir(src, &dest)
+ }
+ 
+ /// The layers mirrored into `<workspace>/.agents/skills`. Returns (skills present, files written, mirrored skills removed).
+@@ -145,32 +176,43 @@ pub fn mirror(workspace: &Path, roots: &[PathBuf]) -> io::Result<(usize, usize,
+     if by.is_empty() && !into.is_dir() {
+         return Ok((0, 0, 0));
+     }
+-    fs::create_dir_all(&into)?;
++    let real = RealDir::made(workspace, ".agents/skills")?;
+     let mut written = 0;
+     for (name, src) in &by {
+         let dest = into.join(name);
+-        // a skill the user or the agent put there by hand (no marker) is theirs: left alone
+-        if dest.is_dir() && !dest.join(MARKER).is_file() {
++        // a skill the user or the agent put there by hand (a link, or no marker) is theirs: left alone
++        if dest.symlink_metadata().is_ok() && !is_mirrored(&dest) && !is_only_begun(&dest) {
+             continue;
+         }
+-        written += sync_dir(src, &dest)?;
+-        let mark = src.to_string_lossy().into_owned();
+-        if fs::read_to_string(dest.join(MARKER)).ok().as_deref() != Some(mark.as_str()) {
+-            fs::write(dest.join(MARKER), mark)?;
++        match mirror_skill(src, &real, name) {
++            Ok(n) => written += n,
++            Err(e) => warn!(skill = %name, error = %e, "a skill could not be mirrored; the chat starts without its newest state"),
+         }
+     }
+     let mut removed = 0;
+     for e in fs::read_dir(&into)?.flatten() {
+         let p = e.path();
+         let name = e.file_name().to_string_lossy().into_owned();
+-        if p.is_dir() && p.join(MARKER).is_file() && !by.contains_key(&name) {
+-            fs::remove_dir_all(&p)?;
+-            removed += 1;
++        if is_mirrored(&p) && !by.contains_key(&name) {
++            match real.remove_dir(e.file_name()) {
++                Ok(()) => removed += 1,
++                Err(e) => warn!(skill = %name, error = %e, "a mirrored skill whose source is gone could not be removed"),
++            }
+         }
+     }
+     Ok((by.len(), written, removed))
+ }
+ 
++/// Whether this mirror made the folder: a real folder with a real marker in it.
++fn is_mirrored(dir: &Path) -> bool {
++    is_real_dir(dir) && is_real_file(&dir.join(MARKER))
++}
++
++/// Whether nothing but a cut off first copy is in the folder: it didn't get to the marker.
++fn is_only_begun(dir: &Path) -> bool {
++    is_real_dir(dir) && fs::read_dir(dir).is_ok_and(|mut all| all.all(|e| e.is_ok_and(|e| is_own_name(&e.file_name()))))
++}
++
+ /// Whether an agent loads Claude's skill folders itself (so needs no mirror): Claude Code and CodeBuddy.
+ pub fn reads_claude_folders(backend: &str) -> bool {
+     let b = backend.to_ascii_lowercase();
+@@ -198,6 +240,276 @@ pub fn mirror_for_launch(work_dir: &Path, workspace: &str, conversation_id: &str
+ mod tests {
+     use super::*;
+ 
++    /// On Windows a junction, which needs no rights.
++    fn link_folder(link: &Path, to: &Path) {
++        #[cfg(windows)]
++        {
++            let made = std::process::Command::new("cmd")
++                .args(["/c", "mklink", "/J"])
++                // mklink takes a / for the start of a switch.
++                .args([link, to].map(|p| p.to_string_lossy().replace('/', "\\")))
++                .output()
++                .expect("mklink runs");
++            assert!(made.status.success(), "{made:?}");
++        }
++        #[cfg(unix)]
++        std::os::unix::fs::symlink(to, link).unwrap();
++    }
++
++    fn is_link(p: &Path) -> bool {
++        p.symlink_metadata().unwrap().is_symlink()
++    }
++
++    /// Every file and folder below `dir` with its content.
++    fn all_in(dir: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
++        let mut out = BTreeMap::new();
++        for e in fs::read_dir(dir).unwrap().flatten() {
++            let p = e.path();
++            if p.is_dir() {
++                out.extend(all_in(&p));
++                out.insert(p, None);
++            } else {
++                let content = fs::read(&p).unwrap();
++                out.insert(p, Some(content));
++            }
++        }
++        out
++    }
++
++    /// Skills "a" and "z" to mirror, an empty working folder, and a folder outside it that looks like a mirrored one at every level.
++    fn with_outside() -> (tempfile::TempDir, PathBuf, PathBuf, PathBuf) {
++        let t = tempfile::tempdir().unwrap();
++        let [from, ws, outside] = ["from", "ws", "outside"].map(|n| t.path().join(n));
++        skill(&from, "a", "new a");
++        skill(&from, "z", "new z");
++        fs::create_dir_all(&ws).unwrap();
++        for dir in ["", "a", "skills/a", "skills/gone", "gone"] {
++            let dir = outside.join(dir);
++            fs::create_dir_all(&dir).unwrap();
++            fs::write(dir.join(MARKER), "by hand").unwrap();
++            fs::write(dir.join("SKILL.md"), "outside").unwrap();
++            fs::write(dir.join("run.py"), "outside").unwrap();
++        }
++        (t, from, ws, outside)
++    }
++
++    #[test]
++    fn nothing_is_written_or_removed_through_a_linked_folder() {
++        for (link, others_arrive) in [
++            (".agents", false),
++            (".agents/skills", false),
++            (".agents/skills/a", true),
++            (".agents/skills/a/scripts", true),
++        ] {
++            let (_t, from, ws, outside) = with_outside();
++            let before = all_in(&outside);
++            let link_at = ws.join(link);
++            fs::create_dir_all(link_at.parent().unwrap()).unwrap();
++            if link.ends_with("scripts") {
++                fs::write(ws.join(".agents/skills/a").join(MARKER), "by hand").unwrap();
++            }
++            link_folder(&link_at, &outside);
++            let done = mirror(&ws, std::slice::from_ref(&from));
++            assert_eq!(all_in(&outside), before, "{link}");
++            assert!(is_link(&link_at), "{link}");
++            assert_eq!(done.is_ok(), others_arrive, "{link}");
++            assert_eq!(ws.join(".agents/skills/z/SKILL.md").is_file(), others_arrive, "{link}");
++        }
++    }
++
++    #[test]
++    fn a_linked_folder_with_a_marker_is_not_removed_nor_what_a_removed_skill_links_to() {
++        let (_t, from, ws, outside) = with_outside();
++        let before = all_in(&outside);
++        let into = ws.join(".agents/skills");
++        fs::create_dir_all(into.join("old")).unwrap();
++        fs::write(into.join("old").join(MARKER), "by hand").unwrap();
++        link_folder(&into.join("old/inside"), &outside);
++        link_folder(&into.join("linked"), &outside);
++        assert_eq!(mirror(&ws, &[from]).unwrap().2, 1);
++        assert_eq!(all_in(&outside), before);
++        assert!(!into.join("old").exists());
++        assert!(is_link(&into.join("linked")));
++    }
++
++    #[test]
++    fn a_file_that_is_also_somewhere_else_is_replaced_not_written_to() {
++        let (_t, from, ws, outside) = with_outside();
++        let before = all_in(&outside);
++        let dest = ws.join(".agents/skills/a");
++        fs::create_dir_all(&dest).unwrap();
++        for name in [MARKER, "SKILL.md"] {
++            fs::hard_link(outside.join(name), dest.join(name)).unwrap();
++        }
++        mirror(&ws, std::slice::from_ref(&from)).unwrap();
++        assert_eq!(all_in(&outside), before);
++        assert_eq!(fs::read_to_string(dest.join("SKILL.md")).unwrap(), "new a");
++        assert_eq!(fs::read_to_string(dest.join(MARKER)).unwrap(), from.join("a").to_string_lossy());
++        let names: Vec<_> = fs::read_dir(&dest).unwrap().flatten().map(|e| e.file_name()).collect();
++        assert_eq!(names.len(), 3, "no half file stays: {names:?}");
++    }
++
++    /// Windows only lets some users make one, so the test tells when it couldn't.
++    #[test]
++    fn a_linked_file_is_replaced_and_a_linked_marker_is_no_marker() {
++        #[cfg(windows)]
++        use std::os::windows::fs::symlink_file as link_file;
++        #[cfg(unix)]
++        use std::os::unix::fs::symlink as link_file;
++        let (_t, from, ws, outside) = with_outside();
++        let before = all_in(&outside);
++        let into = ws.join(".agents/skills");
++        for name in ["a", "z"] {
++            fs::create_dir_all(into.join(name)).unwrap();
++        }
++        fs::write(into.join("a").join(MARKER), "by hand").unwrap();
++        if let Err(e) = link_file(outside.join("SKILL.md"), into.join("a/SKILL.md")) {
++            eprintln!("NOT TRIED, no link to a file can be made here: {e}");
++            return;
++        }
++        link_file(outside.join(MARKER), into.join("z").join(MARKER)).unwrap();
++        mirror(&ws, &[from]).unwrap();
++        assert_eq!(all_in(&outside), before);
++        assert_eq!(fs::read_to_string(into.join("a/SKILL.md")).unwrap(), "new a");
++        assert!(!is_link(&into.join("a/SKILL.md")));
++        assert!(is_link(&into.join("z").join(MARKER)));
++        assert!(!into.join("z/SKILL.md").exists());
++    }
++
++    #[test]
++    #[cfg(not(windows))]
++    fn a_folder_swapped_for_a_link_during_the_copy_is_noticed() {
++        let (_t, _, ws, outside) = with_outside();
++        let folder = ws.join("folder");
++        let before = all_in(&outside);
++        let done = RealDir::made(&ws, "folder").unwrap().replace("SKILL.md", |new| {
++            new.write_all(b"new")?;
++            fs::rename(&folder, ws.join("moved"))?;
++            link_folder(&folder, &outside);
++            Ok(())
++        });
++        assert!(done.is_err());
++        assert_eq!(all_in(&outside), before);
++    }
++
++    /// The way it was mirrored until core-0083: files copied in place, the marker last.
++    fn mirrored_before(from: &Path, into: &Path) {
++        for e in fs::read_dir(from).unwrap().flatten() {
++            let (a, b) = (e.path(), into.join(e.file_name()));
++            fs::create_dir_all(b.join("scripts")).unwrap();
++            for file in ["SKILL.md", "scripts/run.py"] {
++                fs::copy(a.join(file), b.join(file)).unwrap();
++            }
++            fs::write(b.join(MARKER), a.to_string_lossy().as_bytes()).unwrap();
++        }
++    }
++
++    #[test]
++    fn a_folder_mirrored_before_goes_on_and_many_skills_arrive() {
++        let t = tempfile::tempdir().unwrap();
++        let [from, ws] = ["from", "ws"].map(|n| t.path().join(n));
++        for n in 0..150 {
++            skill(&from, &format!("skill-{n}"), &format!("body {n}"));
++        }
++        let into = ws.join(".agents/skills");
++        mirrored_before(&from, &into);
++        skill(&into, "mine", "the user's own");
++        assert_eq!(mirror(&ws, std::slice::from_ref(&from)).unwrap(), (150, 0, 0), "all of it is there already");
++        fs::write(from.join("skill-7/SKILL.md"), "a newer body").unwrap();
++        fs::remove_dir_all(from.join("skill-8")).unwrap();
++        skill(&from, "added", "one more");
++        assert_eq!(mirror(&ws, std::slice::from_ref(&from)).unwrap(), (150, 3, 1));
++        assert_eq!(fs::read_to_string(into.join("skill-7/SKILL.md")).unwrap(), "a newer body");
++        assert_eq!(fs::read_to_string(into.join("mine/SKILL.md")).unwrap(), "the user's own");
++        let there: Vec<_> = fs::read_dir(&into).unwrap().flatten().map(|e| e.path()).collect();
++        assert_eq!(there.len(), 151, "nothing of its own stays: {there:?}");
++        assert!(there.iter().all(|p| p.join("SKILL.md").is_file() && p.join("scripts/run.py").is_file()));
++        fs::remove_dir_all(&into).unwrap();
++        assert_eq!(mirror(&ws, &[from]).unwrap(), (150, 300, 0), "and from nothing");
++    }
++
++    #[test]
++    fn a_copy_that_was_cut_off_is_finished_at_the_next_launch() {
++        let (_t, from, ws, _) = with_outside();
++        let into = ws.join(".agents/skills");
++        // a folder where a file belongs: the first copy stops there
++        fs::create_dir_all(into.join("a/SKILL.md/x")).unwrap();
++        fs::write(into.join("a").join(MARKER), "by hand").unwrap();
++        mirror(&ws, std::slice::from_ref(&from)).unwrap();
++        assert!(into.join("z/SKILL.md").is_file(), "the others arrive");
++        assert!(into.join("a/scripts/run.py").is_file(), "the other files too");
++        let mark = fs::read_to_string(into.join("a").join(MARKER)).unwrap();
++        assert_eq!(mark, from.join("a").to_string_lossy(), "the marker comes first");
++        fs::remove_dir_all(into.join("a/SKILL.md")).unwrap();
++        mirror(&ws, &[from]).unwrap();
++        assert_eq!(fs::read_to_string(into.join("a/SKILL.md")).unwrap(), "new a");
++    }
++
++    #[test]
++    fn a_first_copy_that_did_not_get_to_its_marker_is_begun_again() {
++        let (_t, from, ws, _) = with_outside();
++        let into = ws.join(".agents/skills");
++        fs::create_dir_all(into.join("a")).unwrap();
++        fs::write(into.join("a/.aiondx-new-1"), "").unwrap();
++        fs::create_dir_all(into.join("z")).unwrap();
++        fs::write(into.join("z/notes.txt"), "the user's own").unwrap();
++        mirror(&ws, &[from]).unwrap();
++        assert_eq!(fs::read_to_string(into.join("a/SKILL.md")).unwrap(), "new a");
++        assert!(!into.join("z/SKILL.md").exists());
++    }
++
++    /// Windows takes "sub " for "sub" at the end of a path, but not within one.
++    #[test]
++    #[cfg(windows)]
++    fn a_folder_whose_name_windows_would_change_is_left_out() {
++        let (_t, from, ws, outside) = with_outside();
++        let before = all_in(&outside);
++        let odd = |dir: PathBuf| PathBuf::from(format!(r"\\?\{}", dir.to_string_lossy().replace('/', "\\")));
++        let source = odd(from.join("a/sub "));
++        fs::create_dir(&source).unwrap();
++        fs::write(source.join("file"), "x").unwrap();
++        let dest = ws.join(".agents/skills/a");
++        fs::create_dir_all(dest.join("sub")).unwrap();
++        fs::write(dest.join(MARKER), "by hand").unwrap();
++        let link = ws.join("link");
++        link_folder(&link, &outside);
++        fs::rename(&link, odd(dest.join("sub "))).unwrap();
++        mirror(&ws, &[from]).unwrap();
++        assert_eq!(all_in(&outside), before);
++        assert_eq!(fs::read_dir(dest.join("sub")).unwrap().count(), 0);
++        assert_eq!(fs::read_to_string(dest.join("SKILL.md")).unwrap(), "new a");
++        // not left to the removal of the test's own folder
++        fs::remove_dir(odd(dest.join("sub "))).unwrap();
++        fs::remove_dir_all(source).unwrap();
++    }
++
++    #[test]
++    fn a_working_folder_behind_a_link_and_a_skill_that_is_a_link_work_as_before() {
++        for link_above in [false, true] {
++            works_behind_a_link(link_above);
++        }
++    }
++
++    /// The link is the working folder itself, or a folder above it, as with projects that were moved to another drive.
++    fn works_behind_a_link(link_above: bool) {
++        let (t, from, ws, outside) = with_outside();
++        let before = all_in(&outside);
++        link_folder(&from.join("linked"), &outside);
++        let there = t.path().join("there");
++        link_folder(&there, &ws);
++        let below = if link_above { "deeper/project" } else { "" };
++        let (ws, there) = (ws.join(below), there.join(below));
++        assert_eq!(mirror(&there, std::slice::from_ref(&from)).unwrap().0, 3);
++        let into = ws.join(".agents/skills");
++        assert_eq!(fs::read_to_string(into.join("a/scripts/run.py")).unwrap(), "print(1)");
++        assert_eq!(fs::read_to_string(into.join("linked/SKILL.md")).unwrap(), "outside");
++        assert_eq!(mirror(&there, std::slice::from_ref(&from)).unwrap().1, 0, "nothing new to copy");
++        fs::write(from.join("a/SKILL.md"), "newer and longer a").unwrap();
++        assert_eq!(mirror(&there, &[from]).unwrap().1, 1);
++        assert_eq!(fs::read_to_string(into.join("a/SKILL.md")).unwrap(), "newer and longer a");
++        assert_eq!(all_in(&outside), before);
++    }
++
+     fn skill(root: &Path, name: &str, body: &str) {
+         let d = root.join(name);
+         fs::create_dir_all(d.join("scripts")).unwrap();
+diff --git a/crates/aionui-extension/src/skill_view.rs b/crates/aionui-extension/src/skill_view.rs
+index a0bb635b035892f21b23ac882d2bdb6fb372d784..6bff633654e0ff5ec69fa73178f9380724d1c1b3 100644
+--- a/crates/aionui-extension/src/skill_view.rs
++++ b/crates/aionui-extension/src/skill_view.rs
+@@ -35,6 +35,7 @@
+ //! sources (a file added, removed or replaced) is rebuilt; an old junction view is replaced by files.
+ 
+ use std::collections::{HashMap, HashSet};
++use std::io::Write;
+ use std::path::{Path, PathBuf};
+ use std::sync::{Arc, LazyLock, Mutex as BlockingMutex};
+ 
+@@ -42,6 +43,7 @@ use tokio::sync::Mutex;
+ use tracing::{debug, info, warn};
+ 
+ use aionui_common::file_names::{is_plain_file_name, to_plain_file_name};
++use aionui_common::real_folders::{RealDir, is_real_dir, is_real_file};
+ 
+ use crate::error::ExtensionError;
+ use crate::skill_service::ResolvedAgentSkill;
+@@ -231,6 +233,45 @@ fn plugin_manifest_body() -> String {
+     .to_string()
+ }
+ 
++/// AionDX core-0083: the manifest, as a new file in place of an older one, and only if that one isn't right already. No folder from the
++/// data folder down to it may be a link. Returns the view, which nobody can swap for a link as long as that lives.
++fn write_manifest(data_dir: &Path, view: &Path) -> std::io::Result<RealDir> {
++    let manifest = view.join(PLUGIN_MANIFEST_DIR).join(PLUGIN_MANIFEST_FILE);
++    let body = plugin_manifest_body();
++    let held = RealDir::made(data_dir, below(data_dir, view)?)?;
++    let folder = held.make_dir(PLUGIN_MANIFEST_DIR)?;
++    if is_real_file(&manifest) && std::fs::read_to_string(&manifest).is_ok_and(|there| there == body) {
++        return Ok(held);
++    }
++    folder.replace(PLUGIN_MANIFEST_FILE, |new| new.write_all(body.as_bytes()))?;
++    Ok(held)
++}
++
++fn below<'a>(data_dir: &Path, path: &'a Path) -> std::io::Result<&'a Path> {
++    path.strip_prefix(data_dir).map_err(std::io::Error::other)
++}
++
++/// A step with files, for async callers.
++async fn on_disk<T: Send + 'static>(
++    step: impl FnOnce() -> std::io::Result<T> + Send + 'static,
++) -> Result<T, ExtensionError> {
++    tokio::task::spawn_blocking(step)
++        .await
++        .map_err(|e| ExtensionError::Io(std::io::Error::other(format!("skill view join error: {e}"))))?
++        .map_err(ExtensionError::Io)
++}
++
++/// Removes a view, but not through a link on the way to it. If the view itself is a link, only the link goes.
++fn remove_view_dir(data_dir: &Path, view: &Path) -> std::io::Result<()> {
++    let (Some(folder), Some(name)) = (view.parent(), view.file_name()) else {
++        return Err(std::io::ErrorKind::NotFound.into());
++    };
++    match RealDir::there(data_dir, below(data_dir, folder)?)? {
++        Some(folder) => folder.remove_dir(name),
++        None => Err(std::io::ErrorKind::NotFound.into()),
++    }
++}
++
+ /// Serializes [`rebuild_view`] per conversation.
+ ///
+ /// A first turn rebuilds the view THREE times -- conversation create, runtime
+@@ -325,19 +366,17 @@ pub async fn rebuild_view(
+     // see the skill but cannot open its references", with nothing to point at.
+     let previously_linked = existing_link_names(&skills_dir).await;
+ 
+-    tokio::fs::create_dir_all(view.join(PLUGIN_MANIFEST_DIR)).await?;
+-    tokio::fs::write(
+-        view.join(PLUGIN_MANIFEST_DIR).join(PLUGIN_MANIFEST_FILE),
+-        plugin_manifest_body(),
+-    )
+-    .await?;
++    let held = {
++        let (data_dir, view) = (data_dir.to_path_buf(), view.clone());
++        on_disk(move || write_manifest(&data_dir, &view)).await?
++    };
+ 
+     // Already exactly right: return without touching the tree. This is the common
+     // case -- two of a first turn's three rebuilds ask for the same set the first
+     // one just linked -- and skipping them is not merely an optimization: a wipe
+     // and relink would briefly empty a directory a CLI may be reading, and would
+     // re-derive an "added" count against a snapshot of our own making.
+-    if previously_linked == desired && view_is_current(&linkable, &skills_dir).await {
++    if previously_linked == desired && is_real_dir(&skills_dir) && view_is_current(&linkable, &skills_dir).await {
+         debug!(
+             user_id = %user_id,
+             conversation_id = %conversation_id,
+@@ -353,12 +392,11 @@ pub async fn rebuild_view(
+     //
+     // `remove_dir_all` on a directory of symlinks removes the LINKS, not their
+     // targets, so the user's real skill sources are untouched.
+-    match tokio::fs::remove_dir_all(&skills_dir).await {
+-        Ok(()) => {}
+-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+-        Err(e) => return Err(ExtensionError::Io(e)),
+-    }
+-    tokio::fs::create_dir_all(&skills_dir).await?;
++    let _held = on_disk(move || match held.remove_dir(SKILLS_SUBDIR) {
++        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
++        _ => held.make_dir(SKILLS_SUBDIR),
++    })
++    .await?;
+ 
+     let mut created = 0usize;
+     for skill in &linkable {
+@@ -426,18 +464,15 @@ pub async fn copy_into_view(
+         copies.push((skill, to));
+     }
+     let serialized = view_lock(user_id, conversation_id).lock_owned().await;
++    let data_dir = data_dir.to_path_buf();
+     let made = tokio::task::spawn_blocking(move || {
+         // held to the end of the writing, also when whoever wanted the view has gone meanwhile
+         let _serialized = serialized;
+-        match std::fs::remove_dir_all(&view) {
++        match remove_view_dir(&data_dir, &view) {
+             Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+             _ => {}
+         }
+-        std::fs::create_dir_all(view.join(PLUGIN_MANIFEST_DIR))?;
+-        std::fs::write(
+-            view.join(PLUGIN_MANIFEST_DIR).join(PLUGIN_MANIFEST_FILE),
+-            plugin_manifest_body(),
+-        )?;
++        let _held = write_manifest(&data_dir, &view)?.make_dir(SKILLS_SUBDIR)?;
+         for (skill, to) in &copies {
+             crate::skill_fingerprint::copy_skill(&skill.source_path, to)?;
+         }
+@@ -468,10 +503,11 @@ async fn existing_link_names(skills_dir: &Path) -> HashSet<String> {
+ pub async fn remove_view(data_dir: &Path, user_id: &str, conversation_id: &str) -> Result<bool, ExtensionError> {
+     let view = view_dir(data_dir, user_id, conversation_id)?;
+     let serialized = view_lock(user_id, conversation_id).lock_owned().await;
++    let data_dir = data_dir.to_path_buf();
+     let removed = tokio::task::spawn_blocking(move || {
+         // held to the end, as in `copy_into_view`: what the next start writes isn't touched
+         let _serialized = serialized;
+-        std::fs::remove_dir_all(&view)
++        remove_view_dir(&data_dir, &view)
+     });
+     let removed = removed
+         .await
+@@ -522,7 +558,9 @@ pub async fn cleanup_orphan_views(data_dir: &Path, live: &HashSet<(String, Strin
+             if live.contains(&(user_id.clone(), conversation_id.clone())) {
+                 continue;
+             }
+-            if tokio::fs::remove_dir_all(entry.path()).await.is_ok() {
++            let (data_dir, view) = (data_dir.to_path_buf(), entry.path());
++            let gone = tokio::task::spawn_blocking(move || remove_view_dir(&data_dir, &view)).await;
++            if matches!(gone, Ok(Ok(()))) {
+                 removed += 1;
+             }
+         }
+@@ -970,6 +1008,163 @@ mod tests {
+         );
+     }
+ 
++    // ---- AionDX core-0083: nothing is written or removed through a link
++
++    /// On Windows a junction, which needs no rights.
++    fn link_folder(link: &Path, to: &Path) {
++        #[cfg(windows)]
++        {
++            let made = std::process::Command::new("cmd")
++                .args(["/c", "mklink", "/J"])
++                // mklink takes a / for the start of a switch.
++                .args([link, to].map(|p| p.to_string_lossy().replace('/', "\\")))
++                .output()
++                .expect("mklink runs");
++            assert!(made.status.success(), "{made:?}");
++        }
++        #[cfg(unix)]
++        std::os::unix::fs::symlink(to, link).unwrap();
++    }
++
++    /// Every file and folder below `dir` with its content.
++    fn all_in(dir: &Path) -> HashMap<PathBuf, Option<Vec<u8>>> {
++        let mut out = HashMap::new();
++        for e in std::fs::read_dir(dir).unwrap().flatten() {
++            let p = e.path();
++            if p.is_dir() {
++                out.extend(all_in(&p));
++                out.insert(p, None);
++            } else {
++                let content = std::fs::read(&p).unwrap();
++                out.insert(p, Some(content));
++            }
++        }
++        out
++    }
++
++    /// The data folder, a skill, and a folder outside with something at the place of each part of a view.
++    fn with_outside() -> (tempfile::TempDir, PathBuf, ResolvedAgentSkill, PathBuf) {
++        let tmp = tempfile::TempDir::new().unwrap();
++        let [data_dir, outside] = ["data", "outside"].map(|n| tmp.path().join(n));
++        let cron = write_source_skill(&tmp.path().join("sources"), "cron");
++        for dir in [
++            "",
++            ".claude-plugin",
++            "conv_1/.claude-plugin",
++            "user_a/conv_1/.claude-plugin",
++            "skills/cron",
++        ] {
++            std::fs::create_dir_all(outside.join(dir)).unwrap();
++            std::fs::write(outside.join(dir).join(PLUGIN_MANIFEST_FILE), "outside").unwrap();
++        }
++        (tmp, data_dir, cron, outside)
++    }
++
++    #[tokio::test]
++    async fn no_view_is_made_through_a_linked_folder() {
++        for link in [
++            "session-skills",
++            "session-skills/user_a",
++            "session-skills/user_a/conv_1",
++            "session-skills/user_a/conv_1/.claude-plugin",
++            "session-skills/user_a/conv_1/skills",
++        ] {
++            let (_tmp, data_dir, cron, outside) = with_outside();
++            let before = all_in(&outside);
++            let link_at = data_dir.join(link);
++            std::fs::create_dir_all(link_at.parent().unwrap()).unwrap();
++            link_folder(&link_at, &outside);
++            let made = rebuild_view(&data_dir, "user_a", "conv_1", &[cron]).await;
++            assert_eq!(all_in(&outside), before, "{link}");
++            if link.ends_with("/skills") {
++                // it is replaced with every new view
++                assert_eq!(made.unwrap(), 1);
++                assert!(is_real_dir(&link_at));
++            } else {
++                assert!(made.is_err(), "{link}");
++            }
++        }
++    }
++
++    #[tokio::test]
++    async fn a_view_whose_skills_folder_is_a_link_is_never_the_current_one() {
++        let (tmp, data_dir, cron, _) = with_outside();
++        let skills = [cron];
++        rebuild_view(&data_dir, "user_a", "conv_1", &skills).await.unwrap();
++        let there = view_skills_dir(&data_dir, "user_a", "conv_1").unwrap();
++        std::fs::rename(&there, tmp.path().join("moved")).unwrap();
++        link_folder(&there, &tmp.path().join("moved"));
++        assert_eq!(rebuild_view(&data_dir, "user_a", "conv_1", &skills).await.unwrap(), 1);
++        assert!(is_real_dir(&there));
++        assert!(tmp.path().join("moved/cron/SKILL.md").is_file());
++    }
++
++    #[tokio::test]
++    async fn a_manifest_that_is_also_somewhere_else_is_replaced_not_written_to() {
++        let (_tmp, data_dir, cron, outside) = with_outside();
++        let before = all_in(&outside);
++        let folder = view_dir(&data_dir, "user_a", "conv_1")
++            .unwrap()
++            .join(PLUGIN_MANIFEST_DIR);
++        std::fs::create_dir_all(&folder).unwrap();
++        std::fs::hard_link(outside.join(PLUGIN_MANIFEST_FILE), folder.join(PLUGIN_MANIFEST_FILE)).unwrap();
++        rebuild_view(&data_dir, "user_a", "conv_1", &[cron]).await.unwrap();
++        assert_eq!(all_in(&outside), before);
++        let manifest = std::fs::read_to_string(folder.join(PLUGIN_MANIFEST_FILE)).unwrap();
++        assert_eq!(manifest, plugin_manifest_body());
++        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 1, "no half file stays");
++    }
++
++    #[tokio::test]
++    async fn no_view_is_copied_or_removed_through_a_linked_folder() {
++        for link in ["session-skills", "session-skills/user_a"] {
++            let (_tmp, data_dir, cron, outside) = with_outside();
++            let before = all_in(&outside);
++            let link_at = data_dir.join(link);
++            std::fs::create_dir_all(link_at.parent().unwrap()).unwrap();
++            link_folder(&link_at, &outside);
++            let removed = remove_view(&data_dir, "user_a", "conv_1").await;
++            assert_eq!(all_in(&outside), before, "{link}");
++            assert!(removed.is_err(), "{link}");
++            let copied = copy_into_view(&data_dir, "user_a", "conv_1", vec![cron]).await;
++            assert_eq!(all_in(&outside), before, "{link}");
++            assert!(copied.is_err(), "{link}");
++            assert_eq!(
++                cleanup_orphan_views(&data_dir, &HashSet::new()).await.unwrap(),
++                0,
++                "{link}"
++            );
++            assert_eq!(all_in(&outside), before, "{link}");
++        }
++    }
++
++    #[tokio::test]
++    async fn of_a_view_that_is_a_link_only_the_link_is_removed() {
++        let (_tmp, data_dir, cron, outside) = with_outside();
++        let before = all_in(&outside);
++        let view = view_dir(&data_dir, "user_a", "conv_1").unwrap();
++        std::fs::create_dir_all(view.parent().unwrap()).unwrap();
++        link_folder(&view, &outside);
++        assert!(remove_view(&data_dir, "user_a", "conv_1").await.unwrap());
++        assert!(view.symlink_metadata().is_err());
++        link_folder(&view, &outside);
++        copy_into_view(&data_dir, "user_a", "conv_1", vec![cron]).await.unwrap();
++        assert!(is_real_dir(&view));
++        assert_eq!(all_in(&outside), before);
++    }
++
++    #[tokio::test]
++    async fn a_data_folder_behind_a_link_works_as_before() {
++        let (tmp, data_dir, cron, _) = with_outside();
++        std::fs::create_dir_all(&data_dir).unwrap();
++        let there = tmp.path().join("there");
++        link_folder(&there, &data_dir);
++        assert_eq!(rebuild_view(&there, "user_a", "conv_1", &[cron]).await.unwrap(), 1);
++        let skills = view_skills_dir(&data_dir, "user_a", "conv_1").unwrap();
++        assert!(skills.join("cron/SKILL.md").is_file());
++        assert!(remove_view(&there, "user_a", "conv_1").await.unwrap());
++    }
++
+     // ---- AionDX core-0022: on Windows the view holds files, so an agent under RedirectionGuard can read it
+ 
+     #[cfg(windows)]

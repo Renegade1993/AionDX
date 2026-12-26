@@ -93,3 +93,5 @@ core-0043-federated-members/0004-skills-with-commands.patch
 core-0061-approval-gate/0004-unasked-tools.patch
 core-0042-remote-sender/0002-waiting-mail-rests.patch
 core-0067-on-top-of-0-28-16/0001-on-top-of-0-28-16.patch
+core-0083-skills-own-folders/0001-skills-own-folders.patch
+core-0086-run-offer/0001-run-offer.patch

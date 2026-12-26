@@ -763,7 +763,10 @@ const EDITS = [
     'session.defaultSession.setPermissionRequestHandler((wc, permission, callback, details) => {\n    callback(!!aiondxWindowGuard && aiondxWindowGuard.mayAsk(wc, permission, details));\n  });', 1,
     /aiondxWindowGuard\.mayAsk\(/],
   ['the core\'s address', 'async function installRendererCookie(port, token) {\n', 'async function installRendererCookie(port, token) {\n  if (aiondxWindowGuard) aiondxWindowGuard.coreIsAt(port);\n', 1,
-    /aiondxWindowGuard\.coreIsAt\(/],
+    /aiondxWindowGuard\.coreIsAt\(port\)/],
+  // the page asks for the port before it asks the core for anything
+  ['the core\'s port', 'event.returnValue = backendManager.port;', 'if (aiondxWindowGuard) aiondxWindowGuard.coreIsAt(backendManager.port);\n  event.returnValue = backendManager.port;', 1,
+    /aiondxWindowGuard\.coreIsAt\(backendManager\.port\)/],
 ];
 
 function count(hay, needle) { let n = 0, i = 0; while ((i = hay.indexOf(needle, i)) >= 0) { n++; i += needle.length; } return n; }
@@ -1031,6 +1034,22 @@ else {
   notes.push('preload: aiondxCache');
 }
 
+// ... and pictures from the internet, loaded after a click (aiondx-window-guard.js).
+if (/aiondxOutside/.test(preload)) notes.push('preload: aiondxOutside already there');
+else {
+  const anchor = 'const backendPort = electron.ipcRenderer.sendSync("get-backend-port");';
+  const n = count(preload, anchor);
+  if (n !== 1) { console.error(`0009: preload (outside): expected 1 match, found ${n}. Nothing written.`); process.exit(1); }
+  preload = preload.replace(anchor, '/* AIONDX-0009: pictures from the internet after a click, and what a preview went without (patches/0009-identity, main process aiondx:outside) */\n' +
+    'electron.contextBridge.exposeInMainWorld("aiondxOutside", {\n' +
+    '  load: (urls) => electron.ipcRenderer.invoke("aiondx:outside", { op: "load", urls }),\n' +
+    '  have: (urls) => electron.ipcRenderer.invoke("aiondx:outside", { op: "have", urls }),\n' +
+    '  missed: () => electron.ipcRenderer.invoke("aiondx:outside", { op: "missed" }),\n' +
+    '  onEvent: (cb) => { const f = (_e, d) => cb(d); electron.ipcRenderer.on("aiondx:outside-event", f); return () => electron.ipcRenderer.removeListener("aiondx:outside-event", f); }\n' +
+    '});\n' + anchor);
+  notes.push('preload: aiondxOutside');
+}
+
 fs.writeFileSync(mainFile, main);
 fs.writeFileSync(preloadFile, preload);
 fs.writeFileSync(layoutFiles[0], layout);
@@ -1089,6 +1108,8 @@ fs.copyFileSync(path.join(__dirname, 'aiondx-menu.js'), path.join(ext, 'out', 'a
 notes.push('out/aiondx/aiondx-menu.js');
 fs.copyFileSync(path.join(__dirname, 'aiondx-window-guard.js'), path.join(ext, 'out', 'aiondx', 'aiondx-window-guard.js'));
 notes.push('out/aiondx/aiondx-window-guard.js');
+fs.copyFileSync(path.join(__dirname, 'aiondx-outside-net.js'), path.join(ext, 'out', 'aiondx', 'aiondx-outside-net.js'));
+notes.push('out/aiondx/aiondx-outside-net.js');
 fs.copyFileSync(path.join(__dirname, 'aiondx-docs.js'), path.join(ext, 'out', 'aiondx', 'aiondx-docs.js'));
 notes.push('out/aiondx/aiondx-docs.js');
 fs.copyFileSync(path.join(__dirname, 'aiondx-notices.js'), path.join(ext, 'out', 'aiondx', 'aiondx-notices.js'));

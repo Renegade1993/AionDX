@@ -254,5 +254,30 @@ out of settings.json, the cache folders deleted). Test plugin changes only throu
 - A `mailto:` link that reaches the window is cancelled as well; the right-click menu copies its address.
 - With it, patch 0010: the install button in Settings goes through the checksum check, like the update card's. Patches 0001 and 0007: the texts
   about file links say that some files are only shown in their folder (core-0057).
-- Verify: `node patches\0009-identity\test-window-guard.js` (121), `test-menu.js` (59), and in the built app `node tools\test-live-window-guard.js`
+- Verify: `node patches\0009-identity\test-window-guard.js`, `test-menu.js` (59), and in the built app `node tools\test-live-window-guard.js`
   (44; it needs a copy of the stage prepared for it, see its first lines).
+
+## December 24th, 2026 (0.28.21): what comes from the internet waits for a click
+
+- `aiondx-window-guard.js`: AionDX's own window asks its core, and the voice provider for its voice (exactly `https://api.elevenlabs.io`, only
+  the page's own calls). Every other web address it asks for is cancelled, with one line in the log for each kind of thing and site. The core's
+  route that fetches a picture from the internet is closed to the page. The main process's own requests (updates, sign-in) stay as they are.
+- A page in the preview reaches nothing over the network. An Office preview reaches the port it was opened with, never the core's. Both sessions
+  also have a proxy that isn't there, for whatever the listener doesn't see, and make no direct connections for calls.
+- A web view opens no window. A web link in it goes to the system browser, one for each click (left or middle button, a finger, Enter or Space).
+  A web view that names a session without rules isn't opened. An Office file opened again on another port shows; a page in a
+  web view can't take another port itself. Names aren't looked up ahead of time, in any page (a switch set before the app is ready).
+  What a preview went without is told to the page (`aiondx:outside-event`), which names the sites above it (patch 0032).
+- `aiondx-outside-net.js` (new): what the main process loads because somebody asked for it, a picture after a click or a skill by its link.
+  Up to five redirects, each checked at the address the connection goes to: none leads to this PC or its network. Nothing packed, no cookies, a
+  picture up to 20 MB and told by its first bytes. Pictures stay until AionDX closes, by their exact address, 200 MB in all.
+- The preload's `aiondxOutside`: `load`, `have` (those that are here), `missed`, `onEvent`. Only AionDX's own page may use it.
+- DX Docs: a picture from the internet is a box with its site and a button (`span.dx-netpic`); its Markdown in the doc doesn't change. Prints,
+  looks for an agent and Word files show the box's words. A diagram gets a stand-in. A PDF of a doc with large pictures goes by way of a file.
+- Skill import by link: links to any site work as before. https only, at most 50 MB, and the reasons are in plain words.
+- `apply.js` tells the guard the core's port as soon as the page asks for it.
+- Limits: pictures and fonts that a theme or an assistant takes from the internet don't show. A previewed page can't reach a server on this PC.
+  A web link inside a PDF does nothing: Electron doesn't report the press in it. The live test's check for it fails.
+  Pictures are loaded without the system's proxy. On a phone or in a browser, pictures in a chat wait for a click too, but nothing cancels other requests there.
+- Verify: `test-window-guard.js` (184), `test-outside-net.js` (96), `test-skillhub.js` (45), `test-dxdocs-md.js` (53), `test-dxdocs-main.js`
+  (44), and in the built app `node tools\test-live-window-guard.js`.

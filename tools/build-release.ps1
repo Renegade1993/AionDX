@@ -21,7 +21,7 @@
 # until the next build, for tools\smoke-standalone.js. Research: ! LLM Files\Research\
 # 2026-09-26_installer-and-breadcrumbs.md.
 param(
-  [string]$Version = '0.28.20',
+  [string]$Version = '0.28.23',
   [string]$AionUiDir = 'C:\Program Files\AionUi',
   # Ship AionDX's own AionCore build (vendor\aioncore) in place of the stock binary. Off unless given: a patched
   # AionCore goes to another PC only after it has passed its tests here (September 26th).
@@ -157,7 +157,7 @@ if ($idx -notmatch 'aiondx-federation\.js') {
 foreach ($n in @('aiondx-federation.js', 'aiondx-federation-team.js')) { Copy-Item "$root\patches\0022-federation-ui\$n" "$ext\out\renderer\$n" -Force }
 Say "patch 0022: aiondx-federation.js, aiondx-federation-team.js and their script tags"
 # 0027-fast-streams and 0028-upstream-fixes share their numbers with two others. 0027-live-connection goes after 0027-fast-streams: it edits what that one wrote.
-foreach ($p in @('0003-local-account', '0006-butler-to-antigravity', '0009-identity', '0012-no-builtin-browser', '0013-chat-anchors', '0014-mcp-oauth-ui-state', '0017-dollar-text', '0018-reply-lane', '0019-question-notice', '0021-send-files-only', '0027-fast-streams', '0028-upstream-fixes', '0027-live-connection', '0028-restored-card', '0029-start-gate')) {
+foreach ($p in @('0003-local-account', '0006-butler-to-antigravity', '0009-identity', '0012-no-builtin-browser', '0013-chat-anchors', '0014-mcp-oauth-ui-state', '0017-dollar-text', '0018-reply-lane', '0019-question-notice', '0021-send-files-only', '0027-fast-streams', '0028-upstream-fixes', '0027-live-connection', '0028-restored-card', '0031-busy-team-page', '0029-start-gate', '0032-outside-content', '0033-web-access-guards', '0035-discard-guard', '0036-no-tool-at-start')) {
   Run $node @("$root\patches\$p\apply.js", $ext) "patch $p"
   Say "patch $p applied"
 }
@@ -177,6 +177,11 @@ Say "patch 0015 applied (data folder)"
 # The page's script rule holds a hash of every script in index.html itself, and the names step changed one of them: written again, as the last change.
 Run $node @("$root\patches\0009-identity\script-rule.js", $ext) 'script rule'
 Run $node @("$root\patches\0009-identity\script-rule.js", $ext, '--check') 'script rule check'
+# Content from the internet waits for a click. Its rule is in the main process (patch 0009), its boxes and buttons in the page (patch 0032): never one without the other.
+foreach ($f in @('index-S6lvnzMQ.js', 'index-CnpoPnoM.js', 'MessageList-CZ_dOsHL.js')) {
+  if (-not [IO.File]::ReadAllText("$ext\out\renderer\assets\$f").Contains('AIONDX-0032')) { throw "patch 0032-outside-content is missing in $f" }
+}
+Say 'patch 0032: found in all three files of the page'
 Run $node @("$root\tools\pack-asar.js", $ext, "$work\stock\app.asar", "$work\packed\app.asar") 'pack'
 
 # 3. Stage the app. Everything AionUi's installer put here, except its uninstaller, its updater feed file
@@ -361,7 +366,7 @@ $release = [ordered]@{
   files = [ordered]@{ 'AionDX.exe' = $exeSha; 'resources/app.asar' = $asarSha; 'resources/bundled-aioncore/win32-x64/aioncore.exe' = $coreSha }
   appBytes = $stageBytes
   patches = @('0001-renderer-dx', '0002-claude-model-currency', '0003-local-account', '0004-setup-butler', '0005-claude-exe-shim',
-    '0006-butler-to-antigravity', '0007-loop-tool', '0008-agy-signin', '0009-identity', '0010-official-identity', '0011-voice', '0020-mobile-settings', '0022-federation-ui', '0023-fed-cli', '0024-codex-usage', '0025-chatgpt', '0026-browser-connector', '0027-fast-streams', '0027-live-connection', '0028-restored-card', '0028-upstream-fixes', '0029-start-gate') + @($(if ($coreRec) { @($coreRec.patches) } else { @() }))
+    '0006-butler-to-antigravity', '0007-loop-tool', '0008-agy-signin', '0009-identity', '0010-official-identity', '0011-voice', '0020-mobile-settings', '0022-federation-ui', '0023-fed-cli', '0024-codex-usage', '0025-chatgpt', '0026-browser-connector', '0027-fast-streams', '0027-live-connection', '0028-restored-card', '0028-upstream-fixes', '0029-start-gate', '0031-busy-team-page', '0032-outside-content', '0033-web-access-guards', '0035-discard-guard', '0036-no-tool-at-start') + @($(if ($coreRec) { @($coreRec.patches) } else { @() }))
   userFiles = @($userFiles)
 }
 [IO.File]::WriteAllText("$payload\release.json", ($release | ConvertTo-Json -Depth 6), $utf8)

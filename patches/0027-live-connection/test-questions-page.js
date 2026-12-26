@@ -54,7 +54,7 @@ function inPage() {
   };
   let on;
   Object.defineProperty(window, '__aionDxOnAsk', { configurable: true, set(f) { on = f; }, get() { return (a) => { const id = a?.data?.tool_call?.tool_call_id; if (id) note(id, 'noticed'); return on?.(a); }; } });
-  new MutationObserver(() => { for (const c of document.querySelectorAll('[data-testid="message-acp-permission-card"]')) { const id = /ask-[\w-]+/.exec(c.innerText)?.[0]; if (id) note(id, 'drawn'); } }).observe(document, { subtree: true, childList: true, characterData: true });
+  new MutationObserver(() => { for (const c of document.querySelectorAll('[data-testid="message-acp-permission-card"]')) { const id = /ask-c\d+-\d/.exec(c.textContent)?.[0]; if (id) note(id, 'drawn'); } }).observe(document, { subtree: true, childList: true, characterData: true });
 }
 
 (async () => {
@@ -125,7 +125,7 @@ function inPage() {
       const t = await js(`window.times['${call}'] ?? {}`);
       if (t.drawn === undefined) {
         console.log('no card for ' + call + ' ' + JSON.stringify(t) + '; its chat: ' + await js(`(() => { const c = document.querySelectorAll('[data-slot-id]')[${CHATS.indexOf(chat)}], l = c.querySelector('[data-testid=message-list-scroller]');
-        return JSON.stringify({ cards: [...document.querySelectorAll('[data-testid="message-acp-permission-card"]')].map((x) => x.innerText.slice(0, 80)), rows: l.querySelectorAll('[id^="message-"]').length, below: Math.round(l.scrollHeight - l.scrollTop - l.clientHeight), end: l.innerText.slice(-300) }); })()`));
+        return JSON.stringify({ cards: [...document.querySelectorAll('[data-testid="message-acp-permission-card"]')].map((x) => x.textContent.slice(0, 80)), rows: l.querySelectorAll('[id^="message-"]').length, below: Math.round(l.scrollHeight - l.scrollTop - l.clientHeight), end: l.innerText.slice(-300) }); })()`));
         // late, or never?
         for (const end = Date.now() + 50000; Date.now() < end; await sleep(200)) if (await js(`!!window.times['${call}']?.drawn`)) break;
         const after = await js(`(() => { const x = window.times['${call}'] ?? {}; return x.drawn === undefined ? null : Math.round(x.drawn - x.came); })()`);

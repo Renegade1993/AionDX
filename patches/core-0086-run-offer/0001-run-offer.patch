@@ -1,0 +1,619 @@
+diff --git a/crates/aionui-ai-agent/src/manager/acp/agent.rs b/crates/aionui-ai-agent/src/manager/acp/agent.rs
+index bb17a55bfbf1ed540fdb571dfc1408ca85f9ad89..45bd506d7bf5c209a072737c1419672f6131f484 100644
+--- a/crates/aionui-ai-agent/src/manager/acp/agent.rs
++++ b/crates/aionui-ai-agent/src/manager/acp/agent.rs
+@@ -11,6 +11,7 @@ use crate::protocol::acp::{AcpProtocol, PermissionRequest};
+ use crate::protocol::error::{AcpError, CloseReason};
+ use crate::protocol::events::AgentStreamEvent;
+ use crate::protocol::npx_cache_repair::CorruptNpxCacheRepair;
++use crate::protocol::run_offer::RunOffer;
+ use crate::protocol::send_error::AgentSendError;
+ use crate::registry::CatalogSender;
+ use crate::shared_kernel::{ConfigKey, ConfigValue, ModeId, ModelId, SessionId as DomainSessionId};
+@@ -282,6 +283,7 @@ async fn spawn_and_connect_acp_once(
+         &params.conversation_id,
+         Some(std::path::PathBuf::from(&params.workspace.path)),
+         crate::protocol::acp_init_budget::init_budget(&params.command_spec),
++        RunOffer::for_agent(params.metadata.backend.as_deref(), &params.command_spec),
+     );
+     tokio::pin!(connect_fut);
+     let protocol = tokio::select! {
+diff --git a/crates/aionui-ai-agent/src/protocol/acp.rs b/crates/aionui-ai-agent/src/protocol/acp.rs
+index 0c7905cf55b9ab56f51f26118856e2917a2bd09a..69db916f7e7c123a0ea1d21cee792b495f3366de 100644
+--- a/crates/aionui-ai-agent/src/protocol/acp.rs
++++ b/crates/aionui-ai-agent/src/protocol/acp.rs
+@@ -41,7 +41,7 @@ use agent_client_protocol::{
+ };
+ use aionui_common::ErrorChain;
+ use futures_util::{SinkExt, StreamExt, TryStreamExt};
+-use tokio::process::{ChildStdin, ChildStdout};
++use tokio::io::{AsyncRead, AsyncWrite};
+ use tokio::sync::{broadcast, mpsc, oneshot};
+ use tokio_util::codec::{FramedRead, FramedWrite, LinesCodec};
+ use tracing::{debug, info, warn};
+@@ -50,6 +50,7 @@ use crate::protocol::acp_dialect;
+ use crate::protocol::acp_init_budget::InitBudget;
+ use crate::protocol::error::AcpError;
+ use crate::protocol::events::{self as stream_event, AgentStreamEvent};
++use crate::protocol::run_offer::{RunGate, RunOffer};
+ 
+ use agent_client_protocol::schema::v1::{
+     AgentCapabilities, AuthMethod, AuthenticateRequest, CancelNotification, CloseSessionRequest, ExtNotification,
+@@ -93,7 +94,9 @@ enum AcpConnectionPhase {
+ /// Build the ACP `initialize` request, always populating `clientInfo` with a
+ /// non-empty name and version so downstream agents that require client metadata
+ /// (e.g. Mistral Vibe) accept the request. See issue #3326.
+-fn build_initialize_request() -> InitializeRequest {
++///
++/// AionDX core-0086: `run_offer` says whether this agent is offered `terminal`; everything else is the same for all.
++fn build_initialize_request(run_offer: RunOffer) -> InitializeRequest {
+     // Advertised client services:
+     // - terminal: full `terminal/*` suite backed by TerminalRegistry —
+     //   delegated commands run in OUR process tree (live output, per-command
+@@ -105,7 +108,7 @@ fn build_initialize_request() -> InitializeRequest {
+     let mut session_caps = ClientSessionCapabilities::default();
+     session_caps.config_options = Some(SessionConfigOptionsCapabilities::default());
+     let mut caps = ClientCapabilities::default();
+-    caps.terminal = true;
++    caps.terminal = run_offer.is_offered();
+     caps.session = Some(session_caps);
+     InitializeRequest::new(ProtocolVersion::LATEST)
+         .client_info(Implementation::new(ACP_CLIENT_NAME, ACP_CLIENT_VERSION))
+@@ -175,14 +178,15 @@ impl AcpProtocol {
+     /// install its package — see [`crate::protocol::acp_init_budget`].
+     #[allow(clippy::too_many_arguments)]
+     pub async fn connect(
+-        stdin: ChildStdin,
+-        stdout: ChildStdout,
++        stdin: impl AsyncWrite + Send + 'static,
++        stdout: impl AsyncRead + Send + 'static,
+         event_tx: broadcast::Sender<AgentStreamEvent>,
+         permission_tx: mpsc::Sender<PermissionRequest>,
+         notification_tx: mpsc::Sender<SessionNotification>,
+         terminal_label: &str,
+         terminal_cwd: Option<std::path::PathBuf>,
+         init_budget: InitBudget,
++        run_offer: RunOffer,
+     ) -> Result<Self, AcpError> {
+         let alive = Arc::new(AtomicBool::new(true));
+         let replay_suppression = Arc::new(AtomicBool::new(false));
+@@ -213,6 +217,7 @@ impl AcpProtocol {
+             Arc::clone(&alive),
+             Arc::clone(&replay_suppression),
+             Arc::clone(&terminal_registry),
++            run_offer,
+         ));
+ 
+         // Wait for init to complete with timeout.
+@@ -608,8 +613,8 @@ impl Drop for ReplaySuppressionGuard<'_> {
+ /// handle, then park on the shutdown signal until [`AcpProtocol`] is dropped.
+ #[allow(clippy::too_many_arguments)]
+ async fn run_sdk_background(
+-    stdin: ChildStdin,
+-    stdout: ChildStdout,
++    stdin: impl AsyncWrite + Send + 'static,
++    stdout: impl AsyncRead + Send + 'static,
+     event_tx: broadcast::Sender<AgentStreamEvent>,
+     permission_tx: mpsc::Sender<PermissionRequest>,
+     notification_tx: mpsc::Sender<SessionNotification>,
+@@ -619,7 +624,10 @@ async fn run_sdk_background(
+     alive: Arc<AtomicBool>,
+     replay_suppression: Arc<AtomicBool>,
+     terminal_registry: Arc<crate::terminal::TerminalRegistry>,
++    run_offer: RunOffer,
+ ) {
++    let run_gate = Arc::new(RunGate::default());
++    let run_gate_for_main = Arc::clone(&run_gate);
+     // Tolerant transport: intercept incoming lines *before* the SDK parses them
+     // so CodeBuddy's non-standard dialect notifications (`session_end` /
+     // `compact-maxtoken`) are absorbed into an internal signal instead of
+@@ -710,6 +718,11 @@ async fn run_sdk_background(
+                 let registry = Arc::clone(&terminal_registry);
+                 let event_tx = event_tx.clone();
+                 async move |request: CreateTerminalRequest, responder, _cx| {
++                    if !run_gate.is_open() {
++                        warn!("ACP run command refused: this agent runs its commands itself");
++                        let _ = responder.respond_with_error(agent_client_protocol::Error::method_not_found());
++                        return Ok(());
++                    }
+                     handle_terminal_create(request, responder, &registry, &event_tx).await;
+                     Ok(())
+                 }
+@@ -761,7 +774,7 @@ async fn run_sdk_background(
+             // Step 1 — initialize handshake. main_fn is the canonical place
+             // to call `block_task` (see SDK `connect_with` doc example).
+             let init_result = {
+-                let req = build_initialize_request();
++                let req = build_initialize_request(run_offer);
+                 log_client_request("initialize", &json_str(&req));
+                 *phase_for_main.lock().unwrap() = AcpConnectionPhase::Initializing;
+                 let raw = connection.send_request(req).block_task().await;
+@@ -774,6 +787,7 @@ async fn run_sdk_background(
+             };
+             match init_result {
+                 Ok(resp) => {
++                    run_gate_for_main.settle(run_offer, &resp);
+                     let _ = tx.send(Ok(resp));
+                 }
+                 Err(err) => {
+@@ -1486,7 +1500,7 @@ mod tests {
+     fn initialize_request_sends_non_empty_client_info() {
+         // Regression test for #3326: agents like Mistral Vibe forward clientInfo
+         // downstream as client_name/client_version and reject empty values.
+-        let req = build_initialize_request();
++        let req = build_initialize_request(RunOffer::Offered);
+ 
+         let client_info = req.client_info.as_ref().expect("clientInfo must be present");
+         assert_eq!(client_info.name, "AionUi");
+@@ -1592,7 +1606,7 @@ mod tests {
+ 
+     #[test]
+     fn initialize_request_declares_terminal_and_config_options_capabilities() {
+-        let req = build_initialize_request();
++        let req = build_initialize_request(RunOffer::Offered);
+         let v = serde_json::to_value(&req).unwrap();
+         assert_eq!(v["clientCapabilities"]["terminal"], serde_json::json!(true));
+         assert!(
+@@ -1603,4 +1617,14 @@ mod tests {
+         assert_eq!(v["clientCapabilities"]["fs"]["readTextFile"], serde_json::json!(false));
+         assert_eq!(v["clientCapabilities"]["fs"]["writeTextFile"], serde_json::json!(false));
+     }
++
++    /// AionDX core-0086: without the offer only `terminal` differs.
++    #[test]
++    fn initialize_request_without_the_run_offer_differs_only_in_terminal() {
++        let mut offered = serde_json::to_value(build_initialize_request(RunOffer::Offered)).unwrap();
++        let withheld = serde_json::to_value(build_initialize_request(RunOffer::Withheld)).unwrap();
++        assert_eq!(withheld["clientCapabilities"]["terminal"], serde_json::json!(false));
++        offered["clientCapabilities"]["terminal"] = serde_json::json!(false);
++        assert_eq!(offered, withheld);
++    }
+ }
+diff --git a/crates/aionui-ai-agent/src/protocol/custom_agent_probe.rs b/crates/aionui-ai-agent/src/protocol/custom_agent_probe.rs
+index e0068bce82217a75f261115507987a54a2307bcf..6dcf2f2a9491dd689c5e5d9a6c9b2595a6bc4b70 100644
+--- a/crates/aionui-ai-agent/src/protocol/custom_agent_probe.rs
++++ b/crates/aionui-ai-agent/src/protocol/custom_agent_probe.rs
+@@ -26,6 +26,7 @@ use tracing::{debug, warn};
+ use crate::capability::cli_process::CliAgentProcess;
+ use crate::protocol::acp::AcpProtocol;
+ use crate::protocol::error::AcpError;
++use crate::protocol::run_offer::RunOffer;
+ 
+ use agent_client_protocol::schema::v1::NewSessionRequest;
+ 
+@@ -93,12 +94,12 @@ pub(crate) async fn try_connect_resolved(
+     debug!(program = %resolved.program.display(), "probe step 1 ok");
+ 
+     // ── Step 2 — spawn + ACP initialize ─────────────────────────────
+-    let proc = match spawn_probe_process(resolved, args, env).await {
+-        Ok(proc) => proc,
++    let (proc, run_offer) = match spawn_probe_process(resolved, args, env).await {
++        Ok(started) => started,
+         Err(msg) => return (TryConnectCustomAgentResponse::FailAcp { error: msg }, None),
+     };
+ 
+-    let outcome = match tokio::time::timeout(STEP2_TIMEOUT, run_handshake(&proc)).await {
++    let outcome = match tokio::time::timeout(STEP2_TIMEOUT, run_handshake(&proc, run_offer)).await {
+         Ok(outcome) => {
+             let catalog = match &outcome {
+                 ProbeOutcome::Ok(catalog) => catalog.clone(),
+@@ -133,7 +134,7 @@ async fn spawn_probe_process(
+     resolved: ResolvedCommand,
+     args: &[String],
+     env: &HashMap<String, String>,
+-) -> Result<CliAgentProcess, String> {
++) -> Result<(CliAgentProcess, RunOffer), String> {
+     let mut final_args: Vec<String> = resolved
+         .args_prefix
+         .iter()
+@@ -160,8 +161,10 @@ async fn spawn_probe_process(
+         cwd: Some(std::env::temp_dir().to_string_lossy().into_owned()),
+     };
+ 
++    let run_offer = RunOffer::for_agent(None, &spec);
+     CliAgentProcess::spawn_for_sdk(spec)
+         .await
++        .map(|proc| (proc, run_offer))
+         .map_err(|e| format!("spawn failed: {e}"))
+ }
+ 
+@@ -191,7 +194,7 @@ impl ProbeOutcome {
+     }
+ }
+ 
+-async fn run_handshake(proc: &CliAgentProcess) -> ProbeOutcome {
++async fn run_handshake(proc: &CliAgentProcess, run_offer: RunOffer) -> ProbeOutcome {
+     let Some((stdin, stdout)) = proc.take_stdio().await else {
+         return ProbeOutcome::Fail("stdio not available after spawn_for_sdk".to_string());
+     };
+@@ -225,6 +228,7 @@ async fn run_handshake(proc: &CliAgentProcess) -> ProbeOutcome {
+             timeout: Duration::from_secs(INIT_TIMEOUT_SECS),
+             cold_start: false,
+         },
++        run_offer,
+     );
+     let protocol = tokio::select! {
+         biased;
+diff --git a/crates/aionui-ai-agent/src/protocol/mod.rs b/crates/aionui-ai-agent/src/protocol/mod.rs
+index 22e80003579d0a6c84ed071086f1dd732a9f02ba..53a9439e186474e250aae13a236294f1a275f41c 100644
+--- a/crates/aionui-ai-agent/src/protocol/mod.rs
++++ b/crates/aionui-ai-agent/src/protocol/mod.rs
+@@ -6,4 +6,5 @@ pub(crate) mod custom_agent_probe;
+ pub(crate) mod error;
+ pub mod events;
+ pub(crate) mod npx_cache_repair;
++pub(crate) mod run_offer;
+ pub mod send_error;
+diff --git a/crates/aionui-ai-agent/src/protocol/run_offer.rs b/crates/aionui-ai-agent/src/protocol/run_offer.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..80eab007822d4ac562788007020e3ac624d8b426
+--- /dev/null
++++ b/crates/aionui-ai-agent/src/protocol/run_offer.rs
+@@ -0,0 +1,82 @@
++//! AionDX core-0086: which agents may hand their commands to the core (ACP `terminal/*`).
++//!
++//! CodeBuddy runs its commands itself. The core doesn't offer it the run commands in `initialize`, and answers a `terminal/create` from it
++//! with "method not found". Every other agent keeps the offer.
++//!
++//! CodeBuddy is recognised by its backend name, by what is started (it can be added as an agent of one's own too), and, for the refusal
++//! only, by its answer to `initialize`: that comes after the offer.
++
++use std::sync::atomic::{AtomicBool, Ordering};
++
++use agent_client_protocol::schema::v1::InitializeResponse;
++use aionui_common::CommandSpec;
++
++const BACKEND: &str = "codebuddy";
++/// The programs of `@tencent-ai/codebuddy-code` (`bin` in its package.json, 2.147.0) are `codebuddy`, `codebuddy-*` and this short name.
++const SHORT_PROGRAM: &str = "cbc";
++/// 2.147.0 gives no name in its answer to `initialize`, but these two among its ways to sign in.
++const SIGN_IN_WAYS: [&str; 2] = ["iOA", "selfhosted"];
++
++/// Whether the run commands are offered to an agent in `initialize`.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub(crate) enum RunOffer {
++    Offered,
++    Withheld,
++}
++
++impl RunOffer {
++    pub(crate) fn for_agent(backend: Option<&str>, command: &CommandSpec) -> Self {
++        let named = backend.is_some_and(|name| name.trim().eq_ignore_ascii_case(BACKEND));
++        let program = command.command.to_string_lossy();
++        let started = std::iter::once(program.as_ref())
++            .chain(command.args.iter().map(String::as_str))
++            .any(names_codebuddy);
++        if named || started {
++            Self::Withheld
++        } else {
++            Self::Offered
++        }
++    }
++
++    pub(crate) fn is_offered(self) -> bool {
++        self == Self::Offered
++    }
++}
++
++/// Whether a program or argument names CodeBuddy in one of its parts: a path, a package with its version, a whole command line.
++fn names_codebuddy(text: &str) -> bool {
++    text.split(|c: char| c.is_whitespace() || matches!(c, '/' | '\\' | '"' | '\'' | '='))
++        .any(|part| {
++            let part = part.to_ascii_lowercase();
++            part.starts_with(BACKEND) || part.split(['.', '@']).next() == Some(SHORT_PROGRAM)
++        })
++}
++
++fn answers_as_codebuddy(answer: &InitializeResponse) -> bool {
++    let named = answer.agent_info.as_ref().is_some_and(|info| {
++        let is = |name: &str| name.replace([' ', '-', '_'], "").to_ascii_lowercase().contains(BACKEND);
++        is(&info.name) || info.title.as_deref().is_some_and(is)
++    });
++    let has = |way: &&str| answer.auth_methods.iter().any(|method| *method.id().0 == **way);
++    named || SIGN_IN_WAYS.iter().all(has)
++}
++
++/// What one connection may do. Closed until the agent has answered `initialize`: nobody has a session before that, and only then is it known
++/// who is asking.
++#[derive(Debug, Default)]
++pub(crate) struct RunGate(AtomicBool);
++
++impl RunGate {
++    pub(crate) fn settle(&self, offer: RunOffer, answer: &InitializeResponse) {
++        self.0
++            .store(offer.is_offered() && !answers_as_codebuddy(answer), Ordering::Release);
++    }
++
++    pub(crate) fn is_open(&self) -> bool {
++        self.0.load(Ordering::Acquire)
++    }
++}
++
++#[cfg(test)]
++#[path = "run_offer_tests.rs"]
++mod tests;
+diff --git a/crates/aionui-ai-agent/src/protocol/run_offer_tests.rs b/crates/aionui-ai-agent/src/protocol/run_offer_tests.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..ff6e427269a08343ff06048ddb01f46788c77e0e
+--- /dev/null
++++ b/crates/aionui-ai-agent/src/protocol/run_offer_tests.rs
+@@ -0,0 +1,279 @@
++//! The offer and the refusal, against a stand-in agent that speaks ACP over a pipe inside the test.
++
++use std::path::Path;
++use std::time::Duration;
++
++use agent_client_protocol::schema::v1::{ContentBlock, NewSessionRequest, PromptRequest, StopReason, TextContent};
++use aionui_common::CommandSpec;
++use serde_json::{Value, json};
++use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, duplex};
++use tokio::sync::{broadcast, mpsc};
++
++use super::{RunOffer, names_codebuddy};
++use crate::protocol::acp::AcpProtocol;
++use crate::protocol::acp_init_budget::InitBudget;
++
++const LIMIT: Duration = Duration::from_secs(20);
++
++fn spec(command: &str, args: &[&str]) -> CommandSpec {
++    CommandSpec {
++        command: command.into(),
++        args: args.iter().map(|arg| (*arg).to_owned()).collect(),
++        env: vec![],
++        cwd: None,
++    }
++}
++
++/// The shape of CodeBuddy 2.147.0's answer, read in its package: no `agentInfo`, four ways to sign in.
++fn codebuddy_answer() -> Value {
++    json!({
++        "protocolVersion": 1,
++        "agentCapabilities": { "promptCapabilities": { "image": true, "embeddedContext": true }, "loadSession": true, "delegateToolsSupport": true },
++        "authMethods": [
++            { "id": "iOA", "name": "Login with iOA", "description": null },
++            { "id": "external", "name": "Login with Google/Github", "description": null },
++            { "id": "internal", "name": "Login with WeChat", "description": null },
++            { "id": "selfhosted", "name": "Login with Enterprise Domain", "description": null }
++        ]
++    })
++}
++
++fn other_answer() -> Value {
++    json!({ "protocolVersion": 1, "agentCapabilities": {}, "agentInfo": { "name": "Kimi", "version": "1" }, "authMethods": [{ "id": "external", "name": "Sign in" }] })
++}
++
++fn named_answer(info: Value) -> Value {
++    json!({ "protocolVersion": 1, "agentCapabilities": {}, "agentInfo": info })
++}
++
++/// When the stand-in asks the core to run its command.
++#[derive(Clone, Copy, PartialEq)]
++enum Asks {
++    InTheTurn,
++    BeforeItsAnswer,
++}
++
++struct Seen {
++    offered: Value,
++    /// The core's answer to each `terminal/create`.
++    runs: Vec<Value>,
++}
++
++async fn stand_in(from_core: DuplexStream, mut to_core: DuplexStream, answer: Value, asks: Asks, run: Value) -> Seen {
++    let mut lines = BufReader::new(from_core).lines();
++    let mut seen = Seen {
++        offered: Value::Null,
++        runs: vec![],
++    };
++    let mut open_prompt = None;
++    let ask = json!({ "jsonrpc": "2.0", "id": "run", "method": "terminal/create", "params": run });
++    while let Ok(Some(line)) = lines.next_line().await {
++        let message: Value = serde_json::from_str(&line).unwrap();
++        let reply = |result: Value| json!({ "jsonrpc": "2.0", "id": message["id"], "result": result });
++        let out = match message["method"].as_str() {
++            Some("initialize") => {
++                seen.offered = message["params"]["clientCapabilities"].clone();
++                match asks {
++                    Asks::InTheTurn => vec![reply(answer.clone())],
++                    Asks::BeforeItsAnswer => vec![ask.clone(), reply(answer.clone())],
++                }
++            }
++            Some("session/new") => vec![reply(json!({ "sessionId": "s1" }))],
++            Some("session/prompt") if asks == Asks::InTheTurn => {
++                open_prompt = Some(message["id"].clone());
++                vec![ask.clone()]
++            }
++            Some("session/prompt") => vec![reply(json!({ "stopReason": "end_turn" }))],
++            None if message["id"] == "run" => {
++                seen.runs.push(message.clone());
++                let end = |id: Value| json!({ "jsonrpc": "2.0", "id": id, "result": { "stopReason": "end_turn" } });
++                open_prompt.take().map(end).into_iter().collect()
++            }
++            _ => vec![],
++        };
++        for message in out {
++            to_core.write_all(format!("{message}\n").as_bytes()).await.unwrap();
++        }
++    }
++    seen
++}
++
++struct Outcome {
++    seen: Seen,
++    started: bool,
++}
++
++/// Two turns with the stand-in; each has to end normally. The command would leave a file in the working folder.
++async fn two_turns(offer: RunOffer, answer: Value, asks: Asks) -> Outcome {
++    let dir = tempfile::tempdir().unwrap();
++    let run = json!({ "sessionId": "s1", "command": "echo ran > ran.txt", "cwd": dir.path() });
++    let (core_out, agent_in) = duplex(64 * 1024);
++    let (agent_out, core_in) = duplex(64 * 1024);
++    let agent = tokio::spawn(stand_in(agent_in, agent_out, answer, asks, run));
++    let (events, _keep_events) = broadcast::channel(64);
++    let (permissions, _keep_permissions) = mpsc::channel(4);
++    let (notifications, _keep_notifications) = mpsc::channel(64);
++    let budget = InitBudget {
++        timeout: LIMIT,
++        cold_start: false,
++    };
++    let core = AcpProtocol::connect(
++        core_out,
++        core_in,
++        events,
++        permissions,
++        notifications,
++        "run-offer-test",
++        None,
++        budget,
++        offer,
++    )
++    .await
++    .unwrap();
++    let session = core
++        .new_session(NewSessionRequest::new(dir.path()))
++        .await
++        .unwrap()
++        .0
++        .session_id;
++    for turn in 0..2 {
++        let text = vec![ContentBlock::Text(TextContent::new("go"))];
++        let end = tokio::time::timeout(LIMIT, core.prompt(PromptRequest::new(session.clone(), text))).await;
++        assert_eq!(
++            end.expect("the turn ends").unwrap().stop_reason,
++            StopReason::EndTurn,
++            "turn {turn}"
++        );
++    }
++    let terminals = core.terminal_registry();
++    for id in terminals.ids().await {
++        tokio::time::timeout(LIMIT, terminals.wait_for_exit(&id))
++            .await
++            .expect("the command ends");
++    }
++    let started = !terminals.ids().await.is_empty() || ran(dir.path()).await;
++    terminals.kill_all().await;
++    drop(core);
++    let seen = tokio::time::timeout(LIMIT, agent)
++        .await
++        .expect("the stand-in ends")
++        .unwrap();
++    Outcome { seen, started }
++}
++
++async fn ran(dir: &Path) -> bool {
++    tokio::time::sleep(Duration::from_millis(300)).await;
++    dir.join("ran.txt").exists()
++}
++
++fn assert_refused(outcome: &Outcome, runs: usize) {
++    assert_eq!(outcome.seen.runs.len(), runs, "every request is answered");
++    for run in &outcome.seen.runs {
++        assert_eq!(run["error"]["code"], -32601, "{run}");
++    }
++    assert!(!outcome.started, "nothing starts");
++}
++
++#[test]
++fn codebuddy_is_recognised_by_its_backend_name_and_by_what_is_started() {
++    let withheld = [
++        (Some("codebuddy"), spec("agent.exe", &[])),
++        (Some("CodeBuddy"), spec("agent.exe", &[])),
++        (None, spec("codebuddy", &["--acp"])),
++        (None, spec(r"C:\Tools\CodeBuddy.CMD", &["--acp"])),
++        (None, spec("/usr/local/bin/cbc", &["--acp"])),
++        (None, spec("cbc.cmd", &["--acp"])),
++        (
++            None,
++            spec("npx", &["-y", "@tencent-ai/codebuddy-code@2.147.0", "--acp"]),
++        ),
++        (
++            None,
++            spec("npx", &["-y", "--package=@tencent-ai/codebuddy-code", "cbc", "--acp"]),
++        ),
++        (
++            None,
++            spec(
++                "node",
++                &[r"C:\npm\node_modules\@tencent-ai\codebuddy-code\bin\codebuddy", "--acp"],
++            ),
++        ),
++        (Some("custom"), spec("cmd", &["/c", "cbc --acp"])),
++    ];
++    for (backend, command) in withheld {
++        assert_eq!(
++            RunOffer::for_agent(backend, &command),
++            RunOffer::Withheld,
++            "{backend:?} {command:?}"
++        );
++    }
++    let offered = [
++        (Some("kimi"), spec("kimi", &["acp"])),
++        (
++            Some("grok"),
++            spec("npx", &["-y", "@xai-official/grok@1.0.24", "agent", "stdio"]),
++        ),
++        (None, spec("my-agent", &["--acp", "--name", "buddy"])),
++        (None, spec("abcbc", &["--acp"])),
++        (None, spec("", &[])),
++    ];
++    for (backend, command) in offered {
++        assert_eq!(
++            RunOffer::for_agent(backend, &command),
++            RunOffer::Offered,
++            "{backend:?} {command:?}"
++        );
++    }
++    assert!(!names_codebuddy("cbcx.exe"));
++}
++
++#[tokio::test]
++async fn codebuddy_gets_no_offer_and_its_request_is_refused() {
++    let offer = RunOffer::for_agent(Some("codebuddy"), &spec("npx", &[]));
++    let outcome = two_turns(offer, codebuddy_answer(), Asks::InTheTurn).await;
++    assert_eq!(outcome.seen.offered["terminal"], json!(false));
++    assert_refused(&outcome, 2);
++}
++
++/// Recognised only by what is started: the answer says nothing.
++#[tokio::test]
++async fn codebuddy_as_an_own_agent_gets_no_offer_and_is_refused() {
++    let offer = RunOffer::for_agent(None, &spec("npx", &["-y", "@tencent-ai/codebuddy-code", "--acp"]));
++    let outcome = two_turns(offer, other_answer(), Asks::InTheTurn).await;
++    assert_eq!(outcome.seen.offered["terminal"], json!(false));
++    assert_refused(&outcome, 2);
++}
++
++/// Started under a name of its own, it is recognised by its answer: too late for the offer, in time for the refusal.
++#[tokio::test]
++async fn codebuddy_recognised_by_its_answer_is_refused() {
++    let answers = [
++        codebuddy_answer(),
++        named_answer(json!({ "name": "codebuddy-code", "version": "3" })),
++        named_answer(json!({ "name": "agent", "title": "CodeBuddy Code", "version": "3" })),
++        named_answer(json!({ "name": "Code Buddy", "version": "3" })),
++    ];
++    for answer in answers {
++        let outcome = two_turns(RunOffer::Offered, answer, Asks::InTheTurn).await;
++        assert_eq!(outcome.seen.offered["terminal"], json!(true));
++        assert_refused(&outcome, 2);
++    }
++}
++
++#[tokio::test]
++async fn a_request_before_the_answer_to_initialize_is_refused() {
++    let outcome = two_turns(RunOffer::Offered, codebuddy_answer(), Asks::BeforeItsAnswer).await;
++    assert_refused(&outcome, 1);
++}
++
++#[tokio::test]
++async fn another_agent_keeps_the_offer_and_its_command_runs() {
++    let offer = RunOffer::for_agent(Some("kimi"), &spec("kimi", &["acp"]));
++    let outcome = two_turns(offer, other_answer(), Asks::InTheTurn).await;
++    assert_eq!(outcome.seen.offered["terminal"], json!(true));
++    assert_eq!(outcome.seen.runs.len(), 2);
++    for run in &outcome.seen.runs {
++        assert!(run["result"]["terminalId"].is_string(), "{run}");
++    }
++    assert!(outcome.started, "the command runs");
++}

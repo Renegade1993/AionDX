@@ -8,6 +8,7 @@
 //   watch | unwatch | pdf {docsDir, id, html} | reveal {docsDir, id} | image {docsDir, src}. Events: "aiondx:dxdocs-event".
 
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
 const D = require('./dxdocs.js');
 
@@ -289,6 +290,7 @@ function create(o) {
 // it in a hidden window and writes <id>.png and <id>.done.json { ok, png, width, height } (or { ok:false, error }). Only a doc in a folder
 // named "DX Docs" is read; nothing in it runs (charts and drawings are drawn by the engine; diagrams by the app's own Mermaid, strict).
 const LOOK_CSS = [
+  '.dx-netpic{display:inline-block;border:1px dashed #999;border-radius:6px;padding:4px 9px;font-size:12px;color:#555}',
   'html,body{margin:0;background:#fff}body{font:14px/1.6 "Segoe UI",Arial,sans-serif;color:#1d2129}.dx-body{padding:20px 26px;width:760px;box-sizing:border-box}',
   'h1{font-size:24px;margin:0 0 14px}h2{font-size:18px;margin:22px 0 8px}h3{font-size:15.5px}h4{font-size:14px}table{border-collapse:collapse;margin:10px 0}td,th{border:1px solid #d4d4d4;padding:4px 8px}th{background:#f3f3f3}',
   'pre{background:#f4f4f4;padding:10px;border-radius:6px;white-space:pre-wrap}code{font-family:Consolas,monospace}blockquote{border-left:3px solid #ccc;margin:8px 0;padding:2px 12px;color:#444}',
@@ -346,6 +348,10 @@ function lookPage(markdown, req, docsDir, rendererDir) {
     const text = src.replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&');
     const p = CH.parse(text);
     return CH.toHtml(text, { csvText: p.pending ? load(p.pending) : false });
+  });
+  html = html.replace(/(<[^>]*class="[^"]*dx-mermaid[^"]*"[^>]*data-src=")([^"]*)(")/g, (m, a, src, b) => {
+    const un = (t) => t.replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&');
+    return a + MD.esc(MD.diagramPictures(un(src), MD.standIn)) + b;
   });
   const mm = rendererDir ? path.join(rendererDir, 'aiondx-mermaid.min.js') : '';
   const kx = rendererDir ? path.join(rendererDir, 'aiondx-katex') : '';
@@ -410,12 +416,18 @@ function lookService(dir, capture, rendererDir) {
 
 function install(electron) {
   const { ipcMain, app, BrowserWindow, shell } = electron;
-  const printPdf = async (html) => {
+  const printPdf = async (doc) => {
+    // a link without a site (to a file beside the doc) leads nowhere in a PDF, and there it would name a folder of this PC
+    const html = doc.replace(/(<a\b[^>]*?)\shref="(?!#|[a-z][a-z0-9+.-]*:)[^"]*"/gi, '$1');
     const w = new BrowserWindow({ show: false, webPreferences: { sandbox: true, contextIsolation: true, javascript: false } });
+    let dir = '';
     try {
-      await w.loadURL('data:text/html;charset=utf-8,' + encodeURIComponent(html));
+      // Chromium takes no address over 2 MB: a doc with large pictures goes by way of a file
+      const url = 'data:text/html;charset=utf-8,' + encodeURIComponent(html);
+      if (url.length < 1500000) await w.loadURL(url);
+      else { dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aiondx-print-')); fs.writeFileSync(path.join(dir, 'doc.html'), html); await w.loadFile(path.join(dir, 'doc.html')); }
       return await w.webContents.printToPDF({ printBackground: true, pageSize: 'A4', margins: { marginType: 'default' } });
-    } finally { w.destroy(); }
+    } finally { w.destroy(); if (dir) fs.promises.rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }).catch(() => {}); }
   };
   const svc = create({ dataDir: () => app.getPath('userData'), shell, printPdf, nativeImage: electron.nativeImage });
   // looks: a hidden window that draws offscreen (nothing reaches the screen) at the page's own size, then its frame as a PNG
