@@ -1159,6 +1159,8 @@ background colours on the same page. Done, Enter and a click outside keep it; Ca
 it, and Apply moved 27 pixels as the "Hard to read" line came and went, so a press could land outside and lose the pick.
 
 While a right-click menu is open nothing else floats: the hover card closes, AionUi's tooltips are hidden and no one-time tip is shown.
+No one-time tip is shown while a question of an agent is open either, and What's new makes room for it: in a small window they would stand over the
+card's buttons. Both come back once the question has been answered. Checks: part 5 of the card test (patch 0028), on the real page with this script in it.
 `coachRun` checked for every AionDX menu but that one, so the next tip opened under it. Tips also wait while one of AionUi's menus is open.
 Using the lane colour menu puts its tip away.
 

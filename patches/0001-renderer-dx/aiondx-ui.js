@@ -256,7 +256,7 @@
     '"Delivery retry limit reached" notice; those can be stale.';
 
   // Shared with agents; see the header.
-  var BUILD = '2026-12-24.4';
+  var BUILD = '2026-12-25.3';
   var PAGE_LOADED_AT = /[?&]dxopen=0(&|$)/.test(String(location.search || '')) ? 0 : Date.now();   // (the test harness passes dxopen=0) 2026-10-31: nothing the Loop does starts within a minute of the page opening, and a resume time that passed before it opened is dropped
   var SHARED_PREFIX = 'aiondx.loop.';
   var STATUS_PREFIX = 'aiondx.loopstatus.';
@@ -16441,12 +16441,20 @@
   var WHATS_NEW = {
     // the release being built: its date is set the day it is released (the Changelog shows it). NEXT stands for a number not decided yet;
     // github-release.js refuses to publish it. The number goes here, in click-test.js, click-fed.js and the names of its pictures.
-    release: '0.28.20', date: '2026-12-24',
+    release: '0.28.23', date: '2026-12-25',
     items: [
-      ['The card on which you allow a change', 'When an agent asks to make a small change, the card shows the old and the new text without scrolling.'],
+      ['Safer copies of your skills', 'When Codex, Gemini CLI or another agent starts, AionDX copies your skills into .agents\\skills in the folder it works in, as before. If .agents or skills is a link to another place, nothing is copied there any more; what\u2019s already in it stays.'],
+      ['CodeBuddy', 'AionDX no longer runs commands for it. That\u2019s left to CodeBuddy itself and its own settings.'],
     ],
     // the releases before; their items follow for anyone updating from earlier
-    earlier: [{ release: '0.28.19', date: '2026-12-24', items: [
+    earlier: [{ release: '0.28.22', date: '2026-12-25', items: [
+      ['Team pages with many chats', 'AionDX needs less processor time there. Chats far outside the window aren\u2019t drawn until you scroll to them.'],
+    ] }, { release: '0.28.21', date: '2026-12-24', items: [
+      ['Pictures from the internet', 'Pictures from the internet or your home network in a chat, a Markdown preview or a DX Doc load after a click. Picture files on your PC show as before.'],
+      ['Web page previews', 'A web page you preview in AionDX loads nothing from the internet or from a server on your PC, and opens no windows of its own. If a saved page needs something from the internet, a button opens it in your browser.'],
+    ] }, { release: '0.28.20', date: '2026-12-24', items: [
+      ['The card on which you allow a change', 'When an agent asks to make a small change, the card shows the old and the new text without scrolling. In a team in a small window, such as 800 x 600, you still have to scroll.'],
+    ] }, { release: '0.28.19', date: '2026-12-24', items: [
       ['Undo after moving a chat', 'Undo after moving a chat keeps what was said since. If the chat\u2019s folder can\u2019t be moved back, for example because another program has it open, nothing changes and you can press Undo again.'],
       ['Your own PCs', 'When you pair PCs, AionDX asks you clearly before another PC becomes one of your own.'],
     ] }, { release: '0.28.18', date: '2026-12-24', items: [
@@ -16782,6 +16790,7 @@
       '.aiondx-whatsnew-all:hover{text-decoration:underline}',
     ].join('\n');
     if (!st.parentNode) document.head.appendChild(st);
+    if (questionIsOpen()) card.style.display = 'none';   // coachRun shows it afterwards
     document.body.appendChild(card);
   }
   if (whatsNewDue()) setTimeout(showWhatsNew, 3000);
@@ -16997,8 +17006,17 @@
     for (var i = 0; i < ms.length; i++) if (ms[i].getClientRects().length) return true;
     return false;
   }
+  /** An agent waits for an answer: its card stands right above the message box, where What's new and the box's own tips would cover its buttons. */
+  function questionIsOpen() {
+    var bs = document.querySelectorAll('[data-testid^="message-acp-permission-option-"], [data-testid^="message-permission-option-"], [data-testid="message-question-submit"]');
+    for (var i = 0; i < bs.length; i++) if (bs[i].getClientRects().length) return true;
+    return false;
+  }
   function coachRun() {
-    if (!coachOn()) { coachHide(); return; }
+    // What's new and the tips make room for an agent's question, and come back when it has been answered
+    var asked = questionIsOpen(), news = document.querySelector('[data-testid="aiondx-whatsnew"]');
+    if (news && (news.style.display === 'none') !== asked) news.style.display = asked ? 'none' : '';
+    if (!coachOn() || asked) { coachHide(); return; }
     if (menuIsOpen()) { coachHide(); return; }   // it comes back when the menu has closed
     var key = coachScreenKey();
     if (key !== coachScreen) { coachScreen = key; coachHidden = {}; coachScreenAt = Date.now(); coachHide(); }
@@ -17469,6 +17487,7 @@
       // a picture in a doc opens full screen (November 17th, 2026, the user through the Landfall lead: "any way you can make the images with
       // questions clickable to be fullscreen?"). Before anything else sees the click, so a picture inside a link opens here too.
       dx.main.addEventListener('click', function (ev) {
+        if (dxNetPress(ev)) return;
         var pic = ev.target && ev.target.closest && ev.target.closest('.dx-body img');
         if (!pic || ev.button !== 0 || ev.altKey || ev.ctrlKey || ev.metaKey) return;
         ev.preventDefault();
@@ -18398,6 +18417,7 @@
     if (!next) return;
     el.parentNode.replaceChild(next, el);
     dxMaths(next.parentNode);
+    dxPictures(next.closest('.dx-body') || next.parentNode);
     dx.typed = true;
     await dxFlush();
   }
@@ -19024,7 +19044,8 @@
         chain = chain.then(function () {
           if (!h.isConnected || h.getAttribute('data-drawn')) return;
           var src = h.getAttribute('data-src') || '';
-          return mm.render('dxmm' + (++dxMermaidN), src).then(function (out) {
+          if (window.__dxOutside && window.__dxMd.diagramPictures) src = window.__dxMd.diagramPictures(src, window.__dxOutside.stand);
+          return new Promise(function (ok) { ok(window.__dxOutside ? window.__dxOutside.drawing(src, true) : src); }).then(function (safe) { return mm.render('dxmm' + (++dxMermaidN), safe); }).then(function (out) {
             h.setAttribute('data-drawn', '1');
             h.innerHTML = out.svg;
           }, function (e) {
@@ -19042,10 +19063,54 @@
       toast('Diagrams cannot be drawn here.', e && e.message);
     });
   }
+  /** A doc's pictures from the internet (dx-netpic, dxdocs-md): the picture once it was loaded, else its site and a button that loads all of
+   *  this doc's. What is loaded and how is __dxOutside's (patches/0032-outside-content); what the box holds is never saved. */
+  function dxNetPictures(body) {
+    var o = window.__dxOutside;
+    if (!body || !o) return;
+    if (!dx.netListening) { dx.netListening = true; o.on(function () { if (dx.main) dxNetPictures(dx.main); }); }
+    var all = [].slice.call(body.querySelectorAll('.dx-netpic[data-url]')), urls = all.map(function (b) { return b.getAttribute('data-url'); });
+    all.forEach(function (b) {
+      var url = b.getAttribute('data-url'), alt = b.getAttribute('data-alt') || '', e = o.known(url);
+      var left = new Set(o.group(url, urls).filter(function (u) { return !/^(ok|load)$/.test(o.known(u).s); })).size, now = e.s + (/^(wait|bad)$/.test(e.s) ? left : '');
+      if (b.getAttribute('data-shown') === now) return;
+      b.setAttribute('data-shown', now);
+      b.textContent = '';
+      if (e.s === 'ok') {
+        var img = document.createElement('img');
+        img.alt = alt; img.title = b.getAttribute('data-title') || ''; img.src = e.src;
+        b.appendChild(img);
+        return;
+      }
+      var name = document.createElement('span');
+      name.textContent = o.t('from', { h: o.hostOf(url) }) + (alt ? ': ' + alt : '') + (e.s === 'bad' ? '. ' + o.t('bad') : '');
+      b.appendChild(name);
+      var button = function (id, words) {
+        var but = document.createElement('button');
+        but.type = 'button'; but.className = 'dx-btn'; but.disabled = e.s === 'load';
+        but.setAttribute('data-testid', id); but.textContent = words;
+        b.appendChild(but);
+      };
+      if (e.s === 'bad') button('aiondx-outside-open', o.t('open'));
+      button('aiondx-outside-load', e.s === 'load' ? o.t('wait') : left > 1 ? o.t('many', { n: left }) : o.t('one'));
+    });
+  }
+  /** A press on such a box: true when it was one. */
+  function dxNetPress(ev) {
+    var but = ev.target && ev.target.closest && ev.target.closest('.dx-netpic button'), o = window.__dxOutside;
+    if (!but || !o) return false;
+    ev.preventDefault(); ev.stopPropagation();
+    if (!ev.isTrusted) return true;
+    var box = but.closest('.dx-netpic');
+    if (but.getAttribute('data-testid') === 'aiondx-outside-open') o.openOutside(box.getAttribute('data-url'));
+    else o.load(o.group(box.getAttribute('data-url'), [].map.call((box.closest('.dx-body') || box).querySelectorAll('.dx-netpic[data-url]'), function (b) { return b.getAttribute('data-url'); })));
+    return true;
+  }
   /** A doc's pictures that are files (pictures/x.jpg beside the doc, or a file: URL in the project): read by the main side, shown as data. */
   function dxPictures(body) {
     if (!body) return;
     var dir = dx.docsDir;
+    dxNetPictures(body);
     body.querySelectorAll('img').forEach(function (img) {
       var src = img.getAttribute('src') || '';
       if (!src || /^(https?:|data:|blob:)/i.test(src)) return;
@@ -19707,6 +19772,7 @@
   }
   var DX_PRINT_CSS ='body{font:12pt/1.5 Segoe UI,Arial,sans-serif;color:#111;margin:0}h1{font-size:22pt;margin:0 0 12pt}h2{font-size:15pt;margin:16pt 0 6pt}' +
     'h3{font-size:12.5pt}table{border-collapse:collapse;margin:8pt 0}td,th{border:1px solid #bbb;padding:4pt 7pt}pre{background:#f4f4f4;padding:8pt;white-space:pre-wrap}' +
+    '.dx-netpic img{max-width:100%}.dx-netpic:not([data-shown="ok"]){display:inline-block;border:1px dashed #999;border-radius:4pt;padding:3pt 7pt;font-size:9.5pt;color:#555}.dx-netpic button{display:none}' +
     'code{font-family:Consolas,monospace}.dx-pending{color:#888;font-style:italic}blockquote{border-left:3px solid #ccc;margin:0;padding-left:10pt;color:#444}' +
     ':root{--dxc1:#2f6fdb;--dxc2:#e8743b;--dxc3:#19a979;--dxc4:#945ecf;--dxc5:#d64a7b;--dxc6:#13a4b4;--dxc7:#b88a12;--dxc8:#6e7b8b;--dxc-bg:#fff}' +
     '.dx-chart{margin:8pt 0}.dx-chart-svg{width:100%;height:auto}.dx-chart-data,.dx-chart-tablewrap{display:none}.dx-ch-title{font:600 13px Segoe UI,Arial;fill:#111}' +
@@ -19800,6 +19866,7 @@
       '.dx-mermaid{margin:10px 0 16px;overflow:auto}.dx-mermaid svg{display:block;max-width:100%;height:auto;margin:0 auto}',
       '.dx-mermaid:not([data-drawn]) pre{opacity:.5}.dx-mermaid[data-drawn="1"] pre{display:none}',
       '.dx-body .dx-task{list-style:none;margin-left:-18px}.dx-tick{margin-right:6px;vertical-align:-2px;cursor:pointer}',
+      '.dx-netpic:not([data-shown="ok"]),.dx-netpic:not([data-shown="ok"]) *{user-select:none}.dx-netpic:not([data-shown="ok"]){display:inline-flex;flex-wrap:wrap;align-items:center;gap:4px 10px;max-width:100%;padding:6px 10px;border:1px dashed var(--color-border-3,rgba(128,128,128,.6));border-radius:8px;font-size:12px;line-height:18px;color:var(--color-text-2);overflow-wrap:anywhere}',
       '.dx-img-missing{display:inline-block;padding:4px 8px;border:1px dashed var(--color-border-2,rgba(0,0,0,.2));color:var(--color-text-3);font-size:12px}',
       // Files: AionUi's own panel, whole; the switch back is a small pill at the bottom right
       '.aiondx-dx--files{inset:auto 10px 10px auto;background:transparent}',

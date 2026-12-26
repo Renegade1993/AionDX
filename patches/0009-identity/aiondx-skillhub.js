@@ -181,6 +181,18 @@ function downloadUrl(u) {
   if (/^https:\/\/\S+\.(zip|skill)(\?\S*)?$/i.test(u)) return { url: u, sub: '' };
   return null;
 }
+/** A file from the internet, just as it was sent: https only, also where it leads, at most 5 times and never to this PC or its network, never
+ *  packed for the way, 50 MB at most, ten minutes at most. */
+const BY_HAND = ' Download the file yourself and choose it here.';
+const DOWNLOAD_SAYS = {
+  address: 'That is not an address a file can be downloaded from.', insecure: 'The site sent the download on to an address without https.' + BY_HAND, redirects: 'The site sent the download on too many times.' + BY_HAND,
+  local: 'The site sent the download on to an address on this PC or its network.' + BY_HAND, packed: 'That site sends the file packed in a way AionDX doesn\'t open.' + BY_HAND,
+  big: 'That download is over 50 MB; a skill is not that big.', slow: 'The site took too long.' + BY_HAND, cut: 'The download broke off.',
+};
+async function download(address, options) {
+  try { return await require('./aiondx-outside-net.js').load(address, Object.assign({ secure: true, anyFirst: true }, options)); }
+  catch (e) { throw new Error(DOWNLOAD_SAYS[e.code] || 'The download failed (' + e.message + ').'); }
+}
 async function importSkills(ctx, source, projectKey) {
   const root = projectRoot(ctx, projectKey);
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'aiondx-skill-import-'));
@@ -190,11 +202,7 @@ async function importSkills(ctx, source, projectKey) {
     if (/^https:\/\//i.test(src)) {
       const d = downloadUrl(src);
       if (!d) throw new Error('That link is not a GitHub repository or folder, or a .zip or .skill file.');
-      const res = await (ctx.fetch || fetch)(d.url, { redirect: 'follow' });
-      if (!res.ok) throw new Error('The download failed (' + res.status + ').');
-      const buf = Buffer.from(await res.arrayBuffer());
-      if (buf.length > 50 * 1048576) throw new Error('That download is over 50 MB; a skill is not that big.');
-      fs.writeFileSync(path.join(tmp, 'in.zip'), buf);
+      fs.writeFileSync(path.join(tmp, 'in.zip'), await download(d.url, ctx.net));
       fs.mkdirSync(path.join(tmp, 'x'));
       hiddenRun(TAR(), ['-xf', path.join(tmp, 'in.zip'), '-C', path.join(tmp, 'x')]);
       from = path.join(tmp, 'x');
@@ -321,4 +329,4 @@ function library(ctx, cmd, clone, yes) {
   return { ok: r.status === 0, output: out.slice(-12000), clone: cmd === 'fetch' ? cloneDir : undefined };
 }
 
-module.exports = { YOURS, lineChange, hub, reviewFolder, importSkills, approve, reject, remove, link, exportZip, catalog, library, downloadUrl, frontMatter };
+module.exports = { YOURS, lineChange, hub, reviewFolder, importSkills, download, approve, reject, remove, link, exportZip, catalog, library, downloadUrl, frontMatter };

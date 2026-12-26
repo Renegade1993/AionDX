@@ -258,21 +258,40 @@ function patchChannels(text) {
 function standStill() {
   const BUTTONS = '[data-testid^="message-acp-permission-option-"],[data-testid^="message-permission-option-"],[data-testid="message-question-submit"],[data-testid="message-question-decline"]', STILL = 600;
   const at = new WeakMap();
-  let aimed = null, last = '';
+  let aimed = null, last = '', x, y, under = null, any = false;
   const look = (b) => {
     const r = b.getBoundingClientRect(), now = performance.now();
     let k = at.get(b);
     if (!k) at.set(b, k = { came: now, since: now });
-    else if (Math.abs(k.x - r.left) > 2 || Math.abs(k.y - r.top) > 2) k.since = now;
-    k.x = r.left; k.y = r.top;
+    // its size counts too: one that grows where it stands can come to lie under a pointer that rested on another
+    else if ([k.x - r.left, k.y - r.top, k.w - r.width, k.h - r.height].some((d) => Math.abs(d) > 2)) k.since = now;
+    if (k.since === now) { k.x = r.left; k.y = r.top; k.w = r.width; k.h = r.height; k.px = x; k.py = y; }   // else the old place stays, so that a slow slide adds up; px, py: where the pointer was
     return k;
   };
+  // when the page brings another button under the resting pointer, that one waits, also if the hand trembles on it
+  const came = () => {
+    const b = any && x !== undefined ? document.elementFromPoint(x, y)?.closest(BUTTONS) ?? null : null;
+    if (b === under) return;
+    under = b; aimed = null;
+    if (b) Object.assign(look(b), { since: performance.now(), px: x, py: y });
+  };
   const waits = (b) => { const k = look(b), now = performance.now(); return now - k.since < STILL && (now - k.came < STILL || aimed !== b); };
-  setInterval(() => { for (const b of document.querySelectorAll(BUTTONS)) b.toggleAttribute('data-aiondx-soon', waits(b)); }, 100);
+  setInterval(() => { const all = document.querySelectorAll(BUTTONS); any = all.length > 0; came(); for (const b of all) b.toggleAttribute('data-aiondx-soon', waits(b)); }, 100);
   // the browser also reports a move when only the page has moved
-  document.addEventListener('pointermove', (ev) => { const here = ev.screenX + ',' + ev.screenY; if (!ev.isTrusted || here === last) return; last = here; aimed = ev.target instanceof Element ? ev.target.closest(BUTTONS) : null; }, { capture: true, passive: true });
+  document.addEventListener('pointermove', (ev) => {
+    if (!ev.isTrusted) return;
+    const here = ev.screenX + ',' + ev.screenY, moved = here !== last, b = ev.target instanceof Element ? ev.target.closest(BUTTONS) : null;
+    if (moved) {
+      last = here; came();
+      // a few pixels right after a button moved are no way onto it
+      if (b !== under) { under = b; const k = b && look(b); aimed = k && performance.now() - k.since < STILL && Math.hypot(ev.clientX - k.px, ev.clientY - k.py) < 8 ? null : b; }
+    }
+    x = ev.clientX; y = ev.clientY;
+    if (!moved) came();
+  }, { capture: true, passive: true });
   document.addEventListener('click', (ev) => {
     const b = ev.isTrusted && ev.detail > 0 && ev.target instanceof Element && ev.target.closest(BUTTONS);   // detail 0 is the keyboard, which picks its button by focus
+    if (b) came();
     if (b && waits(b)) { ev.preventDefault(); ev.stopImmediatePropagation(); }
   }, true);
 }

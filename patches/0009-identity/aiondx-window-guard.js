@@ -7,18 +7,24 @@
  *    itself was started from, as its own pages carry that name. Files on this PC are left alone, and other requests never come here.
  * 2. AionDX's windows stay on their own page. A click on a web link that no handler took opens the system browser; anything else is
  *    cancelled. The Docs pane, its sign-in windows and web views have their own rules or their own session and aren't touched.
- * 3. A web page in the preview (a file, or text not saved yet) has a session of its own, in memory only: no sign-in, and no permissions but
- *    full screen and copying. From this PC it loads what it shows, and only from its own folder. Any other web address goes to the built-in
- *    browser's session, with the same rules; that includes the Office preview, which comes from another program's port. Only what comes from
+ * 3. Nothing comes from the internet by itself. AionDX's own window reaches the core, and the voice provider for its voice; whatever else it
+ *    asks for by http, https, ws or wss is cancelled. A picture is loaded by the main process after a click (aiondx-outside-net.js) and handed
+ *    to the page. A page in the preview reaches nothing over the network, an Office preview only the port it was opened with. What was
+ *    held back is told to AionDX's page, which draws the line above the preview. A web view opens no window; a web link goes to the system
+ *    browser, one for each click or press of Enter.
+ * 4. A web page in the preview (a file, or text not saved yet) has a session of its own, in memory only: no sign-in, and no permissions but
+ *    full screen and copying. From this PC it loads what it shows, and only from its own folder. Any other web address gets a second
+ *    session with the same rules; that includes the Office preview, which comes from another program's port. Only what comes from
  *    the core itself (a PDF) stays in the app's session, as it needs the sign-in, and it can't go to another address there.
  *    A page's folder is the one of the file its web view was opened with, whatever address the page has later.
- * 4. In the app's session only AionDX's own window, on its own page, gets permissions (the microphone, notices). A page there runs script
+ * 5. In the app's session only AionDX's own window, on its own page, gets permissions (the microphone, notices). A page there runs script
  *    files of the app only, and shows no file in a frame or an object.
  *
  * Electron keeps one onBeforeRequest listener per session. Nothing else in the app sets one; whoever needs another one adds it here.
  */
 const path = require('path');
 const { fileURLToPath } = require('url');
+const outside = require('./aiondx-outside-net.js');
 
 const PREVIEW = 'aiondx-preview', BROWSER = 'persist:aiondx-browser';
 
@@ -65,6 +71,23 @@ function sessionFor(src, partition, corePort) {
   if (/^\s*(?:file|data):/i.test(src || '')) return /^\s*data:application\/pdf/i.test(src) ? '' : PREVIEW;
   return /^\s*https?:/i.test(src || '') && !isCore(src, corePort) ? BROWSER : '';
 }
+const VOICE = 'https://api.elevenlabs.io';
+const isWeb = (url) => /^(?:https?|wss?):/i.test(url);
+/** The port of an address on this PC (http or ws), 0 for any other address. */
+function portHere(url) {
+  try { const u = new URL(url); return /^(?:http|ws):$/.test(u.protocol) && /^(?:127\.0\.0\.1|localhost)$/.test(u.hostname) ? Number(u.port) || 80 : 0; } catch { return 0; }
+}
+/** Whether something in the app's session may ask a web address. by: 'window' (AionDX's own page, not a frame in it), 'main' (the main process
+ *  itself), 'other'. The core's route that fetches a picture from the internet stays closed. */
+function ownMayReach(url, { type, method, by, corePort }) {
+  let u; try { u = new URL(url); } catch { return false; }
+  if (corePort && u.hostname === '127.0.0.1' && portHere(url) === corePort) { try { return !/fetch-remote-image/i.test(decodeURIComponent(u.pathname)); } catch { return false; } }
+  if (by === 'main') return type === 'xhr' || type === 'other';
+  // the browser asks with OPTIONS first, and doesn't always say for whom
+  return u.origin === VOICE && ((by === 'window' && type === 'xhr') || method === 'OPTIONS');
+}
+/** Whether a page in the preview may ask a web address: only the port on this PC it was opened with, 0 for none, and never the core's. */
+const viewMayReach = (url, port, corePort) => !!port && port !== corePort && portHere(url) === port;
 const foreignMay = (permission) => permission === 'fullscreen' || permission === 'clipboard-sanitized-write';
 /** What the page in the preview may load from this PC: what it shows, from its own folder and below. A page right on a drive: only the files
  * next to it. type is the request's resourceType, page the address its web view was opened with. */
@@ -84,7 +107,12 @@ function previewMayLoad(url, type, page) {
 }
 
 function install(electron, ownPage) {
-  const { app, session, shell, webContents } = electron;
+  const { app, session, shell, webContents, ipcMain } = electron;
+  // no page has names looked up ahead of time: the engine does that past the listeners below. It counts only before the app is ready.
+  if (app.commandLine) {
+    const had = app.commandLine.getSwitchValue('blink-settings');
+    app.commandLine.appendSwitch('blink-settings', (had ? had + ',' : '') + 'dnsPrefetchingEnabled=false');
+  }
   let corePort = 0;
   const asker = (details) => { const wc = details.webContents || (details.webContentsId ? webContents.fromId(details.webContentsId) : null); return wc && !wc.isDestroyed() ? wc : null; };
   // the dev server's page, never in the packaged app
@@ -93,10 +121,30 @@ function install(electron, ownPage) {
   const guarded = new WeakSet();
   // every file: address, with or without a server's name in it (tools/test-live-window-guard.js checks both)
   const files = { urls: ['file://*/*'] };
+  const all = { urls: ['file://*/*', 'http://*/*', 'https://*/*', 'ws://*/*', 'wss://*/*'] };
+  // one line in the log for each kind of thing and site
+  const told = new Set();
+  const hostOf = (url) => { try { return new URL(url).host; } catch { return ''; } };
+  const tell = (text) => { if (told.has(text) || told.size > 500) return; told.add(text); console.warn('[AionDX] ' + text); };
+  /** Who asks for something in the app's session. */
+  const byWhom = (details) => {
+    if (!details.webContents && !details.webContentsId) return 'main';
+    const wc = asker(details);
+    if (!wc || wc.getType() !== 'window' || !(samePage(wc.getURL(), ownPage) || isDevPage(wc.getURL()))) return 'other';
+    return details.frame && details.frame.parent ? 'other' : 'window';
+  };
   const guardSession = (ses) => {
     if (!ses || guarded.has(ses)) return;
     guarded.add(ses);
-    ses.webRequest.onBeforeRequest(files, (details, callback) => {
+    // only the app's own session: the Docs pane is a web page by design, and so are the sessions of others
+    const own = ses === session.defaultSession;
+    ses.webRequest.onBeforeRequest(own ? all : files, (details, callback) => {
+      if (isWeb(details.url)) {
+        const by = own ? byWhom(details) : '';
+        const may = !own || ownMayReach(details.url, { type: details.resourceType, method: details.method, by, corePort }) || (!app.isPackaged && !!portHere(details.url) && by !== 'other');
+        if (!may) tell('not loaded from the internet by itself: ' + details.resourceType + ' from ' + hostOf(details.url));
+        return callback({ cancel: !may });
+      }
       const ok = mayLoad(details.url, ownServer) && ownMayLoad(details.url, details.resourceType, ownPage);
       if (!ok) console.warn('[AionDX] a page asked for a file it may not load (' + details.resourceType + '); cancelled');
       callback({ cancel: !ok });
@@ -107,16 +155,44 @@ function install(electron, ownPage) {
 
   // pages that aren't AionDX's own. The file each web view was opened with, '' for text and web addresses: a page can change its own address.
   const openedWith = new WeakMap();
+  // the port on this PC a web view was opened with, and the sites it asked for in vain; the page hears of those
+  const portOf = new WeakMap(), missed = new Map();
+  const held = (view, url) => {
+    const host = hostOf(url);
+    if (!view || !host || (corePort && portHere(url) === corePort)) return;
+    let m = missed.get(view.id);
+    if (!m) {
+      const id = view.id, page = view.hostWebContents;
+      missed.set(id, m = { hosts: new Set(), later: null });
+      // its line goes with it
+      view.once('destroyed', () => { clearTimeout(m.later); missed.delete(id); if (page && !page.isDestroyed()) page.send('aiondx:outside-event', { id, hosts: [] }); });
+    }
+    if (m.hosts.has(host) || m.hosts.size >= 50) return;
+    m.hosts.add(host);
+    sayMissed(view, m);
+  };
+  const sayMissed = (view, m) => {
+    if (m.later) return;
+    m.later = setTimeout(() => { m.later = null; const page = !view.isDestroyed() && view.hostWebContents; if (page && !page.isDestroyed()) page.send('aiondx:outside-event', { id: view.id, hosts: [...m.hosts] }); }, 100);
+  };
   const guardForeign = (ses) => {
     ses.setPermissionRequestHandler((_wc, permission, answer) => answer(foreignMay(permission)));
     ses.setPermissionCheckHandler((_wc, permission) => foreignMay(permission));
     ses.setDevicePermissionHandler(() => false);
+    // a second lock, for what doesn't pass the listener below: a proxy that isn't there. Addresses on this PC don't use one.
+    if (ses.setProxy) Promise.resolve(ses.setProxy({ mode: 'fixed_servers', proxyRules: '127.0.0.1:9' })).catch(() => {});
     // takes the place of the listener every session gets; other PCs are refused here too
-    ses.webRequest.onBeforeRequest(files, (details, callback) => {
+    ses.webRequest.onBeforeRequest(all, (details, callback) => {
       const wc = asker(details);
+      if (isWeb(details.url)) {
+        const may = ses !== preview() && viewMayReach(details.url, (wc && portOf.get(wc)) || 0, corePort);
+        if (!may) held(wc, details.url);
+        return callback({ cancel: !may });
+      }
       callback({ cancel: !previewMayLoad(details.url, details.resourceType, (wc && openedWith.get(wc)) || '') });
     });
   };
+  const preview = () => session.fromPartition(PREVIEW);
   app.whenReady().then(() => {
     for (const name of [PREVIEW, BROWSER]) guardForeign(session.fromPartition(name));
     // a web view in the app's session shows what the core serves and goes nowhere else
@@ -126,17 +202,72 @@ function install(electron, ownPage) {
     });
   });
 
+  // a web view opens no window and stays where it is. A web link it wants to follow goes to the system browser, one for each click or key.
+  const pressed = new WeakMap();
+  const outsideOf = (wc, url) => {
+    if (!/^https?:\/\//i.test(url)) return;
+    const at = pressed.get(wc) || 0;
+    pressed.delete(wc);
+    if (Date.now() - at < 1000) Promise.resolve(shell.openExternal(url)).catch(() => {});
+    else if (wc.session !== session.defaultSession) held(wc, url);   // a PDF from the core loads nothing from there: no line for it
+  };
+  const guardView = (wc) => {
+    wc.setWindowOpenHandler(({ url }) => { outsideOf(wc, String(url || '')); return { action: 'deny' }; });
+    if (wc.setWebRTCIPHandlingPolicy) wc.setWebRTCIPHandlingPolicy('disable_non_proxied_udp');
+    // the left or the middle button, a finger, Enter or Space. Not every event says which button it was; the one that does comes with it.
+    let otherButton = false;
+    const heard = (_ev, input) => {
+      const with_ = (input.modifiers || []).join(' ').toLowerCase();
+      if (input.type === 'mouseDown') otherButton = input.button ? !/^(?:left|middle)$/.test(input.button) : /right/.test(with_) || (otherButton && !/left|middle/.test(with_));
+      if (input.type === 'mouseUp' && (input.button ? !/^(?:left|middle)$/.test(input.button) : otherButton)) return;
+      const key = /^(?:rawKeyDown|keyDown)$/.test(input.type) && !input.isAutoRepeat && !/autorepeat/.test(with_) && /^(?:Enter|Return|Space| )$/.test(input.key || input.keyCode || '');
+      if (key || input.type === 'mouseUp' || input.type === 'gestureTap') pressed.set(wc, Date.now());
+    };
+    for (const name of ['input-event', 'before-mouse-event', 'before-input-event']) wc.on(name, heard);
+    // what a start of a navigation changed. When the page in the web view started it, Electron asks right after that whether it may
+    // (will-frame-navigate), and nothing of it counts until then.
+    let started = null;
+    wc.on('will-frame-navigate', (ev) => {
+      const url = String(ev.url || '');
+      if (started && ev.isMainFrame !== false && started.url === url) {
+        portOf.set(wc, started.port);
+        const m = missed.get(wc.id);
+        if (m && started.hosts.length) { for (const h of started.hosts) m.hosts.add(h); sayMissed(wc, m); }
+        started = null;
+      }
+      if (!isWeb(url) || viewMayReach(url, portOf.get(wc) || 0, corePort) || (wc.session === session.defaultSession && isCore(url, corePort))) return;
+      ev.preventDefault();
+      outsideOf(wc, url);
+    });
+    wc.on('did-start-navigation', (ev) => {
+      if (!ev.isMainFrame || ev.isSameDocument) return;
+      // AionDX's page gave the same web view another address: an Office file opened again has a new port
+      const m = missed.get(wc.id);
+      started = { url: String(ev.url || ''), port: portOf.get(wc) || 0, hosts: m ? [...m.hosts] : [] };
+      const port = wc.session === session.fromPartition(BROWSER) ? portHere(ev.url) : 0;
+      if (port && port !== corePort) portOf.set(wc, port);
+      if (m && m.hosts.size) { m.hosts.clear(); sayMissed(wc, m); }
+    });
+    wc.on('did-navigate', () => { started = null; });
+  };
   app.on('web-contents-created', (_event, wc) => {
     const type = wc.getType();
+    if (type === 'webview') return guardView(wc);
     if (type !== 'window' && type !== 'offscreen') return;
     // Electron says the one right after the other, for the same web view
-    let next = '';
-    wc.on('will-attach-webview', (_ev, prefs, params) => {
+    let next = '', nextPort = 0;
+    wc.on('will-attach-webview', (ev, prefs, params) => {
+      const asks = params.partition || prefs.partition;
+      // a session nobody has rules for: no web view at all
+      if (asks && asks !== PREVIEW && asks !== BROWSER) { ev.preventDefault(); return tell('a web view asked for a session of its own; not opened'); }
       const name = sessionFor(params.src, params.partition, corePort);
       if (name) params.partition = prefs.partition = name;
       next = /^\s*file:/i.test(params.src || '') ? params.src.trim() : '';
+      nextPort = portHere(params.src);
+      // a page's link that wants a window is heard this way, and the window refused (guardView)
+      prefs.disablePopups = false; prefs.allowRunningInsecureContent = false;
     });
-    wc.on('did-attach-webview', (_ev, view) => { openedWith.set(view, next); next = ''; });
+    wc.on('did-attach-webview', (_ev, view) => { openedWith.set(view, next); portOf.set(view, nextPort); next = ''; nextPort = 0; });
     const stay = (ev, url, _inPlace, isMainFrame) => {
       if (wc.session !== session.defaultSession || (ev.isMainFrame ?? isMainFrame) === false) return;
       const target = String(ev.url || url || '');
@@ -153,8 +284,19 @@ function install(electron, ownPage) {
     if (type === 'offscreen') wc.setWindowOpenHandler(() => ({ action: 'deny' }));
   });
 
+  // what the page may ask for: pictures from the internet somebody clicked on, those that are here already, and what the previews went without
+  const kept = outside.pictures({ corePort: () => corePort, said: tell });
+  if (ipcMain) ipcMain.handle('aiondx:outside', async (ev, req) => {
+    const f = ev.senderFrame, wc = ev.sender;
+    if (!f || f !== wc.mainFrame || wc.getType() !== 'window' || wc.session !== session.defaultSession || !(samePage(f.url, ownPage) || isDevPage(f.url))) return {};
+    if (req && req.op === 'load') return kept.load(req.urls);
+    if (req && req.op === 'have') return kept.have(req.urls);
+    if (req && req.op === 'missed') { const out = {}; for (const [id, m] of missed) { const view = webContents.fromId(id); if (view && !view.isDestroyed() && view.hostWebContents === wc) out[id] = [...m.hosts]; } return out; }
+    return {};
+  });
+
   return {
-    /** The core's port, told each time the page is signed in to it. */
+    /** The core's port, told each time the page asks for it and is signed in to it. */
     coreIsAt: (port) => { corePort = Number(port) || 0; },
     /** Whether a page in the app's session gets a permission it asks for. */
     mayAsk: (wc, permission, details) => {
@@ -165,4 +307,4 @@ function install(electron, ownPage) {
   };
 }
 
-module.exports = { install, serverOf, serverOfPath, mayLoad, ownMayLoad, samePage, isCore, sessionFor, previewMayLoad, PREVIEW, BROWSER };
+module.exports = { install, ownMayReach, viewMayReach, portHere, serverOf, serverOfPath, mayLoad, ownMayLoad, samePage, isCore, sessionFor, previewMayLoad, PREVIEW, BROWSER };

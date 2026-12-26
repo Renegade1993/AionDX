@@ -39,8 +39,9 @@ card's boxes change. While no question is open, none of this looks at the page.
 **Each question has its own row.** Stock finds a card's row by the message id, which all rows of a turn share. So the card took the place of the
 tool it asks about, and a second question the place of the first one, which stayed open unseen. Now it goes by the id of the request.
 The same id in another turn is another question; the old card goes. A question answered in another window goes away here too.
-Its buttons take a click of the pointer only after standing still for 0.6 seconds, or when the pointer itself was moved onto them. So a click
-meant for one card can't answer another that has just slid there. The keyboard isn't held up.
+Its buttons take a click of the pointer only after standing still, with the same size, for 0.6 seconds, or when the pointer itself was moved onto them. So a click
+meant for one answer can't give another that has just slid or grown there. A move of less than 8 pixels right after a button moved isn't a move onto it, a slow
+slide adds up, and a button that something else had covered waits as well once it lies under the resting pointer. The keyboard isn't held up.
 
 **Letting someone into a chat channel says what that means.** Chats from Telegram, Lark, DingTalk, WeChat and the like run without asking, on
 purpose: there is nobody to ask. Beside "Approve" it now says: "This person can make the agent act on this PC. You won't be asked, unless
@@ -51,15 +52,19 @@ in it. A question without `raw_input` from an older core keeps `command_type` as
 
 ## Verify
 
-`node patches/0028-restored-card/test-page.js <stock asar extraction>`: 228 checks in about eight minutes, in the real page in headless Edge, with
-0027 applied as well. `--part 1` to `4` run parts of it, which can go side by side.
+`node patches/0028-restored-card/test-page.js <stock asar extraction>`: 286 checks in about ten minutes, in the real page in headless Edge, with
+0027 applied as well. `--part 1` to `5` run parts of it, which can go side by side.
 26 kinds of question are drawn as the first card and as the restored one, compared as text and as markup, and every field of each input has
 to be on both. Then one turn with a tool, two questions about tools and one of the agent's own: all four rows have to stay. The rest is about
 answers from elsewhere, a change that is updated while its card is open, an answer the core refuses, the click that comes too early, "always", and long texts in the light and the dark theme.
 Part 4 looks at what can be seen without scrolling, for changes, files, commands and questions of Claude, ChatGPT and Aion CLI: in a window of
-1200 x 800, in one of 800 x 600 and in a team's column, also with three cards at once, whose buttons all have to be within reach. Cards with one to four long boxes have to arrive with every
+1200 x 800, in one of 800 x 600 and in a team's column, also with three cards at once, whose buttons all have to be within reach. In a team in a
+window of 800 x 600 the chat is about 230 pixels high: the buttons have to be in view there, with the line that says where the beginning is. Cards with one to four long boxes have to arrive with every
 beginning and the buttons in view, or with the line that says where the beginning is; where there is room, the line is no excuse. Three long
 boxes have to stay still while text comes in below them and while the window gets lower, and without a question the script must not run.
+Part 5 brings AionDX's own page script into the page, and looks at its tips and What's new beside a card. `--own-scripts` does that for the other parts too; in a built app
+(`--patched`) it is always there, and What's new opens after each load. `--put-away` marks it and every tip as closed, as after "Got it", so that the
+checks look at the card alone; part 5 is left out then.
 With `--stock` the checks fail. With `--stock-style`, which leaves only the style sheet as it was, those about long texts fail.
 
 A PC with this patch and a core without core-0051, or the other way round, shows what each of them can.

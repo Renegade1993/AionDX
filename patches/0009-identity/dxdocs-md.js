@@ -44,20 +44,50 @@
       (c.value != null ? ' data-value="' + esc(c.value) + '"' : '') + (c.options ? ' data-options="' + esc(c.options.join('|')) + '"' : '') + (c.target != null ? ' data-target="' + esc(c.target) + '"' : '') +
       '>' + esc(label) + (c.kind === 'pick' ? '<span class="dx-chip-caret">▾</span>' : '') + '</span>';
   }
+  /** The address of a picture on the internet, '' for any other (beside the doc, on this PC). */
+  function netUrl(u) {
+    try { var x = new URL(u, 'file:///C:/'); return /^https?:$/.test(x.protocol) ? x.href : ''; } catch (e) { return ''; }
+  }
+  /** A picture on the internet: a box that names the site, never an <img>. The panel puts a button into it (aiondx-ui.js, dxNetPictures);
+   *  a print, a Word file and an agent's look show it as it is. data-src is its Markdown, so a saved doc doesn't change. */
+  function netPicture(url, alt, title, src) {
+    return '<span class="dx-atom dx-netpic" contenteditable="false" data-src="' + src + '" data-url="' + esc(url) + '" data-alt="' + alt + '"' + (title ? ' data-title="' + title + '"' : '') + '>Picture from ' + esc(new URL(url).host) + (alt ? ': ' + alt : '') + '</span>';
+  }
+  /** A diagram's text with each picture from the internet replaced by what stand gives for its address. */
+  function diagramPictures(src, stand) {
+    // only in a node's own list, @{ ... }: the same words in a label stay as they are
+    return String(src).replace(/@\{(?:"[^"]*"|'[^']*'|[^}"'])*\}/g, function (list) {
+      return list.replace(/([{,\n]\s*["']?img["']?\s*:\s*)(?:"([^"\n]*)"|'([^'\n]*)'|([^\s,}"']+))/gi, function (m, pre, a, b, c) { var u = netUrl(a || b || c || ''); return u ? pre + '"' + stand(u) + '"' : m; });
+    });
+  }
+  /** What stands for such a picture in a drawing for an agent: a box with the site's name. */
+  function standIn(url) {
+    var host = ''; try { host = new URL(url).host; } catch (e) { /* no name */ }
+    return 'data:image/svg+xml,' + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="240" height="80"><rect x="1" y="1" width="238" height="78" rx="8" fill="#f3f4f6" stroke="#9ca3af" stroke-dasharray="4 3"/><text x="120" y="44" text-anchor="middle" font-family="sans-serif" font-size="12" fill="#374151">' + esc(host.slice(0, 34)) + '</text></svg>');
+  }
   function inline(src) {
-    var codes = [];
+    var codes = [], nets = [];
     var s = String(src).replace(/`([^`]+)`/g, function (m, c) { codes.push(c); return '\u0000' + (codes.length - 1) + '\u0000'; });
     var chips = [];
-    s = s.replace(CHIP_RE, function (m, kind, body, who) { chips.push(chipHtml(chipOf(kind, body, who), m)); return '\u0002' + (chips.length - 1) + '\u0002'; });
+    var chipSrc = [];
+    s = s.replace(CHIP_RE, function (m, kind, body, who) { chipSrc.push(m); chips.push(chipHtml(chipOf(kind, body, who), m)); return '\u0002' + (chips.length - 1) + '\u0002'; });
     var maths = [];
     s = s.replace(MATH_INLINE_RE, function (m, pre, tex) { maths.push(tex); return pre + '\u0001' + (maths.length - 1) + '\u0001'; });
     s = esc(s);
+    // what stands behind the marks above, as it was written: for a picture's own Markdown
+    var written = function (t) {
+      return t.replace(/\u0000(\d+)\u0000/g, function (m, i) { return esc('`' + codes[+i] + '`'); }).replace(/\u0001(\d+)\u0001/g, function (m, i) { return esc('$' + maths[+i] + '$'); }).replace(/\u0002(\d+)\u0002/g, function (m, i) { return esc(chipSrc[+i]); });
+    };
+    // an address as it was written
+    var address = function (u) { return written(u).replace(/&#39;/g, "'").replace(/&quot;/g, '"').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&'); };
     s = s.replace(/!\[([^\]]*)\]\(([^)\s]+)(?:\s+&quot;([^&]*)&quot;)?\)/g, function (m, alt, url, title) {
-      var u = safeUrl(url.replace(/&amp;/g, '&'));
+      var u = safeUrl(address(url));
+      var net = u === null ? '' : netUrl(u);
+      if (net) { nets.push(netPicture(net, written(alt), title ? written(title) : '', written(m))); return '\u0003' + (nets.length - 1) + '\u0003'; }
       return u === null ? esc(alt) : '<img src="' + esc(u) + '" alt="' + alt + '"' + (title ? ' title="' + title + '"' : '') + '>';
     });
     s = s.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, function (m, text, url) {
-      var u = safeUrl(url.replace(/&amp;/g, '&'));
+      var u = safeUrl(address(url));
       return u === null ? text : '<a href="' + esc(u) + '">' + text + '</a>';
     });
     s = s.replace(/(^|[\s(])(https?:\/\/[^\s<)]+)/g, function (m, pre, url) { return pre + '<a href="' + url + '">' + url + '</a>'; });
@@ -66,6 +96,7 @@
     s = s.replace(/~~([^~]+)~~/g, '<del>$1</del>');
     s = s.replace(/\+\+([^+\s](?:[^+]*[^+\s])?)\+\+/g, '<u>$1</u>');            // ++underline++
     s = s.replace(/==([^=\s](?:[^=]*[^=\s])?)==/g, '<mark>$1</mark>');            // ==highlight==
+    s = s.replace(/\u0003(\d+)\u0003/g, function (m, i) { return nets[+i]; });
     s = s.replace(/\u0001(\d+)\u0001/g, function (m, i) { return mathAtom(maths[+i], false); });
     s = s.replace(/\u0002(\d+)\u0002/g, function (m, i) { return chips[+i]; });
     s = s.replace(/\u0000(\d+)\u0000/g, function (m, i) { return '<code>' + esc(codes[+i]) + '</code>'; });
@@ -384,7 +415,7 @@
     return parts.join('\n');
   }
   var api = { blockSpec: blockSpec, chipOf: chipOf, dateText: dateText, CHIP_RE: CHIP_RE, CALLOUT_RE: CALLOUT_RE, CALLOUTS: CALLOUTS, slug: slug, csvRows: csvRows, cellAttrs: cellAttrs, tableModel: tableModel, splitRow: splitRow, CELL_COLOURS: CELL_COLOURS, MATH_INLINE_RE: MATH_INLINE_RE,
-    toHtml: toHtml, inline: inline, esc: esc, exportAll: exportAll, splitTabs: splitTabs, joinTabs: joinTabs, findTab: findTab, tabView: tabView, withTabView: withTabView, tabList: tabList, TAB_RE: TAB_RE, TAB_COLORS: TAB_COLORS, tabColor: tabColor };
+    toHtml: toHtml, inline: inline, diagramPictures: diagramPictures, standIn: standIn, esc: esc, exportAll: exportAll, splitTabs: splitTabs, joinTabs: joinTabs, findTab: findTab, tabView: tabView, withTabView: withTabView, tabList: tabList, TAB_RE: TAB_RE, TAB_COLORS: TAB_COLORS, tabColor: tabColor };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else root.__dxMd = api;
 })(typeof window !== 'undefined' ? window : this);

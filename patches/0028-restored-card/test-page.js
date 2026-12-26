@@ -20,6 +20,15 @@ const EDGE = 'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe'
 const root = path.resolve(process.argv[2], 'out', 'renderer'), stock = process.argv.includes('--stock'), stockStyle = stock || process.argv.includes('--stock-style');
 const part = process.argv.includes('--part') ? Number(process.argv[process.argv.indexOf('--part') + 1]) : 0;
 const patched = process.argv.includes('--patched'), asIs = stock || patched;
+// AionDX's own page script in the page as well: it's there in a built app, and `own` brings it into a stock one
+const ownScript = path.join(__dirname, '..', '0001-renderer-dx', 'aiondx-ui.js'), built = fs.existsSync(path.join(root, 'aiondx-ui.js'));
+// as after "Got it" in What's new and on every tip: the checks then look at the card alone. AionDX's script opens What's new after each load as
+// long as the release that was seen isn't exactly its own.
+const script = fs.readFileSync(built ? path.join(root, 'aiondx-ui.js') : ownScript, 'utf8'), release = /var WHATS_NEW = \{[^]*?\n\s*release: '([^']+)'/.exec(script)[1];
+const putAway = process.argv.includes('--put-away'), TIPS = JSON.stringify(Object.fromEntries([...script.matchAll(/\{ id: '([\w-]+)', (?:sel|find):/g)].map((m) => [m[1], 1])));
+const seenBefore = () => 'localStorage.setItem("aionui.dx.whatsnew.seen",' + JSON.stringify(putAway || news === false ? release : '99.0.0') + ');' + (putAway ? 'localStorage.setItem("aionui.dx.tips.done",' + JSON.stringify(TIPS) + ');' : '');
+let news;   // false: What's new was seen, the tips weren't
+let own = process.argv.includes('--own-scripts');
 const batched = asIs ? {} : patchAssets(Object.fromEntries(fs.readdirSync(path.join(root, 'assets')).filter((n) => n.endsWith('.js')).map((n) => [n, fs.readFileSync(path.join(root, 'assets', n), 'utf8')]))).files;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const TYPES = { '.js': 'text/javascript', '.css': 'text/css', '.html': 'text/html', '.png': 'image/png', '.json': 'application/json', '.woff2': 'font/woff2' };
@@ -99,6 +108,7 @@ const OPTIONS = [['allow', 'Allow', 'allow_once'], ['allow_always', 'Always allo
       const body = answer(url.pathname);
       return body ? send(200, JSON.stringify(body)) : send(404, '{"success":false}');
     }
+    if (own && !built && url.pathname === '/aiondx-ui.js') return send(200, fs.readFileSync(ownScript), TYPES['.js']);
     const file = path.join(root, url.pathname === '/' ? 'index.html' : url.pathname);
     if (url.pathname === '/sw.js' || !fs.existsSync(file) || fs.statSync(file).isDirectory()) return send(404, '');
     let data = batched[path.basename(file)] !== undefined && path.basename(path.dirname(file)) === 'assets' ? Buffer.from(batched[path.basename(file)]) : fs.readFileSync(file);
@@ -107,7 +117,7 @@ const OPTIONS = [['allow', 'Allow', 'allow_once'], ['allow_always', 'Always allo
     if (!asIs && file.endsWith('index-S6lvnzMQ.js')) data = patchSocket(data.toString('utf8'));
     if (!asIs && /conversationTurnClock-[^/\\]+\.js$/.test(file)) data = patchClock(data.toString('utf8'));
     if (!stockStyle && !patched && /MessageList-[^/\\]+\.css$/.test(file)) data = patchStyle(data.toString('utf8'));
-    if (file.endsWith('index.html')) data = data.toString('utf8').replace('<head>', '<head><script>try{localStorage.setItem("onboarding.openingGuideSeen_v1","true");localStorage.setItem("aionui.dx.whatsnew.seen","99.0.0")}catch(e){}</script>');
+    if (file.endsWith('index.html')) data = data.toString('utf8').replace('<head>', '<head><script>try{localStorage.setItem("onboarding.openingGuideSeen_v1","true");' + seenBefore() + '}catch(e){}</script>').replace('</head>', own && !built ? '<script src="./aiondx-ui.js" defer></script></head>' : '</head>');
     return send(200, data, TYPES[path.extname(file)] ?? 'application/octet-stream');
   });
   server.on('upgrade', (req, stream) => {
@@ -286,7 +296,7 @@ const OPTIONS = [['allow', 'Allow', 'allow_once'], ['allow_always', 'Always allo
     await js(`(() => { let n = 0; window.moving = setInterval(() => { const c = document.querySelector('[data-testid="message-acp-permission-card"]'); if (c) c.style.marginTop = (++n % 2) * 8 + 'px'; }, 100); return 0; })()`);
     ask('p-1', 'question-a'); await drawn('first'); await sleep(700); await click(await spot('')); const early = answered.length, dimmed = await js(`document.querySelectorAll('[data-aiondx-soon]').length`);
     // but one that the pointer was moved onto does, though the chat goes on moving
-    const [mx, my] = await spot(''); await cmd('Input.dispatchMouseEvent', { type: 'mouseMoved', x: mx - 9, y: my }); await cmd('Input.dispatchMouseEvent', { type: 'mouseMoved', x: mx, y: my }); await sleep(150);
+    const [mx, my] = await spot(''); await cmd('Input.dispatchMouseEvent', { type: 'mouseMoved', x: 5, y: 5 }); await cmd('Input.dispatchMouseEvent', { type: 'mouseMoved', x: mx, y: my }); await sleep(150);
     await click(await spot('')); for (let i = 0; i < 40 && !answered.length; i++) await sleep(50);
     const aimed = answered.length; answered = [];
     await js('clearInterval(window.moving); 0'); ask('p-2', 'question-b', 'm-later'); await drawn('first'); await sleep(300); await until('the buttons to wake', `!document.querySelector('[data-aiondx-soon]')`);
@@ -297,7 +307,7 @@ const OPTIONS = [['allow', 'Allow', 'allow_once'], ['allow_always', 'Always allo
     const change = (v, text) => stream('acp_permission', { session_id: 's1', tool_call: { tool_call_id: 'u-1', title: 'Edit', kind: 'edit', raw_input: { changes: [{ path: 'a.txt', diff: text, kind: 'update' }], description: v ? 'The changes were updated.' : 'Change a file' } },
       options: [['allow' + v, 'Allow', 'allow_once'], ['reject', 'Reject', 'reject_once']].map(([option_id, name, kind]) => ({ option_id, name, kind })) }, 'm-change');
     await fresh(); change('', '+first'); await drawn('first'); await until('the button to wake', `!document.querySelector('[data-aiondx-soon]')`);
-    const [ux, uy] = await spot(''); await cmd('Input.dispatchMouseEvent', { type: 'mouseMoved', x: ux - 9, y: uy }); await cmd('Input.dispatchMouseEvent', { type: 'mouseMoved', x: ux, y: uy });
+    const [ux, uy] = await spot(''); await cmd('Input.dispatchMouseEvent', { type: 'mouseMoved', x: 5, y: 5 }); await cmd('Input.dispatchMouseEvent', { type: 'mouseMoved', x: ux, y: uy });
     await js(`(() => { window.slept = false; new MutationObserver(() => { if (document.querySelector('[data-testid="message-acp-permission-option-allow@2"][data-aiondx-soon]')) window.slept = true; }).observe(document.body, { subtree: true, childList: true, attributes: true }); return 0; })()`);
     change('@2', '+second'); const V2 = '[data-testid="message-acp-permission-option-allow@2"]';
     await until('the new choice', `!!document.querySelector('${V2}')`); await until('it to wake', `window.slept && !document.querySelector('[data-aiondx-soon]')`);
@@ -323,6 +333,62 @@ const OPTIONS = [['allow', 'Allow', 'allow_once'], ['allow_always', 'Always allo
     for (let i = 0; i < 60 && !answered.length; i++) await sleep(50);
     check('its buttons answer the question', () => { assert.equal(answered.length, 1); assert.match(answered[0][0], /r-press/); });
     // the page where a person is let into a chat channel says what that means, beside the button
+    // the chat gets narrower: a long answer takes a second line where it stands and covers the upper part of "Reject", on which the pointer rests
+    { const ANSWERS = [['allow', 'Allow', 'allow_once'], ['allow_always', 'Always allow this command and everything that begins with the same words in this folder', 'allow_always'], ['reject', 'Reject', 'reject_once']];
+      const wide = (w) => js(`(() => { let s = document.getElementById('wide'); if (!s) { s = document.head.appendChild(document.createElement('style')); s.id = 'wide'; } s.textContent = '[data-testid=message-list-scroller]{max-width:${w}px!important}'; return 0; })()`);
+      const mouse = (type, x, y) => cmd('Input.dispatchMouseEvent', { type, x, y, ...(type === 'mouseMoved' ? {} : { button: 'left', clickCount: 1 }) }), press = async (x, y) => { await mouse('mousePressed', x, y); await mouse('mouseReleased', x, y); await sleep(200); };
+      await cmd('Emulation.setDeviceMetricsOverride', { width: 1200, height: 800, deviceScaleFactor: 1, mobile: false });
+      for (const which of ['first', 'back']) {
+        const high = () => js(`[...document.querySelectorAll('[data-testid^="${PREFIX[which]}-option-"]')].map((b) => { const r = b.getBoundingClientRect(); return { x: r.left, y: r.top, h: r.height }; })`);
+        const open = async () => { await fresh(); if (which === 'back') { waiting = [restored('grow', { title: 'Bash', input: { command: 'ls' } }, { options: ANSWERS.map(([value, label]) => ({ value, label })) })]; await load(); }
+          else stream('acp_permission', { session_id: 's1', tool_call: { tool_call_id: 'grow', title: 'Bash', raw_input: { command: 'ls' } }, options: ANSWERS.map(([option_id, label, kind]) => ({ option_id, name: label, kind })) }); answered = []; await drawn(which); };
+        await open(); let from = 0, to = 0, before, after; for (let w = 900, was; w > 400 && !to; w -= 8) { await wide(w); await sleep(30); const now = await high(); if (was && now[1].h > was[1].h + 10) { from = w + 8; to = w; before = was; after = now; } was = now; }
+        // The time is taken in the page: on a busy PC a click can arrive long after the change, and then it counts, as it should. Only clicks within 0.55 s of the change are judged.
+        const clock = () => js(`(() => { window.t0 = 0; window.clicks = []; if (!window.clock) { window.clock = 1; window.addEventListener('click', (ev) => window.clicks.push([Math.round(performance.now() - window.t0), '', !!ev.target.closest?.('[data-testid*="-option-"]')]), true); document.body.addEventListener('click', (ev) => { window.clicks.at(-1)[1] = ev.target.closest('[data-testid*="-option-"]')?.dataset.testid ?? ''; }, true); } return 0; })()`);
+        const fromNow = 'window.t0 = performance.now(); ', clicks = () => js('window.clicks');
+        const change = (w) => js(`(() => { ${fromNow}document.getElementById('wide').textContent = '[data-testid=message-list-scroller]{max-width:${w}px!important}'; return 0; })()`);
+        // the card open at a width, at rest, the pointer brought from outside to a place given from the answers' places
+        const rest = async (w, at) => { await open(); await wide(w); await mouse('mouseMoved', 5, 5); await sleep(800); const q = await high(), [x, y] = at(q); await mouse('mouseMoved', x, y); await sleep(150); await clock(); return [x, y]; };
+        // nothing may be sent; tried until three clicks came in time
+        const never = async (name, once, enough = 3) => { let judged = 0, tries = 0; const sent = [];
+          while (judged < enough && tries < enough * 5) { tries++; await once(tries - 1); const c = (await clicks()).at(-1); if (c && c[0] < 550) { assert.ok(c[2], name + ': the click lands on an answer'); judged++; if (c[1]) sent.push(c[0] + ' ms: ' + c[1]); } }
+          console.log('        ' + judged + ' clicks in time, of ' + tries + ' tries'); check(name.replace('*', which), () => { assert.ok(judged >= enough, 'only ' + judged + ' clicks came in time'); assert.equal(sent.length, 0, sent.length + ' of ' + judged + ' were sent: ' + sent.join(', ')); }); };
+        const waits = [0, 30, 60, 120, 250, 350], grew = () => assert.ok(to && Math.abs(after[1].x - before[1].x) <= 2 && Math.abs(after[1].y - before[1].y) <= 2 && after[2].y >= before[2].y + 12, 'it grows where it stands ' + JSON.stringify([from, to, before, after]));
+        check('an answer grows where it stands (' + which + ')', grew);
+        for (const hand of [0, 1]) await never('an answer that grows under the pointer (*): a click right after it sends nothing' + (hand ? ', also when the hand trembles' : ''), async (i) => {
+          const [x, y] = await rest(from, (q) => [q[2].x + 100, q[2].y + (i % 2 ? 12 : 4)]); await change(to); await sleep(waits[(i >> 1) % 6]); if (hand) await mouse('mouseMoved', x + 1, y); await press(x + hand, y); }, 8);
+        // the pointer comes to lie at the edge between two answers, or beside them, and the hand goes the last three pixels onto one
+        const edge = after[1].y + after[1].h, room = after[2].y - edge; console.log('        between two answers: ' + room + ' px');
+        await never('a pointer that lies just below the grown answer (*) and goes up onto it: a click sends nothing', async () => {
+          const [x, y] = await rest(from, () => [after[1].x + 100, edge + Math.max(room / 2, 1)]); await change(to); await sleep(60); await mouse('mouseMoved', x, y - 3 - room / 2); await press(x, y - 3 - room / 2); });
+        await never('an answer that slides close to a pointer above it (*): a click three pixels on sends nothing', async () => {
+          const [x, y] = await rest(to, (q) => [q[0].x + 100, q[0].y - 20]); await js(`(() => { ${fromNow}document.querySelector('[data-testid^="${PREFIX[which]}-option-"]').closest('fieldset, [data-testid$="-card"]').style.transform = 'translateY(-18px)'; return 0; })()`); await sleep(60); await mouse('mouseMoved', x, y + 3); await press(x, y + 3); });
+        // something above the card goes away with the first click of a double click
+        await never('the second click of a double click that closed something above the card (*) sends nothing', async () => {
+          const [x, y] = await rest(to, (q) => [q[2].x + 100, q[2].y + 6]);
+          await js(`(() => { const d = document.body.appendChild(document.createElement('div')); d.style.cssText = 'position:fixed;inset:0;z-index:99999;background:#8888'; d.addEventListener('click', () => { d.remove(); ${fromNow}}); return 0; })()`); await sleep(700);
+          for (const clickCount of [1, 2]) for (const type of ['mousePressed', 'mouseReleased']) await cmd('Input.dispatchMouseEvent', { type, x, y, button: 'left', clickCount });
+          await sleep(100); assert.equal((await clicks()).length, 2); });
+        // the card creeps, a pixel at a time, until another answer lies under the pointer
+        const creep = () => js(`new Promise((done) => { const c = document.querySelector('[data-testid^="${PREFIX[which]}-option-"]').closest('fieldset, [data-testid$="-card"]'); let i = 0; window.soon = 0; const t = setInterval(() => { c.style.transform = 'translateY(' + ++i + 'px)'; ${fromNow}window.soon += document.querySelectorAll('[data-aiondx-soon]').length; if (i === 10) { clearInterval(t); done(0); } }, 90); })`);
+        let over = '';
+        await never('an answer that creeps under the pointer (*): a click sends nothing', async () => { const [x, y] = await rest(to, (q) => [q[2].x + 100, q[2].y + 4]); await creep(); over = await js(`document.elementFromPoint(${x}, ${y})?.closest('[data-testid*="-option-"]')?.dataset.testid ?? ''`); await press(x, y); });
+        await rest(to, () => [5, 5]); await creep(); const soon = await js('window.soon');
+        check('a card that creeps (' + which + ') counts as moving', () => { assert.match(over, /always/); assert.ok(soon > 0, 'its buttons wait'); });
+        // and not too strict: when a click of the resting pointer counts again; the keyboard, a pointer moved there and a small move on a still card count at once
+        const [gx, gy] = await rest(from, (q) => [q[2].x + 100, q[2].y + 4]); await change(to);
+        for (const end = Date.now() + 8000; Date.now() < end && !(await clicks()).at(-1)?.[1];) { for (const type of ['mousePressed', 'mouseReleased']) await mouse(type, gx, gy); await sleep(20); }
+        const again = await clicks(), last = again.pop(), held = again.at(-1)?.[0] ?? 0; console.log('        clicks of the resting pointer (' + which + '): the last one held after ' + held + ' ms, the first one counted after ' + last[0] + ' ms');
+        check('after the change a click of the resting pointer (' + which + ') counts again before a second is over', () => { assert.ok(last[1] && last[0] >= 550 && held < 900, JSON.stringify([held, last])); });
+        await rest(from, (q) => [q[2].x + 100, q[2].y + 4]); await js(`(() => { ${fromNow}document.getElementById('wide').textContent = '[data-testid=message-list-scroller]{max-width:${to}px!important}'; document.querySelectorAll('[data-testid^="${PREFIX[which]}-option-"]')[2].focus(); return 0; })()`);
+        for (const type of ['keyDown', 'keyUp']) await cmd('Input.dispatchKeyEvent', { type, key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, ...(type === 'keyDown' ? { text: '\r' } : {}) }); await sleep(100); const key = (await clicks()).at(-1);
+        await rest(from, () => [5, 5]); await change(to); const h = (await high())[2]; await mouse('mouseMoved', h.x + 100, h.y + 6); await press(h.x + 100, h.y + 6); const onto = (await clicks()).at(-1);
+        const [sx, sy] = await rest(to, (q) => [q[2].x + 100, q[2].y + 4]); await sleep(700); await mouse('mouseMoved', sx + 1, sy); await press(sx + 1, sy); const calm = (await clicks()).at(-1);
+        console.log('        counted after the change: keyboard ' + key?.[0] + ' ms, pointer moved there ' + onto?.[0] + ' ms');
+        check('the keyboard (' + which + '), a pointer moved onto the answer and a small move on a still card count at once', () => { for (const c of [key, onto, calm]) assert.match(c?.[1] ?? '', /reject/, JSON.stringify([key, onto, calm])); });
+        await open(); await wide(to); await mouse('mouseMoved', 5, 5); await sleep(800); const r = (await high())[2]; await mouse('mouseMoved', r.x + 100, r.y + 6); await press(r.x + 100, r.y + 6);
+        check('and on a card that stands still (' + which + ') a click counts at once', () => { assert.equal(answered.length, 1); assert.ok(/reject/.test(JSON.stringify(answered[0][1].data)), JSON.stringify(answered)); });
+      } }
     channel = true;
     await go('about:blank'); await sleep(50); await go(url + '/#/settings/webui');
     // the app has a tab for it, a browser only this page; the channel's own part may have to be opened
@@ -410,15 +476,30 @@ const OPTIONS = [['allow', 'Allow', 'allow_once'], ['allow_always', 'Always allo
       await picture('three-' + size.replace(/[^a-z0-9]+/gi, '-'));
       check(size + ', three cards at once: each can be read, and each of its buttons reached and pressed', () => { assert.deepEqual(three.map((v) => [v.sees.length, v.press]), [[3, true], [1, true], [3, true]], JSON.stringify(three)); });
     }
-    // while no question is open the card's script looks at nothing, however much the page changes
+    // a team in a small window: its bars leave the chat about 230 pixels. Not all of a card fits there; the buttons and the line that says so have to
+    await cmd('Emulation.setDeviceMetricsOverride', { width: 800, height: 600, deviceScaleFactor: 1, mobile: false });
+    for (const name of ['a small edit', 'a command', 'a long file']) for (const which of ['first', 'back']) {
+      const [q] = SEE[name];
+      await fresh();
+      await js(`(() => { const s = document.head.appendChild(document.createElement('style')); s.textContent = '[data-testid=message-list-scroller]{max-height:230px!important}'; return 0; })()`);
+      if (which === 'back') { waiting = [restored('see', q)]; await load(); await js(`(() => { const s = document.head.appendChild(document.createElement('style')); s.textContent = '[data-testid=message-list-scroller]{max-height:230px!important}'; return 0; })()`); } else put('see', q);
+      await drawn(which); await sleep(500);
+      await picture(('team-800x600-' + name + '-' + which).replace(/[^a-z0-9]+/gi, '-'));
+      const v = await seen(which, []), says = '800 x 600 with a team\'s bars, ' + name + ', ' + which + ': ';
+      check(says + 'the chat is as low as there', () => assert.ok(v.list <= 231, JSON.stringify(v.arrive)));
+      arrives(says + 'the buttons are in view, and a line there says where the beginning is', v);
+      check(says + 'each button can be pressed', () => assert.ok(v.press && v.wide, JSON.stringify(v)));
+    }
+    // while no question is open the card's script doesn't search the page for open cards, however much the page changes
     await cmd('Emulation.setDeviceMetricsOverride', { width: 1200, height: 800, deviceScaleFactor: 1, mobile: false });
     await fresh();
-    await js(`(() => { const was = Document.prototype.querySelectorAll; window.__asked = 0; Document.prototype.querySelectorAll = function (q) { if (/_optionsFieldset_/.test(q)) window.__asked++; return was.call(this, q); }; return 0; })()`);
+    await js(`(() => { window.__asked = 0; for (const of of [Document.prototype, Element.prototype]) { const was = of.querySelectorAll; of.querySelectorAll = function (q) { if (/_optionsFieldset_/.test(q) && (this === document || this === document.documentElement)) window.__asked++; return was.call(this, q); }; } return 0; })()`);
     const busy = () => js(`(async () => { window.__asked = 0; const d = document.body.appendChild(document.createElement('div')); for (let i = 0; i < 20; i++) { d.textContent = 'x' + i; await new Promise((r) => requestAnimationFrame(r)); } d.remove(); return window.__asked; })()`);
     const none = await busy();
     put('still', MANY['three long boxes']); await drawn('first'); await sleep(300);
     const some = await busy();
-    check('without a question the page\'s changes cost the card nothing', () => { assert.equal(none, 0); assert.ok(some > 0, 'with one it looks: ' + some); });
+    const tracked = asIs && fs.readdirSync(path.join(root, 'assets')).some((n) => /^MessageList.*\.js$/.test(n) && fs.readFileSync(path.join(root, 'assets', n), 'utf8').includes('dxKeepTrack'));   // patch 0031 finds the open cards another way; its own test counts that
+    check('without a question the page\'s changes cost the card nothing', () => { assert.equal(none, 0); if (!tracked) assert.ok(some > 0, 'with one it looks: ' + some); });
     // heights that change wake what watches them: the card has to come to rest at once, and stay so
     const still = (does) => js(`(async () => { const card = document.querySelector('[data-testid="message-acp-permission-card"]'), at = [], frame = () => new Promise((r) => requestAnimationFrame(r));
       let writes = 0; const under = () => { const rows = [...document.querySelectorAll('[id^="message-"]')]; return rows.at(-1).contains(card) ? 0 : rows.at(-1).offsetHeight; }, from = under(); const o = new MutationObserver((l) => { writes += l.length; }); o.observe(card, { attributes: true, subtree: true, attributeFilter: ['style', 'data-aiondx-more', 'data-aiondx-up'] });
@@ -432,6 +513,30 @@ const OPTIONS = [['allow', 'Allow', 'allow_once'], ['allow_always', 'Always allo
     rests('while text comes in below them', streaming);
     check('and that text did come in while they were watched', () => { assert.ok(streaming.under[1] > streaming.under[0] + 50, JSON.stringify(streaming)); });
     for (const height of [760, 700, 640, 600]) { await cmd('Emulation.setDeviceMetricsOverride', { width: 1200, height, deviceScaleFactor: 1, mobile: false }); await sleep(60); rests('in a window made ' + height + ' high', await still()); }
+    await cmd('Emulation.clearDeviceMetricsOverride');
+    }
+    if (!putAway && (!part || part === 5)) {
+    // with AionDX's own page script, in a small window: What's new opens at the bottom right, and the tips point at the message box
+    own = true;
+    await cmd('Emulation.setDeviceMetricsOverride', { width: 800, height: 600, deviceScaleFactor: 1, mobile: false });
+    const reach = (which) => js(`(() => [...document.querySelectorAll('[data-testid^="${PREFIX[which]}-option-"]')].map((b) => { const r = b.getBoundingClientRect(); return b.contains(document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2)); }))()`);
+    const Q = { title: 'Bash', kind: 'execute', input: { command: 'npm test' } }, ALL = [true, true, true];
+    for (const [name, sel, wait] of [['What\'s new', '.aiondx-whatsnew', 6000], ['a tip', '.aiondx-coach', 4500]]) {
+      news = name === 'a tip' ? false : undefined;
+      const there = () => js(`(() => { const e = document.querySelector('${sel}'); return !!e && e.getClientRects().length > 0; })()`), within = async (ms, want) => { for (const end = Date.now() + ms; Date.now() < end; await sleep(50)) if (await there() === want) return true; return false; };
+      waiting = []; await load();
+      const before = await within(20000, true);
+      push('message.stream', { conversation_id: 'c1', msg_id: 'm-tip', turn_id: 't1', type: 'acp_permission', hidden: false, data: { session_id: 's1', tool_call: { tool_call_id: 'tip', title: Q.title, kind: Q.kind, raw_input: Q.input }, options: OPTIONS.map(([option_id, label, kind]) => ({ option_id, name: label, kind })) } });
+      await drawn('first'); const went = await within(3000, false), off = !(await within(2500, true)), can = await reach('first');
+      check('own scripts: ' + name + ' goes when a question comes, stays away, and every button can be pressed', () => assert.deepEqual([before, went, off, can], [true, true, true, ALL]));
+      push('confirmation.remove', { conversation_id: 'c1', id: 'tip' });
+      const again = await within(5000, true);
+      check('own scripts: ' + name + ' comes back when the question has gone', () => assert.ok(again));
+      waiting = [restored('tip', Q)]; await load(); await drawn('back');
+      const none = !(await within(wait, true)), can2 = await reach('back');
+      check('own scripts: ' + name + ' doesn\'t come over a question that was there first', () => assert.deepEqual([none, can2], [true, ALL]));
+    }
+    news = undefined; waiting = [];
     await cmd('Emulation.clearDeviceMetricsOverride');
     }
     check('the page raised no error of its own', () => assert.deepEqual(faults.filter((f) => /aionDxAbout|raw_input/.test(f)), []));

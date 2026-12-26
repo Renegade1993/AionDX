@@ -2,11 +2,13 @@
 // test-skillhub.js - DX Skills' engine (aiondx-skillhub.js, R-128 step 5) on made-up folders: every layer listed, imports from a folder, a
 // ZIP and a GitHub link (a stand-in for GitHub) land in the project's pending folder with a review, load only once approved; a global
 // library skill linked into a project; a link removed without touching its target; export as ZIP; the catalogs (a stand-in for GitHub);
-// the library's update tool run only with a yes. Nothing real is read or written.
+// the library's update tool run only with a yes; downloads from a server on this PC. Nothing real is read or written.
 //   node patches\0009-identity\test-skillhub.js
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const http = require('http');
+const zlib = require('zlib');
 const { spawnSync } = require('child_process');
 const H = require(path.join(__dirname, 'aiondx-skillhub.js'));
 let pass = 0, fail = 0;
@@ -69,10 +71,50 @@ const TAR = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'tar.
     const gzip = path.join(root, 'gh.zip');
     spawnSync(TAR, ['-a', '-c', '-f', gzip, '-C', path.join(root, 'gsrc'), 'skills-main'], { windowsHide: true });
     const asked = [];
-    const fakeFetch = async (u) => { asked.push(u); return { ok: true, status: 200, arrayBuffer: async () => fs.readFileSync(gzip) }; };
-    r = await H.importSkills(Object.assign({ fetch: fakeFetch }, ctx), 'https://github.com/someone/skills/tree/main/skills/chart', 'atlas');
+    // the internet is a server on this PC: every address is asked there, by its path
+    const heads = [];
+    const site = http.createServer((q, a) => {
+      heads.push(q.headers['accept-encoding']);
+      const zip = fs.readFileSync(gzip), hop = /^\/hop(\d+)\.zip$/.exec(q.url);
+      if (hop) { const n = Number(hop[1]); a.writeHead(302, { Location: n > 1 ? '/hop' + (n - 1) + '.zip' : 'https://other.example/s.zip' }); return a.end(); }
+      if (q.url === '/plain.zip') { a.writeHead(301, { Location: 'http://x.example/s.zip' }); return a.end(); }
+      if (q.url === '/pc.zip') { a.writeHead(302, { Location: 'https://127.0.0.1/s.zip' }); return a.end(); }
+      if (q.url === '/home.zip') { a.writeHead(302, { Location: 'https://home.example/s.zip' }); return a.end(); }
+      if (q.url === '/br.zip') { a.writeHead(200, { 'Content-Encoding': 'br' }); return a.end(zlib.brotliCompressSync(zip)); }
+      if (q.url === '/gz.zip') { a.writeHead(200, { 'Content-Encoding': 'gzip' }); return a.end(zlib.gzipSync(zip)); }
+      if (q.url === '/says-big.zip') { a.writeHead(200, { 'Content-Length': String(51 * 1048576) }); return a.write('PK'); }
+      if (q.url === '/endless.zip') { a.writeHead(200); const more = () => { if (!a.destroyed) a.write(Buffer.alloc(65536), () => setImmediate(more)); }; return more(); }
+      if (q.url === '/silent.zip') return undefined;
+      if (q.url === '/cut.zip') { a.writeHead(200, { 'Content-Length': String(zip.length) }); a.write(zip.subarray(0, 20)); return setTimeout(() => a.destroy(), 50); }
+      if (q.url === '/gone.zip') { a.writeHead(404); return a.end(); }
+      a.writeHead(200); return a.end(zip);
+    });
+    await new Promise((done) => site.listen(0, '127.0.0.1', done));
+    const request = (u, o, cb) => { asked.push(u.href); if (u.hostname === 'home.example') { const q = new http.ClientRequest({ host: 'home.example', lookup: (n, w, done) => o.lookup(n, w, done) }); return q; } return http.get({ host: '127.0.0.1', port: site.address().port, path: u.pathname, headers: o.headers }, cb); };
+    const lookup = (n, w, done) => done(null, [{ address: '192.168.1.1', family: 4 }]);
+    const refused = async (u, limits) => { try { const b = await H.download('https://x.example' + u, Object.assign({ request, lookup }, limits)); return 'got ' + b.length; } catch (e) { return e.message; } };
+    r = await H.importSkills(Object.assign({ net: { request, lookup } }, ctx), 'https://github.com/someone/skills/tree/main/skills/chart', 'atlas');
     check('import a GitHub folder link: the repository\'s ZIP fetched, the folder\'s skill imported', r.ok && r.imported[0].name === 'chart' && asked[0] === 'https://codeload.github.com/someone/skills/zip/refs/heads/main', JSON.stringify([r, asked]));
     check('links: a repo, a folder in one, a .zip; anything else refused', H.downloadUrl('https://github.com/a/b').url === 'https://codeload.github.com/a/b/zip/HEAD' && H.downloadUrl('https://x.example/s.skill').url && !H.downloadUrl('https://example.com/page'));
+    check('it asks for nothing packed', heads.length === 1 && heads[0] === 'identity', heads.join());
+    asked.length = 0;
+    r = await H.importSkills(Object.assign({ net: { request, lookup } }, ctx), 'https://x.example/hop5.zip', 'atlas');
+    check('five redirects are followed, to another site too', r.ok && r.imported[0].name === 'chart' && asked.length === 6 && asked[5] === 'https://other.example/s.zip', JSON.stringify([r, asked]));
+    let said = await refused('/hop6.zip');
+    check('a sixth redirect is refused', /too many times/.test(said), said);
+    asked.length = 0; said = await refused('/plain.zip');
+    check('a redirect to an address without https is refused, and not asked', /without https/.test(said) && asked.length === 1, said + ' ' + asked.length);
+    asked.length = 0; said = await refused('/pc.zip'); check('a redirect to this PC is refused, and not asked', /on this PC or its network/.test(said) && asked.length === 1, said + ' ' + asked.length);
+    said = await refused('/home.zip'); check('and one to a name that stands for an address at home', /on this PC or its network/.test(said), said);
+    said = await H.download('https://[bad/s.zip').catch((e) => e.message); check('something that isn\'t an address is said in plain words', /not an address/.test(said), said);
+    for (const k of ['br', 'gz']) { said = await refused('/' + k + '.zip'); check('a packed answer is refused (' + k + ')', /packed in a way/.test(said), said); }
+    said = await refused('/says-big.zip'); check('a download that says it is over 50 MB is refused', /over 50 MB/.test(said), said);
+    said = await refused('/endless.zip', { bytes: 1048576 }); check('one without an end is stopped at the limit', /over 50 MB/.test(said), said);
+    said = await refused('/endless.zip', { bytes: 1e12, whole: 300 }); check('and one that takes too long', /took too long/.test(said), said);
+    said = await refused('/silent.zip', { idle: 300 }); check('a site that never answers', /took too long/.test(said), said);
+    said = await refused('/cut.zip'); check('a download that breaks off is not taken for whole', /broke off/.test(said), said);
+    said = await refused('/gone.zip'); check('a missing file says its number', /failed \(404\)/.test(said), said);
+    site.closeAllConnections(); site.close();
     let threw = null; try { await H.importSkills(ctx, 'https://example.com/page', 'atlas'); } catch (e) { threw = e.message; }
     check('a link that is not a skill is refused, saying what is taken', /not a GitHub repository or folder/.test(threw || ''), threw);
     threw = null; try { await H.importSkills(ctx, src, 'nope'); } catch (e) { threw = e.message; }
