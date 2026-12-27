@@ -98,6 +98,12 @@ namespace AionDx
             return PassThrough(real);
         }
 
+        /** A PATH folder counts only when it is given in full: an empty entry, "." or "tools" would mean the folder this was started in. */
+        static bool InFull(string dir)
+        {
+            return dir.StartsWith(@"\\") || (dir.Length > 2 && char.IsLetter(dir[0]) && dir[1] == ':' && (dir[2] == '\\' || dir[2] == '/'));
+        }
+
         /** The real Antigravity CLI: Google's default install folder first, then any other agy.exe on
          *  PATH that is not this wrapper. (AionCore runs whichever agy comes first on PATH and ignores
          *  the agent's command override for Antigravity turns, so AionDX's bin folder sits first on
@@ -112,7 +118,7 @@ namespace AionDx
             foreach (string dir in (Environment.GetEnvironmentVariable("PATH") ?? "").Split(';'))
             {
                 string d = dir.Trim().Trim('"');
-                if (d.Length == 0) continue;
+                if (!InFull(d)) continue;
                 try
                 {
                     string full = Path.GetFullPath(d).TrimEnd('\\');

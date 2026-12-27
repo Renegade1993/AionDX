@@ -1,0 +1,504 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index 3f989334b7edf7caf79d5327f03c9f12ba34968c..2f7231f200c65fe63d52e48a90f28a8162ce2d93 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -1410,9 +1410,9 @@ dependencies = [
+ 
+ [[package]]
+ name = "aws-lc-rs"
+-version = "1.17.0"
++version = "1.20.0"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "5ec2f1fc3ec205783a5da9a7e6c1509cc69dedf09a1949e412c1e18469326d00"
++checksum = "2dbbdc8722ddc7f6da71858a981715a41419aec33c97fee383567cece1b67ba8"
+ dependencies = [
+  "aws-lc-sys",
+  "zeroize",
+@@ -1420,14 +1420,14 @@ dependencies = [
+ 
+ [[package]]
+ name = "aws-lc-sys"
+-version = "0.41.0"
++version = "0.48.0"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "1a2f9779ce85b93ab6170dd940ad0169b5766ff848247aff13bb788b832fe3f4"
++checksum = "82ec955e13eec806cd038e664fd67b891ed5df90d973b525ce6b61464f0e2563"
+ dependencies = [
+  "cc",
+  "cmake",
+  "dunce",
+- "fs_extra",
++ "pkg-config",
+ ]
+ 
+ [[package]]
+@@ -2046,6 +2046,17 @@ dependencies = [
+  "cpufeatures 0.2.17",
+ ]
+ 
++[[package]]
++name = "chacha20"
++version = "0.10.2"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "65c35e4b699c7e15ccbe7ee35c005e4fc0a278d22238a2857e6ce2dadeda1b06"
++dependencies = [
++ "cfg-if",
++ "cpufeatures 0.3.0",
++ "rand_core 0.10.1",
++]
++
+ [[package]]
+ name = "chacha20poly1305"
+ version = "0.10.1"
+@@ -2053,7 +2064,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "10cd79432192d1c0f4e1a0fef9527696cc039165d729fb41b3f4f4f354c2dc35"
+ dependencies = [
+  "aead",
+- "chacha20",
++ "chacha20 0.9.1",
+  "cipher",
+  "poly1305",
+  "zeroize",
+@@ -2942,12 +2953,6 @@ dependencies = [
+  "winapi",
+ ]
+ 
+-[[package]]
+-name = "fs_extra"
+-version = "1.3.0"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "42703706b716c37f96a77aea830392ad231f44c9e9a67872fa5548707e11b11c"
+-
+ [[package]]
+ name = "fsevent-sys"
+ version = "4.1.0"
+@@ -3136,10 +3141,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "0de51e6874e94e7bf76d726fc5d13ba782deca734ff60d5bb2fb2607c7406555"
+ dependencies = [
+  "cfg-if",
++ "js-sys",
+  "libc",
+  "r-efi 6.0.0",
++ "rand_core 0.10.1",
+  "wasip2",
+  "wasip3",
++ "wasm-bindgen",
+ ]
+ 
+ [[package]]
+@@ -4686,14 +4694,15 @@ dependencies = [
+ 
+ [[package]]
+ name = "quinn-proto"
+-version = "0.11.15"
++version = "0.11.19"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "4fcb935c5bec503c2f0e306bdd3e58bb9029dcb14fa8d9ac76e3a5256ac0763e"
++checksum = "0e750cca55fe4f0439a15d0bb529da9651e79993e8e72c61a899a36d462befbe"
+ dependencies = [
+  "bytes",
+- "getrandom 0.3.4",
++ "getrandom 0.4.2",
+  "lru-slab",
+- "rand 0.9.4",
++ "rand 0.10.5",
++ "rand_pcg",
+  "ring",
+  "rustc-hash",
+  "rustls",
+@@ -4707,16 +4716,16 @@ dependencies = [
+ 
+ [[package]]
+ name = "quinn-udp"
+-version = "0.5.14"
++version = "0.5.16"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "addec6a0dcad8a8d96a771f815f0eaf55f9d1805756410b39f5fa81332574cbd"
++checksum = "af66907df18639dcf4db56ca65490cabc4b27a97dbadd96f2926cca73298f016"
+ dependencies = [
+  "cfg_aliases",
+  "libc",
+  "once_cell",
+  "socket2",
+  "tracing",
+- "windows-sys 0.60.2",
++ "windows-sys 0.52.0",
+ ]
+ 
+ [[package]]
+@@ -4761,6 +4770,17 @@ dependencies = [
+  "rand_core 0.9.5",
+ ]
+ 
++[[package]]
++name = "rand"
++version = "0.10.5"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "c3c39e495a89562f371647a166266ac5e2e5e1734a9961edbf41222eab2697d7"
++dependencies = [
++ "chacha20 0.10.2",
++ "getrandom 0.4.2",
++ "rand_core 0.10.1",
++]
++
+ [[package]]
+ name = "rand_chacha"
+ version = "0.3.1"
+@@ -4799,6 +4819,21 @@ dependencies = [
+  "getrandom 0.3.4",
+ ]
+ 
++[[package]]
++name = "rand_core"
++version = "0.10.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "63b8176103e19a2643978565ca18b50549f6101881c443590420e4dc998a3c69"
++
++[[package]]
++name = "rand_pcg"
++version = "0.10.3"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "eb95882a1e14462c69aea9984bb261293ccfe6022ef8de0eda18bd5afb0052df"
++dependencies = [
++ "rand_core 0.10.1",
++]
++
+ [[package]]
+ name = "rand_xorshift"
+ version = "0.4.0"
+@@ -5123,9 +5158,9 @@ dependencies = [
+ 
+ [[package]]
+ name = "rustls"
+-version = "0.23.40"
++version = "0.23.47"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "ef86cd5876211988985292b91c96a8f2d298df24e75989a43a3c73f2d4d8168b"
++checksum = "4ac0e747c10d93d873fd4c50b26ef47ad92d1bfb48f6922003bb514070f6e88c"
+ dependencies = [
+  "aws-lc-rs",
+  "log",
+@@ -5161,9 +5196,9 @@ dependencies = [
+ 
+ [[package]]
+ name = "rustls-webpki"
+-version = "0.103.13"
++version = "0.103.17"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "61c429a8649f110dddef65e2a5ad240f747e85f7758a6bccc7e5777bd33f756e"
++checksum = "e3a0760a887c14823fca5a1c970b01d47c328c696c0c64829d1df50e8f853fd5"
+ dependencies = [
+  "aws-lc-rs",
+  "ring",
+@@ -5343,10 +5378,11 @@ dependencies = [
+ 
+ [[package]]
+ name = "serde_json"
+-version = "1.0.149"
++version = "1.0.157"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "83fc039473c5595ace860d8c4fafa220ff474b3fc6bfdb4293327f1a37e94d86"
++checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
+ dependencies = [
++ "foldhash 0.2.0",
+  "indexmap 2.14.0",
+  "itoa",
+  "memchr",
+@@ -6770,9 +6806,9 @@ dependencies = [
+ 
+ [[package]]
+ name = "webpki-roots"
+-version = "1.0.7"
++version = "1.0.12"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "52f5ee44c96cf55f1b349600768e3ece3a8f26010c05265ab73f945bb1a2eb9d"
++checksum = "7265c9301c16a8711c992c2d8da90ee77ef54b1ed51482d6dfeb00dc756b1297"
+ dependencies = [
+  "rustls-pki-types",
+ ]
+diff --git a/crates/aionui-ai-agent/src/factory/acp.rs b/crates/aionui-ai-agent/src/factory/acp.rs
+index ae251f7cedb8d31010632c13ffc5d07271d325d2..16c37539c02ceeab62e6f3acecd49362d9eb66aa 100644
+--- a/crates/aionui-ai-agent/src/factory/acp.rs
++++ b/crates/aionui-ai-agent/src/factory/acp.rs
+@@ -899,7 +899,7 @@ mod tests {
+ 
+         for tool in ["node", "npm", "npx"] {
+             let path = bin.join(tool);
+-            std::fs::write(&path, "#!/bin/sh\necho v24.11.0\n").expect("write tool");
++            std::fs::write(&path, "#!/bin/sh\necho v24.24.0\n").expect("write tool");
+             let mut perms = std::fs::metadata(&path).expect("metadata").permissions();
+             perms.set_mode(0o755);
+             std::fs::set_permissions(&path, perms).expect("chmod");
+@@ -910,22 +910,22 @@ mod tests {
+ 
+     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+     fn current_node_runtime_directory_name() -> &'static str {
+-        "node-v24.11.0-darwin-arm64"
++        "node-v24.24.0-darwin-arm64"
+     }
+ 
+     #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+     fn current_node_runtime_directory_name() -> &'static str {
+-        "node-v24.11.0-darwin-x64"
++        "node-v24.24.0-darwin-x64"
+     }
+ 
+     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+     fn current_node_runtime_directory_name() -> &'static str {
+-        "node-v24.11.0-linux-arm64"
++        "node-v24.24.0-linux-arm64"
+     }
+ 
+     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+     fn current_node_runtime_directory_name() -> &'static str {
+-        "node-v24.11.0-linux-x64"
++        "node-v24.24.0-linux-x64"
+     }
+ 
+     #[cfg(all(
+diff --git a/crates/aionui-ai-agent/src/factory/aionrs.rs b/crates/aionui-ai-agent/src/factory/aionrs.rs
+index 84c6184a4ab88af2c51ba105bde118e05061fb2f..ffeb28dbf764efd3cb408b7c8a1d650dace63fe3 100644
+--- a/crates/aionui-ai-agent/src/factory/aionrs.rs
++++ b/crates/aionui-ai-agent/src/factory/aionrs.rs
+@@ -919,7 +919,7 @@ mod tests {
+ 
+         for tool in ["node", "npm", "npx"] {
+             let path = bin.join(tool);
+-            std::fs::write(&path, "#!/bin/sh\necho v24.11.0\n").expect("write tool");
++            std::fs::write(&path, "#!/bin/sh\necho v24.24.0\n").expect("write tool");
+             let mut perms = std::fs::metadata(&path).expect("metadata").permissions();
+             perms.set_mode(0o755);
+             std::fs::set_permissions(&path, perms).expect("chmod");
+@@ -930,22 +930,22 @@ mod tests {
+ 
+     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+     fn current_node_runtime_directory_name() -> &'static str {
+-        "node-v24.11.0-darwin-arm64"
++        "node-v24.24.0-darwin-arm64"
+     }
+ 
+     #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+     fn current_node_runtime_directory_name() -> &'static str {
+-        "node-v24.11.0-darwin-x64"
++        "node-v24.24.0-darwin-x64"
+     }
+ 
+     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+     fn current_node_runtime_directory_name() -> &'static str {
+-        "node-v24.11.0-linux-arm64"
++        "node-v24.24.0-linux-arm64"
+     }
+ 
+     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+     fn current_node_runtime_directory_name() -> &'static str {
+-        "node-v24.11.0-linux-x64"
++        "node-v24.24.0-linux-x64"
+     }
+ 
+     #[cfg(all(
+diff --git a/crates/aionui-federation/src/wire.rs b/crates/aionui-federation/src/wire.rs
+index 741df070fa237d18df6ceb37c14b840cea437218..959f74bb2bfc3bb10124928f3bbf4bd7d00b4174 100644
+--- a/crates/aionui-federation/src/wire.rs
++++ b/crates/aionui-federation/src/wire.rs
+@@ -289,8 +289,26 @@ pub struct RpcResult {
+ 
+ #[cfg(test)]
+ mod tests {
++    use serde_json::json;
++
+     use super::*;
+ 
++    /// serde_json gives one key a meaning of its own when it reads a free value: a text under it is read as JSON again. That goes one
++    /// level deep and no deeper, however the key is written, so the depth of what's read stays bounded.
++    #[test]
++    fn json_in_json_is_read_one_level_deep() {
++        let key = "$serde_json::private::RawValue";
++        for inner_key in [key.to_owned(), key.replacen('$', "\\u0024", 1)] {
++            let once = format!(r#"{{"{inner_key}":"1"}}"#);
++            let twice = json!({ key: once }).to_string();
++            let call = format!(r#"{{"id":"1","method":"m","body":{twice}}}"#);
++            let result = format!(r#"{{"id":"1","ok":true,"body":{twice}}}"#);
++            assert!(serde_json::from_str::<RpcCall>(&call).is_err(), "{call}");
++            assert!(serde_json::from_str::<RpcResult>(&result).is_err(), "{result}");
++            assert!(crate::strict::from_str::<RpcCall>(&call).is_err(), "{call}");
++        }
++    }
++
+     #[test]
+     fn outer_shapes_are_strict_and_round_trip() {
+         let r = Request {
+diff --git a/crates/aionui-runtime/src/node_runtime/managed.rs b/crates/aionui-runtime/src/node_runtime/managed.rs
+index 00dce813845ef1b39ff5a8e6a7a28a9bc070312d..6b125908116bd88e84fdce69b485f99b20580aa3 100644
+--- a/crates/aionui-runtime/src/node_runtime/managed.rs
++++ b/crates/aionui-runtime/src/node_runtime/managed.rs
+@@ -19,7 +19,7 @@ use super::types::{
+     ResolvedNodeRuntime, ResolvedNodeSource,
+ };
+ 
+-const MANAGED_NODE_VERSION: &str = "24.11.0";
++const MANAGED_NODE_VERSION: &str = "24.24.0";
+ const MANAGED_NODE_CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+ const MANAGED_NODE_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(600);
+ const MANAGED_NODE_DOWNLOAD_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+diff --git a/crates/aionui-runtime/src/node_runtime/managed/tests.rs b/crates/aionui-runtime/src/node_runtime/managed/tests.rs
+index e46131ec3ae1511dc9d60fb5255522b6829b4fe3..9e6f5ad4817f22d45025d8a1a83a8d5d4c6a5836 100644
+--- a/crates/aionui-runtime/src/node_runtime/managed/tests.rs
++++ b/crates/aionui-runtime/src/node_runtime/managed/tests.rs
+@@ -49,7 +49,7 @@ fn write_bundled_node_source_with_flaky_npm(bundled_root: &Path, directory_name:
+         std::fs::set_permissions(&path, perms).expect("chmod script");
+     };
+ 
+-    write_script(bin.join("node"), "#!/bin/sh\necho v24.11.0\n".to_string());
++    write_script(bin.join("node"), "#!/bin/sh\necho v24.24.0\n".to_string());
+     write_script(bin.join("npx"), "#!/bin/sh\necho 11.6.2\n".to_string());
+     // `attempts` is read-modify-written per invocation; the probe is sequential
+     // (one command at a time in validate_runtime) so no locking is needed.
+@@ -117,7 +117,7 @@ async fn transient_npm_version_failure_is_absorbed_without_failed_report() {
+     managed_resources::set_managed_resources_mode(managed_resources::ManagedResourcesMode::Download);
+ 
+     let runtime = result.expect("transient npm exit 7 must be absorbed by the probe retry");
+-    assert_eq!(runtime.version, semver::Version::new(24, 11, 0));
++    assert_eq!(runtime.version, semver::Version::new(24, 24, 0));
+     assert_eq!(runtime.source, ResolvedNodeSource::Bundled);
+ 
+     // The activated copy carries its own counter file; the probe must really
+@@ -221,12 +221,12 @@ async fn persistent_npm_version_failure_still_reports_bundled_resource_invalid()
+ #[tokio::test]
+ async fn managed_runtime_validation_uses_real_commands() {
+     let tmp = tempfile::tempdir().unwrap();
+-    let root = tmp.path().join("node-v24.11.0-test");
++    let root = tmp.path().join("node-v24.24.0-test");
+     let bin = root.join("bin");
+     std::fs::create_dir_all(&bin).unwrap();
+ 
+     let node = bin.join("node");
+-    std::fs::write(&node, "#!/bin/sh\necho v24.11.0\n").unwrap();
++    std::fs::write(&node, "#!/bin/sh\necho v24.24.0\n").unwrap();
+     #[cfg(unix)]
+     {
+         use std::os::unix::fs::PermissionsExt;
+@@ -249,7 +249,7 @@ fn managed_runtime_support_reports_current_platform() {
+ #[test]
+ fn classify_error_detects_bundled_node_runtime_missing() {
+     let err = NodeRuntimeError::managed_invalid(
+-        "bundled Node runtime missing under C:\\Program Files\\AionUi\\resources\\bundled-aioncore\\win32-x64\\managed-resources\\node\\node-v24.11.0-win-x64",
++        "bundled Node runtime missing under C:\\Program Files\\AionUi\\resources\\bundled-aioncore\\win32-x64\\managed-resources\\node\\node-v24.24.0-win-x64",
+     );
+     let (kind, status) = classify_error(&err);
+ 
+@@ -420,7 +420,7 @@ fn managed_runtime_official_source_uses_nodejs_org() {
+     assert_eq!(source.source, "nodejs.org");
+     assert_eq!(
+         source.url,
+-        "https://nodejs.org/dist/v24.11.0/node-v24.11.0-darwin-arm64.tar.gz"
++        "https://nodejs.org/dist/v24.24.0/node-v24.24.0-darwin-arm64.tar.gz"
+     );
+     assert_eq!(source.sha256, None);
+ }
+@@ -429,7 +429,7 @@ fn managed_runtime_official_source_uses_nodejs_org() {
+ fn managed_node_contract_uses_runtime_key_and_exported_root() {
+     let tmp = tempfile::tempdir().unwrap();
+     let bundle_root = tmp.path().join("managed-resources");
+-    let exported = bundle_root.join("node").join("node-v24.11.0-darwin-arm64");
++    let exported = bundle_root.join("node").join("node-v24.24.0-darwin-arm64");
+     std::fs::create_dir_all(exported.join("bin")).unwrap();
+     write_file(&exported.join("bin").join("node"));
+ 
+@@ -442,8 +442,8 @@ fn managed_node_contract_uses_runtime_key_and_exported_root() {
+ 
+     let contract = managed_node_contract_for_export_with_spec(&bundle_root, &exported, spec).expect("contract");
+ 
+-    assert_eq!(contract.version, "24.11.0");
+-    assert_eq!(contract.root, "node/node-v24.11.0-darwin-arm64");
++    assert_eq!(contract.version, "24.24.0");
++    assert_eq!(contract.root, "node/node-v24.24.0-darwin-arm64");
+     assert_eq!(contract.executable, "bin/node");
+ }
+ 
+@@ -460,7 +460,7 @@ fn managed_runtime_checksum_verification_detects_mismatch() {
+ #[test]
+ fn managed_runtime_injects_npm_state_under_runtime_root() {
+     let tmp = tempfile::tempdir().unwrap();
+-    let root = tmp.path().join("node-v24.11.0-test");
++    let root = tmp.path().join("node-v24.24.0-test");
+     let bin = root.join("bin");
+     std::fs::create_dir_all(&bin).unwrap();
+     std::fs::write(bin.join("node"), b"").unwrap();
+@@ -506,12 +506,12 @@ async fn bundled_runtime_validation_failure_does_not_fallback_to_remote_download
+         return;
+     }
+     let bundled_root = std::path::PathBuf::from(std::env::var_os("AIONUI_BUNDLED_MANAGED_RESOURCES").unwrap());
+-    let runtime_root = bundled_root.join("node").join("node-v24.11.0-darwin-arm64");
++    let runtime_root = bundled_root.join("node").join("node-v24.24.0-darwin-arm64");
+     let bin = runtime_root.join("bin");
+     std::fs::create_dir_all(&bin).unwrap();
+ 
+     let node = bin.join("node");
+-    std::fs::write(&node, "#!/bin/sh\necho v24.11.0\n").unwrap();
++    std::fs::write(&node, "#!/bin/sh\necho v24.24.0\n").unwrap();
+     let npm = bin.join("npm");
+     std::fs::write(&npm, "#!/bin/sh\nexit 1\n").unwrap();
+     let npx = bin.join("npx");
+@@ -549,7 +549,7 @@ async fn bundled_runtime_validation_failure_does_not_fallback_to_remote_download
+ 
+ #[test]
+ fn windows_managed_cli_paths_use_node_modules_under_archive_root() {
+-    let root = PathBuf::from(r"C:\AionUi\node-v24.11.0-win-x64");
++    let root = PathBuf::from(r"C:\AionUi\node-v24.24.0-win-x64");
+     let npm = managed_npm_cli_path_for_layout(&root, ManagedNodeArchiveLayout::Windows);
+     let npx = managed_npx_cli_path_for_layout(&root, ManagedNodeArchiveLayout::Windows);
+ 
+@@ -565,7 +565,7 @@ fn windows_managed_cli_paths_use_node_modules_under_archive_root() {
+ 
+ #[test]
+ fn unix_managed_cli_paths_use_lib_node_modules() {
+-    let root = PathBuf::from("/opt/aionui/node-v24.11.0-darwin-arm64");
++    let root = PathBuf::from("/opt/aionui/node-v24.24.0-darwin-arm64");
+     let npm = managed_npm_cli_path_for_layout(&root, ManagedNodeArchiveLayout::Unix);
+     let npx = managed_npx_cli_path_for_layout(&root, ManagedNodeArchiveLayout::Unix);
+ 
+@@ -590,7 +590,7 @@ fn unix_managed_cli_paths_use_lib_node_modules() {
+ #[test]
+ fn windows_managed_runtime_prefers_direct_cli_entrypoints_over_wrappers() {
+     let tmp = tempfile::tempdir().unwrap();
+-    let root = tmp.path().join("node-v24.11.0-win-x64");
++    let root = tmp.path().join("node-v24.24.0-win-x64");
+     std::fs::create_dir_all(&root).unwrap();
+ 
+     let node = root.join("node.exe");
+@@ -625,7 +625,7 @@ fn windows_managed_runtime_prefers_direct_cli_entrypoints_over_wrappers() {
+ #[test]
+ fn windows_managed_runtime_falls_back_to_wrappers_when_direct_cli_is_missing() {
+     let tmp = tempfile::tempdir().unwrap();
+-    let root = tmp.path().join("node-v24.11.0-win-x64");
++    let root = tmp.path().join("node-v24.24.0-win-x64");
+     std::fs::create_dir_all(&root).unwrap();
+ 
+     write_file(&root.join("node.exe"));
+@@ -644,7 +644,7 @@ fn windows_managed_runtime_falls_back_to_wrappers_when_direct_cli_is_missing() {
+ #[test]
+ fn unix_managed_runtime_keeps_wrapper_entrypoints_when_present() {
+     let tmp = tempfile::tempdir().unwrap();
+-    let root = tmp.path().join("node-v24.11.0-darwin-arm64");
++    let root = tmp.path().join("node-v24.24.0-darwin-arm64");
+     let bin = root.join("bin");
+     std::fs::create_dir_all(&bin).unwrap();
+ 
+@@ -680,7 +680,7 @@ fn unix_managed_runtime_keeps_wrapper_entrypoints_when_present() {
+ #[test]
+ fn windows_managed_runtime_fails_when_entrypoints_are_missing() {
+     let tmp = tempfile::tempdir().unwrap();
+-    let root = tmp.path().join("node-v24.11.0-win-x64");
++    let root = tmp.path().join("node-v24.24.0-win-x64");
+     std::fs::create_dir_all(&root).unwrap();
+     write_file(&root.join("node.exe"));
+ 
+@@ -751,7 +751,7 @@ fn directory_listing_sample_caps_the_name_sample() {
+ #[test]
+ fn missing_managed_node_executable_error_message_is_unchanged() {
+     let tmp = tempfile::tempdir().unwrap();
+-    let root = tmp.path().join("node-v24.11.0-linux-x64");
++    let root = tmp.path().join("node-v24.24.0-linux-x64");
+     std::fs::create_dir_all(root.join("bin")).unwrap();
+     write_file(&root.join("bin").join("npm"));
+ 

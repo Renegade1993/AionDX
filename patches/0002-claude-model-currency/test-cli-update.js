@@ -1,4 +1,5 @@
 'use strict';
+require('../../tools/test-user.js');   // a made-up user: nothing real is found
 // test-cli-update.js - the npm Claude Code update in aiondx-model-refresh.js, with a stand-in for npm and a throwaway prefix. No network.
 const fs = require('fs');
 const os = require('os');
@@ -25,6 +26,7 @@ fs.writeFileSync(fakeNpm, `
 const fs = require('fs'), path = require('path');
 const a = process.argv.slice(2);
 fs.appendFileSync(process.env.FAKE_NPM_LOG, a.join(' ') + '\\n');
+if (process.env.npm_config_update_notifier !== 'false') fs.appendFileSync(process.env.FAKE_NPM_LOG, 'asks for a newer npm\\n');
 if (a[0] === 'view') { process.stdout.write(process.env.FAKE_TAGS || '{}'); process.exit(0); }
 if (a[0] === 'install') {
   if (process.env.FAKE_NPM_FAIL) { process.stderr.write('npm ERR! network'); process.exit(1); }
@@ -58,6 +60,7 @@ try {
   check("the prefix's own claude.cmd (an account router) is untouched", fs.readFileSync(path.join(prefix, 'claude.cmd'), 'utf8') === shimText);
   check('no staging or old folder is left behind', !fs.existsSync(path.join(prefix, '.aiondx-staging')) && !fs.readdirSync(path.dirname(pkgDir)).some((n) => /\.old-/.test(n)), fs.readdirSync(path.dirname(pkgDir)).join(','));
   check('npm installed into the staging folder, never the prefix itself', /install -g --prefix .*\.aiondx-staging @anthropic-ai\/claude-code@2\.1\.296/.test(fs.readFileSync(npmLog, 'utf8')), fs.readFileSync(npmLog, 'utf8'));
+  check('no npm run asks for a newer npm', !/asks for a newer npm/.test(fs.readFileSync(npmLog, 'utf8')) && /^view /m.test(fs.readFileSync(npmLog, 'utf8')), fs.readFileSync(npmLog, 'utf8'));
   r = run({});
   check('a current install is left alone', r[0] && r[0].state === 'current', JSON.stringify(r));
   reset('2.1.280');

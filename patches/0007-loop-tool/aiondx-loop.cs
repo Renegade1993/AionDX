@@ -66,11 +66,12 @@ namespace AionDx
 {
     class ToolError : Exception { public ToolError(string m) : base(m) { } }
 
-    /** AionDX's API said no: what it said, without the route. */
+    /** AionDX's API said no: what it said, without the route, and its code. */
     sealed class ApiRefused : ToolError
     {
         public readonly string Detail;
-        public ApiRefused(string m, string detail) : base(m) { Detail = detail; }
+        public readonly string Code;
+        public ApiRefused(string m, string detail, string code = null) : base(m) { Detail = detail; Code = code; }
     }
 
     /** An MCP server's HTTP answer that was not a success: its status, body and WWW-Authenticate header. */
@@ -130,6 +131,8 @@ namespace AionDx
         static TextWriter Out;
         static Identity Ident;
 
+        static bool AsServer;   // started by an agent as its MCP server, not as a command in a shell
+
         static int Main(string[] args)
         {
             if (args.Length > 0 && args[0] == "--version") { Console.Out.WriteLine("aiondx-loop " + Version); return 0; }
@@ -141,6 +144,7 @@ namespace AionDx
             if (args.Length > 0 && args[0] == "shortcuts") return Shortcuts(args);
             if (args.Length > 0) return Cli(args);
 
+            AsServer = true;
             var input = new StreamReader(Console.OpenStandardInput(), new UTF8Encoding(false));
             Out = new StreamWriter(Console.OpenStandardOutput(), new UTF8Encoding(false)) { AutoFlush = true, NewLine = "\n" };
             ExitWithParent();
@@ -288,7 +292,7 @@ namespace AionDx
                         "word), and it keeps your cache warm while that costs less than one reload (up to about 50 minutes away); " +
                         "at the time it sends one nudge saying so, with resume_message or the continue message. It switches the " +
                         "Loop on; switching the Loop off clears it. until_stopped: true, only when the user asks for it, makes the " +
-                        "Loop run until the user stops it: no hold, no rest, and it never gives up. No agent can switch such a Loop off " +
+                        "Loop run until the user stops it: no hold, no rest, and it gives up only when the agent refuses two tries in a row for the same reason. No agent can switch such a Loop off " +
                         "or end that mode unless the user has asked for the Loop off, in their own words, in your chat in the last " +
                         "30 minutes; the user ends it with the Loop menu, the agent's Stop button, or by saying so. A team lead can " +
                         "pass member to change a teammate's Loop, or \"all\"." },
@@ -404,7 +408,7 @@ namespace AionDx
                         "nothing loads into a chat; an agent uses a server from it when the user asks, with mcp_tools and mcp_call. " +
                         "where: \"aionui\" changes the Settings > Tools list instead, where a server added stays OFF unless on is " +
                         "true, because every new chat gets the ON ones. action: add (then a connection check), update (its transport or " +
-                        "description), remove, test (connect and list its tools); enable and disable switch a server in the Settings > Tools list. " +
+                        "description), remove, test (connect and list its tools); enable and disable switch a server in the Settings > Tools list. In a chat that asks before it acts, only the user switches one on. " +
                         "update, remove and test find the name in either place. The user sees each change as a notice with your name and " +
                         "note. Servers built into AionDX are left alone." },
                     { "inputSchema", new Dictionary<string, object> {
@@ -730,6 +734,7 @@ namespace AionDx
             "  aiondx setup scan | apply --all ...   bring the other AI apps' setup into AionDX (aiondx setup help)\n" +
             "  aiondx github [status | repos | create NAME [--public]]   the user's GitHub, through git's own sign-in (aiondx github help)\n" +
             "  aiondx usage [--all]        Claude usage, plus Codex plan usage with --all\n" +
+            "                              (plain `aiondx usage` also works for an agent that works for a team on another PC)\n" +
             "  aiondx usage --codex [--account NAME]   local ChatGPT / Codex plan windows and resets (yours, or that ChatGPT account's)\n" +
             "  aiondx accounts [add | move --to NAME [--member NAME]]   the user's Claude and ChatGPT accounts: which are signed in, add one, move a chat to one\n" +
             "  aiondx usage alert --at 80  alert the team lead (or all, or you) the moment usage crosses 80% (see aiondx usage help)\n" +
@@ -768,7 +773,8 @@ namespace AionDx
             "Servers and their credentials go in the AionDX MCP file (aiondx mcp path), which no chat loads: use a server only when\n" +
             "the user asks, with tools and call, which connect for that one command and pass the credentials straight to the server.\n" +
             "--aionui adds to the Settings > Tools list instead, switched OFF unless --on, since every new chat gets the ON\n" +
-            "ones. The user sees each change with your name. --param values follow the tool's schema (numbers, true/false, JSON,\n" +
+            "ones. In a chat that asks before it acts, only the user switches one on, and only servers that are on and in this\n" +
+            "chat can be called. The user sees each change with your name. --param values follow the tool's schema (numbers, true/false, JSON,\n" +
             "a,b,c for a list). In Windows PowerShell 5.1 double quotes inside an argument are lost: use --param, or --json-file.";
 
         static int McpCli(string[] args, StreamWriter o)
@@ -1021,7 +1027,8 @@ namespace AionDx
             "                           Per team (a lead may use lead or all; any member may use self); a solo chat's alert is always for itself.\n" +
             "                           It goes off once per window. It is checked by the AionDX window, so it works while AionDX is open.\n" +
             "  aiondx usage alert --remove [--window 5h|week] [--notify ...]    take your alerts away (the user's own stay)\n" +
-            "  aiondx usage alerts      the alerts set for this team or chat";
+            "  aiondx usage alerts      the alerts set for this team or chat\n" +
+            "An agent that works for a team on another PC sees the account it runs on with plain aiondx usage; --all and alerts aren't for it.";
 
         static double Dbl(Dictionary<string, object> d, string k)
         {
@@ -1059,7 +1066,60 @@ namespace AionDx
                    (reset > 0 ? ", " + Until(reset) : "")) + (st == "rejected" && !over ? ". LIMIT REACHED" : st == "allowed_warning" && !over ? ". Close to the limit" : "") + ".";
         }
 
-        static string UsageRecordText(Dictionary<string, object> rec, string who)
+        /** An agent that works here for a team on another PC. AionCore names no chat for it, so it has no access to AionDX; its launcher
+         *  (patch 0002, claude-account-router.js) puts the usage of the account it runs on into a small file of its own. */
+        static bool Hosted()
+        {
+            if (Environment.GetEnvironmentVariable("AIONDX_HOSTED_MEMBER") != "1") return false;
+            return Needed.Any(k => string.IsNullOrEmpty(Environment.GetEnvironmentVariable(k)));
+        }
+        const string HostedOneAccount = "You work for a team on another PC, so you see only the usage of the account you run on: aiondx usage.";
+
+        /** One window of that file: numbers, a time and the known status words, nothing else. */
+        static Dictionary<string, object> HostedWindow(Dictionary<string, object> w)
+        {
+            var got = new Dictionary<string, object>();
+            double u = Plain(w, "u"), reset = Plain(w, "reset");
+            if (u >= 0 && u <= 100) got["u"] = u;
+            if (reset > 0 && reset < NowMs() / 1000 + 400L * 86400) got["reset"] = (long)reset;
+            string st = Str(w, "status");
+            if (st == "allowed" || st == "allowed_warning" || st == "rejected") got["status"] = st;
+            return got;
+        }
+        static double Plain(Dictionary<string, object> d, string k)
+        {
+            object v;
+            return d != null && d.TryGetValue(k, out v) && (v is int || v is long || v is decimal || v is double) ? Dbl(d, k) : double.NaN;
+        }
+
+        static string HostedUsageText()
+        {
+            string file = Environment.GetEnvironmentVariable("AIONDX_PLAN_USAGE_FILE");
+            if (string.IsNullOrEmpty(file))
+                return "There is no usage reading for you. A Claude agent that works for a team on another PC gets one when AionDX's own launcher " +
+                       "started it on a Claude plan and the usage meter is on. For a ChatGPT (Codex) agent: aiondx usage --codex.\n";
+            Dictionary<string, object> raw = null;
+            try
+            {
+                using (var f = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                {
+                    var buf = new byte[4097];
+                    int n = 0, got;
+                    while (n < buf.Length && (got = f.Read(buf, n, buf.Length - n)) > 0) n += got;
+                    if (n < buf.Length) raw = Json.DeserializeObject(new UTF8Encoding(false).GetString(buf, 0, n)) as Dictionary<string, object>;
+                }
+            }
+            catch (Exception) { raw = null; }
+            var rec = new Dictionary<string, object> { { "five_hour", HostedWindow(Sub(raw, "five_hour")) }, { "seven_day", HostedWindow(Sub(raw, "seven_day")) } };
+            double at = Plain(raw, "at");
+            if (at > 0 && at < NowMs() + 86400000.0) rec["at"] = (long)at;
+            if (Str(raw, "status") == "rejected") rec["status"] = "rejected";
+            if (double.IsNaN(Dbl(Sub(rec, "five_hour"), "u")) && double.IsNaN(Dbl(Sub(rec, "seven_day"), "u")))
+                return "No usage reading yet. It comes with your next answer from Claude, so run this again in a moment.\n";
+            return UsageRecordText(rec, "the account this agent runs on", true);
+        }
+
+        static string UsageRecordText(Dictionary<string, object> rec, string who, bool hosted = false)
         {
             var sb = new StringBuilder();
             long at = Long(rec, "at");
@@ -1074,7 +1134,8 @@ namespace AionDx
                 long r = Math.Max(five != null && Str(five, "status") == "rejected" ? Long(five, "reset") : 0, week != null && Str(week, "status") == "rejected" ? Long(week, "reset") : 0);
                 if (r == 0) r = Math.Max(Long(five, "reset"), Long(week, "reset"));
                 if (r * 1000 > NowMs())
-                    sb.Append("  This account cannot make requests until ").Append(Hhmm(r * 1000)).Append(" (").Append(Until(r)).Append("). Do not retry before then; tell the user.\n");
+                    sb.Append("  This account cannot make requests until ").Append(Hhmm(r * 1000)).Append(" (").Append(Until(r)).Append(hosted ? "). Do not retry before then; tell your team's lead.\n" : "). Do not retry before then; tell the user.\n");
+                if (hosted) return sb.ToString();
                 // AionDX 0.28.6 item 12: another Claude account can carry on in the meantime
                 sb.Append("  Another Claude account can carry on until then: aiondx accounts lists the user's accounts and moves this chat to one\n" +
                           "  (aiondx accounts move --to NAME, with the user's yes); with only one account, aiondx accounts add opens Add an agent for them.\n");
@@ -1141,6 +1202,11 @@ namespace AionDx
         /** usage_status and aiondx usage. */
         static string UsageText(bool all)
         {
+            if (Hosted())
+            {
+                if (all) throw new ToolError(HostedOneAccount);
+                return HostedUsageText();
+            }
             var ctx = LoadContext();
             string convKey = "aiondx.usage.conv." + ctx.Self.ConvId;
             var d = Api("GET", all ? "/api/settings/client" : "/api/settings/client?keys=" + Uri.EscapeDataString(convKey), null) as Dictionary<string, object>;
@@ -2386,7 +2452,7 @@ namespace AionDx
             {
                 foreach (var d in (Environment.GetEnvironmentVariable("PATH") ?? "").Split(';'))
                 {
-                    try { var f = Path.Combine(d.Trim('"'), "node.exe"); if (File.Exists(f)) { runtime = f; break; } } catch (Exception) { }
+                    try { var f = Path.Combine(d.Trim().Trim('"'), "node.exe"); if (InFull(d.Trim().Trim('"')) && File.Exists(f)) { runtime = f; break; } } catch (Exception) { }
                 }
             }
             if (runtime == null && script != "dxdocs.js") return null;
@@ -3106,7 +3172,7 @@ namespace AionDx
                 b.Append("\n  " + FedClean(Str(row, idKey) ?? "?", false) + "  " + FedClean(Str(row, "state") ?? "", false));
                 string[] fields = idKey == "msgId"
                     ? new[] { "kind", "peer", "nextTryAt", "expiresAt", "createdAt" }
-                    : new[] { "direction", "peer", "title", "deadline", "createdAt" };
+                    : new[] { "askFirstId", "direction", "peer", "title", "deadline", "createdAt" };
                 foreach (string key in fields)
                 {
                     object value;
@@ -3522,6 +3588,7 @@ namespace AionDx
             if (args.Length > 1 && (args[1] == "help" || args[1] == "--help" || args[1] == "-h")) { o.WriteLine(UsageHelp); return 0; }
             try
             {
+                if (args.Length > 1 && (args[1] == "alert" || args[1] == "alerts" || args[1] == "--all") && Hosted()) throw new ToolError(HostedOneAccount);
                 if (args.Length > 1 && (args[1] == "alert" || args[1] == "alerts"))
                 {
                     var a = new Dictionary<string, object> { { "action", args[1] == "alerts" ? "list" : "set" } };
@@ -4587,7 +4654,7 @@ namespace AionDx
                 try
                 {
                     string t = d.Trim().Trim('"');
-                    if (t.Length == 0 || string.Equals(Path.GetFullPath(t).TrimEnd('\\'), Path.GetFullPath(ownBin).TrimEnd('\\'), StringComparison.OrdinalIgnoreCase)) continue;
+                    if (!InFull(t) || string.Equals(Path.GetFullPath(t).TrimEnd('\\'), Path.GetFullPath(ownBin).TrimEnd('\\'), StringComparison.OrdinalIgnoreCase)) continue;
                     if (File.Exists(Path.Combine(t, "aiondx.exe"))) continue;
                     foreach (var n in new[] { "codex.exe", "codex.cmd" }) { string p = Path.Combine(t, n); if (File.Exists(p)) return p; }
                 }
@@ -4613,7 +4680,7 @@ namespace AionDx
             foreach (var d in dirs)
             {
                 string dir = d.Trim().Trim('"');
-                if (dir.Length == 0) continue;
+                if (!InFull(dir)) continue;
                 try
                 {
                     string pkg = Path.Combine(dir, "node_modules", "@anthropic-ai", "claude-code", "bin", "claude.exe");
@@ -4643,7 +4710,7 @@ namespace AionDx
             foreach (var d in dirs)
             {
                 string dir = d.Trim().Trim('"');
-                if (dir.Length == 0) continue;
+                if (!InFull(dir)) continue;
                 try
                 {
                     if (SameDir(dir, ownBin)) continue;
@@ -6402,6 +6469,12 @@ namespace AionDx
             catch (Exception e) { Log("mcp log not written: " + OneLine(e.Message)); return false; }
         }
 
+        /** Flips one server of the Settings > Tools list. In a chat that asks before it acts, only the user switches one on: the core says so. */
+        static Dictionary<string, object> McpToggle(Dictionary<string, object> s)
+        {
+            return Api("POST", "/api/mcp/servers/" + Uri.EscapeDataString(Str(s, "id")) + "/toggle", null) as Dictionary<string, object> ?? s;
+        }
+
         static string McpSet(Dictionary<string, object> a)
         {
             string action = (Str(a, "action") ?? "").Trim().ToLowerInvariant();
@@ -6428,14 +6501,21 @@ namespace AionDx
                 transport.Remove("cwd");
                 var body = new Dictionary<string, object> { { "name", name }, { "transport", transport } };
                 if (!string.IsNullOrEmpty(Str(a, "description"))) body["description"] = Str(a, "description");
-                s = Api("POST", "/api/mcp/servers", Json.Serialize(body)) as Dictionary<string, object>;
+                // Refused here, nothing has been saved: the core's own sentence, and no word of a server that was added.
+                try { s = Api("POST", "/api/mcp/servers", Json.Serialize(body)) as Dictionary<string, object>; }
+                catch (ApiRefused e) { if (e.Code != "HUMAN_ONLY_ROUTE") throw; throw new ToolError(e.Detail); }
                 if (s == null) throw new ToolError("AionDX did not return the new server.");
                 // Create leaves a server OFF. It stays OFF unless asked (the user, September 26th: no chat gets his MCP servers
                 // unless he says so), since every new chat gets the ON ones; mcp_call reaches it either way.
-                bool on = Bool(a, "on") == true;
-                if (on && Bool(s, "enabled") != true) s = Api("POST", "/api/mcp/servers/" + Uri.EscapeDataString(Str(s, "id")) + "/toggle", null) as Dictionary<string, object> ?? s;
-                sb.Append("Added ").Append(name).Append(on ? " to the Settings > Tools list and switched it on: new chats get it."
-                                                          : " to the Settings > Tools list, switched OFF: no chat gets it, and mcp_call reaches it when the user asks.");
+                bool on = Bool(a, "on") == true, refused = false;
+                if (on && Bool(s, "enabled") != true)
+                {
+                    try { s = McpToggle(s); }
+                    catch (ApiRefused e) { if (e.Code != "HUMAN_ONLY_ROUTE") throw; refused = true; }
+                }
+                if (refused) sb.Append("Added, but switched off: in a chat that asks before it acts, only the user can switch it on, in Settings > Tools.");
+                else sb.Append("Added ").Append(name).Append(on ? " to the Settings > Tools list and switched it on: new chats get it."
+                                                          : " to the Settings > Tools list, switched OFF: no chat gets it. mcp_call reaches it when the user asks; from a chat that asks before it acts, only once the user has switched it on and the chat has it.");
                 if (Bool(a, "test") != false) sb.Append(' ').Append(McpTest(s));
             }
             else
@@ -6460,7 +6540,11 @@ namespace AionDx
                 {
                     bool want = action == "enable";
                     // Toggle flips; it is sent only when the state differs, so asking twice is safe.
-                    if ((Bool(s, "enabled") == true) != want) s = Api("POST", "/api/mcp/servers/" + Uri.EscapeDataString(id) + "/toggle", null) as Dictionary<string, object> ?? s;
+                    if ((Bool(s, "enabled") == true) != want) 
+                    {
+                        try { s = McpToggle(s); }
+                        catch (ApiRefused e) { if (e.Code != "HUMAN_ONLY_ROUTE") throw; throw new ToolError(e.Detail); }
+                    }
                     sb.Append(name).Append(" is ").Append(want ? "ON: new chats get it." : "OFF: new chats do not get it; chats that already have it keep it.");
                 }
                 else if (action == "remove")
@@ -7506,7 +7590,17 @@ namespace AionDx
                 Path.Combine(pf, "AionUi", "resources", "bundled-aioncore", "win32-x64", "managed-resources", "node") };
         }
 
-        /** The program a command names, found the way a shell would: a path as given, else each PATH folder with each PATHEXT ending. */
+        /** A PATH folder counts only when it is given in full: an empty entry, "." or "tools" would mean the folder this was started in. */
+        static bool InFull(string dir)
+        {
+            return dir.StartsWith(@"\\") || (dir.Length > 2 && char.IsLetter(dir[0]) && dir[1] == ':' && (dir[2] == '\\' || dir[2] == '/'));
+        }
+        /** A PATH with only the folders given in full, for a program that cmd.exe looks up itself. */
+        static string FullPath(string path)
+        {
+            return string.Join(";", (path ?? "").Split(';').Select(x => x.Trim().Trim('"')).Where(InFull));
+        }
+        /** The program a command names, found the way a shell would: a path as given, else each PATH folder given in full with each PATHEXT ending. */
         static string FindCommand(string cmd, Dictionary<string, string> env, string cwd)
         {
             cmd = cmd.Trim().Trim('"');
@@ -7519,7 +7613,7 @@ namespace AionDx
             if (cmd.IndexOfAny(new[] { '\\', '/' }) >= 0) dirs.Add(Path.IsPathRooted(cmd) ? "" : (string.IsNullOrWhiteSpace(cwd) ? Environment.CurrentDirectory : cwd));
             else
             {
-                dirs.AddRange(((env.TryGetValue("PATH", out v) ? v : null) ?? "").Split(';').Select(x => x.Trim().Trim('"')).Where(x => x.Length > 0));
+                dirs.AddRange(((env.TryGetValue("PATH", out v) ? v : null) ?? "").Split(';').Select(x => x.Trim().Trim('"')).Where(InFull));
                 if (IsNodeTool(cmd)) dirs.AddRange(NodeDirs());
             }
             foreach (var dir in dirs)
@@ -7538,6 +7632,7 @@ namespace AionDx
             static readonly HashSet<string> Withheld = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY" };
             readonly McpDef def;
             readonly int waitMs;
+            bool quiet;   // started in AionDX's own folder
             int seq;
             string transport, protocol, sessionId, postUrl;
             public Dictionary<string, object> Init = new Dictionary<string, object>();
@@ -7674,7 +7769,8 @@ namespace AionDx
             {
                 string code = "";
                 try { if (proc != null && proc.WaitForExit(500)) code = " with exit code " + proc.ExitCode; } catch (Exception) { }
-                return def.Name + (transport == "stdio" ? " stopped" + code : " closed its event stream") + " before answering " + what + "." + Tail();
+                return def.Name + (transport == "stdio" ? " stopped" + code : " closed its event stream") + " before answering " + what + "." + Tail()
+                    + (quiet ? " It started in a folder of AionDX's own, as npx and npm do without a \"cwd\". If it needs files or scripts of a project, set its \"cwd\" to that folder." : "");
             }
 
             string Tail()
@@ -7699,6 +7795,71 @@ namespace AionDx
                 }
                 foreach (var kv in def.Env) env[kv.Key] = kv.Value;
                 return env;
+            }
+
+            /** A folder of AionDX's own to start npx and npm in. Its empty package.json makes it the folder npm takes as the project, whatever lies above it. */
+            static string QuietFolder()
+            {
+                string dir = Path.Combine(DxDataDir(), "aiondx-mcp-start");
+                Directory.CreateDirectory(dir);
+                string own = Path.Combine(dir, "package.json");
+                try { if (!File.Exists(own)) File.WriteAllText(own, "{}"); } catch (IOException) { } catch (UnauthorizedAccessException) { }   // another start is just writing it, or it can't be written: npx starts all the same
+                return dir;
+            }
+
+            /** The program that "cmd /c ..." runs first: "npx" for cmd /c npx -y thing. Settings before it (set A=1&& ...) are passed over. Null when it can't be told. */
+            static string CmdRuns(string cmd, IEnumerable<string> args, Dictionary<string, string> env)
+            {
+                if (!string.Equals(Path.GetFileNameWithoutExtension(cmd.Trim().Trim('"')), "cmd", StringComparison.OrdinalIgnoreCase)) return null;
+                var m = Regex.Match(string.Join(" ", args), @"^\s*(?:/(?:[sqdau]|[tefv]:\w+)\s*)*/[ckr](?<line>.*)$", RegexOptions.IgnoreCase | RegexOptions.Singleline);
+                if (!m.Success) return null;
+                string line = Regex.Replace(m.Groups["line"].Value, @"^[\s""@(]*(?:(?:set|chcp)\s(?:[^&|<>]|[<>]&?)*&+[\s""@(]*)*(?:call\s+)?", "", RegexOptions.IgnoreCase);
+                line = Regex.Replace(line, "%([^%\\s]+)%", x => { string v; return env.TryGetValue(x.Groups[1].Value, out v) ? v : x.Value; });
+                // a full path may hold spaces: it ends at its program's ending, or at npx, npm or node
+                m = Regex.Match(line, @"^""?(?<p>(?:[a-z]:[\\/]|\\\\)[^""&|<>:]*?(?:\.(?:cmd|bat|exe|com)|[\\/](?:npx|npm|node))|[^\s""&|<>()]+)(?=[\s""&|<>()]|$)", RegexOptions.IgnoreCase);
+                return m.Success ? m.Groups["p"].Value : null;
+            }
+
+            static bool IsNpx(string cmd)
+            {
+                return cmd != null && IsNodeTool(cmd) && !string.Equals(Path.GetFileNameWithoutExtension(cmd.Trim().Trim('"')), "node", StringComparison.OrdinalIgnoreCase);
+            }
+
+            /** Whether npx or npm runs by its name anywhere in a "cmd /c" line: after another command, or in a spelling CmdRuns doesn't read. */
+            static bool CmdNamesNpx(string cmd, IEnumerable<string> args)
+            {
+                return string.Equals(Path.GetFileNameWithoutExtension(cmd.Trim().Trim('"')), "cmd", StringComparison.OrdinalIgnoreCase)
+                    && Regex.IsMatch(string.Join(" ", args), @"(?:(?:^|\s)/[ckr]|[&|(])[\s""@(^,;=]*(?:call\s+)?np[mx](?![\w-])", RegexOptions.IgnoreCase);
+            }
+
+            static readonly HashSet<string> CmdOwn = new HashSet<string>(("assoc break call cd chcp chdir cls color copy date del dir echo endlocal erase exit for ftype goto if md mkdir mklink move path pause popd prompt pushd rd rem ren rename rmdir set setlocal shift start time title type ver verify vol").Split(' '), StringComparer.OrdinalIgnoreCase);
+
+            static bool OwnScript(string inner, Dictionary<string, string> env, string startsIn, string search)
+            {
+                if (inner == null || CmdOwn.Contains(inner) || IsNodeTool(inner)) return false;
+                string f = FindCommand(inner.IndexOfAny(new[] { '\\', '/' }) < 0 ? ".\\" + inner : inner, env, startsIn);
+                return f != null && InFolder(f, startsIn, search);
+            }
+
+            /** npx and npm started as node <full path>\npx-cli.js. */
+            static bool IsNpxScript(string cmd, IEnumerable<string> args)
+            {
+                string first = args.FirstOrDefault(x => !x.StartsWith("-"));
+                return first != null && string.Equals(Path.GetFileNameWithoutExtension(cmd.Trim().Trim('"')), "node", StringComparison.OrdinalIgnoreCase)
+                    && Regex.IsMatch(first, @"^(?:[a-z]:[\\/]|\\\\).*[\\/]np[mx]-cli\.js$", RegexOptions.IgnoreCase);
+            }
+
+            /** Whether a program is the user's own in the folder the server starts in, or below it. One in a folder of the PATH is an installed one. */
+            static bool InFolder(string file, string folder, string path)
+            {
+                try
+                {
+                    string own = Path.GetDirectoryName(Path.GetFullPath(file));
+                    foreach (string d in FullPath(path).Split(';'))
+                        try { if (d.Length > 0 && string.Equals(Path.GetFullPath(d).TrimEnd('\\'), own.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase)) return false; } catch (Exception) { }
+                    return Path.GetFullPath(file).StartsWith(Path.GetFullPath(folder).TrimEnd('\\') + "\\", StringComparison.OrdinalIgnoreCase);
+                }
+                catch (Exception) { return false; }
             }
 
             void Start()
@@ -7734,6 +7895,22 @@ namespace AionDx
                 psi.StandardOutputEncoding = new UTF8Encoding(false);
                 psi.StandardErrorEncoding = new UTF8Encoding(false);
                 if (!string.IsNullOrWhiteSpace(def.Cwd)) psi.WorkingDirectory = def.Cwd;
+                string inner = CmdRuns(def.Command, def.Args, env);   // cmd /c npx ... is npx too
+                bool innerNamed = inner != null && inner.IndexOfAny(new[] { '\\', '/' }) < 0, innerFull = inner != null && InFull(inner), script = IsNpxScript(def.Command, def.Args);
+                quiet = string.IsNullOrWhiteSpace(def.Cwd) && (IsNpx(def.Command) || script || ((innerNamed || innerFull) && IsNpx(inner)));
+                if (quiet) psi.WorkingDirectory = QuietFolder();   // so npx and npm use the user's own settings
+                // What cmd.exe looks up by name comes from the PATH: for a batch file from elsewhere, as npm installs them, and for "cmd /c" with a
+                // program that is on the PATH. The user's own scripts in the folder the server starts in stay as they are.
+                bool named = def.Command.IndexOfAny(new[] { '\\', '/' }) < 0;
+                string startsIn = string.IsNullOrWhiteSpace(def.Cwd) ? Environment.CurrentDirectory : def.Cwd, search;
+                env.TryGetValue("PATH", out search);
+                bool fromPath = ext == ".cmd" || ext == ".bat" ? named || !InFolder(exe, startsIn, search)
+                    : script || (CmdNamesNpx(def.Command, def.Args) && !OwnScript(inner, env, startsIn, search)) || (innerNamed && (IsNodeTool(inner) || FindCommand(inner, env, null) != null)) || (innerFull && !InFolder(inner, startsIn, search));
+                if (fromPath)
+                {
+                    env["PATH"] = FullPath(search);
+                    env["NoDefaultCurrentDirectoryInExePath"] = "1";
+                }
                 psi.EnvironmentVariables.Clear();
                 foreach (var kv in env) psi.EnvironmentVariables[kv.Key] = kv.Value;
                 Native.KillChildrenWithMe();
@@ -7959,6 +8136,21 @@ namespace AionDx
             }
         }
 
+        /** Words of an agent for a status text, to stand in quotation marks: on one line, without what can't be seen, and without a mark that would end them. */
+        static string Told(string s)
+        {
+            var sb = new StringBuilder();
+            foreach (char c in s ?? "")
+            {
+                var kind = char.GetUnicodeCategory(c);
+                bool hidden = char.IsWhiteSpace(c) || kind == System.Globalization.UnicodeCategory.Control || kind == System.Globalization.UnicodeCategory.Format ||
+                    kind == System.Globalization.UnicodeCategory.LineSeparator || kind == System.Globalization.UnicodeCategory.ParagraphSeparator;
+                if (!hidden) sb.Append(c == '"' ? '\'' : c);
+                else if (sb.Length > 0 && sb[sb.Length - 1] != ' ') sb.Append(' ');
+            }
+            return OneLine(sb.ToString().Trim());
+        }
+
         static void Describe(StringBuilder sb, Ctx ctx, Target t, Dictionary<string, object> prefs)
         {
             var rec = prefs.ContainsKey(t.Key) ? prefs[t.Key] as Dictionary<string, object> : null;
@@ -7985,7 +8177,7 @@ namespace AionDx
                 var who = by == "agent" ? (Str(rec, "who") ?? "an agent") : by == "loop" ? "the Loop itself" : "the user";
                 var noteText = Str(rec, "note");
                 sb.Append("  Last change: by ").Append(who).Append(" at ").Append(Hhmm(Long(rec, "at")));
-                if (!string.IsNullOrEmpty(noteText)) sb.Append(" (").Append(noteText).Append(")");
+                if (!string.IsNullOrEmpty(noteText)) sb.Append(" (\"").Append(Told(noteText)).Append("\")");
                 sb.Append(".\n");
             }
             if (st != null)
@@ -7994,7 +8186,7 @@ namespace AionDx
                 var offReason = Str(st, "offReason");
                 long fires = Long(st, "fires"), lastFired = Long(st, "lastFired");
                 if (on && !string.IsNullOrEmpty(why)) sb.Append("  Now: ").Append(why).Append('\n');
-                if (!on && !string.IsNullOrEmpty(offReason) && offReason != "turned off") sb.Append("  Switched off: ").Append(offReason).Append(".\n");
+                if (!on && !string.IsNullOrEmpty(offReason) && offReason != "turned off") sb.Append("  Switched off: \"").Append(Told(offReason)).Append("\".\n");
                 if (fires > 0) sb.Append("  Nudges since it was last switched on: ").Append(fires)
                                  .Append(lastFired > 0 ? ", the last at " + Hhmm(lastFired) : "").Append(".\n");
                 // The prompt cache (build 2026-09-25.4 and later): 5 minutes from the agent's last message.
@@ -8176,15 +8368,16 @@ namespace AionDx
             }
             if (r.Item1 < 200 || r.Item1 >= 300)
             {
-                string detail = r.Item2;
+                string detail = r.Item2, code = null;
                 try
                 {
                     var j = Json.DeserializeObject(r.Item2) as Dictionary<string, object>;
+                    code = j != null ? Str(j, "code") : null;
                     var err = j != null ? (Str(j, "message") ?? Str(j, "error") ?? (j.ContainsKey("error") ? Json.Serialize(j["error"]) : null)) : null;
                     if (err != null) detail = err;
                 }
                 catch (Exception) { }
-                throw new ApiRefused("AionDX's API answered " + r.Item1 + " to " + method + " " + path.Split('?')[0] + ": " + OneLine(detail), OneLine(detail));
+                throw new ApiRefused("AionDX's API answered " + r.Item1 + " to " + method + " " + path.Split('?')[0] + ": " + OneLine(detail), OneLine(detail), code);
             }
             object parsed;
             try { parsed = Json.DeserializeObject(r.Item2); }
@@ -8242,11 +8435,18 @@ namespace AionDx
             foreach (var k in Needed) own[k] = Environment.GetEnvironmentVariable(k);
             // AIONDX_LOOP_NO_ANCESTORS=1 is for the tests: run inside an AionUi chat, the walk would
             // otherwise reach that chat's real agent and its real API.
-            var found = FromEnv(own, "own environment") ??
+            var found = FromEnv(own, "own environment");
+            if (found == null && Hosted())
+                throw new ToolError("You work for a team on another PC and have no access to AionDX here, so this command doesn't work for you. " +
+                                    "Only aiondx usage does: it shows the usage of the account you run on.");
+            found = found ??
                         (Environment.GetEnvironmentVariable("AIONDX_LOOP_NO_ANCESTORS") == "1" ? null : FromAncestors());
             if (found == null)
-                throw new ToolError("The Loop tool cannot tell which AionDX chat it belongs to: neither its own environment nor its " +
-                                    "parent processes carry AIONDX_CONVERSATION_ID. It works in chats that AionDX starts.");
+                throw new ToolError(AsServer
+                    ? "This tool can't find its chat here. Use the aiondx commands in the shell instead: aiondx loop status and aiondx loop set " +
+                      "do the same as loop_status and loop_set, and aiondx help lists the others."
+                    : "This command can't tell which AionDX chat it belongs to: neither its own environment nor its parent processes carry " +
+                      "AIONDX_CONVERSATION_ID. Run it in the shell of a chat in AionDX.");
             Ident = found;
             return found;
         }

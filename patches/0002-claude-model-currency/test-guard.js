@@ -1,4 +1,5 @@
 'use strict';
+require('../../tools/test-user.js');   // a made-up user: nothing real is found
 // test-guard.js - the launcher starts a chat in a mode that asks before acting through aiondx-guard.exe (Windows' RedirectionGuard on), and
 // a yolo chat (bypassPermissions, or --dangerously-skip-permissions) without it (November 16th, 2026). A stand-in Claude (a hard link to
 // node named claude.exe) reports whether the guard started it (AIONDX_GUARDED=1). The helper is compiled from aiondx-guard.cs.

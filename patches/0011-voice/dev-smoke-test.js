@@ -70,6 +70,7 @@ async function pageTarget() {
     const centerOf = (sel) => js(`(() => { const e = document.querySelector(${JSON.stringify(sel)}); if (!e) return null;
       const r = e.getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; })()`);
     const humanClick = async (sel) => {
+      await js(`(() => { const e = document.querySelector(${JSON.stringify(sel)}); if (e) e.scrollIntoView({ block: "center" }); return 0; })()`);   // the settings panel lies below the fold
       const p = await centerOf(sel);
       if (!p) throw new Error(`nothing to click at ${sel}`);
       await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: p.x, y: p.y });
@@ -204,6 +205,7 @@ async function pageTarget() {
     // Focus it first, the way a real user would: refreshVoicePanel only skips overwriting the box
     // while it holds focus (the same guard patch 0001's own colour inputs use).
     await humanClick('#aiondx-voice-apikey');
+    check('the click puts the cursor into the key field', await js(`document.activeElement.id`) === 'aiondx-voice-apikey');
     await js(`(() => { const el = document.querySelector('#aiondx-voice-apikey');
       const d = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value'); d.set.call(el, 'sk-test-123');
       el.dispatchEvent(new Event('input', { bubbles: true })); return 0; })()`);

@@ -1,4 +1,5 @@
 'use strict';
+require('../../tools/test-user.js');   // a made-up user: nothing real is found
 // test-old-claude.js - a file named with @ in a message is not read by a Claude Code that doesn't know CLAUDE_CODE_DISABLE_FILE_MENTIONS
 // (older than 2.1.299): the stream proxy changes the @ signs for it, and without the proxy it starts with no attachments at all. A newer
 // Claude gets every byte as it was, except another person's message: it would tell the agent to read the files named there. A made-up folder and a stand-in Claude (a hard link to node, whose version comes from the launcher's

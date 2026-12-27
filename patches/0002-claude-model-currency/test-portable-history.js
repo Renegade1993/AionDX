@@ -1,4 +1,5 @@
 'use strict';
+require('../../tools/test-user.js');   // a made-up user: nothing real is found
 // test-portable-history.js - the Claude launcher keeps each chat's Claude history on an AionDX drive (R-102, 2026-11-12). A made-up data folder
 // marked portable, a made-up chats database, and a stand-in Claude (a Node script) that writes a session file where Claude Code would. Nothing of
 // this PC's own data is read or written.

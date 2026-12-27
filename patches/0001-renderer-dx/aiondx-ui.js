@@ -256,7 +256,7 @@
     '"Delivery retry limit reached" notice; those can be stale.';
 
   // Shared with agents; see the header.
-  var BUILD = '2026-12-25.3';
+  var BUILD = '2026-12-25.10';
   var PAGE_LOADED_AT = /[?&]dxopen=0(&|$)/.test(String(location.search || '')) ? 0 : Date.now();   // (the test harness passes dxopen=0) 2026-10-31: nothing the Loop does starts within a minute of the page opening, and a resume time that passed before it opened is dropped
   var SHARED_PREFIX = 'aiondx.loop.';
   var STATUS_PREFIX = 'aiondx.loopstatus.';
@@ -306,7 +306,7 @@
    *  reach an agent that was already cold (someone asked for it). */
   function freshOn(s, at) {
     s.lastFired = 0; s.lastFiredText = ''; s.stalls = 0; s.fires = 0; s.offReason = '';
-    s.nudgeLevel = 0; s.shortSince = 0; s.nextNudgeAt = 0; s.restingSince = 0; s.restKind = ''; s.onAt = at;
+    s.nudgeLevel = 0; s.shortSince = 0; s.nextNudgeAt = 0; s.restingSince = 0; s.restKind = ''; s.onAt = at; s.triedAt = 0;
   }
   /** forever: on until the user stops it (a request of 2026-09-26). No hold, no rest, no giving up. */
   function setOn(t, on, why, byUser, forever) {
@@ -513,7 +513,45 @@
     if (typeof c === 'string') { try { c = JSON.parse(c); } catch (e) { return null; } }
     if (!c || !(c.type === 'error' || c.error)) return null;
     var e = c.error || {};
-    return { text: [c.content, c.details, c.detail, e.message, e.detail, e.code].filter(Boolean).join(' '), at: m.created_at || 0 };
+    var text = [c.content, c.details, c.detail, e.message, e.detail, e.code].filter(Boolean).join(' ');
+    // AionCore's mark for a request that can't work however often it is sent: something has to be changed first
+    var refused = (e.code || c.code) === 'USER_AGENT_INVALID_REQUEST' && (e.retryable === undefined ? c.retryable : e.retryable) === false;
+    var says = String(e.message || c.content || text);
+    // for a request the agent itself turned down, AionCore's sentence names no reason: the agent's own words are the detail
+    if (typeof e.detail === 'string' && e.detail.trim() && /^The selected Agent reported an invalid protocol request/.test(says)) says = e.detail.trim();
+    return { text: text, at: m.created_at || 0, refused: refused ? says : '' };
+  }
+  /** Mail from a teammate, another PC or the team itself: it stands on the agent's side, and is no turn of the agent. */
+  function isMail(m) {
+    var c = m.content;
+    if (typeof c === 'string') { try { c = JSON.parse(c); } catch (e) { return false; } }
+    return !!c && c.teammate_message === true;
+  }
+  /** Why the agent refused, when it did so before the Loop's last try (`tried`) and again after it, for the same reason and with no turn
+   *  in between, all since `since`; '' otherwise. One message can leave several refusals: a team hands it over up to three times. */
+  function refusedAgain(msgs, since, tried) {
+    var last = null;
+    for (var i = msgs.length - 1; i >= 0; i--) {
+      var m = msgs[i];
+      if (m.position === 'right') continue;
+      // the core stores an error of the turn on the left, and one from before it (the agent couldn't be started) in the middle
+      var tip = errorTip(m);
+      if (!tip) { if (m.type === 'tips' || m.position !== 'left' || isMail(m)) continue; return ''; }
+      if (!tip.refused || tip.at <= since || (last && last.refused !== tip.refused)) return '';
+      if (tip.at <= tried) return last ? tip.refused : '';
+      last = tip;
+    }
+    return '';
+  }
+  /** Refused again: another try would end the same way, so the Loop goes off and says why (true). */
+  function offWhenRefused(t, s, msgs) {
+    var reason = s.on ? refusedAgain(msgs, s.onAt || 0, s.triedAt || 0) : '';
+    if (!reason) return false;
+    // the agent's own words, on one line: loop_status hands them to other agents, where a line of its own would read as one of the tool's
+    reason = reason.replace(/[\s\p{C}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}]+/gu, ' ').trim() || 'it gave none';
+    if (reason.length > 300) reason = reason.slice(0, 299) + '\u2026';
+    setOn(t, false, 'the agent refused two tries in a row for the same reason: ' + reason.replace(/[.\s]+$/, ''));
+    return true;
   }
   /** The newest agent error, unless a real reply came after it. */
   function lastError(msgs) {
@@ -624,9 +662,10 @@
     if (!r.ok) return { err: r.status };
     return { data: unwrap(await r.json()) };
   }
-  async function postJson(url, body) {
+  /** `kept`: the caller keeps the text itself (sendKept) and says what became of it */
+  async function postJson(url, body, kept) {
     return fetch(apiUrl(url), {
-      method: 'POST', credentials: 'include',
+      method: 'POST', credentials: 'include', __dxOwn: true, __dxKept: !!kept,
       headers: { 'Content-Type': 'application/json', 'x-csrf-token': csrf() },
       body: JSON.stringify(body)
     });
@@ -2042,14 +2081,15 @@
   /** Dates ahead of this PC's clock, saved while the clock was wrong or by an earlier version: they count as now, once and for all.
    *  Otherwise everything honest that comes later is older than them until that day. */
   function soundDates(t, s) {
-    var now = Date.now(), was = [s.sharedAt, s.compactAt, s.compactSentAt].join();
+    var now = Date.now(), was = [s.sharedAt, s.compactAt, s.compactSentAt, s.onAt].join();
+    if (Number(s.onAt) > now) s.onAt = now;
     if (Number(s.sharedAt) > now) { s.sharedAhead = Math.max(Number(s.sharedAhead) || 0, s.sharedAt); s.sharedAt = 0; }
     if (Number(s.compactAt) > now || Number(s.compactSentAt) > now) {
       var waits = compactPending(s);
       if (Number(s.compactAt) > now) { s.compactAsked = Math.max(Number(s.compactAsked) || 0, s.compactAt); s.compactAt = now; }
       s.compactSentAt = waits ? Math.min(Number(s.compactSentAt) || 0, now - 1) : s.compactAt || 0;
     }
-    if (was !== [s.sharedAt, s.compactAt, s.compactSentAt].join()) save(t, s);
+    if (was !== [s.sharedAt, s.compactAt, s.compactSentAt, s.onAt].join()) save(t, s);
   }
   /** A newer record from the store (an agent's Loop tool, or this app in another window) wins over
    *  what this window holds. Newer by the record's timestamp: both sides stamp with this machine's
@@ -2084,6 +2124,8 @@
       if (s.on) freshOn(s, at);
       else if (rec.by === 'agent') s.offReason = 'by ' + (rec.who || 'an agent') + (rec.note ? ' (' + rec.note + ')' : '');
       else s.offReason = rec.note || 'turned off';
+    } else if (s.on && Number(rec.onAt) > (s.onAt || 0)) {
+      s.onAt = Math.min(Number(rec.onAt), Date.now());   // switched off and on again in another window, while this one slept
     }
     if (typeof rec.forever === 'boolean') {
       // Newly until-stopped: whatever rest it was in is over.
@@ -2126,7 +2168,7 @@
     var k = sharedKey(t);
     var cur = shared[k] || {};
     var at = Math.max(Date.now(), (Number(cur.at) || 0) + 1, (s.sharedAt || 0) + 1);
-    var rec = { v: 1, on: !!s.on, forever: !!(s.on && s.forever), foreverAt: s.on && s.forever ? s.foreverAt || 0 : 0, msg: s.msg, compactAt: s.compactAt || 0, holdMin: holdMinutes(s), rev: (Number(cur.rev) || 0) + 1,
+    var rec = { v: 1, on: !!s.on, onAt: s.on ? s.onAt || 0 : 0, forever: !!(s.on && s.forever), foreverAt: s.on && s.forever ? s.foreverAt || 0 : 0, msg: s.msg, compactAt: s.compactAt || 0, holdMin: holdMinutes(s), rev: (Number(cur.rev) || 0) + 1,
       wakeAt: s.on ? s.wakeAt || 0 : 0, wakeMsg: s.wakeMsg || '', wakeBy: s.wakeBy || '', wakeSelf: !!s.wakeSelf,
       by: by, who: by === 'user' ? 'the user' : 'the Loop', 'for': '', at: at, note: note || '' };
     if (at > Date.now()) s.sharedAhead = Math.max(Number(s.sharedAhead) || 0, at);
@@ -4091,6 +4133,7 @@
     }
     // Solo chats show your messages in their history, including ones sent from another window.
     if (historyInterrupt && stopInHistory(t, s, msgs)) return;
+    if (offWhenRefused(t, s, msgs)) return;
     if (Date.now() - (s.lastFired || 0) < MIN_FIRE_GAP_MS) return;
     if (hasDraft(t)) { why(t, s, 'Holding: you have an unsent draft in this box.'); return; }
     // Opening AionDX never starts an agent (2026-10-31): no nudge in the first minute, and a resume time that passed while
@@ -4230,8 +4273,16 @@
     // A team's agent logged the 07:00 nudge as the owner's instruction while the owner was asleep, and its
     // lead switched the Loop off over it. Resume notes already carry "[Loop]".
     var plainContinue = !wakeDue && !limitResume && !holding;
+    var idleNote = '';
+    if (plainContinue) {
+      idleNote = await idleTeamNote(t);
+      s = state(t);   // it took a moment: the Loop may have been switched off, or its message changed, meanwhile
+      if (!s.on || isDead(convId)) return;
+    }
     var text = LOOP_TAG + (wakeDue ? resumeText(s, wake) : limitResume ? limitResumeText(s) : holding ? holdingText(s, wake) : s.msg) +
-      (plainContinue && opt('loop.skillsLine') !== false ? SKILLS_LINE : '') + (plainContinue ? await idleTeamNote(t) : '') + usageNote(convId);
+      (plainContinue && opt('loop.skillsLine') !== false ? SKILLS_LINE : '') + idleNote + usageNote(convId);
+    s.triedAt = Date.now();   // before it goes out: a refusal can be stored before the answer is here
+    save(t, s);
     var fr = await send(text);
     if (fr.status === 401 || fr.status === 403 || fr.status === 404) { setOn(t, false, 'send failed (' + fr.status + ')'); return; }
     if (!fr.ok) return; // transient; the next tick retries
@@ -4449,6 +4500,7 @@
       n = RETRY_MAX - 1;   // until the user stops it: it keeps trying, at the longest wait
     }
     var msgs = await getMessages(convId, 20);
+    if (msgs && offWhenRefused(t, s, msgs)) return;
     var err = msgs ? lastError(msgs) : null;
     if (msgs) noteStatedLimit(convId, msgs);
     if (waitOutLimit(t, s, convId, '')) return;
@@ -4483,6 +4535,8 @@
     }
     markTeamSend(lane, now);
     var text = (work.role === 'lead' ? RESUME_NOTE_LEAD : RESUME_NOTE_MEMBER) + '\n\n' + s.msg;
+    s.triedAt = Date.now();
+    save(t, s);
     var r = await postJson('/api/teams/' + t.teamId + '/agents/' + encodeURIComponent(t.slotId) + '/messages', { content: text });
     if (r.status === 401 || r.status === 403 || r.status === 404) { setOn(t, false, 'resume failed (' + r.status + ')'); return; }
     if (!r.ok) return;
@@ -9606,9 +9660,8 @@
     return d && d.outcome ? d.outcome : '';
   }
   /** Without the steer route the message goes the way AionUi would have sent it. */
-  function sendAsUsual(t, text) {
-    return postJson(isLeadRole(t.role) ? '/api/teams/' + t.teamId + '/messages' : '/api/teams/' + t.teamId + '/agents/' + encodeURIComponent(t.slotId) + '/messages', { content: text });
-  }
+  function usualRoute(t) { return isLeadRole(t.role) ? '/api/teams/' + t.teamId + '/messages' : '/api/teams/' + t.teamId + '/agents/' + encodeURIComponent(t.slotId) + '/messages'; }
+  function sendAsUsual(t, text) { return postJson(usualRoute(t), { content: text }); }
 
   /** The tick box was on when you sent: the message goes ahead of the member's queue, and into its running turn if it can take it. */
   function maybeRespondNow(ev, node) {
@@ -9775,9 +9828,11 @@
   }
   /** The message is out of Claude's queue: stop the running step, wait for the turn to end (10 seconds at most), send it again. */
   async function answerNowSend(t, convId, text) {
-    var g = await getJson('/api/conversations/' + convId);
-    var turn = g.data && g.data.runtime && convBusy(g.data) ? g.data.runtime.turn_id : null;
-    if (turn) {
+    var turn = null;
+    if (!(await sendKept(t.kind === 'team' ? usualRoute(t) : '/api/conversations/' + convId + '/messages', text, async function () {
+      var g = await getJson('/api/conversations/' + convId);
+      turn = g.data && g.data.runtime && convBusy(g.data) ? g.data.runtime.turn_id : null;
+      if (!turn) return;
       var c = await postJson('/api/conversations/' + convId + '/cancel', { turn_id: turn });
       if (c && c.ok) {
         for (var i = 0; i < 20; i++) {
@@ -9786,12 +9841,7 @@
           if (!(s2.data && convBusy(s2.data))) break;
         }
       }
-    }
-    var r = t.kind === 'team' ? await sendAsUsual(t, text) : await postJson('/api/conversations/' + convId + '/messages', { content: text });
-    if (!r || !r.ok) {
-      notify(t, 'Could not send it again (HTTP ' + (r && r.status) + '). Your text: ' + text.slice(0, 300), '', { stay: true });
-      return;
-    }
+    }))) return;
     if (t.kind === 'conv') applyUserSent(t, text);
     notify(t, turn ? '{who} stopped its step and is answering your message now.' : '{who} is answering your message now.', '"' + quoteOf(text) + '"');
   }
@@ -10405,6 +10455,8 @@
     '  line-height:20px;pointer-events:auto}',
     '.aiondx-toast-icon{display:inline-flex;flex-shrink:0;width:16px;height:16px;margin-top:2px;color:rgb(var(--purple-6,114,46,209))}',
     '.aiondx-toast-icon svg{display:block;width:100%;height:100%}',
+    // the card's title has no colour of its own in AionUi, so it was black in the dark theme
+    '[data-testid="skill-suggest-card"]{color:var(--color-text-1)}',
     '.aiondx-toast-body{display:flex;flex-direction:column;font-size:14px;color:var(--color-text-1)}',
     '.aiondx-toast-sub{font-size:12px;line-height:18px;color:var(--color-text-3)}',
     '.aiondx-toast-actions{display:flex;flex-wrap:wrap;gap:6px;margin-top:6px}',
@@ -11438,7 +11490,7 @@
           'No time limit: it never rests, wakes the agent even after its cache has run out, and keeps retrying after failures and limits.',
           'After ' + STALL_LIMIT + ' nudges with no reply it waits for the agent to answer, and stays on.',
           'It ends when you switch it off from its menu, press the agent\'s Stop button, say stop, or ask for its Loop to be ' +
-            'turned off ("turn off your loop"). No agent turns it off on its own.',
+            'turned off ("turn off your loop"). No agent turns it off on its own. It also ends when the agent refuses two tries in a row for the same reason.',
           'Runs on any page while AionDX is open.'
         ]
       };
@@ -11456,7 +11508,7 @@
         team ? 'After a rate-limit pause it waits for the reset, then resumes, teammates first.'
              : 'After a rate-limit failure it waits for the reset.',
         'Your messages keep it on; saying stop ("stop", "time to stop work", "stand down", "good night") switches it off.',
-        'Also off from its menu, the agent\'s Stop button, "turn off your loop", or after ' + STALL_LIMIT + ' nudges with no reply. Runs on any page while AionDX is open.'
+        'Also off from its menu, the agent\'s Stop button, "turn off your loop", when the agent refuses two tries in a row for the same reason, or after ' + STALL_LIMIT + ' nudges with no reply. Runs on any page while AionDX is open.'
       ]
     };
   }
@@ -11789,7 +11841,7 @@
       : 'Sends your continue message after every turn');
     var foreverItem = makeItem('forever', 'On until I stop it',
       'No time limit, never rests, never gives up. It ends when you switch it off here, press the agent\'s Stop ' +
-      'button, or ask for its Loop to be turned off. No agent turns it off on its own.');
+      'button, or ask for its Loop to be turned off. No agent turns it off on its own. It also ends when the agent refuses two tries in a row for the same reason.');
     var offItem = makeItem('off', 'Off', null);
     box.appendChild(onItem);
     box.appendChild(foreverItem);
@@ -12672,23 +12724,23 @@
       toast('Interrupted, and your message was sent first with its files.', '"' + quoteOf(text) + '"');
       return;
     }
-    setComposerValue(box, '');
-    var back = function (why) { setComposerValue(box, text); toast(why, 'Your message is back in the box.'); };
-    var g = await getJson('/api/conversations/' + convId);
-    var turn = g.data && g.data.runtime && convBusy(g.data) ? g.data.runtime.turn_id : null;
-    if (turn) {
-      var c = await postJson('/api/conversations/' + convId + '/cancel', { turn_id: turn });
-      if (!c || !c.ok) { back('Could not interrupt the agent (HTTP ' + (c && c.status) + ').'); return; }
-      // The turn ends within a moment; the message goes as soon as the chat is free (10 seconds at most).
-      for (var i = 0; i < 20; i++) {
-        await new Promise(function (r) { setTimeout(r, 500); });
-        var s = await getJson('/api/conversations/' + convId);
-        if (!(s.data && convBusy(s.data))) break;
+    var sent = sendKept('/api/conversations/' + convId + '/messages', text, async function () {
+      var g = await getJson('/api/conversations/' + convId);
+      var turn = g.data && g.data.runtime && convBusy(g.data) ? g.data.runtime.turn_id : null;
+      if (turn) {
+        var c = await postJson('/api/conversations/' + convId + '/cancel', { turn_id: turn });
+        if (!c || !c.ok) return 'the agent could not be interrupted (HTTP ' + (c && c.status) + ')';
+        // The turn ends within a moment; the message goes as soon as the chat is free (10 seconds at most).
+        for (var i = 0; i < 20; i++) {
+          await new Promise(function (r) { setTimeout(r, 500); });
+          var s = await getJson('/api/conversations/' + convId);
+          if (!(s.data && convBusy(s.data))) break;
+        }
       }
-    }
-    userSent(box, text);
-    var r = await postJson('/api/conversations/' + convId + '/messages', { content: text });
-    if (!r || !r.ok) { back('Could not send it (HTTP ' + (r && r.status) + ').'); return; }
+      userSent(box, text);
+    });
+    setComposerValue(box, '');
+    if (!(await sent)) return;
     applyUserSent(t, text);
     toast('Interrupted, and your message was sent first.', '"' + quoteOf(text) + '"');
   }
@@ -12709,9 +12761,9 @@
       notify(t, stopped0 ? '{who} stopped its step and is reading your message now.' : '{who} has your message and reads it at its next step.', '"' + quoteOf(text) + '"');
       return;
     }
+    var sent = sendKept(usualRoute(t), text);
     setComposerValue(box, '');
-    var r = await sendAsUsual(t, text);
-    if (!r || !r.ok) { setComposerValue(box, text); toast('Could not send it (HTTP ' + (r && r.status) + ').', 'Your message is back in the box.'); return; }
+    if (!(await sent)) return;
     var stopped = await stopLaneStep(convId);
     notify(t, stopped ? '{who} stopped its step and is reading your message now.' : '{who} has your message and reads it at its next step.', '"' + quoteOf(text) + '"');
   }
@@ -15773,59 +15825,210 @@
   // the backend refused a message with 409, and AionUi cleared the box and showed nothing: the text was in no transcript and no up-arrow
   // history. Now a 409 on a chat's message holds the text and sends it as soon as the confirmation is answered (15 minutes at most);
   // any other refusal puts the text back in the box, with the reason.
-  function unsentTarget(url) {
-    var all = targets();
-    var c = /\/api\/conversations\/([^/?#]+)\/messages/.exec(url);
-    if (c) { for (var i = 0; i < all.length; i++) if (all[i].kind === 'conv' && all[i].convId === c[1]) return all[i]; return null; }
-    var m = /\/api\/teams\/([^/?#]+)(?:\/agents\/([^/?#]+))?\/messages/.exec(url);
-    if (!m) return null;
-    for (var j = 0; j < all.length; j++) {
-      if (all[j].kind !== 'team' || all[j].teamId !== m[1]) continue;
-      if (m[2] ? all[j].slotId === decodeURIComponent(m[2]) : isLeadRole(all[j].role)) return all[j];
+  // What was typed and couldn't go in is kept until it did or is back in its chat's box (2026-12-25): one entry per text, stored the moment it is
+  // refused, so a reload or a crash doesn't lose it. In AionDX's own window it is in localStorage and outlasts closing AionDX; in a browser (web
+  // access) in sessionStorage, so it goes with the tab. An entry nobody sends any more goes back into the box. It is never sent from here.
+  //   {id, place, text, at, n, page, extras, state: 'held' (its page still tries) or 'back' (waits for its box), trying, unsure, why}
+  var KEPT_PREFIX = KEY_PREFIX + 'unsent.', KEPT_MAX_AGE_MS = 30 * 24 * 3600000;
+  var PAGE_ID = Math.random().toString(36).slice(2, 12) + Date.now().toString(36);
+  var keptHere = {};      // id -> entry the store didn't take (full, or not allowed): in memory, as long as the page is there
+  var keptCount = 0, keptLast = {}, keptAsked = {}, keptMissed = {}, keptSince = Date.now(), keptBoxes = new WeakMap();   // box -> since when it was looked at
+  function keptStore() { return window.__backendPort ? localStorage : sessionStorage; }
+  // Another window can hold a text and still send it. Each page has a lock for as long as it is there, so a text is taken over only from one that's gone.
+  try { navigator.locks.request('aiondx.page.' + PAGE_ID, function () { return new Promise(function () {}); }).catch(function () {}); } catch (e) { /* no locks here */ }
+  /** Where a message was going: conv.<id>, or team.<team>.<slot>, `lead` for a team's own address. */
+  function placeOfSend(url) {
+    var c = /\/api\/conversations\/([^/?#]+)\/messages/.exec(url), m = /\/api\/teams\/([^/?#]+)(?:\/agents\/([^/?#]+))?\/messages/.exec(url);
+    return c ? 'conv.' + c[1] : m ? 'team.' + m[1] + '.' + (m[2] ? decodeURIComponent(m[2]) : 'lead') : '';
+  }
+  function targetOfPlace(place) {
+    var all = targets(), p = place.split('.');
+    for (var i = 0; i < all.length; i++) {
+      var t = all[i];
+      if (p[0] === 'conv') {
+        if (t.kind === 'conv' ? t.convId === p[1] : teamCache[t.teamId] && teamCache[t.teamId].map[t.slotId] === p[1]) return t;
+      } else if (t.kind === 'team' && t.teamId === p[1] && (p[2] === 'lead' ? isLeadRole(t.role) : t.slotId === p.slice(2).join('.'))) return t;
     }
     return null;
   }
-  function restoreUnsent(url, text, why) {
-    var t = unsentTarget(url);
-    var box = t ? draftBox(t) : null;
-    if (box) {
-      var cur = String(box.value || '');
-      setComposerValue(box, cur.trim() ? text + '\n\n' + cur : text);
-      toast('Your message was not sent: ' + why + '. It is back in the box.', '"' + quoteOf(text) + '"');
-    } else {
-      toast('Your message was not sent: ' + why + '.', '"' + quoteOf(text) + '"');
-    }
+  function putKept(e) {
+    try { keptStore().setItem(KEPT_PREFIX + e.id, JSON.stringify(e)); e.stored = true; delete keptHere[e.id]; }
+    catch (x) { keptHere[e.id] = e; }
   }
-  function holdUnsent(input, init, text) {
+  function saveKept(e) { if (!keptHere[e.id]) putKept(e); }   // what is only in memory stays there
+  function dropKept(e) { e.gone = true; delete keptHere[e.id]; try { keptStore().removeItem(KEPT_PREFIX + e.id); } catch (x) { /* it was never there */ } }
+  /** false once it was dropped: its chat was deleted, or the person signed out */
+  function isKept(e) { if (e.gone) return false; if (keptHere[e.id] || !e.stored) return true; try { return keptStore().getItem(KEPT_PREFIX + e.id) !== null; } catch (x) { return true; } }
+  /** All entries, the oldest first. */
+  function listKept() {
+    var out = Object.keys(keptHere).map(function (k) { return keptHere[k]; });
+    try {
+      var st = keptStore();
+      for (var i = st.length - 1; i >= 0; i--) {
+        var k = st.key(i), e = null;
+        if (!k || k.indexOf(KEPT_PREFIX) !== 0) continue;
+        try { e = JSON.parse(st.getItem(k)); } catch (x) { e = null; }
+        if (!e || typeof e.text !== 'string' || typeof e.place !== 'string' || !(Date.now() - Number(e.at) < KEPT_MAX_AGE_MS)) { st.removeItem(k); continue; }
+        e.stored = true; out.push(e);
+      }
+    } catch (x) { /* no store: what is in memory */ }
+    return out.sort(function (a, b) { return a.at - b.at || (a.n || 0) - (b.n || 0); });
+  }
+  /** Drops what waits for these places (all of them without a test). */
+  function dropKeptOf(test) { listKept().forEach(function (e) { if (!test || test(e.place)) dropKept(e); }); }
+  function keepText(url, init, text) {
+    var b = {};
+    try { b = JSON.parse(init.body) || {}; } catch (x) { /* the text is what counts */ }
+    var e = { id: PAGE_ID + '.' + (++keptCount), place: placeOfSend(url), text: text.replace(/\r\n?/g, '\n'), at: Date.now(), n: keptCount, page: PAGE_ID, state: 'held',
+      extras: ['files', 'sessions'].some(function (k) { return Array.isArray(b[k]) && b[k].length > 0; }) };
+    var t = targetOfPlace(e.place), box = t ? draftBox(t) : null;
+    if (box) keptBoxes.set(box, 0);   // it was sent from here: nothing else is about to fill this box
+    // what AionDX sends by itself isn't the person's text: held as long as this page is there, not longer
+    if (init && init.__dxOwn && /^\[AionDX/.test(text)) keptHere[e.id] = e; else putKept(e);
+    return e;
+  }
+  /** It isn't sent any more: back into its chat's box, now or when that chat is opened. `unsure`: no answer came, so it may have gone in. */
+  function backToBox(e, why, unsure) {
+    if (!isKept(e)) return;
+    e.state = 'back'; e.why = why; e.unsure = !!unsure; e.trying = false;
+    saveKept(e);
+    placeKept();
+    if (!isKept(e)) return;
+    toast(keptNote(e), 'It goes back into the box when you open its chat: "' + quoteOf(e.text) + '"');
+  }
+  function keptNote(e) { return e.unsure ? 'No answer came for your message. It may have arrived; look in the chat before you send it again.' : 'Your message was not sent: ' + e.why + '.'; }
+  function placeEntries(list) {
+    list.forEach(function (e) {
+      var t = targetOfPlace(e.place), box = t ? draftBox(t) : null;
+      if (!box || keptMissed[e.id]) return;
+      // a saved draft goes in first, as it is only put into an empty box, and so does what AionUi remembers itself
+      if (!keptBoxes.has(box)) keptBoxes.set(box, Date.now());
+      if (!draftRestored[draftScope(t)] || Date.now() - keptBoxes.get(box) < 600) return;
+      var cur = String(box.value || ''), last = keptLast[e.place], head = last && last.at <= e.at && (cur === last.text || cur.indexOf(last.text + '\n') === 0) ? last.text : '';
+      var rest = cur.slice(head.length).replace(/^\n\n/, ''), block = head ? head + '\n\n' + e.text : e.text;
+      setComposerValue(box, rest.trim() ? block + '\n\n' + rest : block);
+      if (normText(box.value).indexOf(normText(e.text)) < 0) {   // the box didn't take it: once is enough, it stays stored until the page is loaded again
+        keptMissed[e.id] = 1; toast(keptNote(e), 'It could not be put back into the box: "' + quoteOf(e.text) + '"'); return;
+      }
+      keptLast[e.place] = { text: block, at: e.at };
+      dropKept(e);
+      toast(keptNote(e) + ' It is back in the box.', '"' + quoteOf(e.text) + '"' + (e.extras ? ' Its files and chat references are not: add them again.' : ''));
+    });
+  }
+  /** What waits for its box goes in when its chat is on screen; what a page held that is gone now, too. */
+  function placeKept() {
+    var all = listKept();
+    if (!all.length) return;
+    placeEntries(all.filter(function (e) { return e.state === 'back' && (e.page === PAGE_ID || window.__backendPort); }));
+    var others = all.filter(function (e) { return e.page !== PAGE_ID; });
+    if (!others.length) return;
+    others.forEach(function (e) { askKept(e.place); });
+    var gone = function (alive) {
+      // a second tab made from this one has a copy of the store: what the first still has isn't the copy's to give back. Not at once, as the page
+      // before a reload may need a moment to go.
+      if (!window.__backendPort && Date.now() - keptSince > 10000) others.forEach(function (e) { if (alive(e)) dropKept(e); });
+      placeEntries(others.filter(function (e) { return !alive(e) && isKept(e); }).map(function (e) {
+        if (e.state === 'held') { e.unsure = !!e.trying; e.why = 'the page was loaded again while it waited'; }
+        return e;
+      }));
+    };
+    // without locks: in a browser the store is this tab's own; in AionDX's window no page holds a text longer than 15 minutes
+    var old = function (e) { return !!window.__backendPort && Date.now() - e.at < 16 * 60000; };
+    try {
+      navigator.locks.query().then(function (q) {
+        var names = {};
+        (q.held || []).concat(q.pending || []).forEach(function (l) { names[l.name] = 1; });
+        gone(function (e) { return !!names['aiondx.page.' + e.page]; });
+      }, function () { gone(old); });
+    } catch (x) { gone(old); }
+  }
+  /** Once per page and place: a chat or team that was deleted meanwhile takes its text along. */
+  function askKept(place) {
+    if (keptAsked[place]) return;
+    keptAsked[place] = 1;
+    var p = place.split('.');
+    nativeFetch.call(window, apiUrl((p[0] === 'conv' ? '/api/conversations/' : '/api/teams/') + encodeURIComponent(p[1])), { credentials: 'include' })
+      .then(function (r) { if (r.status === 404) dropKeptOf(function (x) { return x === place; }); }, function () { keptAsked[place] = 0; });
+  }
+  /** Signed out in a browser (also when the access was taken away): what waited goes. AionDX's own window has no sign-in page to come back from. */
+  function keptSignedOut() { if (!window.__backendPort && /^#\/login(?![^/?])/.test(location.hash)) dropKeptOf(); }
+  window.addEventListener('hashchange', keptSignedOut);
+  setInterval(function () { try { keptSignedOut(); if (!disabled() && !document.hidden) placeKept(); } catch (e) { /* next second */ } }, 1000);
+
+  function holdUnsent(input, init, text, kept) {
     var url = typeof input === 'string' ? input : (input && input.url) || '';
     var m = /\/api\/conversations\/([^/?#]+)\/messages/.exec(url);
     var started = Date.now();
     toast('A confirmation is waiting, so your message is held.', 'Answer it and the message goes in: "' + quoteOf(text) + '"');
     function again() {
-      if (Date.now() - started > 15 * 60000) { restoreUnsent(url, text, 'the confirmation was not answered in 15 minutes'); return; }
+      if (Date.now() - started > 15 * 60000) { backToBox(kept, 'the confirmation was not answered in 15 minutes'); return; }
       setTimeout(function () {
+        if (!isKept(kept)) return;
         nativeFetch.call(window, apiUrl('/api/conversations/' + m[1] + '/confirmations'), { credentials: 'include' })
           .then(function (r) { return r.ok ? r.json() : null; })
           .then(function (j) {
             var d = j && (j.data !== undefined ? j.data : j);
             var list = Array.isArray(d) ? d : d && (d.items || d.confirmations);
             if (Array.isArray(list) && list.length) return again();
+            if (!isKept(kept)) return;
+            kept.trying = true; saveKept(kept);   // a reload from here on can't tell whether it went in
             return nativeFetch.call(window, input, init).then(function (r2) {
-              if (r2.ok) { toast('Your message went in.', '"' + quoteOf(text) + '"'); return; }
-              if (r2.status === 409) return again();
-              restoreUnsent(url, text, 'HTTP ' + r2.status);
-            });
+              kept.trying = false;
+              if (r2.ok) { dropKept(kept); toast('Your message went in.', '"' + quoteOf(text) + '"'); return; }
+              if (r2.status === 409) { if (!isKept(kept)) return; saveKept(kept); return again(); }
+              backToBox(kept, 'HTTP ' + r2.status);
+            }, function () { backToBox(kept, 'no answer came', true); });
           }, function () { again(); });
       }, 2000);
     }
     again();
   }
+  /** A text AionDX took out of the box, or out of the agent's queue, to send it itself: true once it went in, else it goes back into the box.
+   *  `first` runs before the send and gives the reason when it can't go. */
+  async function sendKept(url, text, first) {
+    var kept = keepText(url, { body: JSON.stringify({ content: text }) }, text);
+    try {
+      var no = first ? await first() : '';
+      if (no) { backToBox(kept, no); return false; }
+      if (!isKept(kept)) return false;   // dropped meanwhile: its chat was deleted, or the person signed out
+      kept.trying = true; saveKept(kept);
+      var r = await postJson(url, { content: text }, true);
+      if (r.ok) { dropKept(kept); return true; }
+      backToBox(kept, 'HTTP ' + r.status);
+    } catch (e) { backToBox(kept, 'no answer came', kept.trying); }
+    return false;
+  }
+  /** `r`: the answer that refused it, or null when none came. */
   function recoverSend(input, init, r) {
     var url = typeof input === 'string' ? input : (input && input.url) || '';
     var text = sentText(init);
-    if (text === null || !text.trim() || isPluginCommand(text) || r.status === 401 || r.status === 403) return;
-    if (r.status === 409 && /\/api\/conversations\/[^/?#]+\/messages/.test(url)) { holdUnsent(input, init, text); return; }
-    restoreUnsent(url, text, 'HTTP ' + r.status);
+    if (text === null || !text.trim() || isPluginCommand(text) || (r && (r.status === 401 || r.status === 403))) return;
+    if (init && (init.__dxKept || (!r && init.__dxOwn))) return;   // AionDX's own sends say themselves what became of them
+    var kept = keepText(url, init, text);
+    if (!r) { kept.trying = true; saveKept(kept); }
+    // One that came from AionUi's own list of waiting messages goes back there, and AionUi takes care of it. It does so once it has read
+    // the answer, so look a moment later whether the list has it again.
+    var chat = (/\/api\/conversations\/([^/?#]+)\/messages/.exec(url) || [])[1] || '', before = waitingDrafts(chat);
+    // An agent that works for a team on another PC refuses /model and the like for good: no confirmation is behind that, and the core says why.
+    var said = '';
+    if (r && r.status === 409) {
+      try { r.clone().json().then(function (j) { if (j && j.code === 'HOSTED_MODE') said = String(j.error || '').trim().slice(0, 500).replace(/\.$/, '') || 'HTTP 409'; }).catch(function () {}); } catch (x) { /* no reason to show */ }
+    }
+    setTimeout(function () {
+      var now = waitingDrafts(chat);
+      if (Object.keys(now).some(function (id) { return !before[id] && now[id] === text.trim(); })) { dropKept(kept); return; }   // the whole text: a short one queued just now isn't it
+      if (said) { backToBox(kept, said); return; }
+      if (r && r.status === 409 && /\/api\/conversations\/[^/?#]+\/messages/.test(url)) { holdUnsent(input, init, text, kept); return; }
+      backToBox(kept, r ? 'HTTP ' + r.status : 'no answer came', !r);
+    }, 300);
+  }
+  /** id -> text of what waits in AionUi's own list of this chat (in this window's session storage) */
+  function waitingDrafts(chat) {
+    var out = {};
+    try {
+      ((JSON.parse(sessionStorage.getItem('conversation-command-queue/' + chat)) || {}).items || []).forEach(function (x) { if (x && x.id && String(x.input || '').trim()) out[x.id] = String(x.input).trim(); });
+    } catch (e) { /* unreadable: as if nothing waited there */ }
+    return out;
   }
   // ---------------------------------------------------------------- @@ and @@@ in every message box (R-129, November 15th, 2026)
   // The user: "@@ SHOULD SEND IT TO A CONVERSATION OR TEAM AND DEAFAULT TO THE TEAM LEAD/FIRST LANE, BUT @@@ SHOULD ALLOW ME TO DIRECT
@@ -16085,6 +16288,12 @@
                 { status: 409, headers: { 'Content-Type': 'application/json' } }));
             }
           }
+          // a chat or team that is deleted takes along what waited for it, and so does signing out
+          if ((id = callId(/\/api\/((?:conversations|teams)\/[^/?#]+)(?:[?#]|$)/, input, init, ['DELETE']))) {
+            var goneId = id.split('/');
+            return nativeFetch.apply(window, args).then(function (r) { if (r.ok) dropKeptOf(function (p) { return p === 'conv.' + goneId[1] || (goneId[0] === 'teams' && p.indexOf('team.' + goneId[1] + '.') === 0); }); return r; });
+          }
+          if (callId(/\/(logout)(?:[?#]|$)/, input, init, ['POST']) && !/\/api\/mcp\//.test(reqUrl(input))) dropKeptOf();
           if (pendingAccount && String((init && init.method) || (input && input.method) || 'GET').toUpperCase() === 'POST' &&
               CREATE_RE.test(String(typeof input === 'string' ? input : (input && input.url) || '').replace(/^https?:\/\/[^/]+/, ''))) {
             return nativeFetch.apply(window, args).then(tagNewChat);
@@ -16116,19 +16325,21 @@
               if (r.ok) releaseStarts(sent, 'a message was sent');
               else { try { recoverSend(input, init, r); } catch (e) {} }
               return r;
-            });
+            }, lostSend(input, init));
           }
           if (callId(ANY_SEND_RE, input, init, ['POST'])) {
             return nativeFetch.apply(window, args).then(function (r) {
               if (!r.ok) { try { recoverSend(input, init, r); } catch (e) { /* the real answer goes back as it is */ } }
               return r;
-            });
+            }, lostSend(input, init));
           }
         }
       } catch (e) { /* the real call, as stock */ }
       return nativeFetch.apply(window, args);
     };
   }
+  /** For a send whose answer never comes: AionUi gets its error as before. */
+  function lostSend(input, init) { return function (err) { try { recoverSend(input, init, null); } catch (e) { /* the error goes on */ } throw err; }; }
   guardFetch();
   installLinkRouting();
 
@@ -16441,13 +16652,26 @@
   var WHATS_NEW = {
     // the release being built: its date is set the day it is released (the Changelog shows it). NEXT stands for a number not decided yet;
     // github-release.js refuses to publish it. The number goes here, in click-test.js, click-fed.js and the names of its pictures.
-    release: '0.28.23', date: '2026-12-25',
+    release: '0.28.25', date: '2026-12-25',
     items: [
-      ['Safer copies of your skills', 'When Codex, Gemini CLI or another agent starts, AionDX copies your skills into .agents\\skills in the folder it works in, as before. If .agents or skills is a link to another place, nothing is copied there any more; what\u2019s already in it stays.'],
-      ['CodeBuddy', 'AionDX no longer runs commands for it. That\u2019s left to CodeBuddy itself and its own settings.'],
+      ['Office previews ask first', 'If OfficeCLI is missing or too old, the preview of a Word, Excel or PowerPoint file asks before AionDX installs it. It names the version, the size and where it comes from.'],
+      ['Codex and your projects', 'A project\u2019s own Codex settings count only after you\u2019ve trusted the project in Codex itself. If they\u2019re missing in a new chat, trust the project there once.'],
+      ['MCP servers', 'In a chat that asks before it acts, only you switch an MCP server on, under Settings > Tools. For now, AionDX can tell only for Claude and Aion CLI that a chat never asks. Chats with any other agent always count as asking here.'],
+      ['Messages sent while a question is open', 'Such a message is kept if you reload the window or close AionDX, and goes back into the message box. Files and chat references have to be added again.'],
+      ['Claude\u2019s permission cards', '"Allow Always" now reads "Allow (this agent will ask again)", because Claude takes it for that one call. What it answers stays the same.'],
+      ['Working with other PCs', 'An agent that works here for someone else\u2019s team is stopped if it doesn\u2019t run on the model you accepted. A PC of your own that you unpair stays in the list, so you can still revoke it.'],
+      ['Discarding changes', 'Discard works again for file names with signs such as [ or #.'],
     ],
     // the releases before; their items follow for anyone updating from earlier
-    earlier: [{ release: '0.28.22', date: '2026-12-25', items: [
+    earlier: [{ release: '0.28.24', date: '2026-12-25', items: [
+      ['The window\u2019s engine', 'AionDX\u2019s window now runs on Electron 45. Your chats, settings and sign-ins stay as they are.'],
+      ['PDFs side by side', 'Open several PDFs from the file list and switch between their tabs. A click on a web link in a PDF opens your browser.'],
+      ['Diagrams', 'A newer Mermaid draws the diagrams in chats and DX Docs. Block diagrams have room for their text, and C4 diagrams name the kind of thing in each box.'],
+      ['Your graphics chip', 'If AionDX loses your graphics chip while it runs, the bell in the chat says so. Restart AionDX when nothing is running to get the chip back.'],
+    ] }, { release: '0.28.23', date: '2026-12-25', items: [
+      ['Safer copies of your skills', 'When Codex, Gemini CLI or another agent starts, AionDX copies your skills into .agents\\skills in the folder it works in, as before. If .agents or skills is a link to another place, nothing is copied there any more; what\u2019s already in it stays.'],
+      ['CodeBuddy', 'AionDX no longer runs commands for it. That\u2019s left to CodeBuddy itself and its own settings.'],
+    ] }, { release: '0.28.22', date: '2026-12-25', items: [
       ['Team pages with many chats', 'AionDX needs less processor time there. Chats far outside the window aren\u2019t drawn until you scroll to them.'],
     ] }, { release: '0.28.21', date: '2026-12-24', items: [
       ['Pictures from the internet', 'Pictures from the internet or your home network in a chat, a Markdown preview or a DX Doc load after a click. Picture files on your PC show as before.'],
@@ -21362,7 +21586,30 @@
   else start();
 
   function firstTarget() { var l = targets(); return l.length ? l[0] : null; }
+  // A button that acts at once and has just appeared or moved takes no press for a moment: the press was aimed at what was there before it.
+  // The same for the mouse and the keyboard. Used by the Federation pages (patch 0022), which load after this script.
+  // `nodes`: gives what holds such buttons now; `attr`: the attribute with its id. Where each was is kept by that id, as most are built
+  // anew with every change; one that has gone counts as new when it is back. `same`: one that was built anew counts as new as well.
+  var SETTLE_MS = 700;
+  function placesOf(nodes, attr, same) {
+    var at = {};
+    function top(n) { var y = 0; for (; n; n = n.offsetParent) y += n.offsetTop; return y; }
+    function settle() {
+      var was = at;
+      at = {};
+      Array.prototype.forEach.call(nodes() || [], function (n) {
+        var k = '$' + n.getAttribute(attr), y = top(n), have = Object.prototype.hasOwnProperty.call(was, k) ? was[k] : null;
+        at[k] = have && have.top === y && (!same || have.node === n) ? have : { top: y, node: n, since: Date.now() };
+      });
+    }
+    return {
+      settle: settle,   // after each redraw, and when something else may have moved them
+      early: function (id) { settle(); var k = '$' + id; return !Object.prototype.hasOwnProperty.call(at, k) || Date.now() - at[k].since < SETTLE_MS; }
+    };
+  }
+
   window.__aionDx = {
+    placesOf: placesOf,
     clogBalloon: function (sel, title, text) { return clogBalloon(sel, title, text); },
     clogBalloonClear: function () { clogBalloonClear(); },
     toastNow: function (text, sub, place) { toast(text, sub, place); },

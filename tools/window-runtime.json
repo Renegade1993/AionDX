@@ -1,0 +1,5 @@
+{
+  "//": "The one place that names the window's runtime. tools/fetch-window-runtime.js downloads exactly these files and checks them; tools/build-release.ps1 builds with them. electron.sha256 is the zip's line in the SHASUMS256.txt of Electron's GitHub release; better-sqlite3's integrity is the one the npm registry publishes. After a change: tools/test-live-window-start.js on the old and the new app, then the other live tests.",
+  "electron": { "version": "45.8.2", "sha256": "995589212d0daceb6e37e828dcc565765c343aba9bf2b7acbc4f912c8b1be3b3" },
+  "better-sqlite3": { "version": "13.2.0", "integrity": "sha512-Z8Q/9x/uNyKxA1v4FNodyItRVRw1TeKBrmj32JhxhR0ceNcBY+wMobt/Bv7M7TzwPAXjnZRtNaEsATnUZSKWZQ==" }
+}

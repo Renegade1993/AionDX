@@ -15,6 +15,9 @@ and a second run changes nothing. `--check` only checks. `outside-page.js` is pu
 - **A generated picture** given as an address has the same box.
 - **Diagrams** can't hold a button: a stand-in names the site, in a node's picture and in a label. One whose styles, or the picture of a
   person in a sequence diagram, name an address isn't drawn: its text shows. The same goes for one that takes a person's details from elsewhere in the page.
+  A style that points into the drawing itself (`url(#...)`) stays. A style sheet with tags in it is left out.
+  An agent's look at a doc does the same: `apply.js` puts `outside-page.js` beside the page as `aiondx-outside-page.js` for it.
+  In a chat, a diagram's words are shown in the page's own font, in which Mermaid measures them.
 - **Above a previewed page** that uses content from the internet stands a line: "This page loads content from cdn.example.com. AionDX doesn't load it
   here." For a saved `.html` or `.htm` file it has the button "Open in browser", which opens that file. The line takes its own room, and a page
   that needs nothing from outside has none.

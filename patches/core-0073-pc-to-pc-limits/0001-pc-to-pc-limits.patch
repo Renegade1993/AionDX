@@ -1,0 +1,3758 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index 72837fd6531454a09b74c2c99020fb9dda91aa33..3f989334b7edf7caf79d5327f03c9f12ba34968c 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -698,6 +698,7 @@ dependencies = [
+  "ed25519-dalek",
+  "getrandom 0.2.17",
+  "hex",
++ "hyper-util",
+  "reqwest",
+  "serde",
+  "serde_json",
+diff --git a/crates/aionui-ai-agent/src/agent_task.rs b/crates/aionui-ai-agent/src/agent_task.rs
+index b53d91ab573cc84978b57638c880a98d171f2f03..eac573a703ffc5cae156f0d2f1c2c87997eaad3f 100644
+--- a/crates/aionui-ai-agent/src/agent_task.rs
++++ b/crates/aionui-ai-agent/src/agent_task.rs
+@@ -162,6 +162,9 @@ pub trait IMockAgent: IAgentTask {
+     async fn known_mode(&self) -> Option<String> {
+         self.mode().await.ok().map(|mode| mode.mode)
+     }
++    fn other_model(&self) -> Option<String> {
++        None
++    }
+     fn must_start_again(&self) -> bool {
+         false
+     }
+@@ -516,6 +519,16 @@ impl AgentInstance {
+         }
+     }
+ 
++    /// The model a hosted member's running agent has named, when it isn't the accepted one. Only claude says which one it runs on.
++    pub fn other_model(&self) -> Option<String> {
++        match self {
++            Self::Acp(_) | Self::Aionrs(_) => None,
++            Self::Session(m) => m.other_model(),
++            #[cfg(any(test, feature = "test-support"))]
++            Self::Mock(m) => m.other_model(),
++        }
++    }
++
+     /// AionDX core-0042: the mode this running agent was started in or has reported. Unlike `get_mode` it never fills a gap with a
+     /// default, a mode only asked for, or one another session of the agent had: None means not known.
+     pub async fn known_mode(&self) -> Option<String> {
+diff --git a/crates/aionui-ai-agent/src/session_agent.rs b/crates/aionui-ai-agent/src/session_agent.rs
+index 5d11ec3f6daecbaa97e548469c0e935af3d23936..bac091271dc9ef4a6ba7a6d8258659645f5daf79 100644
+--- a/crates/aionui-ai-agent/src/session_agent.rs
++++ b/crates/aionui-ai-agent/src/session_agent.rs
+@@ -1102,6 +1102,11 @@ impl SessionAgentTask {
+         self.backend.confirmed_mode()
+     }
+ 
++    /// See `AgentInstance::other_model`.
++    pub fn other_model(&self) -> Option<String> {
++        self.backend.other_model()
++    }
++
+     /// Current mode: the optimistic override (last `set_config_option("mode")`) wins
+     /// over the capabilities snapshot, which lags an in-band switch.
+     pub async fn mode(&self) -> Result<aionui_api_types::AgentModeResponse, AgentError> {
+diff --git a/crates/aionui-common/src/hosted_mode.rs b/crates/aionui-common/src/hosted_mode.rs
+index 38f09bfcda2088effe9d71de7dc0d6ccaa8122b3..690c859b70de99c1a3d78ddc47a7bed23103f958 100644
+--- a/crates/aionui-common/src/hosted_mode.rs
++++ b/crates/aionui-common/src/hosted_mode.rs
+@@ -24,12 +24,29 @@ pub enum HostedModeError {
+         "This agent works for a team on another PC and could not be kept in the mode you accepted, so it was stopped. It starts in that mode again."
+     )]
+     NotHeld,
++    /// The agent itself names another model.
++    #[error(
++        "This agent works for a team on another PC and did not run on the model you accepted, so it was stopped. If that happens again, end it there and accept a new request with another model."
++    )]
++    ModelNotHeld,
++    /// The same once too often: it isn't started for its team any more.
++    #[error(
++        "This agent works for a team on another PC and did not run on the model you accepted, at least three times in a row. It was stopped, and it no longer starts by itself for that team. To let it start again, write to it here: that works once it has finished an answer on the accepted model. Or end it there and accept a new request with another model."
++    )]
++    ModelNeverHeld,
+     /// Whether the chat is such a member couldn't be found out, so it may be one.
+     #[error("whether this chat works for a team on another PC could not be looked up")]
+     Unknown,
+ }
+ 
+ impl HostedModeError {
++    /// Whether a turn failed with this text because its agent didn't run on the accepted model.
++    pub fn is_for_the_model(why: &str) -> bool {
++        [Self::ModelNotHeld, Self::ModelNeverHeld]
++            .iter()
++            .any(|error| why.ends_with(&error.to_string()))
++    }
++
+     pub fn code(&self) -> &'static str {
+         match self {
+             Self::Unknown => HOSTED_MODE_UNKNOWN_CODE,
+@@ -64,6 +81,11 @@ pub trait HostedModes: Send + Sync {
+         owner_user_id: &str,
+         conversation_id: &str,
+     ) -> Result<Option<AcceptedRun>, HostedModeError>;
++
++    /// Whether this chat's agent isn't started for its team any more once it is stopped for its model now.
++    async fn is_last_try(&self, _owner_user_id: &str, _conversation_id: &str) -> bool {
++        false
++    }
+ }
+ 
+ /// The commands of claude's own that leave its settings as they are, without their `/`. A hosted agent has no others.
+@@ -173,8 +195,12 @@ mod tests {
+     #[test]
+     fn a_failed_lookup_is_no_refusal() {
+         use HostedModeError::*;
+-        for error in [Fixed, FixedTerms, NotHeld] {
++        for error in [Fixed, FixedTerms, NotHeld, ModelNotHeld, ModelNeverHeld] {
+             assert_eq!((error.code(), error.status()), ("HOSTED_MODE", 409));
++            assert_eq!(
++                HostedModeError::is_for_the_model(&format!("Conflict: {error}")),
++                [ModelNotHeld, ModelNeverHeld].contains(&error)
++            );
+         }
+         assert_eq!((Unknown.code(), Unknown.status()), ("HOSTED_MODE_UNKNOWN", 503));
+     }
+diff --git a/crates/aionui-conversation/src/hosted_mode.rs b/crates/aionui-conversation/src/hosted_mode.rs
+index 8b17206a20bf1ecccb2838f7595fd23acf95ac01..969dd3129a47f6616e256906e92d87efd15cb521 100644
+--- a/crates/aionui-conversation/src/hosted_mode.rs
++++ b/crates/aionui-conversation/src/hosted_mode.rs
+@@ -117,6 +117,14 @@ impl ConversationService {
+         Ok(modes.accepted_run(user_id, conversation_id).await?)
+     }
+ 
++    /// Why a hosted member that didn't run on its accepted model is stopped. Its owner is told when it won't start for its team any more.
++    async fn not_on_its_model(&self, user_id: &str, conversation_id: &str) -> HostedModeError {
++        match self.hosted_modes() {
++            Some(modes) if modes.is_last_try(user_id, conversation_id).await => HostedModeError::ModelNeverHeld,
++            _ => HostedModeError::ModelNotHeld,
++        }
++    }
++
+     /// Which of its skills an agent gets by writing `[LOAD_SKILL: name]`. None for a hosted member, nor when that can't be told: the text
+     /// comes from the skill's own folder, which may have changed since the start, and it reads the copies it was started with itself.
+     pub(crate) async fn skills_by_tag(
+@@ -396,6 +404,18 @@ impl ConversationService {
+         let Some(accepted) = self.accepted_run(user_id, conversation_id).await? else {
+             return Ok(false);
+         };
++        if let Some(now) = agent.other_model() {
++            warn!(
++                conversation_id,
++                accepted = accepted.model.as_deref().unwrap_or("none"),
++                now,
++                "a member of a team on another PC doesn't run on its accepted model; it is stopped"
++            );
++            return Err(NotInAcceptedMode {
++                error: self.not_on_its_model(user_id, conversation_id).await.into(),
++                stopping: Some(stop_this(tasks, conversation_id, agent)),
++            });
++        }
+         let is_accepted = |mode: &str| same_mode(&accepted.backend, &accepted.mode, mode);
+         let found = agent.known_mode().await;
+         // What these say before a mode was set is what they were asked for: the stored mode for ACP, the start's for codex.
+@@ -430,13 +450,16 @@ impl ConversationService {
+             .is_some_and(|watch| watch.instance_ptr == agent.instance_ptr() && !watch.join.is_finished())
+     }
+ 
+-    /// Whether this turn's agent was stopped because it left its accepted mode. To everything else such a turn has ended well.
+-    pub(crate) fn left_accepted_mode(&self, conversation_id: &str, turn_id: &str) -> bool {
++    /// Why this turn's agent was stopped, if it left its accepted mode or didn't run on its accepted model. To everything else such a
++    /// turn has ended well.
++    pub(crate) fn left_accepted_terms(&self, conversation_id: &str, turn_id: &str) -> Option<HostedModeError> {
+         let watches = self.mode_watches().lock().unwrap_or_else(|e| e.into_inner());
+-        watches.get(conversation_id).is_some_and(|watch| {
+-            let left_in = watch.left_in.lock().unwrap_or_else(|e| e.into_inner());
+-            left_in.as_deref() == Some(turn_id)
+-        })
++        let left_in = watches
++            .get(conversation_id)?
++            .left_in
++            .lock()
++            .unwrap_or_else(|e| e.into_inner());
++        left_in.as_ref().filter(|(turn, _)| turn == turn_id).map(|(_, why)| *why)
+     }
+ 
+     /// An agent can leave its mode by itself, in the middle of a turn. One watch for each running agent.
+@@ -531,10 +554,12 @@ async fn set_mode(agent: &AgentInstance, accepted: &AcceptedRun) -> Result<(), A
+ pub(crate) struct ModeWatchHandle {
+     instance_ptr: usize,
+     join: tokio::task::JoinHandle<()>,
+-    /// The turn in which the agent left its mode.
+-    left_in: Arc<Mutex<Option<String>>>,
++    left_in: LeftIn,
+ }
+ 
++/// The turn in which the agent was found in another mode or on another model.
++type LeftIn = Arc<Mutex<Option<(String, HostedModeError)>>>;
++
+ struct ModeWatch {
+     service: ConversationService,
+     user_id: String,
+@@ -542,44 +567,51 @@ struct ModeWatch {
+     agent: WeakAgent,
+     tasks: Arc<dyn IWorkerTaskManager>,
+     accepted: AcceptedRun,
+-    left_in: Arc<Mutex<Option<String>>>,
++    left_in: LeftIn,
+ }
+ 
+ impl ModeWatch {
+     async fn run(self, mut events: broadcast::Receiver<AgentStreamEvent>) {
+         loop {
+-            match events.recv().await {
+-                Ok(AgentStreamEvent::Text(_) | AgentStreamEvent::Thinking(_)) => continue,
+-                Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
++            let is_text = match events.recv().await {
++                Ok(event) => matches!(event, AgentStreamEvent::Text(_) | AgentStreamEvent::Thinking(_)),
++                Err(broadcast::error::RecvError::Lagged(_)) => false,
+                 Err(broadcast::error::RecvError::Closed) => return,
+-            }
++            };
+             let Some(agent) = self.agent.upgrade() else {
+                 return;
+             };
++            // named at the start of a turn, before its first word
++            if let Some(now) = agent.other_model() {
++                let why = self.service.not_on_its_model(&self.user_id, &self.conversation_id).await;
++                return self.stop(agent, &now, why).await;
++            }
++            if is_text {
++                continue;
++            }
+             if let Some(now) = agent.known_mode().await
+                 && !same_mode(&self.accepted.backend, &self.accepted.mode, &now)
+             {
+-                return self.stop(agent, &now).await;
++                return self.stop(agent, &now, HostedModeError::NotHeld).await;
+             }
+         }
+     }
+ 
+-    async fn stop(self, agent: AgentInstance, now: &str) {
++    async fn stop(self, agent: AgentInstance, now: &str, why: HostedModeError) {
+         let (user_id, conversation_id) = (self.user_id.as_str(), self.conversation_id.as_str());
+         warn!(
+             conversation_id,
+-            accepted = self.accepted.mode,
++            accepted_mode = self.accepted.mode,
++            accepted_model = self.accepted.model.as_deref().unwrap_or("none"),
+             now,
+-            "a member of a team on another PC left its accepted mode by itself; it is stopped"
++            error = %why,
++            "a member of a team on another PC doesn't work as it was accepted; it is stopped"
+         );
+         let turn_id = self.service.runtime_state().active_turn_id_for(conversation_id);
+         // before the stop, which ends the turn
+-        self.left_in
+-            .lock()
+-            .unwrap_or_else(|e| e.into_inner())
+-            .clone_from(&turn_id);
++        *self.left_in.lock().unwrap_or_else(|e| e.into_inner()) = turn_id.clone().map(|turn| (turn, why));
+         stop_this(&self.tasks, conversation_id, &agent).await;
+-        let error = ConversationError::from(HostedModeError::NotHeld);
++        let error = ConversationError::from(why);
+         self.service
+             .persist_and_broadcast_send_failure_tip(
+                 user_id,
+diff --git a/crates/aionui-conversation/src/service_test.rs b/crates/aionui-conversation/src/service_test.rs
+index 1a396d38d9152818f0238b70c0586b9ef6e2bf01..35c1e3babed54a1ebf9160a6093ad64c24151abc 100644
+--- a/crates/aionui-conversation/src/service_test.rs
++++ b/crates/aionui-conversation/src/service_test.rs
+@@ -3192,6 +3192,7 @@ struct MockAgent {
+     stopped: Mutex<bool>,
+     mode: Mutex<String>,
+     model_id: Mutex<String>,
++    other_model: Mutex<Option<String>>,
+     config_options: Arc<Mutex<Vec<AcpConfigOptionDto>>>,
+     set_config_option_calls: Arc<Mutex<Vec<(String, String)>>>,
+     set_config_option_error: Arc<Mutex<Option<AgentError>>>,
+@@ -3232,6 +3233,7 @@ impl MockAgent {
+             stopped: Mutex::new(false),
+             mode: Mutex::new("default".to_owned()),
+             model_id: Mutex::new("model-a".to_owned()),
++            other_model: Mutex::default(),
+             config_options: Arc::new(Mutex::new(Vec::new())),
+             set_config_option_calls: Arc::new(Mutex::new(Vec::new())),
+             set_config_option_error: Arc::new(Mutex::new(None)),
+@@ -3252,6 +3254,7 @@ impl MockAgent {
+             stopped: Mutex::new(false),
+             mode: Mutex::new("default".to_owned()),
+             model_id: Mutex::new("model-a".to_owned()),
++            other_model: Mutex::default(),
+             config_options: Arc::new(Mutex::new(Vec::new())),
+             set_config_option_calls: Arc::new(Mutex::new(Vec::new())),
+             set_config_option_error: Arc::new(Mutex::new(None)),
+@@ -3272,6 +3275,7 @@ impl MockAgent {
+             stopped: Mutex::new(false),
+             mode: Mutex::new("default".to_owned()),
+             model_id: Mutex::new("model-a".to_owned()),
++            other_model: Mutex::default(),
+             config_options: Arc::new(Mutex::new(Vec::new())),
+             set_config_option_calls: Arc::new(Mutex::new(Vec::new())),
+             set_config_option_error: Arc::new(Mutex::new(None)),
+@@ -3343,6 +3347,9 @@ impl IAgentTask for MockAgent {
+ 
+ #[async_trait::async_trait]
+ impl IMockAgent for MockAgent {
++    fn other_model(&self) -> Option<String> {
++        self.other_model.lock().unwrap().clone()
++    }
+     fn get_confirmations(&self) -> Vec<Confirmation> {
+         self.confirmations.lock().unwrap().clone()
+     }
+@@ -12041,6 +12048,74 @@ async fn a_hosted_members_agent_that_leaves_its_mode_is_stopped() {
+     assert!(told.contains("HOSTED_MODE"), "its owner is told: {told}");
+ }
+ 
++/// A chat accepted for `default` whose agent isn't started for its team any more after this stop, or is.
++struct LastTry(bool);
++
++#[async_trait::async_trait]
++impl aionui_common::hosted_mode::HostedModes for LastTry {
++    async fn accepted_run(
++        &self,
++        user_id: &str,
++        conversation_id: &str,
++    ) -> Result<Option<aionui_common::hosted_mode::AcceptedRun>, aionui_common::hosted_mode::HostedModeError> {
++        let accepted = AcceptedFor(Some("default"));
++        aionui_common::hosted_mode::HostedModes::accepted_run(&accepted, user_id, conversation_id).await
++    }
++
++    async fn is_last_try(&self, _: &str, _: &str) -> bool {
++        self.0
++    }
++}
++
++/// claude names its model at the start of a turn. The owner accepted another one, so not even the text that follows goes on.
++#[tokio::test]
++async fn a_hosted_members_agent_on_another_model_is_stopped() {
++    for last in [false, true] {
++        let task_mgr = Arc::new(MockTaskManager::new());
++        let (svc, _, repo) = make_service_with_mock_task_manager(task_mgr.clone());
++        let conv = svc.create("user_1", make_create_req()).await.unwrap();
++        // the first turn stores it in the chat, and the next one needs it to be there
++        let folder = tempfile::tempdir().unwrap();
++        let mut agent = MockAgent::new(&conv.id).with_mode("default");
++        agent.workspace_override = Some(folder.path().to_string_lossy().into_owned());
++        let agent = Arc::new(agent);
++        task_mgr.insert_agent(&conv.id, AgentInstance::Mock(agent.clone()));
++        svc.with_hosted_modes(Arc::new(LastTry(last)));
++        svc.run_agent_turn(turn_in(&conv.id, None)).await.unwrap();
++        assert_eq!(task_mgr.kill_count(), 0);
++
++        *agent.other_model.lock().unwrap() = Some("model-b".to_owned());
++        let text = AgentStreamEvent::Text(TextEventData { content: "x".into() });
++        agent.event_tx.send(text).unwrap();
++        for _ in 0..100 {
++            if repo.messages.lock().unwrap().len() > 1 {
++                break;
++            }
++            tokio::time::sleep(Duration::from_millis(20)).await;
++        }
++        assert_eq!(
++            task_mgr.kill_records(),
++            [(conv.id.clone(), Some(AgentKillReason::RuntimeRestart))]
++        );
++        let told = repo.messages.lock().unwrap().last().unwrap().content.clone();
++        assert!(told.contains("the model you accepted"), "its owner is told: {told}");
++        assert_eq!(told.contains("no longer starts by itself"), last, "{told}");
++
++        // one that is found so before a turn gets nothing
++        task_mgr.insert_agent(&conv.id, AgentInstance::Mock(agent.clone()));
++        let outcome = svc.run_agent_turn(turn_in(&conv.id, None)).await.unwrap();
++        assert_eq!(outcome.status, ConversationAgentTurnStatus::Failed);
++        // a team counts these stops by the end of this text
++        let told = outcome.error_message.unwrap();
++        assert!(
++            aionui_common::hosted_mode::HostedModeError::is_for_the_model(&told),
++            "{told}"
++        );
++        assert_eq!(told.contains("no longer starts by itself"), last, "{told}");
++        assert_eq!(task_mgr.kill_count(), 2);
++    }
++}
++
+ /// Its mail would be taken as done otherwise. The stop itself ends the turn like any other.
+ #[tokio::test]
+ async fn a_turn_in_which_a_hosted_member_left_its_mode_has_failed() {
+diff --git a/crates/aionui-conversation/src/turn_orchestrator.rs b/crates/aionui-conversation/src/turn_orchestrator.rs
+index 60c940c2b236a73aabc0d730e3e50ce29cf7a25f..22c3c8d3e8e9f98126a8a4ba2f3c7559732879c2 100644
+--- a/crates/aionui-conversation/src/turn_orchestrator.rs
++++ b/crates/aionui-conversation/src/turn_orchestrator.rs
+@@ -6,7 +6,6 @@ use aionui_ai_agent::types::{BuildTaskOptions, SendMessageData};
+ use aionui_ai_agent::{
+     AgentError, AgentInstance, AgentSendError, AgentSessionKind, IWorkerTaskManager, RequiredFullAutoApplication,
+ };
+-use aionui_common::hosted_mode::HostedModeError;
+ use aionui_common::remote_delivery::{ModeChange, SendAdmission, SendPermit};
+ use aionui_common::{AgentType, ConversationStatus, ErrorChain, job_mode, now_ms};
+ use aionui_db::models::ConversationRow;
+@@ -718,9 +717,9 @@ impl ConversationTurnOrchestrator {
+             // write-back can reflect "needs sign-in" (last iteration wins).
+             auth_failure = terminal_is_auth_failure(&attempt_result.outcome);
+ 
+-            // AionDX core-0043: a member of a team on another PC that was stopped for leaving its accepted mode has not done its work
+-            if self.service.left_accepted_mode(&conv_id, &turn_id) {
+-                final_error_message = Some(HostedModeError::NotHeld.to_string());
++            // AionDX core-0043: a member of a team on another PC that was stopped for not working as accepted has not done its work
++            if let Some(why) = self.service.left_accepted_terms(&conv_id, &turn_id) {
++                final_error_message = Some(why.to_string());
+                 break true;
+             }
+ 
+diff --git a/crates/aionui-federation/Cargo.toml b/crates/aionui-federation/Cargo.toml
+index 8ab8fc255c530316a7e6b80cbea85b8d9246f7b5..a9048896de4fb5ada80778025dd7b897aaa372b7 100644
+--- a/crates/aionui-federation/Cargo.toml
++++ b/crates/aionui-federation/Cargo.toml
+@@ -31,6 +31,8 @@ reqwest.workspace = true
+ chrono.workspace = true
+ 
+ [dev-dependencies]
++# as in the app, where another crate switches it on: the listener has to turn HTTP/2 away itself
++hyper-util = { version = "0.1", features = ["http2", "server-auto"] }
+ aionui-db.workspace = true
+ hex = { workspace = true }
+ x25519-dalek = "2"
+diff --git a/crates/aionui-federation/src/admin_routes.rs b/crates/aionui-federation/src/admin_routes.rs
+index 99562a52dcd3da173a0f1c78bb327aff57af151f..26c1eaa744b1337d967852442b30e361fa26cb61 100644
+--- a/crates/aionui-federation/src/admin_routes.rs
++++ b/crates/aionui-federation/src/admin_routes.rs
+@@ -132,6 +132,8 @@ pub fn api_error(err: FedError) -> ApiError {
+         ),
+         FedError::Refused(m) => ApiError::coded(StatusCode::CONFLICT, "FEDERATION_REFUSED", m, None),
+         FedError::Unreachable(m) => ApiError::coded(StatusCode::BAD_GATEWAY, "PEER_UNREACHABLE", m, None),
++        // for a peer's call only (`outer.rs`)
++        FedError::Busy => ApiError::coded(StatusCode::SERVICE_UNAVAILABLE, "BUSY", "Try again in a minute.", None),
+         FedError::Internal(m) => {
+             tracing::error!(error = %m, "federation admin request failed");
+             ApiError::Internal("Federation request failed".into())
+@@ -218,7 +220,7 @@ async fn cancel(State(s): State<FedAdminState>, Path(id): Path<String>) -> Answe
+ }
+ 
+ async fn peers(State(s): State<FedAdminState>) -> Answer<Vec<PeerView>> {
+-    ok(s.service.peers().await.map_err(api_error)?)
++    ok(s.service.listed_peers().await.map_err(api_error)?)
+ }
+ 
+ /// `?personId=`: whose PC is meant. Instance ids are only unique per person; without it, an id two persons share is
+diff --git a/crates/aionui-federation/src/audit.rs b/crates/aionui-federation/src/audit.rs
+index ca35e480246d4964b281fb3f7f75f800e879a6f3..1b136d23bb77f17b77f7ff99d2e3ae99fb1c1f1b 100644
+--- a/crates/aionui-federation/src/audit.rs
++++ b/crates/aionui-federation/src/audit.rs
+@@ -2,6 +2,10 @@
+ //! in `%LOCALAPPDATA%\AionDX\logs\federation.log`, with the bridge's format, sanitizing and 1 MiB rotation. It never holds
+ //! keys, codes, words or message bodies.
+ //!
++//! What decides who is paired, and what changes this PC's own keys, is also written to `federation-pairings.log` beside it, which
++//! nothing else gets into: however busy the federation log is, these lines stay for as long as it takes to fill 1 MiB with them
++//! alone. A peer's new keys and names are only in the federation log: it can change them as often as it likes.
++//!
+ //! In E2E test mode (`AIONDX_E2E_TEST=1`) the log is kept in the profile's own `aiondx-fed\` folder instead, so two
+ //! throwaway profiles never write to the real log folder.
+ 
+@@ -11,6 +15,8 @@ use std::sync::Mutex;
+ 
+ pub const MAX_BYTES: u64 = 1024 * 1024;
+ pub const LOG_FILE: &str = "federation.log";
++/// Beside it: the lines about who is paired with this PC and who no longer is ([`lasts`]) once more.
++pub const PAIRINGS_FILE: &str = "federation-pairings.log";
+ 
+ pub struct AuditLog {
+     path: Option<PathBuf>,
+@@ -53,12 +59,20 @@ impl AuditLog {
+         self.path.as_deref()
+     }
+ 
+-    /// One event: who (`peer`, as `person/instance` or `-`), what, and how it ended.
++    /// One event: who (`peer`, as `person/instance` or `-`), what, and how it ended. A line that belongs in both files is written to
++    /// the one that can be written when the other can't.
+     pub fn event(&self, peer: &str, action: &str, outcome: &str) {
+-        if self.path.is_none() {
++        let Some(path) = &self.path else {
+             tracing::info!(peer, action, outcome, "federation: event");
+-        } else if let Err(e) = self.record(peer, action, outcome) {
+-            tracing::warn!(error = %e, "federation: could not write the federation log");
++            return;
++        };
++        let line = line(peer, action, outcome);
++        let _guard = self.lock.lock().unwrap_or_else(|p| p.into_inner());
++        let kept = lasts(action).then(|| append(&path.with_file_name(PAIRINGS_FILE), &line));
++        for written in kept.into_iter().chain([append(path, &line)]) {
++            if let Err(e) = written {
++                tracing::warn!(error = %e, "federation: could not write the federation log");
++            }
+         }
+     }
+ 
+@@ -71,18 +85,56 @@ impl AuditLog {
+                 "there is no federation log",
+             ));
+         };
+-        let line = format!(
+-            "{} peer={} action={} outcome={}\n",
+-            chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ"),
+-            clean(peer),
+-            clean(action),
+-            clean(outcome),
+-        );
++        let line = line(peer, action, outcome);
+         let _guard = self.lock.lock().unwrap_or_else(|p| p.into_inner());
++        if lasts(action) {
++            append(&path.with_file_name(PAIRINGS_FILE), &line)?;
++        }
+         append(path, &line)
+     }
+ }
+ 
++fn line(peer: &str, action: &str, outcome: &str) -> String {
++    format!(
++        "{} peer={} action={} outcome={}\n",
++        chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ"),
++        clean(peer),
++        clean(action),
++        clean(outcome),
++    )
++}
++
++/// Whether a line is about who is paired, or about this PC's own keys. All of them follow from what a PC's owner did, here or there, and none can
++/// be caused over and over by a paired PC alone.
++fn lasts(action: &str) -> bool {
++    matches!(
++        action,
++        "person create"
++            | "person root replaced"
++            | "joined person"
++            | "pair offer"
++            | "pair join"
++            | "pair confirm"
++            | "pair stored"
++            | "pair taken back"
++            | "device replaced"
++            | "activate"
++            | "unpair"
++            | "unpaired by peer"
++            | "revoke"
++            | "revoked by person"
++            | "suspended by person"
++            | "this PC revoked"
++            | "block"
++            | "unblock"
++            | "grants"
++            | "wakeInBypass"
++            | "keys rotate"
++            | "recoveryWordsShown"
++            | "recovery import"
++    )
++}
++
+ fn append(path: &Path, line: &str) -> std::io::Result<()> {
+     if let Some(dir) = path.parent() {
+         std::fs::create_dir_all(dir)?;
+@@ -122,4 +174,36 @@ mod tests {
+         assert_eq!(text.lines().count(), 1);
+         assert!(text.contains("action=pair_confirm outcome=okforged1_line"), "{text}");
+     }
++
++    /// Lines about who is paired are in both files, everything else in one. Such a line is in the log only when it's in the other too.
++    #[test]
++    fn who_is_paired_is_also_kept_apart() {
++        let dir = tempfile::tempdir().unwrap();
++        let log = AuditLog::for_profile(dir.path(), true);
++        let read = |name: &str| std::fs::read_to_string(dir.path().join(name)).unwrap_or_default();
++        for action in [
++            "pair stored",
++            "envelope in",
++            "revoke",
++            "revoked by person",
++            "status applied",
++        ] {
++            log.event("p/i", action, "ok");
++        }
++        assert_eq!(read(LOG_FILE).lines().count(), 5);
++        let kept = read(PAIRINGS_FILE);
++        assert_eq!(kept.lines().count(), 3, "{kept}");
++        assert!(
++            kept.contains("action=revoke ") && kept.contains("action=pair_stored "),
++            "{kept}"
++        );
++
++        std::fs::remove_file(dir.path().join(PAIRINGS_FILE)).unwrap();
++        std::fs::create_dir(dir.path().join(PAIRINGS_FILE)).unwrap();
++        assert!(log.record("-", "recoveryWordsShown", "ok").is_err());
++        assert!(!read(LOG_FILE).contains("recoveryWordsShown"));
++        // what has happened already leaves its line where it can
++        log.event("p/i", "revoke", "after");
++        assert!(read(LOG_FILE).contains("action=revoke outcome=after"));
++    }
+ }
+diff --git a/crates/aionui-federation/src/exchange.rs b/crates/aionui-federation/src/exchange.rs
+index 486df05066f0af766eef6f89e376bd0fb06bfd78..ea48597dcf26e208900d324895439940e10c1ec8 100644
+--- a/crates/aionui-federation/src/exchange.rs
++++ b/crates/aionui-federation/src/exchange.rs
+@@ -136,6 +136,8 @@ pub struct Exchange {
+     /// Peers an envelope is being sent to, and teams a lead is being woken in.
+     sending: Mutex<HashSet<PeerId>>,
+     waking: Mutex<HashSet<String>>,
++    /// Whose withdrawn mail is being ended now, by owner and peer.
++    discarding: Mutex<HashSet<(String, PeerId)>>,
+     /// Peers that just came online: what waits for them is due now.
+     back: Mutex<HashSet<PeerId>>,
+     /// How often that happened, or this PC woke up: an attempt under way at that time began too early to fail for long.
+@@ -212,6 +214,7 @@ impl Exchange {
+             changed: watch::channel(0).0,
+             sending: Mutex::default(),
+             waking: Mutex::default(),
++            discarding: Mutex::default(),
+             back: Mutex::default(),
+             returns: AtomicU64::new(0),
+             driving: Mutex::default(),
+@@ -235,7 +238,7 @@ impl Exchange {
+         let tick = Duration::from_secs(if self.svc.env.e2e { 1 } else { 10 });
+         self.keep(tick, |ex| async move { ex.send_due().await });
+         self.keep(tick, |ex| async move { ex.mail_due().await });
+-        self.keep(tick, |ex| async move { ex.discard_due().await });
++        self.keep(tick, |ex| async move { ex.discard_due().await.map(drop) });
+         self.keep(tick, |ex| async move { ex.drive_handlers().await });
+         Ok(())
+     }
+diff --git a/crates/aionui-federation/src/exchange/lead.rs b/crates/aionui-federation/src/exchange/lead.rs
+index 124a000550801af177c61fe13b1627a3cd712ce1..cd9129a94711f3452dff63389e91e4d704449e08 100644
+--- a/crates/aionui-federation/src/exchange/lead.rs
++++ b/crates/aionui-federation/src/exchange/lead.rs
+@@ -12,6 +12,7 @@ use std::sync::atomic::Ordering;
+ 
+ use async_trait::async_trait;
+ use serde::Serialize;
++use tokio::task::JoinHandle;
+ 
+ use aionui_common::remote_delivery::{
+     RemoteBlock, RemoteDeliveryError, RemoteDispatchGate, RemoteFieldError, RemoteMessage, RemotePeer, RemoteSender,
+@@ -23,7 +24,8 @@ use super::{Busy, Exchange, Received};
+ use crate::fed_address::FedAddress;
+ use crate::members::SeatNames;
+ use crate::ports::{
+-    AgentCaller, Cutoff, GrantPort, LeadMail, LeadMailPort, LocalPrincipal, MailKind, PeerId, PortError, Refusal,
++    AgentCaller, Capability, Cutoff, GrantPort, LeadMail, LeadMailPort, LocalPrincipal, MailKind, PeerId, PortError,
++    Refusal,
+ };
+ use crate::service::now_ms;
+ use crate::store::Tx;
+@@ -137,6 +139,9 @@ fn peer_of(from: &RemoteSender) -> PeerId {
+     }
+ }
+ 
++/// How many withdrawn messages are marked as gone in one go. The database has one connection, and others wait for it meanwhile.
++pub(crate) const GONE_AT_ONCE: usize = 200;
++
+ /// The pause before mail that was given a turn is looked at again: the turn may have failed. It doubles, up to about an hour.
+ fn look_again(tries: i64) -> i64 {
+     60_000 << tries.clamp(0, 6)
+@@ -779,70 +784,123 @@ impl Exchange {
+         Ok(())
+     }
+ 
+-    /// Ends withdrawn mail, and a turn that runs on it. This can wait for the turn to end.
+-    pub(super) async fn discard_due(self: Arc<Self>) -> Result<(), PortError> {
++    /// Ends withdrawn mail, and a turn that runs on it: all there is, however much. That can wait for the turns to end, so each peer's
++    /// has a task of its own, which this doesn't wait for: a turn that doesn't end holds up nobody else's.
++    pub(super) async fn discard_due(self: Arc<Self>) -> Result<Vec<JoinHandle<Result<(), PortError>>>, PortError> {
+         self.drain_cutoffs().await?;
+-        let rows = {
++        // the account it came in for, which needn't be this profile's any more
++        let due: Vec<(String, String, String)> = {
+             let mut tx = self.svc.store.begin().await?;
+-            self.rows(&mut tx, "withdraw", i64::MAX).await?
++            sqlx::query_as("SELECT DISTINCT owner, person_id, instance_id FROM lead_mail WHERE state = 'withdraw'")
++                .fetch_all(&mut *tx)
++                .await?
++        };
++        let one = |(owner, person_id, instance_id): (String, String, String)| {
++            let ex = Arc::clone(&self);
++            tokio::spawn(async move {
++                let peer = PeerId { person_id, instance_id };
++                let Some(busy) = Busy::take(&ex.discarding, (owner.clone(), peer.clone())) else {
++                    return Ok(());
++                };
++                let done = ex.discard_of(&owner, &peer).await;
++                drop(busy);
++                match &done {
++                    // more of this peer's may have been withdrawn meanwhile
++                    Ok(()) => ex.poke(),
++                    Err(e) => {
++                        tracing::warn!(error = %e, "federation: withdrawn mail couldn't be ended; it's tried again")
++                    }
++                }
++                done
++            })
++        };
++        Ok(due.into_iter().map(one).collect())
++    }
++
++    /// Ends all withdrawn mail of one peer's.
++    async fn discard_of(&self, owner: &str, peer: &PeerId) -> Result<(), PortError> {
++        let rows: Vec<(String, i64)> = {
++            let mut tx = self.svc.store.begin().await?;
++            sqlx::query_as(
++                "SELECT msg_id, tries FROM lead_mail
++                  WHERE state = 'withdraw' AND owner = ? AND person_id = ? AND instance_id = ?",
++            )
++            .bind(owner)
++            .bind(&peer.person_id)
++            .bind(&peer.instance_id)
++            .fetch_all(&mut *tx)
++            .await?
+         };
+         if rows.is_empty() {
+             return Ok(());
+         }
+-        // the account it came in for, which needn't be this profile's any more
+-        let mut by_peer: HashMap<(String, PeerId), Vec<Row>> = HashMap::new();
+-        for row in rows {
+-            by_peer.entry((row.owner.clone(), row.peer())).or_default().push(row);
+-        }
+-        let mut failed = None;
+-        for ((owner, peer), rows) in by_peer {
+-            let from = RemoteSender {
+-                person_id: peer.person_id.clone(),
+-                instance_id: peer.instance_id.clone(),
+-            };
+-            let ids: Vec<String> = rows.iter().map(|r| r.msg_id.clone()).collect();
+-            match self.links.team.discard_remote(&owner, &from, Some(&ids)).await {
+-                Ok(_) => {
+-                    let mut tx = self.svc.store.begin().await?;
+-                    for row in &rows {
+-                        // unless it was put in the mailbox meanwhile, which counts as a try
+-                        sqlx::query(
+-                            "UPDATE lead_mail SET state = 'gone'
+-                              WHERE person_id = ? AND instance_id = ? AND msg_id = ? AND state = 'withdraw' AND tries = ?",
+-                        )
+-                        .bind(&row.person_id)
+-                        .bind(&row.instance_id)
+-                        .bind(&row.msg_id)
+-                        .bind(row.tries)
+-                        .execute(&mut *tx)
+-                        .await?;
+-                    }
+-                    tx.commit().await?;
+-                }
+-                // one peer's trouble doesn't leave the others' turns running
+-                Err(e) => failed = Some(e),
++        let from = RemoteSender {
++            person_id: peer.person_id.clone(),
++            instance_id: peer.instance_id.clone(),
++        };
++        let ids: Vec<String> = rows.iter().map(|(id, _)| id.clone()).collect();
++        self.links
++            .team
++            .discard_remote(owner, &from, Some(&ids))
++            .await
++            .map_err(team_fault)?;
++        for part in rows.chunks(GONE_AT_ONCE) {
++            let mut tx = self.svc.store.begin().await?;
++            for (id, tries) in part {
++                // unless it was put in the mailbox meanwhile, which counts as a try
++                sqlx::query(
++                    "UPDATE lead_mail SET state = 'gone'
++                      WHERE person_id = ? AND instance_id = ? AND msg_id = ? AND state = 'withdraw' AND tries = ?",
++                )
++                .bind(&peer.person_id)
++                .bind(&peer.instance_id)
++                .bind(id)
++                .bind(tries)
++                .execute(&mut *tx)
++                .await?;
+             }
++            tx.commit().await?;
+         }
+-        failed.map_or(Ok(()), |e| Err(team_fault(e)))
++        Ok(())
+     }
+ 
+     /// Withdraws a cut-off peer's mail: all of it, or what its own grant no longer lets in. Also what the lead has read: a turn may
+     /// still be running on it, and only the team crate can tell.
+     pub(super) async fn cut_mail_in(&self, tx: &mut Tx<'_>, peer: &PeerId, why: Cutoff) -> Result<(), PortError> {
+-        let rows: Vec<Row> = sqlx::query_as(&format!(
+-            "SELECT {ROW} FROM lead_mail WHERE state IN ('new', 'stored', 'done') AND person_id = ? AND instance_id = ?"
+-        ))
++        if why != Cutoff::Grants {
++            sqlx::query(
++                "UPDATE lead_mail SET state = 'withdraw'
++                  WHERE person_id = ? AND instance_id = ? AND state IN ('new', 'stored', 'done')",
++            )
++            .bind(&peer.person_id)
++            .bind(&peer.instance_id)
++            .execute(&mut **tx)
++            .await?;
++            return Ok(());
++        }
++        // without the texts: there can be a month of them
++        let rows: Vec<(String, String, String, String)> = sqlx::query_as(
++            "SELECT msg_id, kind_json, team_id, grant_id FROM lead_mail
++              WHERE state IN ('new', 'stored', 'done') AND person_id = ? AND instance_id = ?",
++        )
+         .bind(&peer.person_id)
+         .bind(&peer.instance_id)
+         .fetch_all(&mut **tx)
+         .await?;
+-        for row in rows {
+-            let ends = why != Cutoff::Grants
+-                || !self
+-                    .still_covers_in(tx, row.kind()?.capability(), peer, &row.team_id, &row.grant_id)
+-                    .await?;
+-            if ends {
+-                self.set_state(tx, &row, &["new", "stored", "done"], "withdraw").await?;
++        let mut asked: HashMap<(Capability, String, String), bool> = HashMap::new();
++        for (msg_id, kind, team_id, grant_id) in rows {
++            let kind: MailKind = serde_json::from_str(&kind).map_err(|e| PortError::Internal(e.to_string()))?;
++            let key = (kind.capability(), team_id, grant_id);
++            let stays = match asked.get(&key) {
++                Some(stays) => *stays,
++                None => {
++                    let stays = self.still_covers_in(tx, key.0, peer, &key.1, &key.2).await?;
++                    asked.insert(key, stays);
++                    stays
++                }
++            };
++            if !stays {
++                self.withdraw_in(tx, peer, &msg_id).await?;
+             }
+         }
+         Ok(())
+diff --git a/crates/aionui-federation/src/exchange/outbox.rs b/crates/aionui-federation/src/exchange/outbox.rs
+index 1ae2964cf6fb58bc0211cd2f1c0f28d73aad579c..a0368115d42e69ec3ba5c5808eced40c3b5edcf9 100644
+--- a/crates/aionui-federation/src/exchange/outbox.rs
++++ b/crates/aionui-federation/src/exchange/outbox.rs
+@@ -203,6 +203,18 @@ impl Exchange {
+         self.record_outgoing(None, text, outcome);
+     }
+ 
++    /// The notice a peer's own call was answered with.
++    pub(crate) fn log_notice(&self, text: &str) {
++        if let Ok(signed) = serde_json::from_str::<Envelope>(text) {
++            let p = &signed.payload;
++            let peer = PeerId {
++                person_id: p.to.person_id.clone(),
++                instance_id: p.to.instance_id.clone(),
++            };
++            self.log_repeated("envelope out", &peer, p, text.len(), "sent");
++        }
++    }
++
+     fn defer_outgoing(&self, tx: &mut Tx<'_>, peer: &PeerId, p: &EnvelopePayload, bytes: usize, outcome: &str) {
+         // Retain only the same metadata that will be printed. No signed text,
+         // body, or peer-provided refusal survives in the pending callback.
+diff --git a/crates/aionui-federation/src/exchange/query.rs b/crates/aionui-federation/src/exchange/query.rs
+index 5a5f23daba36b1bb57c51f94c63cff3e6a17ffbb..bfd24f8f32705c37ecc636ce61c4dfb5aee57ecb 100644
+--- a/crates/aionui-federation/src/exchange/query.rs
++++ b/crates/aionui-federation/src/exchange/query.rs
+@@ -88,7 +88,7 @@ pub(super) fn matches_answer(q: &EnvelopePayload, p: &EnvelopePayload) -> bool {
+ 
+ impl Exchange {
+     pub(crate) fn log_live_outgoing(&self, peer: &PeerId, p: &EnvelopePayload, bytes: usize, ok: bool) {
+-        self.log_envelope("out", peer, p, bytes, if ok { "sent" } else { "withheld" });
++        self.log_repeated("envelope out", peer, p, bytes, if ok { "sent" } else { "withheld" });
+     }
+ 
+     pub(crate) async fn take_query(&self, who: &session::PeerId, body: &Value) -> Result<(Value, Guard), &'static str> {
+@@ -96,7 +96,7 @@ impl Exchange {
+         let inbound = self.open_inbound(who, body).await?;
+         let p = &inbound.signed.payload;
+         let bytes = body.get("envelope").and_then(Value::as_str).map_or(0, str::len);
+-        let log = |outcome: &str| self.log_envelope("in", &inbound.peer.id, p, bytes, outcome);
++        let log = |outcome: &str| self.log_repeated("envelope in", &inbound.peer.id, p, bytes, outcome);
+         let mut live = match self.begin_question(who, &inbound).await {
+             Ok(l) => l,
+             Err(PortError::Refused(r)) => {
+diff --git a/crates/aionui-federation/src/exchange/receive.rs b/crates/aionui-federation/src/exchange/receive.rs
+index 6377ae6ffe1347b084aa65780d79114b15a18b0c..d67d365ae373795b4d82ee683336eb71419b42b7 100644
+--- a/crates/aionui-federation/src/exchange/receive.rs
++++ b/crates/aionui-federation/src/exchange/receive.rs
+@@ -5,6 +5,10 @@
+ //! bytes under it get none. An envelope that's out of time is refused by that alone and leaves no record. Of what else was refused,
+ //! the newest [`KEEP_REFUSED`] of each peer are remembered: one that's forgotten is judged again like a new one.
+ //! The mark of a question (`query.rs`) isn't one of them: it stays until that question has run out, so none is answered twice.
++//!
++//! An accepted answer, state or end of a member's seat leaves no record either ([`seat_keeps`]): the seat's own row says whether it
++//! still changes anything, so the same one again is judged again and changes nothing twice. Nor is their id kept, so other bytes under it
++//! are judged as an envelope of their own.
+ 
+ use serde_json::{Value, json};
+ use sha2::{Digest, Sha256};
+@@ -48,6 +52,12 @@ fn may_need(kind: EnvelopeKind, need: &Need) -> bool {
+     }
+ }
+ 
++/// Whether the seat's own row is all that has to be remembered of an accepted envelope: it names the request it answers, has the
++/// highest `seq` of a state, and stays over once it's over, for longer than any envelope lives.
++fn seat_keeps(kind: EnvelopeKind, need: &Result<Need, PortError>) -> bool {
++    kind == EnvelopeKind::MemberSeat && matches!(need, Ok(Need::Known))
++}
++
+ /// Still good at `now`: not expired, not from the future, and not meant to live forever.
+ pub(super) fn fresh(p: &EnvelopePayload, now: i64) -> Result<i64, Refusal> {
+     if p.ttl_sec > MAX_TTL_SEC || p.ts > now + CLOCK_AHEAD_MS {
+@@ -119,6 +129,20 @@ impl Exchange {
+         self.svc.audit.event(&tag(peer), &format!("envelope {way}"), &what);
+     }
+ 
++    /// The same for an envelope a peer sent or asked for, as often as it likes: in a minute, one line for each kind and outcome.
++    pub(super) fn log_repeated(
++        &self,
++        way: &'static str,
++        peer: &PeerId,
++        p: &EnvelopePayload,
++        bytes: usize,
++        outcome: &str,
++    ) {
++        let same = format!("{} {outcome}", kind_name(p.kind));
++        let what = Self::envelope_detail(p, bytes, outcome);
++        self.svc.log_repeated(&tag(peer), way, &same, &what);
++    }
++
+     pub(super) fn envelope_detail(p: &EnvelopePayload, bytes: usize, outcome: &str) -> String {
+         let to = match p.to.kind {
+             FedAddressKind::Team => "team",
+@@ -152,7 +176,13 @@ impl Exchange {
+             Err(PortError::Internal(_)) => "failed here".to_owned(),
+         };
+         let bytes = body.get("envelope").and_then(Value::as_str).map_or(0, str::len);
+-        self.log_envelope("in", &inbound.peer.id, &inbound.signed.payload, bytes, &outcome);
++        let (from, p) = (&inbound.peer.id, &inbound.signed.payload);
++        // one that was taken in was let through by the budget, except for what a seat's PC tells about it
++        if taken.is_ok() && again.is_empty() && p.kind != EnvelopeKind::MemberSeat {
++            self.log_envelope("in", from, p, bytes, &outcome);
++        } else {
++            self.log_repeated("envelope in", from, p, bytes, &outcome);
++        }
+         let refused = match taken {
+             Ok(()) => None,
+             Err(PortError::Refused(code)) => Some(code),
+@@ -183,8 +213,9 @@ impl Exchange {
+         let signed = open_signed(text, &admitted.cert.payload.ed25519_pub, &me, &peer).map_err(|e| {
+             // the reason can repeat words of the peer's, so it's for a developer's eyes only
+             tracing::debug!(error = %e, "federation: a peer's envelope was refused as it stands");
+-            let outcome = format!("bytes={} refused: malformed or not theirs", text.len());
+-            self.svc.audit.event(&tag(&peer), "envelope in", &outcome);
++            let why = "refused: malformed or not theirs";
++            let outcome = format!("bytes={} {why}", text.len());
++            self.svc.log_repeated(&tag(&peer), "envelope in", why, &outcome);
+             "bad_envelope"
+         })?;
+         let owner_user_id = self.owner().await.map_err(|_| "unavailable")?;
+@@ -233,6 +264,7 @@ impl Exchange {
+             Before::Unknown => {}
+         }
+         let until = fresh(p, now)?;
++        let seat_keeps = seat_keeps(p.kind, &need);
+         let taken = match (handler, need) {
+             (None, _) => Err(Refusal::BadBody.into()),
+             (_, Err(e)) => Err(e),
+@@ -246,17 +278,19 @@ impl Exchange {
+             // nothing is kept: the peer sends it again
+             Err(PortError::Internal(_)) => return taken,
+         };
+-        sqlx::query(
+-            "INSERT INTO received (person_id, instance_id, msg_id, digest, code, keep_until) VALUES (?, ?, ?, ?, ?, ?)",
+-        )
+-        .bind(&inbound.peer.id.person_id)
+-        .bind(&inbound.peer.id.instance_id)
+-        .bind(&p.msg_id)
+-        .bind(&digest)
+-        .bind(&code)
+-        .bind(until.max(now) + REMEMBER_MS)
+-        .execute(&mut *tx)
+-        .await?;
++        if code.is_some() || !seat_keeps {
++            sqlx::query(
++                "INSERT INTO received (person_id, instance_id, msg_id, digest, code, keep_until) VALUES (?, ?, ?, ?, ?, ?)",
++            )
++            .bind(&inbound.peer.id.person_id)
++            .bind(&inbound.peer.id.instance_id)
++            .bind(&p.msg_id)
++            .bind(&digest)
++            .bind(&code)
++            .bind(until.max(now) + REMEMBER_MS)
++            .execute(&mut *tx)
++            .await?;
++        }
+         sqlx::query("DELETE FROM received WHERE keep_until < ?")
+             .bind(now)
+             .execute(&mut *tx)
+diff --git a/crates/aionui-federation/src/exchange_tests.rs b/crates/aionui-federation/src/exchange_tests.rs
+index 86bdd98e9742cf512ef0970826d6147974fe4ebb..f19c22045cc82551aecd0a3850cfc8d96d93eff4 100644
+--- a/crates/aionui-federation/src/exchange_tests.rs
++++ b/crates/aionui-federation/src/exchange_tests.rs
+@@ -45,6 +45,8 @@ struct Team {
+     wake_says: Mutex<Vec<RemoteWake>>,
+     discarded: Mutex<Vec<(String, Vec<String>)>>,
+     discard_fails: AtomicBool,
++    /// This person's mail can't be discarded.
++    keeps: Mutex<Option<String>>,
+     role_fails: AtomicBool,
+     /// The team isn't there any more once `storing` goes on.
+     gone: AtomicBool,
+@@ -122,10 +124,11 @@ impl RemoteTeamDelivery for Team {
+     async fn discard_remote(
+         &self,
+         owner: &str,
+-        _: &RemoteSender,
++        from: &RemoteSender,
+         ids: Option<&[String]>,
+     ) -> Result<usize, RemoteDeliveryError> {
+-        if self.discard_fails.load(Ordering::SeqCst) {
++        let kept = self.keeps.lock().unwrap().as_ref() == Some(&from.person_id);
++        if kept || self.discard_fails.load(Ordering::SeqCst) {
+             return Err(RemoteDeliveryError::Internal);
+         }
+         let mut ids = ids.unwrap().to_vec();
+@@ -563,6 +566,18 @@ async fn with_work(a: &Pc, b: &Pc) -> Open {
+     }
+ }
+ 
++/// One round of ending withdrawn mail, to its end.
++fn discard(ex: &Arc<Exchange>) -> impl Future<Output = Result<(), PortError>> + Send + 'static {
++    let ex = Arc::clone(ex);
++    async move {
++        let mut all = Ok(());
++        for one in ex.discard_due().await? {
++            all = all.and(one.await.unwrap());
++        }
++        all
++    }
++}
++
+ /// Everything of `open` has ended, stays so, and the team is asked to end it until it says it has.
+ async fn all_ended(a: &Pc, b: &Pc, open: &Open) {
+     let mail = a.mail().await;
+@@ -580,7 +595,7 @@ async fn all_ended(a: &Pc, b: &Pc, open: &Open) {
+ 
+     let fresh = a.got(b, "t1", "fresh").await;
+     a.team.discard_fails.store(true, Ordering::SeqCst);
+-    assert!(Arc::clone(&a.ex).discard_due().await.is_err());
++    assert!(discard(&a.ex).await.is_err());
+     assert_eq!(a.mail().await[&open.read], "withdraw", "kept until it's confirmed");
+     let asked = [open.read.clone(), open.stored.clone(), fresh.clone()];
+     let verdicts = a.ex.check_dispatch("user", "t1", &sender(b), &asked).await;
+@@ -589,7 +604,7 @@ async fn all_ended(a: &Pc, b: &Pc, open: &Open) {
+         [RemoteVerdict::Discard, RemoteVerdict::Discard, RemoteVerdict::Allow]
+     );
+     a.team.discard_fails.store(false, Ordering::SeqCst);
+-    Arc::clone(&a.ex).discard_due().await.unwrap();
++    discard(&a.ex).await.unwrap();
+     let mut ids = vec![open.read.clone(), open.stored.clone(), open.new.clone()];
+     ids.sort();
+     assert_eq!(*a.team.discarded.lock().unwrap(), [("user".to_owned(), ids)]);
+@@ -841,6 +856,125 @@ async fn a_cut_off_that_keeps_failing_doesnt_wake_the_loops() {
+     all_ended(&a, &b, &open).await;
+ }
+ 
++/// The one round after a block takes back everything of that peer's, the newest too, however much it is, and also when another
++/// peer's mail can't be taken back.
++#[tokio::test]
++async fn a_block_takes_back_all_mail_at_once_however_much_there_is() {
++    let (a, b) = two().await;
++    let c = Pc::new().await;
++    pair(&a, &c).await;
++    let newest = a.got(&b, "t1", "newest").await;
++    // read long ago, by the hundred
++    let copy = async |of: &Pc, id: &str, n: i64| {
++        sqlx::query(
++            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?3)
++             INSERT INTO lead_mail (person_id, instance_id, msg_id, team_id, grant_id, owner, me_person, me_instance, kind_json, reply_to,
++                body, state, received_at, expires_at)
++             SELECT ?1, ?2, 'old-' || ?1 || i, team_id, grant_id, owner, me_person, me_instance, kind_json, reply_to,
++                body, 'done', received_at - 1000000 + i, expires_at FROM lead_mail, n WHERE msg_id = ?4",
++        )
++        .bind(of.id().person_id)
++        .bind(of.id().instance_id)
++        .bind(n)
++        .bind(id)
++        .execute(&a.ex.svc.store.pool)
++        .await
++        .unwrap();
++    };
++    copy(&b, &newest, 450).await;
++    copy(&c, &newest, 250).await;
++    *a.team.keeps.lock().unwrap() = Some(c.id().person_id);
++    for pc in [&c, &b] {
++        a.ex.svc
++            .store
++            .set_blocked(&pc.id().person_id, true, now_ms())
++            .await
++            .unwrap();
++    }
++    assert!(discard(&a.ex).await.is_err(), "the other peer's is still there");
++    let taken: Vec<String> = a
++        .team
++        .discarded
++        .lock()
++        .unwrap()
++        .iter()
++        .flat_map(|(_, ids)| ids.clone())
++        .collect();
++    assert!(taken.contains(&newest));
++    assert_eq!(taken.len(), 451);
++    let left = a.mail().await;
++    assert_eq!(left[&newest], "gone");
++    assert_eq!(left.values().filter(|s| *s == "withdraw").count(), 250);
++}
++
++/// Withdrawn mail is marked as gone in parts, so what was marked stays so when a later part can't be.
++#[tokio::test]
++async fn much_withdrawn_mail_is_marked_in_parts() {
++    use crate::exchange::lead::GONE_AT_ONCE;
++    let (a, b) = two().await;
++    let newest = a.got(&b, "t1", "newest").await;
++    let sql = async |sql: &str| sqlx::query(sql).execute(&a.ex.svc.store.pool).await.unwrap();
++    sql("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 450)
++         INSERT INTO lead_mail (person_id, instance_id, msg_id, team_id, grant_id, owner, me_person, me_instance, kind_json, reply_to,
++            body, state, received_at, expires_at)
++         SELECT person_id, instance_id, 'old-' || i, team_id, grant_id, owner, me_person, me_instance, kind_json, reply_to,
++            body, 'done', received_at - 1000000 + i, expires_at FROM lead_mail, n")
++    .await;
++    a.ex.svc
++        .store
++        .set_blocked(&b.id().person_id, true, now_ms())
++        .await
++        .unwrap();
++    sql("CREATE TRIGGER broken BEFORE UPDATE OF state ON lead_mail
++         WHEN NEW.state = 'gone' AND (SELECT COUNT(*) FROM lead_mail WHERE state = 'gone') >= 200
++         BEGIN SELECT RAISE(ABORT, 'disk'); END")
++    .await;
++    assert!(discard(&a.ex).await.is_err());
++    let gone = async || a.mail().await.values().filter(|s| *s == "gone").count();
++    assert_eq!(gone().await, GONE_AT_ONCE);
++    sql("DROP TRIGGER broken").await;
++    discard(&a.ex).await.unwrap();
++    assert_eq!((gone().await, a.mail().await[&newest].as_str()), (451, "gone"));
++}
++
++/// A turn on one peer's mail doesn't end. Mail of another one that's blocked only then is taken back all the same.
++#[tokio::test]
++async fn a_turn_that_doesnt_end_holds_up_no_other_peers_withdrawal() {
++    let (a, b) = two().await;
++    let c = Pc::new().await;
++    pair(&a, &c).await;
++    a.grant(&c, json!([all("msg.in")])).await;
++    c.grant(&a, json!([all("msg.out")])).await;
++    let of_b = a.got(&b, "t1", "one").await;
++    let of_c = a.got(&c, "t1", "two").await;
++    a.ex.start().await.unwrap();
++    let block = async |pc: &Pc| {
++        a.ex.svc
++            .store
++            .set_blocked(&pc.id().person_id, true, now_ms())
++            .await
++            .unwrap();
++        a.ex.poke();
++    };
++    a.team.discarding.on.store(true, Ordering::SeqCst);
++    block(&c).await;
++    a.team.discarding.reached.notified().await;
++    block(&b).await;
++    let ends = async |id: &str| {
++        for _ in 0..100 {
++            if a.mail().await[id] == "gone" {
++                return true;
++            }
++            tokio::time::sleep(Duration::from_millis(30)).await;
++        }
++        false
++    };
++    assert!(ends(&of_b).await);
++    assert_eq!(a.mail().await[&of_c], "withdraw");
++    a.team.discarding.go_on.notify_one();
++    assert!(ends(&of_c).await);
++}
++
+ /// Mail is being put in the mailbox while its peer is cut off, and the withdrawal has looked there just before.
+ #[tokio::test]
+ async fn mail_stored_during_its_withdrawal_is_withdrawn_again() {
+@@ -852,14 +986,14 @@ async fn mail_stored_during_its_withdrawal_is_withdrawn_again() {
+     a.grant(&b, json!([])).await;
+     assert_eq!(a.mail().await[&id], "withdraw");
+     a.team.discarding.on.store(true, Ordering::SeqCst);
+-    let discarding = tokio::spawn(Arc::clone(&a.ex).discard_due());
++    let discarding = tokio::spawn(discard(&a.ex));
+     a.team.discarding.reached.notified().await;
+     a.team.storing.go_on.notify_one();
+     storing.await.unwrap().unwrap();
+     a.team.discarding.go_on.notify_one();
+     discarding.await.unwrap().unwrap();
+     assert_eq!(a.mail().await[&id], "withdraw", "it's in the mailbox now");
+-    Arc::clone(&a.ex).discard_due().await.unwrap();
++    discard(&a.ex).await.unwrap();
+     assert_eq!(a.mail().await[&id], "gone");
+     let ids = a.team.discarded.lock().unwrap().clone();
+     assert_eq!(ids, vec![("user".to_owned(), vec![id]); 2]);
+diff --git a/crates/aionui-federation/src/handoff.rs b/crates/aionui-federation/src/handoff.rs
+index bd0d9ba972fcff9f81f1ddc5ae50f32ac7c03662..3ed7188740777814521bb98296015485963cc448 100644
+--- a/crates/aionui-federation/src/handoff.rs
++++ b/crates/aionui-federation/src/handoff.rs
+@@ -81,11 +81,18 @@ pub struct Offer {
+     pub brief: String,
+ }
+ 
++/// What an agent is told of a handoff that waits for its own user, as for a message (`agent_routes.rs`).
++const AWAITING: &str = "awaiting_approval";
++
+ #[derive(Serialize)]
+ #[serde(rename_all = "camelCase")]
+ pub struct Offered {
+     pub handoff_id: String,
++    /// `awaiting_approval` while a card asks this PC's user first; nothing has left this PC then.
+     pub state: &'static str,
++    /// The card.
++    #[serde(skip_serializing_if = "Option::is_none")]
++    pub ask_first_id: Option<String>,
+ }
+ 
+ #[derive(Serialize)]
+@@ -112,6 +119,9 @@ pub struct HandoffView {
+     pub created_at: i64,
+     #[serde(skip_serializing_if = "Option::is_none")]
+     pub result_bytes: Option<usize>,
++    /// For the agent that offered it: the card its user hasn't answered yet. `state` is `awaiting_approval` then.
++    #[serde(skip_serializing_if = "Option::is_none")]
++    pub ask_first_id: Option<String>,
+ }
+ 
+ #[derive(Deserialize, Serialize)]
+@@ -278,9 +288,11 @@ impl Handoffs {
+         entry.save(&mut tx).await?;
+         tx.commit().await?;
+         self.outbox.committed();
++        let card = entry.waiting_card().map(str::to_owned);
+         Ok(Offered {
+             handoff_id: entry.id,
+-            state: "offered",
++            state: if card.is_some() { AWAITING } else { "offered" },
++            ask_first_id: card,
+         })
+     }
+ 
+@@ -318,7 +330,11 @@ impl Handoffs {
+                 entry.end(self, &mut tx, Stage::Expired, false).await?;
+                 changed = true;
+             }
+-            result.push(entry.view(&peers));
++            let mut view = entry.view(&peers);
++            if let Some(card) = entry.waiting_card().filter(|_| caller.is_some()) {
++                (view.state, view.ask_first_id) = (AWAITING, Some(card.to_owned()));
++            }
++            result.push(view);
+         }
+         tx.commit().await?;
+         if changed {
+diff --git a/crates/aionui-federation/src/handoff/record.rs b/crates/aionui-federation/src/handoff/record.rs
+index e03d84c4d94013cbfe2117c212dafdb026eb5037..c65b159b78b2c9fce17584a0f9d41af488c675bd 100644
+--- a/crates/aionui-federation/src/handoff/record.rs
++++ b/crates/aionui-federation/src/handoff/record.rs
+@@ -190,6 +190,7 @@ impl Entry {
+             deadline: self.deadline,
+             created_at: self.created,
+             result_bytes: self.result_bytes,
++            ask_first_id: None,
+             peer: PeerLabel {
+                 instance_id: self.instance_id.clone(),
+                 label: current.map_or(&self.label, |p| &p.label).clone(),
+@@ -233,6 +234,12 @@ impl Entry {
+     pub(super) fn holding_result(&self) -> bool {
+         self.direction == Direction::In && self.stage == Stage::Done && !self.body.is_empty()
+     }
++    /// The card that asks this PC's user before the handoff is offered to the other PC.
++    pub(super) fn waiting_card(&self) -> Option<&str> {
++        let first = self.direction == Direction::Out && self.stage == Stage::Offered;
++        self.decision.as_ref().filter(|_| first).map(|d| d.card.as_str())
++    }
++
+     pub(super) fn awaiting_decision(&self) -> bool {
+         self.decision.is_some()
+     }
+diff --git a/crates/aionui-federation/src/handoff/tests/cases.rs b/crates/aionui-federation/src/handoff/tests/cases.rs
+index 8c8f1dfe3e392e6f551967631eeeef44531e8833..4e968fbc897648eaddcc7b4cff9d690ee6d668a6 100644
+--- a/crates/aionui-federation/src/handoff/tests/cases.rs
++++ b/crates/aionui-federation/src/handoff/tests/cases.rs
+@@ -27,6 +27,32 @@ async fn offer_is_scoped_and_rechecks_the_grant_and_caller() {
+     assert!(a.f.sent.lock().unwrap().is_empty());
+ }
+ 
++/// While a card asks the user first, the agent is told that and which card it is. After the yes the handoff is offered, as one that
++/// needs no card is from the start.
++#[tokio::test]
++async fn the_agent_is_told_that_its_handoff_waits_for_the_user() {
++    let (a, _) = pair(false).await;
++    let free = a.h.offer(&caller(), a.request()).await.unwrap();
++    assert_eq!((free.state, free.ask_first_id), ("offered", None));
++
++    a.allow(Capability::HandoffOut, true);
++    let asked = a.h.offer(&caller(), a.request()).await.unwrap();
++    let card = a.f.cards.lock().unwrap()[0].subject.clone();
++    assert_eq!(
++        (asked.state, asked.ask_first_id.as_deref()),
++        ("awaiting_approval", Some(card.as_str()))
++    );
++    let id = asked.handoff_id;
++    let told = async |caller: Option<&AgentCaller>| {
++        let view = a.h.list(None, caller, Some(&id)).await.unwrap().remove(0);
++        (view.state, view.ask_first_id)
++    };
++    assert_eq!(told(Some(&caller())).await, ("awaiting_approval", Some(card)));
++    assert_eq!(told(None).await, ("offered", None), "the window has the card itself");
++    a.decide(AskOutcome::Allowed).await.unwrap();
++    assert_eq!(told(Some(&caller())).await, ("offered", None));
++}
++
+ #[tokio::test]
+ async fn cancellation_either_side_decline_and_expiry_cannot_reopen() {
+     let (a, b) = pair(true).await;
+diff --git a/crates/aionui-federation/src/listener.rs b/crates/aionui-federation/src/listener.rs
+index 4ca321029bbbff14b9f5917b18edc28c02a076db..7544d34d52140346b5cb7cb0430ec5182da99746 100644
+--- a/crates/aionui-federation/src/listener.rs
++++ b/crates/aionui-federation/src/listener.rs
+@@ -8,22 +8,25 @@
+ //! - **Each socket serves only peers in its own address's range** (RFC 1918, 100.64/10, 169.254/16, IPv6 ULA, or
+ //!   loopback): the loopback socket serves this PC only. A connection from elsewhere is dropped when it's accepted,
+ //!   before a byte of it is read (`peer_conn.rs`), and the gate checks again before any route is chosen.
+-//! - **Bounded**: connections in all and per source (`peer_conn.rs`), 256 KiB bodies that must arrive within
+-//!   `BODY_TIME`, `MAX_IN_FLIGHT` requests at once (503 beyond) for `REQUEST_TIME` each. A request takes its place only
+-//!   once its body is here, so slow senders can't use the places up. Stopping ends every connection, also one whose
+-//!   request is being handled.
++//! - **Bounded**: connections in all and per source, each with one request at a time (`peer_conn.rs`); bodies of `MAX_BODY`
++//!   for a call on a session and `MAX_SMALL_BODY` for everything else, which must arrive within `BODY_TIME`;
++//!   `MAX_IN_FLIGHT` requests at once (503 beyond) for `REQUEST_TIME` each. A body says how long it is (no chunks), and
++//!   over `FREE_BODY` it takes room among `ROOM` before any of it is read. A request takes its place only once its body is
++//!   here, so slow senders can't use the places up. Stopping ends every connection, also one whose request is being
++//!   handled.
+ //! - **Addresses come and go one by one** ([`ListenerHandle::adjust`]): the others keep listening, and one that couldn't be
+ //!   bound is tried again at the next check.
+ //!
+ //! Test overrides for two instances on one PC (IMPLEMENTATION-PLAN §1): `AIONDX_FED_BIND` may only name a loopback address,
+ //! and `AIONDX_FED_PORT` is honoured only with `AIONDX_E2E_TEST=1` (`service.rs` `EnvOverrides`).
+ 
++use std::collections::HashMap;
+ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+-use std::sync::Arc;
++use std::sync::{Arc, Mutex};
+ 
+ use axum::Router;
+ use axum::extract::{ConnectInfo, DefaultBodyLimit, Request, State};
+-use axum::http::StatusCode;
++use axum::http::{HeaderMap, StatusCode, header};
+ use axum::middleware::Next;
+ use axum::response::{IntoResponse, Json, Response};
+ use serde_json::json;
+@@ -44,6 +47,16 @@ pub const STOP_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
+ pub const MAX_IN_FLIGHT: usize = 32;
+ /// Room for a handoff result of 256 KiB, quoted, signed, sealed and encoded twice.
+ pub const MAX_BODY: usize = 2 * 1024 * 1024;
++/// For every path but `RPC_PATH`. A handshake or a pairing step carries certificates, a status and a few addresses.
++pub const MAX_SMALL_BODY: usize = 256 * 1024;
++const RPC_PATH: &str = "/api/fed/v1/rpc";
++/// Bodies up to this need no room: the connections alone bound them, to 8 MiB.
++const FREE_BODY: usize = 64 * 1024;
++/// Room for larger bodies, all sources together: sixteen of the largest at once. One arrives in a moment, and who finds no
++/// room is told `busy` and tries again.
++const ROOM: usize = 32 * 1024 * 1024;
++/// One source's share: four of the largest at once. A PC sends another one at a time.
++const ROOM_PER_SOURCE: usize = 8 * 1024 * 1024;
+ /// How long a request's body may take to arrive.
+ pub const BODY_TIME: std::time::Duration = std::time::Duration::from_secs(5);
+ /// How long answering may take. Handlers never wait for the network.
+@@ -149,6 +162,54 @@ pub fn bind_plan(loopback_override: Option<IpAddr>, selected: &[IpAddr], local:
+ struct Gate {
+     range: Range,
+     in_flight: Arc<Semaphore>,
++    room: Arc<BodyRoom>,
++}
++
++/// The bytes of large bodies that may be on their way or in work now, by source. Shared by all of a listener's sockets.
++#[derive(Default)]
++struct BodyRoom(Mutex<HashMap<IpAddr, usize>>);
++
++/// One body's room, given back when it's dropped.
++pub(crate) struct Room {
++    of: Arc<BodyRoom>,
++    ip: IpAddr,
++    bytes: usize,
++}
++
++impl BodyRoom {
++    fn take(self: &Arc<Self>, ip: IpAddr, bytes: usize) -> Option<Room> {
++        let mut taken = self.0.lock().unwrap();
++        let own = taken.get(&ip).copied().unwrap_or(0);
++        if own + bytes > ROOM_PER_SOURCE || taken.values().sum::<usize>() + bytes > ROOM {
++            return None;
++        }
++        taken.insert(ip, own + bytes);
++        Some(Room {
++            of: Arc::clone(self),
++            ip,
++            bytes,
++        })
++    }
++}
++
++impl Drop for Room {
++    fn drop(&mut self) {
++        let mut taken = self.of.0.lock().unwrap();
++        if let Some(own) = taken.get_mut(&self.ip) {
++            *own -= self.bytes;
++            if *own == 0 {
++                taken.remove(&self.ip);
++            }
++        }
++    }
++}
++
++/// How long the body says it is.
++fn announced(headers: &HeaderMap) -> usize {
++    headers
++        .get(header::CONTENT_LENGTH)
++        .and_then(|v| v.to_str().ok()?.parse().ok())
++        .unwrap_or(0)
+ }
+ 
+ fn answer(status: StatusCode, code: &str) -> Response {
+@@ -159,20 +220,41 @@ async fn not_found() -> Response {
+     answer(StatusCode::NOT_FOUND, "not_found")
+ }
+ 
+-/// A request's place among `MAX_IN_FLIGHT`. Its handler moves it into the task that does the work (`outer.rs`), so a peer
+-/// that hangs up early doesn't free the place while the work goes on.
++/// A request's place among `MAX_IN_FLIGHT`, and the room its body has. Its handler moves it into the task that does the
++/// work (`outer.rs`), so a peer that hangs up early doesn't free them while the work goes on.
+ #[derive(Clone)]
+-pub(crate) struct InFlight(#[allow(dead_code)] Arc<tokio::sync::OwnedSemaphorePermit>); // held for its drop
++pub(crate) struct InFlight(#[allow(dead_code)] Arc<(tokio::sync::OwnedSemaphorePermit, Option<Room>)>); // held for its drop
+ 
+ /// Before routing: the peer must be in the range this socket serves, and there must be room.
+ async fn gate(State(g): State<Gate>, request: Request, next: Next) -> Response {
+     let peer = request.extensions().get::<ConnectInfo<PeerAddr>>().map(|info| info.0);
+-    if !peer.is_some_and(|p| range_of(p.0.ip()) == Some(g.range)) {
++    let Some(PeerAddr(peer)) = peer.filter(|p| range_of(p.0.ip()) == Some(g.range)) else {
+         tracing::debug!(?peer, "federation: refused a request from outside the served range");
+         return answer(StatusCode::FORBIDDEN, "forbidden_peer");
+-    }
++    };
+     let (mut parts, body) = request.into_parts();
+-    let body = match tokio::time::timeout(BODY_TIME, axum::body::to_bytes(body, MAX_BODY)).await {
++    let max = if parts.uri.path() == RPC_PATH {
++        MAX_BODY
++    } else {
++        MAX_SMALL_BODY
++    };
++    // a peer says how long its body is; one in chunks would only show it while it arrives, whatever else the head says
++    if parts.headers.contains_key(header::TRANSFER_ENCODING) {
++        return answer(StatusCode::LENGTH_REQUIRED, "length_required");
++    }
++    let bytes = announced(&parts.headers);
++    if bytes > max {
++        return answer(StatusCode::PAYLOAD_TOO_LARGE, "too_large");
++    }
++    let room = if bytes > FREE_BODY {
++        let Some(room) = g.room.take(peer.ip(), bytes) else {
++            return answer(StatusCode::SERVICE_UNAVAILABLE, "busy");
++        };
++        Some(room)
++    } else {
++        None
++    };
++    let body = match tokio::time::timeout(BODY_TIME, axum::body::to_bytes(body, max)).await {
+         Ok(Ok(b)) => b,
+         Ok(Err(_)) => return answer(StatusCode::PAYLOAD_TOO_LARGE, "too_large"),
+         Err(_) => return answer(StatusCode::REQUEST_TIMEOUT, "timeout"),
+@@ -180,7 +262,7 @@ async fn gate(State(g): State<Gate>, request: Request, next: Next) -> Response {
+     let Ok(place) = g.in_flight.clone().try_acquire_owned() else {
+         return answer(StatusCode::SERVICE_UNAVAILABLE, "busy");
+     };
+-    parts.extensions.insert(InFlight(Arc::new(place)));
++    parts.extensions.insert(InFlight(Arc::new((place, room))));
+     let request = Request::from_parts(parts, axum::body::Body::from(body));
+     tokio::time::timeout(REQUEST_TIME, next.run(request))
+         .await
+@@ -199,10 +281,13 @@ fn routes(svc: Option<Arc<FederationService>>) -> Router {
+ 
+ /// What one socket serves: `routes` behind the gate for its range. The outer router has no routes of its own, so the
+ /// gate decides before any route is looked up.
+-fn gated(routes: Router, range: Range, in_flight: Arc<Semaphore>) -> Router {
++fn gated(routes: Router, range: Range, in_flight: Arc<Semaphore>, room: Arc<BodyRoom>) -> Router {
+     Router::new()
+         .fallback_service(routes)
+-        .layer(axum::middleware::from_fn_with_state(Gate { range, in_flight }, gate))
++        .layer(axum::middleware::from_fn_with_state(
++            Gate { range, in_flight, room },
++            gate,
++        ))
+ }
+ 
+ /// One bound address.
+@@ -251,6 +336,7 @@ pub struct ListenerHandle {
+     port: u16,
+     limits: Arc<Limits>,
+     in_flight: Arc<Semaphore>,
++    room: Arc<BodyRoom>,
+     servers: Vec<Server>,
+ }
+ 
+@@ -261,6 +347,7 @@ impl ListenerHandle {
+             port,
+             limits: Limits::new(),
+             in_flight: Arc::new(Semaphore::new(MAX_IN_FLIGHT)),
++            room: Arc::default(),
+             servers: Vec::new(),
+         }
+     }
+@@ -304,7 +391,12 @@ impl ListenerHandle {
+         let addr = listener.local_addr()?;
+         let (ended, ends) = watch::channel(false);
+         let listener = PeerListener::new(listener, range, Arc::clone(&self.limits), ends);
+-        let router = gated(self.routes.clone(), range, Arc::clone(&self.in_flight));
++        let router = gated(
++            self.routes.clone(),
++            range,
++            Arc::clone(&self.in_flight),
++            Arc::clone(&self.room),
++        );
+         let (stop, stopped) = oneshot::channel::<()>();
+         let task = tokio::spawn(async move {
+             let result = axum::serve(listener, router.into_make_service_with_connect_info::<PeerAddr>())
+@@ -405,7 +497,7 @@ mod tests {
+             .body(Body::empty())
+             .unwrap();
+         let range = range_of(ip(on)).unwrap();
+-        gated(routes(None), range, Arc::new(Semaphore::new(1)))
++        gated(routes(None), range, Arc::new(Semaphore::new(1)), Arc::default())
+             .oneshot(req)
+             .await
+             .unwrap()
+@@ -517,6 +609,138 @@ mod tests {
+         handle.stop().await;
+     }
+ 
++    const RPC: &str = "/api/fed/v1/rpc";
++
++    /// The server behind the listener could speak HTTP/2, as it can in the app, and with it any number of requests on one
++    /// connection. Here such a connection ends without an answer, also when its first bytes come one by one.
++    #[tokio::test]
++    async fn only_http1_is_spoken() {
++        use tokio::io::{AsyncReadExt, AsyncWriteExt};
++        let (handle, _) = start_with(routes(None), &loopback(), 0).await.unwrap();
++        let start = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\0\0\0\x04\0\0\0\0\0";
++        for at_once in [true, false] {
++            let mut s = tokio::net::TcpStream::connect(handle.addrs()[0]).await.unwrap();
++            s.set_nodelay(true).unwrap();
++            if at_once {
++                s.write_all(start).await.unwrap();
++            } else {
++                for b in &start[..3] {
++                    s.write_all(&[*b]).await.unwrap();
++                    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
++                }
++            }
++            let mut buf = [0u8; 64];
++            let got = tokio::time::timeout(std::time::Duration::from_secs(3), s.read(&mut buf)).await;
++            let got = got.expect("the connection is closed").unwrap_or(0);
++            assert_eq!(&buf[..got], b"", "at once: {at_once}");
++        }
++        handle.stop().await;
++    }
++
++    /// Bodies too long for their path are refused unread. One source can't take all the room for large ones, and has it
++    /// again when its connections are gone.
++    #[tokio::test]
++    async fn large_bodies_take_room_before_theyre_read() {
++        use tokio::io::{AsyncReadExt, AsyncWriteExt};
++        let (handle, _) = start_with(routes(None), &loopback(), 0).await.unwrap();
++        let addr = handle.addrs()[0];
++        // only the head is ever sent
++        let ask = async |path: &str, len: usize| {
++            let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
++            let head = format!("POST /api/fed/v1/{path} HTTP/1.1\r\nHost: x\r\nContent-Length: {len}\r\n\r\n");
++            s.write_all(head.as_bytes()).await.unwrap();
++            let mut buf = vec![0u8; 12];
++            let wait = std::time::Duration::from_millis(500);
++            let got = tokio::time::timeout(wait, s.read_exact(&mut buf)).await;
++            (got.is_ok().then(|| String::from_utf8(buf).unwrap()), s)
++        };
++        let large = 2 * 1024 * 1024;
++        for (path, len) in [("session", 300 * 1024), ("pair", 300 * 1024), ("rpc", large + 1)] {
++            assert_eq!(ask(path, len).await.0.as_deref(), Some("HTTP/1.1 413"), "{path}");
++        }
++        let mut held = Vec::new();
++        for _ in 0..4 {
++            let (got, s) = ask("rpc", large).await;
++            assert_eq!(got, None, "it's waited for");
++            held.push(s);
++        }
++        assert_eq!(ask("rpc", large).await.0.as_deref(), Some("HTTP/1.1 503"));
++        assert_eq!(ask("rpc", 1000).await.0, None, "a small one needs no room");
++        drop(held);
++        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
++        assert_eq!(ask("rpc", large).await.0, None, "the room is back");
++        handle.stop().await;
++    }
++
++    /// A body in chunks is refused, also when the head gives a length as well.
++    #[tokio::test]
++    async fn a_body_has_to_say_how_long_it_is() {
++        use tokio::io::{AsyncReadExt, AsyncWriteExt};
++        let (handle, _) = start_with(routes(None), &loopback(), 0).await.unwrap();
++        for length in ["", "Content-Length: 1\r\n"] {
++            let mut s = tokio::net::TcpStream::connect(handle.addrs()[0]).await.unwrap();
++            let head = format!(
++                "POST /api/fed/v1/rpc HTTP/1.1\r\nHost: x\r\n{length}Transfer-Encoding: chunked\r\n\r\n1\r\nx\r\n"
++            );
++            s.write_all(head.as_bytes()).await.unwrap();
++            let mut buf = [0u8; 12];
++            let got = tokio::time::timeout(std::time::Duration::from_secs(2), s.read_exact(&mut buf)).await;
++            assert!(got.is_ok(), "answered before the body has ended: {length:?}");
++            assert_eq!(&buf, b"HTTP/1.1 411");
++        }
++        handle.stop().await;
++    }
++
++    /// A peer that hangs up doesn't get the room of its bodies back while the work on them goes on.
++    #[tokio::test]
++    async fn room_is_held_as_long_as_the_work() {
++        use tokio::io::{AsyncReadExt, AsyncWriteExt};
++        let (go_on, begun) = (Arc::new(Semaphore::new(0)), Arc::new(Semaphore::new(0)));
++        let (wait, begins) = (Arc::clone(&go_on), Arc::clone(&begun));
++        let work = move |place: axum::Extension<InFlight>| {
++            let (wait, begins) = (Arc::clone(&wait), Arc::clone(&begins));
++            async move {
++                let work = tokio::spawn(async move {
++                    let _place = place;
++                    begins.add_permits(1);
++                    wait.acquire().await.unwrap().forget();
++                });
++                work.await.unwrap();
++            }
++        };
++        let app = Router::new()
++            .route("/api/fed/v1/rpc", axum::routing::post(work))
++            .layer(DefaultBodyLimit::max(MAX_BODY));
++        let (handle, _) = start_with(app, &loopback(), 0).await.unwrap();
++        let send = async || {
++            let mut s = tokio::net::TcpStream::connect(handle.addrs()[0]).await.unwrap();
++            let head = format!("POST {RPC} HTTP/1.1\r\nHost: x\r\nContent-Length: {MAX_BODY}\r\n\r\n");
++            s.write_all(head.as_bytes()).await.unwrap();
++            // refused unread, it may be closed before all of it is sent
++            let _ = s.write_all(&vec![b' '; MAX_BODY]).await;
++            s
++        };
++        for _ in 0..4 {
++            let s = send().await;
++            begun.acquire().await.unwrap().forget();
++            drop(s);
++        }
++        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
++        let refused = async || {
++            let mut s = tokio::net::TcpStream::connect(handle.addrs()[0]).await.unwrap();
++            let head = format!("POST {RPC} HTTP/1.1\r\nHost: x\r\nContent-Length: {MAX_BODY}\r\n\r\n");
++            s.write_all(head.as_bytes()).await.unwrap();
++            let mut buf = [0u8; 12];
++            let got = tokio::time::timeout(std::time::Duration::from_millis(500), s.read_exact(&mut buf)).await;
++            got.is_ok() && &buf == b"HTTP/1.1 503"
++        };
++        assert!(refused().await, "the work still has it");
++        go_on.add_permits(4);
++        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
++        assert!(!refused().await, "the room is back");
++        handle.stop().await;
++    }
++
+     /// An address that can't be bound now is reported, the others listen, and it's bound once it can be.
+     #[tokio::test]
+     async fn a_failed_address_is_tried_again_and_the_others_stay_up() {
+diff --git a/crates/aionui-federation/src/members.rs b/crates/aionui-federation/src/members.rs
+index a8d3a5399989998c322853ccd7bc8ab530d04f41..9068781f8eaba8a9a9afc04cc6f68f9e9613d91e 100644
+--- a/crates/aionui-federation/src/members.rs
++++ b/crates/aionui-federation/src/members.rs
+@@ -682,7 +682,16 @@ impl KindHandler for Members {
+         let mut tx = ex.svc.store.begin().await?;
+         let seat = self.seat_of(&mut tx, &m, &inbound.peer.id).await?;
+         let seat = seat.ok_or(Refusal::NotGranted)?;
+-        let (team, grant) = seat.grant().ok_or(Refusal::NotGranted)?;
++        let Some((team, grant)) = seat.grant() else {
++            // the host's answer can still be under way behind this: the host sends it again
++            let waits = seat.side() == Side::Home && seat.state == PENDING && seat.expires_at > now_ms();
++            return Err(if waits {
++                Refusal::OfflineTarget
++            } else {
++                Refusal::NotGranted
++            }
++            .into());
++        };
+         if seat.side() == Side::Home && seat.slot_id.is_none() {
+             // it has no place in the team for a moment yet; the host sends it again
+             self.woken.store(true, Ordering::SeqCst);
+diff --git a/crates/aionui-federation/src/members/tests.rs b/crates/aionui-federation/src/members/tests.rs
+index a1d0112523e3b8720bac8288c6856da7af1d4046..974f29271dc7e5ae730b7abc1e94a8568bbb44df 100644
+--- a/crates/aionui-federation/src/members/tests.rs
++++ b/crates/aionui-federation/src/members/tests.rs
+@@ -1709,6 +1709,119 @@ async fn an_envelope_counts_only_from_its_seats_own_side_peer_and_team() {
+     assert!(a.lead_mail().await.is_empty() && b.lead_mail().await.is_empty());
+ }
+ 
++/// However many states a member's PC sends, and however often it repeats an answer or an end, nothing is kept of them but the seat's own
++/// row. The very same ones again, also after the end, change nothing. What was refused is remembered as ever.
++#[tokio::test]
++async fn an_accepted_state_answer_or_end_leaves_no_record_of_its_own() {
++    let (a, b) = two_nodes().await;
++    let seat = seated(&a, &b, "t1", "Tester").await;
++    let request = b.seat(&seat).await["request"].clone();
++    let state = |seq| {
++        let body = MemberBody::Seat(SeatBody::State {
++            state: SeatActivity::Working,
++            seq,
++            silent: None,
++        });
++        forge(&b, &a, &seat, None, None, &body)
++    };
++    let accept = MemberBody::Seat(SeatBody::Accept {
++        backend: "claude".into(),
++        asks: true,
++    });
++    let accept = || forge(&b, &a, &seat, None, Some(request.as_str()), &accept);
++    let end = || {
++        let body = MemberBody::Seat(SeatBody::End {
++            reason: EndReason::Left,
++        });
++        forge(&b, &a, &seat, None, None, &body)
++    };
++    let seq = async || {
++        sqlx::query_scalar::<_, i64>("SELECT seq FROM seats")
++            .fetch_one(&a.pc.ex.svc.store.pool)
++            .await
++            .unwrap()
++    };
++    let before = a.count("received").await;
++    let newest = state(30);
++    for envelope in (1..30).map(state).chain([newest.clone(), newest.clone(), state(4)]) {
++        assert_eq!(answer(&a, &b, &envelope).await, "stored");
++    }
++    let (first, second) = (accept(), accept());
++    for envelope in [&first, &first, &second] {
++        assert_eq!(answer(&a, &b, envelope).await, "stored");
++    }
++    assert_eq!((seq().await, a.count("received").await), (30, before));
++
++    // mail is remembered, so it comes in once
++    let mail = forge(&b, &a, &seat, None, None, &send("hello"));
++    for _ in 0..2 {
++        assert_eq!(answer(&a, &b, &mail).await, "stored");
++    }
++    assert_eq!((a.lead_mail().await.len(), a.count("received").await), (1, before + 1));
++
++    let (ended, again) = (end(), end());
++    for envelope in [&ended, &ended, &again] {
++        assert_eq!(answer(&a, &b, envelope).await, "stored");
++    }
++    assert_eq!(a.state(&seat).await, "ended");
++    assert_eq!((a.count("grants").await, a.count("received").await), (0, before + 1));
++
++    // the ones from before the end don't bring it back
++    assert_eq!(answer(&a, &b, &newest).await, "not_granted");
++    assert_eq!(answer(&a, &b, &first).await, "unsolicited");
++    assert_eq!((a.state(&seat).await, seq().await), ("ended".into(), 30));
++    assert_eq!(a.count("received").await, before + 3, "what was refused is remembered");
++}
++
++/// A member's words can get here before its PC's answer to the request does. They're sent again then, not refused for good.
++#[tokio::test]
++async fn words_that_come_before_the_answer_to_the_request_are_sent_again() {
++    let (a, b) = two_nodes().await;
++    let seat = ask(&a, &b, "t1", "Tester").await;
++    let words = |text: &str| forge(&b, &a, &seat, None, None, &send(text));
++    assert_eq!(answer(&a, &b, &words("early")).await, "offline_target");
++    assert!(a.lead_mail().await.is_empty());
++    // not for one whose time to answer has run out
++    a.sql("UPDATE seats SET expires_at = 1").await;
++    assert_eq!(answer(&a, &b, &words("late")).await, "not_granted");
++}
++
++/// The same refusal fifty times is one line and a number, and so are fifty states of a member; a message that is taken in has a line of
++/// its own each time.
++#[tokio::test]
++async fn what_a_peer_repeats_is_one_line_a_minute_in_the_log() {
++    let (a, b) = two_nodes().await;
++    let seat = seated(&a, &b, "t1", "Tester").await;
++    let lines = |what: &[&str]| {
++        let text = std::fs::read_to_string(a.pc.ex.svc.audit.path().unwrap()).unwrap();
++        text.lines().filter(|l| what.iter().all(|w| l.contains(w))).count()
++    };
++    let states = lines(&["envelope_in", "member.seat", "_stored"]);
++    for seq in 1..=50 {
++        let state = MemberBody::Seat(SeatBody::State {
++            state: SeatActivity::Working,
++            seq,
++            silent: None,
++        });
++        assert_eq!(
++            answer(&a, &b, &forge(&b, &a, &seat, None, None, &state)).await,
++            "stored"
++        );
++        // for a seat that isn't there
++        let other = forge(&b, &a, &crate::handoff::new_id().unwrap(), None, None, &send("x"));
++        assert_eq!(answer(&a, &b, &other).await, "not_granted");
++    }
++    for text in ["one", "two", "three"] {
++        assert_eq!(
++            answer(&a, &b, &forge(&b, &a, &seat, None, None, &send(text))).await,
++            "stored"
++        );
++    }
++    assert!(lines(&["envelope_in", "member.seat", "_stored"]) <= states + 1);
++    assert_eq!(lines(&["envelope_in", "member.tool", "refused:_not_granted"]), 1);
++    assert_eq!(lines(&["envelope_in", "member.tool", "_stored"]), 3);
++}
++
+ /// The same instance id under another person is another PC.
+ #[tokio::test]
+ async fn a_seat_needs_both_ids_of_the_peer() {
+diff --git a/crates/aionui-federation/src/outer.rs b/crates/aionui-federation/src/outer.rs
+index ba1c625e361b3b06edd47c39c116538dd956a301..3ab3231d0a5ba7018e36709c936369298878278c 100644
+--- a/crates/aionui-federation/src/outer.rs
++++ b/crates/aionui-federation/src/outer.rs
+@@ -46,6 +46,8 @@ fn refuse(e: FedError) -> Response {
+         FedError::BadRequest(_) => (StatusCode::BAD_REQUEST, "bad_request"),
+         FedError::NotFound(_) => (StatusCode::NOT_FOUND, "not_found"),
+         FedError::Off => (StatusCode::SERVICE_UNAVAILABLE, "off"),
++        // the session stays, and the peer sends its call again later
++        FedError::Busy => (StatusCode::SERVICE_UNAVAILABLE, "busy"),
+         // the handshake only delivered a key transition: the peer reconnects with the new keys
+         FedError::Conflict(m) if m == "rekey" => (StatusCode::CONFLICT, "rekey"),
+         FedError::Internal(_) => (StatusCode::INTERNAL_SERVER_ERROR, "internal"),
+diff --git a/crates/aionui-federation/src/peer_conn.rs b/crates/aionui-federation/src/peer_conn.rs
+index 58fdd73999540a707d98fdffded13835a06e2739..a7f39c24ae1e0d0c623a212b16d1f2eba7371cb7 100644
+--- a/crates/aionui-federation/src/peer_conn.rs
++++ b/crates/aionui-federation/src/peer_conn.rs
+@@ -1,7 +1,7 @@
+ //! The federation listener's connections (security review P1-0214 H2, M2). A connection is judged when it's accepted,
+ //! before anything it sends is read: its source must be in the range the socket serves, and there must be room for it in
+-//! all and for its source. A kept connection ends when the listener does, after `MAX_AGE`, or when nothing arrives on it for
+-//! `MAX_IDLE`.
++//! all and for its source. It speaks HTTP/1, one request at a time; one that begins as HTTP/2 does ends at once. A kept
++//! connection ends when the listener does, after `MAX_AGE`, or when nothing arrives on it for `MAX_IDLE`.
+ 
+ use std::collections::HashMap;
+ use std::future::Future;
+@@ -30,6 +30,9 @@ pub const MAX_AGE: Duration = Duration::from_secs(10 * 60);
+ /// peer that closes it first.
+ pub const MAX_IDLE: Duration = Duration::from_secs(60);
+ 
++/// How every HTTP/2 connection begins (RFC 9113 §3.4). No HTTP/1 request does. The server behind this picks the protocol by it.
++const HTTP2_START: &[u8] = b"PRI";
++
+ /// The address a request came from, as `ConnectInfo<PeerAddr>`.
+ #[derive(Clone, Copy, Debug)]
+ pub struct PeerAddr(pub SocketAddr);
+@@ -148,6 +151,7 @@ impl Listener for PeerListener {
+                 end,
+                 idle: Box::pin(tokio::time::sleep(MAX_IDLE)),
+                 ended: false,
++                begun: Some(0),
+                 _slot: slot,
+             };
+             return (io, addr);
+@@ -165,10 +169,21 @@ pub struct PeerIo {
+     end: Pin<Box<dyn Future<Output = ()> + Send>>,
+     idle: Pin<Box<tokio::time::Sleep>>,
+     ended: bool,
++    /// How many bytes of [`HTTP2_START`] it began with; `None` once it's something else.
++    begun: Option<usize>,
+     _slot: Slot,
+ }
+ 
+ impl PeerIo {
++    /// Whether what arrived makes this an HTTP/2 connection. A start that comes in parts counts too.
++    fn begins_http2(&mut self, arrived: &[u8]) -> bool {
++        let Some(at) = self.begun else { return false };
++        let rest = &HTTP2_START[at..];
++        let n = arrived.len().min(rest.len());
++        self.begun = (arrived[..n] == rest[..n]).then_some(at + n);
++        self.begun == Some(HTTP2_START.len())
++    }
++
+     fn check(&mut self, cx: &mut Context<'_>) -> io::Result<()> {
+         if !self.ended {
+             self.ended = self.end.as_mut().poll(cx).is_ready();
+@@ -187,6 +202,12 @@ impl AsyncRead for PeerIo {
+         let read = Pin::new(&mut self.stream).poll_read(cx, buf);
+         if buf.filled().len() > before {
+             self.idle.as_mut().reset(tokio::time::Instant::now() + MAX_IDLE);
++            if self.begins_http2(&buf.filled()[before..]) {
++                tracing::debug!("federation: ended a connection that isn't HTTP/1");
++                buf.set_filled(before);
++                self.ended = true;
++                return Poll::Ready(Err(io::ErrorKind::InvalidData.into()));
++            }
+         } else if read.is_pending() && self.idle.as_mut().poll(cx).is_ready() {
+             self.ended = true;
+             return Poll::Ready(Err(io::ErrorKind::TimedOut.into()));
+diff --git a/crates/aionui-federation/src/refusals.rs b/crates/aionui-federation/src/refusals.rs
+index 8aecb2fe9eb40e666f1712c3bbaaadc2e6059e68..5bd679fa1db5b455b314d1146f501c6711bf3270 100644
+--- a/crates/aionui-federation/src/refusals.rs
++++ b/crates/aionui-federation/src/refusals.rs
+@@ -1,6 +1,7 @@
+ //! Refused handshakes, counted per source: the federation log gets one line a minute from each, not one per attempt (a
+ //! host on the LAN could otherwise push the log's history out), and a source that keeps failing is turned away before any
+-//! key work or database read is done for it. Also how often each paired device may complete a handshake.
++//! key work or database read is done for it. Also how often each paired device may complete a handshake, and how many calls and bytes it
++//! may send on its sessions. What else a paired device can fill the log with is counted in the same way.
+ 
+ use std::collections::HashMap;
+ use std::hash::Hash;
+@@ -14,9 +15,16 @@ const MAX_PER_WINDOW: u32 = 120;
+ /// Sources remembered at once.
+ const MAX_SOURCES: usize = 1024;
+ 
+-#[derive(Default)]
+-pub(crate) struct Refusals {
+-    by: Mutex<HashMap<IpAddr, Window>>,
++pub(crate) struct Refusals<K = IpAddr> {
++    by: Mutex<HashMap<K, Window>>,
++}
++
++impl<K> Default for Refusals<K> {
++    fn default() -> Self {
++        Self {
++            by: Mutex::new(HashMap::new()),
++        }
++    }
+ }
+ 
+ struct Window {
+@@ -24,8 +32,8 @@ struct Window {
+     count: u32,
+ }
+ 
+-impl Refusals {
+-    pub fn too_many(&self, from: IpAddr, now: i64) -> bool {
++impl<K: Eq + Hash> Refusals<K> {
++    pub fn too_many(&self, from: K, now: i64) -> bool {
+         self.by
+             .lock()
+             .unwrap()
+@@ -33,8 +41,19 @@ impl Refusals {
+             .is_some_and(|w| now - w.since < WINDOW_MS && w.count >= MAX_PER_WINDOW)
+     }
+ 
++    /// Takes out the windows that are over, with how many were counted in each since the one that was logged, if any were.
++    pub fn ended(&self, now: i64) -> Vec<(K, u32)> {
++        let over = |_: &K, w: &mut Window| now - w.since >= WINDOW_MS;
++        let ended: Vec<_> = self.by.lock().unwrap().extract_if(over).collect();
++        ended
++            .into_iter()
++            .filter(|(_, w)| w.count > 1)
++            .map(|(k, w)| (k, w.count - 1))
++            .collect()
++    }
++
+     /// Counts one refusal. `Some(n)` when it should be logged; `n` were counted since the last one that was.
+-    pub fn note(&self, from: IpAddr, now: i64) -> Option<u32> {
++    pub fn note(&self, from: K, now: i64) -> Option<u32> {
+         let mut by = self.by.lock().unwrap();
+         if let Some(w) = by.get_mut(&from) {
+             if now - w.since < WINDOW_MS {
+@@ -58,7 +77,13 @@ impl Refusals {
+ 
+ /// Counts per key and minute. The keys are paired devices, so there are never many.
+ pub(crate) struct PerMinute<K> {
+-    by: Mutex<HashMap<K, Window>>,
++    by: Mutex<HashMap<K, Taken>>,
++}
++
++struct Taken {
++    since: i64,
++    count: u32,
++    bytes: u64,
+ }
+ 
+ impl<K> Default for PerMinute<K> {
+@@ -72,15 +97,31 @@ impl<K> Default for PerMinute<K> {
+ impl<K: Eq + Hash> PerMinute<K> {
+     /// Counts one, unless `max` were counted this minute already.
+     pub fn take(&self, key: K, max: u32, now: i64) -> bool {
++        self.take_sized(key, 0, max, 0, now)
++    }
++
++    /// Counts one of `bytes`, unless this minute has `max` already or would have more than `max_bytes` with it.
++    pub fn take_sized(&self, key: K, bytes: u64, max: u32, max_bytes: u64, now: i64) -> bool {
+         let mut by = self.by.lock().unwrap();
+         by.retain(|_, w| now - w.since < WINDOW_MS);
+-        let w = by.entry(key).or_insert(Window { since: now, count: 0 });
+-        if w.count >= max {
++        let w = by.entry(key).or_insert(Taken {
++            since: now,
++            count: 0,
++            bytes: 0,
++        });
++        if w.count >= max || w.bytes.saturating_add(bytes) > max_bytes {
+             return false;
+         }
+         w.count += 1;
++        w.bytes += bytes;
+         true
+     }
++
++    /// A new minute for everybody.
++    #[cfg(test)]
++    pub fn clear(&self) {
++        self.by.lock().unwrap().clear();
++    }
+ }
+ 
+ #[cfg(test)]
+@@ -89,7 +130,7 @@ mod tests {
+ 
+     #[test]
+     fn one_line_a_minute_per_source_and_a_flood_is_turned_away() {
+-        let r = Refusals::default();
++        let r = Refusals::<IpAddr>::default();
+         let (a, b): (IpAddr, IpAddr) = ("10.0.0.1".parse().unwrap(), "10.0.0.2".parse().unwrap());
+         assert_eq!(r.note(a, 0), Some(0));
+         for t in 1..i64::from(MAX_PER_WINDOW) {
+@@ -107,6 +148,25 @@ mod tests {
+         );
+     }
+ 
++    #[test]
++    fn what_a_window_counted_is_told_once_it_is_over() {
++        let r = Refusals::default();
++        for _ in 0..5 {
++            r.note("a", 0);
++        }
++        r.note("b", 0);
++        r.note("c", 10);
++        r.note("c", 10);
++        assert!(r.ended(WINDOW_MS - 1).is_empty());
++        assert_eq!(
++            r.ended(WINDOW_MS),
++            vec![("a", 4)],
++            "one alone was logged already, and one isn't over"
++        );
++        assert_eq!(r.ended(WINDOW_MS + 10), vec![("c", 1)]);
++        assert_eq!(r.note("a", WINDOW_MS + 20), Some(0), "told once");
++    }
++
+     #[test]
+     fn a_device_gets_its_number_of_handshakes_a_minute() {
+         let p = PerMinute::default();
+@@ -116,6 +176,20 @@ mod tests {
+         assert!(p.take("a", 2, WINDOW_MS));
+     }
+ 
++    #[test]
++    fn a_device_gets_its_number_of_bytes_a_minute() {
++        let p = PerMinute::default();
++        assert!(p.take_sized("a", 60, 10, 100, 0));
++        assert!(!p.take_sized("a", 41, 10, 100, 10), "one that is too much");
++        assert!(
++            p.take_sized("a", 40, 10, 100, 20),
++            "it wasn't counted, so a smaller one fits"
++        );
++        assert!(!p.take_sized("a", 1, 10, 100, 30));
++        assert!(p.take_sized("b", 100, 10, 100, 30), "another device has its own");
++        assert!(p.take_sized("a", 100, 10, 100, WINDOW_MS));
++    }
++
+     #[test]
+     fn what_it_remembers_is_bounded() {
+         let r = Refusals::default();
+diff --git a/crates/aionui-federation/src/service.rs b/crates/aionui-federation/src/service.rs
+index 90e0ff00eb2eb566b10550e00ff6ac8ed343666f..56f90d0b399d4ad1e384ee8ddb6d4123bf7cd203 100644
+--- a/crates/aionui-federation/src/service.rs
++++ b/crates/aionui-federation/src/service.rs
+@@ -54,6 +54,7 @@ use crate::service_pair::{OwnState, Replaces, pairing_commit, resume_join};
+ use crate::session::SessionTable;
+ use crate::settings::{FedSettings, FedSettingsPatch};
+ use crate::store::{AdmittedPeer, FedStore, RootPin, SasAuthority, StatusApplied, StoreError};
++use crate::store_peers::DeviceRow;
+ use crate::text::{MAX_LABEL_CHARS, is_display_safe};
+ use crate::wire::{PairIdentity, PersonCard};
+ 
+@@ -86,6 +87,9 @@ pub enum FedError {
+     Refused(String),
+     #[error("could not reach the other PC: {0}")]
+     Unreachable(String),
++    /// A peer's call over its limit; the peer sends it again later.
++    #[error("too many calls in a minute")]
++    Busy,
+     #[error("federation: {0}")]
+     Internal(String),
+ }
+@@ -375,8 +379,12 @@ pub struct FederationService {
+     pub(crate) admission: tokio::sync::Mutex<()>,
+     pub(crate) presence: Mutex<HashMap<(String, String), crate::service_net::Heard>>,
+     pub(crate) refusals: Refusals,
++    /// Lines of the log a peer can cause at will: the peer, the action, and what makes them the same line.
++    pub(crate) repeated: Refusals<(String, &'static str, String)>,
+     /// Completed handshakes per device (contract M6).
+     pub(crate) handshakes: PerMinute<(String, String)>,
++    /// Calls and their bytes per device, on all its sessions and ways here together.
++    pub(crate) calls: PerMinute<(String, String)>,
+     pub(crate) audit: AuditLog,
+     pub(crate) events: Arc<dyn FedEvents>,
+     pub(crate) http: reqwest::Client,
+@@ -679,6 +687,9 @@ async fn reconcile_person(
+     Ok(Some(id))
+ }
+ 
++/// So many devices that one status revokes have a line of the log each; it names a handful, unless its sender made them up.
++const REVOKED_NAMED: usize = 20;
++
+ impl FederationService {
+     /// Opens `<data dir>\aiondx-fed\`: the instance key (created on first use), the person, the settings and the store.
+     /// A fault only disables federation; it never stops AionCore from starting.
+@@ -757,7 +768,9 @@ impl FederationService {
+             admission: tokio::sync::Mutex::new(()),
+             presence: Mutex::new(HashMap::new()),
+             refusals: Refusals::default(),
++            repeated: Refusals::default(),
+             handshakes: PerMinute::default(),
++            calls: PerMinute::default(),
+             audit,
+             events,
+             http,
+@@ -954,12 +967,28 @@ impl FederationService {
+ 
+     /// What follows a status the store took: the sessions it ends, and this PC's own copy when it's this person's.
+     fn status_applied(&self, person_id: &str, s: &SignedPersonStatus, applied: &StatusApplied) {
++        // the list is the peer's; the devices on record here come first in it
++        let seq = s.payload.seq;
++        for id in applied.revoked.iter().take(REVOKED_NAMED) {
++            self.audit
++                .event(&peer_tag(person_id, id), "revoked by person", &format!("seq {seq}"));
++        }
++        if let Some(rest) = applied.revoked.len().checked_sub(REVOKED_NAMED).filter(|n| *n > 0) {
++            self.audit
++                .event(person_id, "revoked by person", &format!("seq {seq}, {rest} more"));
++        }
++        if applied.left_out > 0 {
++            let more = format!("{} more than are recorded", applied.left_out);
++            self.log_repeated(person_id, "status applied", "more than are recorded", &more);
++        }
+         for id in &applied.revoked {
+             self.close_peer(person_id, id);
+             self.end_stored(person_id, id, "that PC has been revoked");
+             self.forget_peer(person_id, id);
+         }
+         if applied.suspended {
++            self.audit
++                .event(person_id, "suspended by person", &format!("seq {}", s.payload.seq));
+             self.close_person(person_id);
+         }
+         self.keep_own_status(person_id, s);
+@@ -976,7 +1005,9 @@ impl FederationService {
+             && own.person_id == person_id
+             && own.status_seq() < s.payload.seq
+         {
+-            if s.payload.revoked.contains(&own.cert.payload.instance_id) {
++            let me = &own.cert.payload.instance_id;
++            let known = own.status.as_ref().is_some_and(|had| had.payload.revoked.contains(me));
++            if !known && s.payload.revoked.contains(me) {
+                 tracing::error!("federation: this PC has been revoked by its person");
+                 self.audit.event(person_id, "this PC revoked", "by person");
+             }
+@@ -1092,12 +1123,30 @@ impl FederationService {
+     }
+ 
+     pub async fn peers(&self) -> Result<Vec<PeerView>, FedError> {
++        let devices = self.store.list_devices().await?;
++        self.peer_views(devices).await
++    }
++
++    /// `GET …/admin/peers`: [`Self::peers`], and on the PC that holds the person key this person's own PCs that were unpaired, from
++    /// either side. Unpairing doesn't end a PC's certificate, so they stay listed until they're revoked or paired again.
++    pub async fn listed_peers(&self) -> Result<Vec<PeerView>, FedError> {
++        let mut devices = self.store.list_devices().await?;
++        devices.extend(self.own_unpaired().await?);
++        self.peer_views(devices).await
++    }
++
++    /// This person's PCs that were unpaired here and can be revoked here.
++    pub(crate) async fn own_unpaired(&self) -> Result<Vec<DeviceRow>, FedError> {
++        match self.person_id().filter(|_| self.is_holder()) {
++            Some(own) => Ok(self.store.unpaired_of(&own).await?),
++            None => Ok(Vec::new()),
++        }
++    }
++
++    async fn peer_views(&self, devices: Vec<DeviceRow>) -> Result<Vec<PeerView>, FedError> {
+         let own = self.person_id();
+         let mut grants = self.store.grant_counts(now_ms()).await?;
+-        Ok(self
+-            .store
+-            .list_devices()
+-            .await?
++        Ok(devices
+             .into_iter()
+             .map(|d| {
+                 let online = d.state == "active" && self.is_online(&d.person_id, &d.instance_id);
+@@ -1112,6 +1161,8 @@ impl FederationService {
+                         "revoked"
+                     } else if d.suspended {
+                         "suspended"
++                    } else if d.state == "unpaired" {
++                        "unpaired"
+                     } else if d.state == "active" {
+                         "active"
+                     } else {
+@@ -1151,7 +1202,14 @@ impl FederationService {
+     pub async fn unpair(self: &Arc<Self>, instance_id: &str, person_id: Option<&str>) -> Result<(), FedError> {
+         // the notice belongs to the run the owner asked in
+         let run = self.running().ok();
+-        let (person, inst) = self.one_device(instance_id, person_id).await?;
++        let (person, inst) = match self.one_device(instance_id, person_id).await {
++            Err(FedError::NotFound(_)) if self.is_own_unpaired(instance_id, person_id).await? => {
++                return Err(FedError::Conflict(
++                    "this PC of yours is unpaired already; it stays in the list so that you can revoke it".into(),
++                ));
++            }
++            r => r?,
++        };
+         // what the goodbye needs, read before it's all gone; `None` for a peer that has no session rights anyway
+         let known: Option<AdmittedPeer> = self.store.admit(&person, &inst, now_ms()).await.ok();
+         let addrs = self.addrs_of(&person, &inst).await?;
+@@ -1181,12 +1239,29 @@ impl FederationService {
+         Ok(())
+     }
+ 
++    async fn is_own_unpaired(&self, instance_id: &str, person_id: Option<&str>) -> Result<bool, FedError> {
++        Ok(self
++            .own_unpaired()
++            .await?
++            .iter()
++            .any(|d| d.instance_id == instance_id && person_id.is_none_or(|p| p == d.person_id)))
++    }
++
++    /// Takes a device out of the store. One of this person's own keeps its name there.
++    async fn remove_stored(&self, person: &str, instance: &str) -> Result<(), StoreError> {
++        if self.person_id().as_deref() == Some(person) {
++            self.store.remove_own_instance(person, instance).await
++        } else {
++            self.store.remove_instance(person, instance).await
++        }
++    }
++
+     /// Removes a device and ends its sessions.
+     pub(crate) async fn cut_device(&self, person: &str, instance: &str) -> Result<(), FedError> {
+         {
+             let _cutoffs = self.admission.lock().await;
+             self.close_peer(person, instance);
+-            self.store.remove_instance(person, instance).await?;
++            self.remove_stored(person, instance).await?;
+             self.end_stored(person, instance, "that PC has been unpaired");
+         }
+         self.forget_peer(person, instance);
+@@ -1210,7 +1285,7 @@ impl FederationService {
+     /// here, and nobody is told otherwise.
+     pub(crate) async fn unpaired_by_peer(&self, person: &str, instance: &str) -> Result<(), FedError> {
+         self.close_peer(person, instance);
+-        if let Err(e) = self.store.remove_instance(person, instance).await {
++        if let Err(e) = self.remove_stored(person, instance).await {
+             // a pairing it was stored by stays open too, so that the other PC can still have it taken back
+             tracing::warn!(error = %e, "federation: could not forget a peer that unpaired");
+             self.audit
+@@ -1219,16 +1294,28 @@ impl FederationService {
+         }
+         self.end_stored(person, instance, "the other PC unpaired this one");
+         self.forget_peer(person, instance);
++        let same_person = self.person_id().as_deref() == Some(person);
++        let outcome = if same_person {
++            "forgotten; an own PC, not revoked"
++        } else {
++            "forgotten"
++        };
+         self.audit
+-            .event(&peer_tag(person, instance), "unpaired by peer", "forgotten");
++            .event(&peer_tag(person, instance), "unpaired by peer", outcome);
+         self.events.emit(
+             "federation.peerPresence",
+-            serde_json::json!({ "instanceId": instance, "personId": person, "presence": "offline", "unpaired": true }),
++            serde_json::json!({
++                "instanceId": instance,
++                "personId": person,
++                "presence": "offline",
++                "unpaired": true,
++                "samePerson": same_person,
++            }),
+         );
+         Ok(())
+     }
+ 
+-    /// `POST …/instances/{id}/revoke` (holder only): revokes one of this person's other PCs.
++    /// `POST …/instances/{id}/revoke` (holder only): revokes one of this person's other PCs, paired here now or once.
+     pub async fn revoke(self: &Arc<Self>, instance_id: &str, reason: &str) -> Result<(), FedError> {
+         let reason = match reason {
+             "lost" => RevocationReason::Lost,
+@@ -1253,6 +1340,7 @@ impl FederationService {
+             if !devices
+                 .iter()
+                 .any(|d| d.person_id == person && d.instance_id == instance_id)
++                && !self.is_own_unpaired(instance_id, Some(&person)).await?
+             {
+                 return Err(FedError::NotFound("PC of yours"));
+             }
+diff --git a/crates/aionui-federation/src/service_label.rs b/crates/aionui-federation/src/service_label.rs
+index 2a879ee017e329d6be23dc0a1b879129da203b7a..7613febe0852a1ce0449f17e8f8a83ee37252c63 100644
+--- a/crates/aionui-federation/src/service_label.rs
++++ b/crates/aionui-federation/src/service_label.rs
+@@ -170,8 +170,12 @@ impl FederationService {
+                 .accept_cert(&signed, now_ms())
+                 .await
+                 .map_err(|_| "internal")?;
+-            self.audit
+-                .event(&peer_tag(&peer.person_id, &peer.instance_id), "rename", "signed");
++            self.log_repeated(
++                &peer_tag(&peer.person_id, &peer.instance_id),
++                "rename",
++                "signed",
++                "signed",
++            );
+             signed
+         };
+         serde_json::to_value(&signed).map_err(|_| "internal")
+diff --git a/crates/aionui-federation/src/service_net.rs b/crates/aionui-federation/src/service_net.rs
+index 3212d3d32e704597ec011f9b4ea505f3176a624d..fadcdbcc84526ab42f7d5f60c04a8954d0579dea 100644
+--- a/crates/aionui-federation/src/service_net.rs
++++ b/crates/aionui-federation/src/service_net.rs
+@@ -104,6 +104,25 @@ fn bind_error(ip: IpAddr, port: u16, e: &std::io::Error) -> ListenerError {
+     ListenerError { code, message }
+ }
+ 
++/// How many calls a paired device may send in a minute. The budget lets a person's messages through up to 1000 a minute
++/// (`budget.rs`); the rest is for what it doesn't count: answers, members' states, questions, and one ping every few seconds. An honest
++/// device that comes above it keeps its session, unless another of this PC's addresses it then tries belongs to a different PC by now:
++/// then it shakes hands again. Its outbox sends again later, and a question, an address list or a ping fails as if this PC couldn't be
++/// reached.
++pub(crate) const CALLS_PER_MINUTE: u32 = 1200;
++/// How much they may hold together: twice 1000 messages of the greatest length, 64 KiB, and far more than any single call has.
++pub(crate) const CALL_BYTES_PER_MINUTE: u64 = 128 * 1024 * 1024;
++/// Over the limit, a longer call isn't looked at: the notice that a pairing has ended is far shorter.
++const SMALL_CALL: usize = 1024;
++
++/// What a line of the log says about those not logged since the last one.
++fn more(unlogged: u32) -> String {
++    match unlogged {
++        0 => String::new(),
++        n => format!(" ({n} more since the last line)"),
++    }
++}
++
+ impl FederationService {
+     fn port(&self) -> u16 {
+         self.env.port.unwrap_or_else(|| self.settings().port)
+@@ -826,13 +845,8 @@ impl FederationService {
+     /// Logs a refused handshake, once a minute per source (`refusals.rs`).
+     fn refuse_handshake(&self, from: IpAddr, why: &str) -> FedError {
+         if let Some(unlogged) = self.refusals.note(from, mono_ms()) {
+-            let more = if unlogged > 0 {
+-                format!(" ({unlogged} more since the last line)")
+-            } else {
+-                String::new()
+-            };
+-            self.audit
+-                .event(&from.to_string(), "handshake", &format!("refused: {why}{more}"));
++            let why = format!("refused: {why}{}", more(unlogged));
++            self.audit.event(&from.to_string(), "handshake", &why);
+         }
+         FedError::Refused("not paired".into())
+     }
+@@ -1115,9 +1129,33 @@ impl FederationService {
+         Err(FedError::Unreachable("the other PC didn't take the notice".into()))
+     }
+ 
++    fn refuse_call(&self, peer: &PeerId) -> FedError {
++        let why = "refused: too many in a minute";
++        self.log_repeated(&format!("{}/{}", peer.person_id, peer.instance_id), "call", why, why);
++        FedError::Busy
++    }
++
++    /// Logs what a peer can cause at will: the first in full, and of the same (`what`) only their number after a minute.
++    pub(crate) fn log_repeated(&self, peer: &str, action: &'static str, what: &str, outcome: &str) {
++        if let Some(unlogged) = self
++            .repeated
++            .note((peer.to_owned(), action, what.to_owned()), mono_ms())
++        {
++            self.audit.event(peer, action, &format!("{outcome}{}", more(unlogged)));
++        }
++    }
++
++    /// The numbers of those that have stopped.
++    fn log_repeated_ended(&self, now: i64) {
++        for ((peer, action, what), unlogged) in self.repeated.ended(now) {
++            self.audit.event(&peer, action, &format!("{what}{}", more(unlogged)));
++        }
++    }
++
+     /// `POST /api/fed/v1/rpc`: a call on a session. The peer is admitted again and the call carried out under the lock
+     /// every cutoff takes, so a call is either finished before a cutoff or refused after it. Handlers must not take
+-    /// `admission` or wait for the network.
++    /// `admission` or wait for the network. A device over its limit ([`CALLS_PER_MINUTE`]) is told so before anything is done for the
++    /// call, except for the notice that a pairing has ended, which is sent once.
+     pub async fn handle_rpc(&self, w: WireFrame) -> Result<WireFrame, FedError> {
+         let run = self.running()?;
+         let epoch = self.keys.read().unwrap().current.key_epoch();
+@@ -1126,7 +1164,17 @@ impl FederationService {
+             .sessions
+             .open(&frame, mono_ms())
+             .map_err(|e| FedError::Refused(e.to_string()))?;
++        // only the device itself can use up its share: nobody else can seal a frame of its session
++        let device = (peer.person_id.clone(), peer.instance_id.clone());
++        let (size, most) = (plain.len() as u64, CALL_BYTES_PER_MINUTE);
++        let within = self.calls.take_sized(device, size, CALLS_PER_MINUTE, most, mono_ms());
++        if !within && plain.len() > SMALL_CALL {
++            return Err(self.refuse_call(&peer));
++        }
+         let call: RpcCall = serde_json::from_slice(&plain).map_err(|e| FedError::BadRequest(e.to_string()))?;
++        if !within && call.method != "unpaired" {
++            return Err(self.refuse_call(&peer));
++        }
+         // these check the peer's standing themselves, under `admission`, after asking what can't be asked under it
+         let binding = RpcBinding {
+             run,
+@@ -1174,7 +1222,7 @@ impl FederationService {
+             && let Some(text) = result.body.get("notice").and_then(serde_json::Value::as_str)
+             && let Some(ex) = self.exchange()
+         {
+-            ex.log_outgoing(text, "sent");
++            ex.log_notice(text);
+         }
+         if call.method == "unpaired" {
+             // the answer, sealed while the session stood, says it's done; so it's given only when it is
+@@ -1316,6 +1364,7 @@ impl FederationService {
+             tracing::debug!(error = %e, "federation: the new name isn't signed yet");
+         }
+         self.sessions.sweep(mono_ms());
++        self.log_repeated_ended(mono_ms());
+         let Ok(devices) = self.store.list_devices().await else {
+             return;
+         };
+diff --git a/crates/aionui-federation/src/service_pair.rs b/crates/aionui-federation/src/service_pair.rs
+index ef861093d2659713bd401e7799db6228f9eb138d..cf76517fff9b46412fd05cdf91818eabd75cb78e 100644
+--- a/crates/aionui-federation/src/service_pair.rs
++++ b/crates/aionui-federation/src/service_pair.rs
+@@ -348,13 +348,20 @@ impl FederationService {
+         }
+     }
+ 
+-    /// Whether this PC may become another PC of somebody's person: it has none, or one of its own that no other PC knows.
++    /// Whether this PC may become another PC of somebody's person: it has none, or one of its own that no other PC knows. An unpaired
++    /// PC still has its certificate, and only the person key can revoke it, so this PC doesn't leave that key behind before.
+     async fn may_join_person(&self) -> Result<(), FedError> {
+         if self.person_id().is_none() {
+             return Ok(());
+         }
+         if self.is_holder() && self.store.list_devices().await?.is_empty() {
+-            return Ok(());
++            if self.own_unpaired().await?.is_empty() {
++                return Ok(());
++            }
++            return Err(FedError::Conflict(
++                "one of your own PCs was unpaired but not revoked, and only this PC can revoke it, so this PC can't join as another of your PCs yet; if the other PC is that one, show the code on this PC and type it on the other one; otherwise revoke that PC in this PC's list, then unpair it there if it's still listed, and try again"
++                    .into(),
++            ));
+         }
+         Err(FedError::Conflict(
+             "this PC is already paired, so it can't join as another of your PCs; if these two were your own PCs before, show the code on this PC and type it on the other one; otherwise unpair the PCs in this PC's list first"
+@@ -792,10 +799,15 @@ impl FederationService {
+     async fn take_back(&self, person: &str, instance: &str, id: &str) -> Result<(), FedError> {
+         let _cutoffs = self.admission.lock().await;
+         let prior = self.pairs.lock().unwrap().get(id).and_then(|s| s.prior.clone());
+-        let undone = self
+-            .store
+-            .undo_enrollment(person, instance, id, prior.as_deref())
+-            .await?;
++        let undone = if self.person_id().as_deref() == Some(person) {
++            self.store
++                .undo_own_enrollment(person, instance, id, prior.as_deref())
++                .await?
++        } else {
++            self.store
++                .undo_enrollment(person, instance, id, prior.as_deref())
++                .await?
++        };
+         // a later pairing that would go back to this one goes back to the one before it instead, so `prior` never names a
+         // pairing that was given up
+         for slot in self.pairs.lock().unwrap().values_mut() {
+diff --git a/crates/aionui-federation/src/service_pair_tests.rs b/crates/aionui-federation/src/service_pair_tests.rs
+index f5f0f10ae75cbde6718fa1b4da28114cd42d9f71..107b252876e4dad6d1fba6858d58a7efc51a016a 100644
+--- a/crates/aionui-federation/src/service_pair_tests.rs
++++ b/crates/aionui-federation/src/service_pair_tests.rs
+@@ -1289,10 +1289,9 @@ async fn own_pcs_unpaired_by_an_older_version_are_told_where_to_type_the_code()
+     two.finish().await;
+     two.unpaired().await;
+     for svc in [&two.a, &two.b] {
+-        sqlx::query("DELETE FROM dismissed")
+-            .execute(&svc.store.pool)
+-            .await
+-            .unwrap();
++        for all in ["DELETE FROM dismissed", "DELETE FROM peers"] {
++            sqlx::query(all).execute(&svc.store.pool).await.unwrap();
++        }
+     }
+     let offer = two.b.create_offer().await.unwrap();
+     let id = two.a.begin_join(&offer.code, true).await.unwrap();
+@@ -1414,3 +1413,264 @@ async fn an_unpairing_is_remembered_until_a_pairing_that_stands() {
+     assert_eq!((undone, lifted().await), (Undone::Removed, vec![None]));
+     two.stop().await;
+ }
++
++/// The status of `b` in the list the owner of `a` sees.
++async fn listed(a: &FederationService, b: &str) -> Option<&'static str> {
++    let all = a.listed_peers().await.unwrap();
++    let rows: Vec<_> = all.iter().filter(|p| p.instance_id == b).collect();
++    assert!(rows.len() <= 1, "{rows:?}");
++    rows.first().map(|p| p.status)
++}
++
++/// A PC of one's own that was unpaired, here or by itself, stays in the list of the PC with the person key, and can be revoked there.
++#[tokio::test]
++async fn an_unpaired_pc_of_ones_own_is_listed_and_can_be_revoked() {
++    for by_itself in [true, false] {
++        let two = Two::at_the_words(true).await;
++        two.both_confirm();
++        two.finish().await;
++        let (person, a, b) = (two.a.person_id().unwrap(), two.a.instance_id(), two.b.instance_id());
++        assert_eq!(listed(&two.a, &b).await, Some("active"));
++        if by_itself {
++            two.b.unpair(&a, None).await.unwrap();
++            both_forgotten(&two).await;
++            let log = std::fs::read_to_string(two.a.dir.join("federation.log")).unwrap();
++            assert!(log.contains("an_own_PC,_not_revoked"), "{log}");
++        } else {
++            two.unpaired().await;
++        }
++        assert_eq!(listed(&two.a, &b).await, Some("unpaired"));
++        let all = two.a.listed_peers().await.unwrap();
++        assert_eq!((all[0].label.as_str(), all[0].same_person), ("PC", true));
++        assert!(two.a.peers().await.unwrap().is_empty(), "agents aren't told of it");
++        assert_eq!(listed(&two.b, &a).await, None, "it couldn't be revoked there");
++        let again = two.a.unpair(&b, Some(&person)).await;
++        assert!(matches!(again, Err(FedError::Conflict(_))), "{again:?}");
++
++        two.a.revoke(&b, "stolen").await.unwrap();
++        assert!(two.a.store.is_revoked(&person, &b).await.unwrap());
++        let own = two.a.identity.read().unwrap().clone().unwrap().status.unwrap();
++        assert_eq!(own.payload.revoked, std::slice::from_ref(&b), "everybody else is told");
++        assert_eq!(listed(&two.a, &b).await, Some("revoked"));
++        two.a.unpair(&b, None).await.unwrap();
++        assert_eq!(listed(&two.a, &b).await, None);
++        two.stop().await;
++    }
++}
++
++/// Also one that 0.28.17 unpaired, which kept its id but no name. An id this PC never had anything to do with stays unknown.
++#[tokio::test]
++async fn an_own_pc_unpaired_by_0_28_17_can_be_revoked() {
++    let two = Two::at_the_words(true).await;
++    two.both_confirm();
++    two.finish().await;
++    two.unpaired().await;
++    sqlx::query("DELETE FROM peers")
++        .execute(&two.a.store.pool)
++        .await
++        .unwrap();
++    let b = two.b.instance_id();
++    assert_eq!(listed(&two.a, &b).await, Some("unpaired"));
++    let stranger = crate::encoding::base32_lower_encode(&[7u8; 16]);
++    let unknown = two.a.revoke(&stranger, "lost").await;
++    assert!(matches!(unknown, Err(FedError::NotFound(_))), "{unknown:?}");
++    two.a.revoke(&b, "lost").await.unwrap();
++    assert!(two.a.store.is_revoked(&two.a.person_id().unwrap(), &b).await.unwrap());
++    two.stop().await;
++}
++
++/// Paired again it's an ordinary entry; another person's PC isn't listed once it's unpaired.
++#[tokio::test]
++async fn only_own_pcs_that_arent_paired_are_listed_as_unpaired() {
++    let two = Two::at_the_words(true).await;
++    two.both_confirm();
++    two.finish().await;
++    two.unpaired().await;
++    let again = Two::again(&two.a, &two.b, true).await;
++    assert_eq!(listed(&again.a, &two.b.instance_id()).await, Some("active"));
++    two.stop().await;
++
++    let other = Two::at_the_words(false).await;
++    other.both_confirm();
++    other.finish().await;
++    other.unpaired().await;
++    for (on, of) in [(&other.a, &other.b), (&other.b, &other.a)] {
++        assert_eq!(listed(on, &of.instance_id()).await, None);
++    }
++    other.stop().await;
++}
++
++/// The PC with the person key joins no other person while a PC it unpaired could still need to be revoked by it.
++#[tokio::test]
++async fn a_pc_with_an_unpaired_own_pc_joins_no_other_person() {
++    let two = Two::at_the_words(true).await;
++    two.both_confirm();
++    two.finish().await;
++    two.unpaired().await;
++    let (_dir, other) = node().await;
++    let code = other.create_offer().await.unwrap().code;
++    let refused = two.a.begin_join(&code, true).await;
++    assert!(
++        matches!(&refused, Err(FedError::Conflict(m)) if m.contains("revoke that PC") && m.contains("show the code on this PC")),
++        "{refused:?}"
++    );
++
++    let b = two.b.instance_id();
++    two.a.revoke(&b, "lost").await.unwrap();
++    two.a.unpair(&b, None).await.unwrap();
++    assert_eq!(listed(&two.a, &b).await, None);
++    two.a.begin_join(&code, true).await.unwrap();
++    other.stop().await;
++    two.stop().await;
++}
++
++/// An unpaired PC of one's own begins another pairing, for which it needs no new certificate, and can't finish it: it stays in the
++/// list as it was, by its name.
++#[tokio::test]
++async fn an_own_pc_that_didnt_finish_pairing_again_keeps_its_name() {
++    let two = Two::at_the_words(true).await;
++    two.both_confirm();
++    two.finish().await;
++    two.unpaired().await;
++    let b = two.b.instance_id();
++    let row = async || {
++        let all = two.a.listed_peers().await.unwrap();
++        let p = all.into_iter().find(|p| p.instance_id == b).unwrap();
++        (p.status, p.label, p.last_seen)
++    };
++    let before = row().await;
++    assert!(before.0 == "unpaired" && !before.1.is_empty(), "{before:?}");
++
++    let dirs = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
++    let again = Two::meet(Arc::clone(&two.a), Arc::clone(&two.b), dirs.0, dirs.1, true).await;
++    again.both_ready().await;
++    let _lost = again.ask().await;
++    assert_eq!(again.stored().await, (1, 0));
++    again.b.expire_now(&again.on_b);
++    let late = again.b.joiner_says(&again.on_b).unwrap();
++    assert!(late.cancelled);
++    again.a.handle_pair_state(late.body).await.unwrap();
++    again.nothing_stored().await;
++    assert_eq!(row().await, before);
++    two.stop().await;
++}
++
++/// The offerer had stored the joiner, and with that given it a certificate, before the joiner said it couldn't finish.
++#[tokio::test]
++async fn a_pc_that_got_its_certificate_but_didnt_finish_joining_can_be_revoked() {
++    let two = Two::at_the_words(true).await;
++    two.both_ready().await;
++    let _lost = two.ask().await;
++    assert_eq!(two.stored().await, (1, 0));
++    two.b.expire_now(&two.on_b);
++    let late = two.b.joiner_says(&two.on_b).unwrap();
++    assert!(late.cancelled);
++    two.a.handle_pair_state(late.body).await.unwrap();
++    two.nothing_stored().await;
++    let b = two.b.instance_id();
++    assert_eq!(listed(&two.a, &b).await, Some("unpaired"));
++    two.a.revoke(&b, "stolen").await.unwrap();
++    assert_eq!(listed(&two.a, &b).await, Some("revoked"));
++    two.stop().await;
++}
++
++/// A long list of revoked PCs goes through a handshake, and one longer than what is recorded doesn't end the connection.
++#[tokio::test]
++async fn a_long_list_of_revoked_pcs_arrives_in_a_handshake() {
++    let two = Two::at_the_words(false).await;
++    two.both_ready().await;
++    two.finish().await;
++    let (a, b) = (&two.a, &two.b);
++    let ids: Vec<String> = (1..=1050u128)
++        .map(|n| crate::encoding::base32_lower_encode(&n.to_be_bytes()))
++        .collect();
++    let revoke = |known: &[String], gone: &str| {
++        let root = b.root.lock().unwrap();
++        let mut guard = b.identity.write().unwrap();
++        let id = guard.as_mut().unwrap();
++        id.revoke(
++            root.as_ref().unwrap(),
++            gone,
++            crate::cert::RevocationReason::Lost,
++            known,
++            0,
++            now_ms(),
++        )
++        .unwrap();
++    };
++    let (theirs, to) = (b.person_id().unwrap(), (a.person_id().unwrap(), a.instance_id()));
++    revoke(&ids[..999], &ids[999]);
++    b.connect(&to.0, &to.1).await.unwrap();
++    assert_eq!(a.store.revoked_of(&theirs).await.unwrap().len(), 1000);
++    let log = std::fs::read_to_string(a.audit.path().unwrap()).unwrap();
++    let lines: Vec<&str> = log.lines().filter(|l| l.contains("revoked_by_person")).collect();
++    assert_eq!(lines.len(), 21, "twenty by name, and the number of the others");
++    assert!(lines[20].contains("980_more"), "{}", lines[20]);
++    revoke(&ids[1000..1049], &ids[1049]);
++    b.connect(&to.0, &to.1).await.unwrap();
++    assert_eq!(a.store.revoked_of(&theirs).await.unwrap().len(), 1000);
++    assert_eq!(a.store.status(&theirs).await.unwrap().unwrap().revoked.len(), 1050);
++    // those without room are told once in a while, not with each status
++    let another = crate::encoding::base32_lower_encode(&9999u128.to_be_bytes());
++    revoke(&[], &another);
++    b.connect(&to.0, &to.1).await.unwrap();
++    assert_eq!(a.store.status(&theirs).await.unwrap().unwrap().revoked.len(), 1051);
++    let log = std::fs::read_to_string(a.audit.path().unwrap()).unwrap();
++    assert_eq!(log.matches("50_more_than_are_recorded").count(), 1, "{log}");
++    assert!(!log.contains("51_more_than_are_recorded"));
++    let kept = a.audit.path().unwrap().with_file_name(crate::audit::PAIRINGS_FILE);
++    let kept = std::fs::read_to_string(kept).unwrap();
++    assert!(
++        kept.contains("980_more") && !kept.contains("than_are_recorded"),
++        "{kept}"
++    );
++    two.stop().await;
++}
++
++/// A device that has used up its calls or bytes of the minute is told to come back later, on the session it has; nothing is done for
++/// the call. The next minute it goes on, and the notice that a pairing has ended is taken in any case.
++#[tokio::test]
++async fn a_device_over_its_calls_of_a_minute_goes_on_later_on_the_same_session() {
++    use crate::service_net::{CALL_BYTES_PER_MINUTE, CALLS_PER_MINUTE};
++    let two = Two::at_the_words(false).await;
++    two.both_ready().await;
++    two.finish().await;
++    let (a, b) = (&two.a, &two.b);
++    let to = (a.person_id().unwrap(), a.instance_id());
++    let from = (b.person_id().unwrap(), b.instance_id());
++    let ping = async || b.rpc(&to.0, &to.1, "ping", serde_json::Value::Null).await;
++    let session = || b.outbound.lock().unwrap().get(&to).copied();
++    assert!(ping().await.unwrap().ok);
++    let first = session().unwrap();
++
++    a.calls.clear();
++    assert!(a.calls.take_sized(
++        from.clone(),
++        CALL_BYTES_PER_MINUTE,
++        CALLS_PER_MINUTE,
++        CALL_BYTES_PER_MINUTE,
++        mono_ms()
++    ));
++    for _ in 0..3 {
++        assert!(matches!(ping().await, Err(FedError::Unreachable(_))));
++    }
++    assert_eq!(session(), Some(first), "it keeps its session");
++    a.calls.clear();
++    assert!(ping().await.unwrap().ok);
++
++    a.calls.clear();
++    for _ in 0..CALLS_PER_MINUTE {
++        assert!(a.calls.take(from.clone(), CALLS_PER_MINUTE, mono_ms()));
++    }
++    assert!(matches!(ping().await, Err(FedError::Unreachable(_))));
++    assert_eq!(session(), Some(first));
++    let log = std::fs::read_to_string(a.audit.path().unwrap()).unwrap();
++    let lines = log
++        .lines()
++        .filter(|l| l.contains("action=call outcome=refused:_too_many_in_a_minute"));
++    assert_eq!(lines.count(), 1, "{log}");
++
++    b.unpair(&to.1, Some(&to.0)).await.unwrap();
++    both_forgotten(&two).await;
++    two.stop().await;
++}
+diff --git a/crates/aionui-federation/src/service_tests.rs b/crates/aionui-federation/src/service_tests.rs
+index 87b35b184a477b9fb5d010ec0fdc1260603e61b8..b735a0c48f24e72c0ade671fc566e18dcaedcb67 100644
+--- a/crates/aionui-federation/src/service_tests.rs
++++ b/crates/aionui-federation/src/service_tests.rs
+@@ -472,6 +472,32 @@ async fn a_status_that_misses_a_revocation_is_completed_once() {
+     assert!(!a.repair_own_status().await.unwrap(), "nothing left to say");
+ }
+ 
++/// Each newer status lists a revoked PC again; that PC's log says once that it is.
++#[tokio::test]
++async fn this_pc_revoked_is_in_the_log_once() {
++    let (_d, a) = node().await;
++    let person = a.person_id().unwrap();
++    let mut signer = a.identity.read().unwrap().clone().unwrap();
++    let me = signer.cert.payload.instance_id.clone();
++    let mut listed = vec![me.clone()];
++    for n in [3u8, 4] {
++        let other = crate::encoding::base32_lower_encode(&[n; 16]);
++        let above = a.store.status_seq(&person).await.unwrap();
++        let (_, status) = {
++            let root = a.root.lock().unwrap();
++            let root = root.as_ref().unwrap();
++            signer.revoke(root, &other, RevocationReason::Lost, &listed, above, now_ms())
++        }
++        .unwrap();
++        listed.push(other);
++        assert!(status.payload.revoked.contains(&me));
++        a.apply_status(&person, &status).await.unwrap();
++        assert_eq!(a.own_status().unwrap().payload.seq, status.payload.seq);
++    }
++    let log = std::fs::read_to_string(a.audit.path().unwrap()).unwrap();
++    assert_eq!(log.matches("action=this_PC_revoked").count(), 1, "{log}");
++}
++
+ /// The identity file and the store were restored from two times and list different revocations. The file's is the older or an equal
+ /// one: what only it lists stays revoked, and the next status lists both.
+ #[tokio::test]
+diff --git a/crates/aionui-federation/src/store.rs b/crates/aionui-federation/src/store.rs
+index 72315f47a48bf1f85c6f43c1354aede9db405f88..e19e15b99c38e3267dae62d102712b2e44e72484 100644
+--- a/crates/aionui-federation/src/store.rs
++++ b/crates/aionui-federation/src/store.rs
+@@ -19,6 +19,7 @@
+ //!   neither blocked nor suspended. Sessions are set up and every call is dispatched only through it.
+ //! - **Counters are range-checked** before they reach SQLite's signed 64-bit integers.
+ 
++use std::collections::HashSet;
+ use std::path::{Path, PathBuf};
+ use std::str::FromStr;
+ use std::sync::{Arc, OnceLock, Weak};
+@@ -39,6 +40,11 @@ use crate::store_peers::{remove_instance_tx, set_peer_addrs_tx};
+ 
+ static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
+ 
++/// Once a person has this many revoked devices recorded here, further ones their statuses list are recorded only if this PC has them
++/// on record. A person has a handful of PCs, and each pairing as an own PC makes one id, so a thousand is far above what anybody
++/// reaches. One that isn't recorded is refused only as long as the stored status lists it: a newer one needn't list all the last did.
++const MAX_REVOKED: usize = 1000;
++
+ #[derive(Debug, thiserror::Error)]
+ pub enum StoreError {
+     #[error("federation store: {0}")]
+@@ -150,7 +156,10 @@ pub enum Admission {
+ /// What a newly applied status changed.
+ #[derive(Debug, Default, PartialEq, Eq)]
+ pub struct StatusApplied {
++    /// The devices recorded as revoked by it, which weren't before; those on record here first.
+     pub revoked: Vec<String>,
++    /// How many others it lists that aren't recorded, for want of room ([`MAX_REVOKED`]).
++    pub left_out: usize,
+     pub suspended: bool,
+     /// The status is older than the one held, and only the revocations it lists that weren't known yet were taken.
+     pub late: bool,
+@@ -716,7 +725,9 @@ impl FedStore {
+     /// Applies a signed PersonStatus, verified here against the pinned root of the person it names (H5, rev 3.3): S1's
+     /// successor rule (a strictly higher `seq`, never un-suspending under the same root); the devices it lists are
+     /// tombstoned within that person only, in the same transaction. The stored document is the effective status. Of an
+-    /// older status only the revocations not known yet are taken (`late`).
++    /// older status only the revocations not known yet are taken (`late`). A device this PC has on record is always tombstoned;
++    /// others only as far as the revoked ones recorded before leave room below [`MAX_REVOKED`], and one the stored document lists
++    /// isn't taken in later either.
+     pub async fn apply_status(&self, signed: &SignedPersonStatus, now: i64) -> Result<StatusApplied, StoreError> {
+         let mut tx = self.begin().await?;
+         let applied = apply_status_tx(&mut tx, signed, now).await?;
+@@ -909,6 +920,9 @@ async fn accept_cert_tx(tx: &mut Tx<'_>, signed: &SignedInstanceCert, now: i64)
+     admit_checks(tx, &p, c).await?;
+     let admission = match held(tx, person, id).await? {
+         None => {
++            if person_status_tx(tx, person).await?.is_some_and(|s| s.kills(c)) {
++                return Err(StoreError::Revoked(id.into()));
++            }
+             sqlx::query(
+                 "INSERT INTO instances (person_id, instance_id, key_epoch, key_fingerprint, serial, cert_digest, label,
+                    cert_json, state, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)",
+@@ -976,6 +990,35 @@ async fn revoke_tx(tx: &mut Tx<'_>, signed: &SignedRevocation, now: i64) -> Resu
+     Ok(())
+ }
+ 
++/// The devices `s` lists that are to be tombstoned now: those not tombstoned yet and on record here, however many, and after them as
++/// many of the others as [`MAX_REVOKED`] leaves room for. Also how many were left out.
++async fn newly_revoked(tx: &mut Tx<'_>, s: &PersonStatus) -> Result<(Vec<String>, usize), StoreError> {
++    let known = ids(
++        tx,
++        "SELECT instance_id FROM tombstones WHERE person_id = ?",
++        &s.person_id,
++    )
++    .await?;
++    let mut new: Vec<String> = s.revoked.iter().filter(|id| !known.contains(*id)).cloned().collect();
++    if new.is_empty() {
++        return Ok((new, 0));
++    }
++    let here = "SELECT instance_id FROM instances WHERE person_id = ?1 UNION SELECT instance_id FROM peers WHERE person_id = ?1
++         UNION SELECT instance_id FROM dismissed WHERE person_id = ?1";
++    let here = ids(tx, here, &s.person_id).await?;
++    new.sort_by_key(|id| !here.contains(id));
++    let on_record = new.iter().filter(|id| here.contains(*id)).count();
++    let listed = new.len();
++    new.truncate(on_record + MAX_REVOKED.saturating_sub(known.len()));
++    let left = listed - new.len();
++    Ok((new, left))
++}
++
++async fn ids(tx: &mut Tx<'_>, query: &'static str, person_id: &str) -> Result<HashSet<String>, StoreError> {
++    let rows: Vec<(String,)> = sqlx::query_as(query).bind(person_id).fetch_all(&mut **tx).await?;
++    Ok(rows.into_iter().map(|(id,)| id).collect())
++}
++
+ async fn apply_status_tx(tx: &mut Tx<'_>, signed: &SignedPersonStatus, now: i64) -> Result<StatusApplied, StoreError> {
+     let s = &signed.payload;
+     let seq = to_i64(s.seq)?;
+@@ -983,19 +1026,17 @@ async fn apply_status_tx(tx: &mut Tx<'_>, signed: &SignedPersonStatus, now: i64)
+     let p = person_row(tx, &s.person_id).await?;
+     cert::verify_status(&root_key(&p.root_pub)?, signed)?;
+     s.check_fields()?;
++    let (new, left) = newly_revoked(tx, s).await?;
+     if seq <= p.status_seq {
+         // Its number is too low to replace the one held, but the root did sign these revocations, and a revocation is for
+         // good: a second holder of the person key can have numbered its statuses higher (after a recovery).
+-        let mut new = Vec::new();
+-        for id in &s.revoked {
+-            if !is_tombstoned(tx, &s.person_id, id).await? {
+-                tombstone(tx, &s.person_id, id, "status", None, now).await?;
+-                new.push(id.clone());
+-            }
++        for id in &new {
++            tombstone(tx, &s.person_id, id, "status", None, now).await?;
+         }
+         if !new.is_empty() {
+             return Ok(StatusApplied {
+                 revoked: new,
++                left_out: left,
+                 suspended: false,
+                 late: true,
+             });
+@@ -1022,7 +1063,7 @@ async fn apply_status_tx(tx: &mut Tx<'_>, signed: &SignedPersonStatus, now: i64)
+         None if p.suspended && !s.suspended => return Err(StoreError::CannotUnsuspend),
+         None => {}
+     }
+-    for id in &s.revoked {
++    for id in &new {
+         tombstone(tx, &s.person_id, id, "status", None, now).await?;
+     }
+     sqlx::query("UPDATE persons SET status_seq = ?, status_json = ?, suspended = ? WHERE person_id = ?")
+@@ -1036,7 +1077,8 @@ async fn apply_status_tx(tx: &mut Tx<'_>, signed: &SignedPersonStatus, now: i64)
+         crate::exchange::note_cutoff_tx(tx, &s.person_id, None, crate::ports::Cutoff::Ended).await?;
+     }
+     Ok(StatusApplied {
+-        revoked: s.revoked.clone(),
++        revoked: new,
++        left_out: left,
+         suspended: s.suspended,
+         late: false,
+     })
+diff --git a/crates/aionui-federation/src/store_peers.rs b/crates/aionui-federation/src/store_peers.rs
+index e7046f6143ce9fa0218e374e13205d43e5031955..68a0d74f368a8f6039a9ab163afe4d8bc9d1257f 100644
+--- a/crates/aionui-federation/src/store_peers.rs
++++ b/crates/aionui-federation/src/store_peers.rs
+@@ -12,7 +12,8 @@ pub struct DeviceRow {
+     pub person_label: String,
+     pub instance_id: String,
+     pub label: String,
+-    /// `pending` or `active`; a revoked device has no instance row and is listed from its peer row.
++    /// `pending` or `active`; a revoked device has no instance row and is listed from its peer row. `unpaired`:
++    /// [`FedStore::unpaired_of`].
+     pub state: String,
+     pub last_seen: Option<i64>,
+     pub blocked: bool,
+@@ -52,6 +53,39 @@ pub(crate) async fn remove_instance_tx(tx: &mut Tx<'_>, person_id: &str, instanc
+     crate::grants::device_gone_tx(tx, person_id, instance_id).await
+ }
+ 
++/// Removes a device that is a PC of this PC's own person, except for its name and when it was last seen: it has a certificate, so it
++/// has to stay in the list to be revoked. A revoked one goes completely.
++async fn remove_but_name_tx(tx: &mut Tx<'_>, person_id: &str, instance_id: &str) -> Result<(), StoreError> {
++    let kept: Option<(String, Option<i64>, i64)> = sqlx::query_as(
++        // one that's only known by its certificate has no row in `peers` yet
++        "SELECT COALESCE(i.label, pe.label), pe.last_seen, COALESCE(pe.paired_at, ?3) FROM (SELECT ?1 AS person_id, ?2 AS instance_id) k
++           LEFT JOIN instances i ON i.person_id = k.person_id AND i.instance_id = k.instance_id
++           LEFT JOIN peers pe ON pe.person_id = k.person_id AND pe.instance_id = k.instance_id
++          WHERE (i.instance_id IS NOT NULL OR pe.instance_id IS NOT NULL)
++            AND NOT EXISTS (SELECT 1 FROM tombstones t WHERE t.person_id = k.person_id AND t.instance_id = k.instance_id)",
++    )
++    .bind(person_id)
++    .bind(instance_id)
++    .bind(crate::service::now_ms())
++    .fetch_optional(&mut **tx)
++    .await?;
++    remove_instance_tx(tx, person_id, instance_id).await?;
++    if let Some((label, last_seen, paired_at)) = kept {
++        sqlx::query(
++            "INSERT INTO peers (person_id, instance_id, addrs_json, last_seen, paired_at, label) VALUES (?, ?, '[]', ?, ?, ?)
++             ON CONFLICT (person_id, instance_id) DO UPDATE SET addrs_json = '[]', label = excluded.label",
++        )
++        .bind(person_id)
++        .bind(instance_id)
++        .bind(last_seen)
++        .bind(paired_at)
++        .bind(label)
++        .execute(&mut **tx)
++        .await?;
++    }
++    Ok(())
++}
++
+ /// A pairing by which this PC joins a person, not finished yet or given up ([`FedStore::joins`]).
+ #[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+ pub(crate) struct Join {
+@@ -113,6 +147,7 @@ async fn undo_enrollment_tx(
+     instance_id: &str,
+     enrollment: &str,
+     prior: Option<&str>,
++    own: bool,
+ ) -> Result<Undone, StoreError> {
+     let row: Option<(i64,)> = sqlx::query_as(
+         "SELECT 1 FROM instances WHERE person_id = ? AND instance_id = ? AND enrollment = ? AND enrollment != ''",
+@@ -134,7 +169,11 @@ async fn undo_enrollment_tx(
+             .await?;
+         return Ok(Undone::Restored);
+     }
+-    remove_instance_tx(tx, person_id, instance_id).await?;
++    if own {
++        remove_but_name_tx(tx, person_id, instance_id).await?;
++    } else {
++        remove_instance_tx(tx, person_id, instance_id).await?;
++    }
+     crate::store_devices::unlift_tx(tx, enrollment).await?;
+     Ok(Undone::Removed)
+ }
+@@ -203,6 +242,50 @@ impl FedStore {
+         Ok(())
+     }
+ 
++    /// [`Self::remove_instance`] for a PC of this PC's own person: its name and when it was last heard from stay, so that it can
++    /// still be listed and revoked.
++    pub(crate) async fn remove_own_instance(&self, person_id: &str, instance_id: &str) -> Result<(), StoreError> {
++        let mut tx = self.begin().await?;
++        remove_but_name_tx(&mut tx, person_id, instance_id).await?;
++        crate::store_devices::dismiss_tx(&mut tx, person_id, instance_id).await?;
++        self.commit(tx).await?;
++        Ok(())
++    }
++
++    /// The PCs of a person that were here once and are neither held nor revoked now.
++    pub(crate) async fn unpaired_of(&self, person_id: &str) -> Result<Vec<DeviceRow>, StoreError> {
++        type Row = (String, String, String, Option<i64>, bool, bool);
++        let rows: Vec<Row> = sqlx::query_as(
++            "SELECT p.label, k.instance_id, COALESCE(pe.label, ''), pe.last_seen, p.blocked != 0, p.suspended != 0
++               FROM (SELECT person_id, instance_id FROM dismissed WHERE person_id = ?1
++                     UNION SELECT person_id, instance_id FROM peers WHERE person_id = ?1) k
++               JOIN persons p ON p.person_id = k.person_id
++               LEFT JOIN peers pe ON pe.person_id = k.person_id AND pe.instance_id = k.instance_id
++              WHERE NOT EXISTS (SELECT 1 FROM instances i WHERE i.person_id = k.person_id AND i.instance_id = k.instance_id)
++                AND NOT EXISTS (SELECT 1 FROM tombstones t WHERE t.person_id = k.person_id AND t.instance_id = k.instance_id)
++              ORDER BY 3, 2",
++        )
++        .bind(person_id)
++        .fetch_all(&self.pool)
++        .await?;
++        Ok(rows
++            .into_iter()
++            .map(
++                |(person_label, instance_id, label, last_seen, blocked, suspended)| DeviceRow {
++                    person_id: person_id.to_owned(),
++                    person_label,
++                    instance_id,
++                    label,
++                    state: "unpaired".into(),
++                    last_seen,
++                    blocked,
++                    suspended,
++                    revoked: false,
++                },
++            )
++            .collect())
++    }
++
+     /// Undoes one pairing, if that very pairing stored the device last: the device goes, or stays as it was by the pairing
+     /// before (`prior`, [`crate::store::PairingCommitted::prior`]).
+     pub(crate) async fn undo_enrollment(
+@@ -211,9 +294,31 @@ impl FedStore {
+         instance_id: &str,
+         enrollment: &str,
+         prior: Option<&str>,
++    ) -> Result<Undone, StoreError> {
++        self.undo(person_id, instance_id, enrollment, prior, false).await
++    }
++
++    /// The same for a PC of this PC's own person. It may have its certificate, so its name stays ([`Self::unpaired_of`]).
++    pub(crate) async fn undo_own_enrollment(
++        &self,
++        person_id: &str,
++        instance_id: &str,
++        enrollment: &str,
++        prior: Option<&str>,
++    ) -> Result<Undone, StoreError> {
++        self.undo(person_id, instance_id, enrollment, prior, true).await
++    }
++
++    async fn undo(
++        &self,
++        person_id: &str,
++        instance_id: &str,
++        enrollment: &str,
++        prior: Option<&str>,
++        own: bool,
+     ) -> Result<Undone, StoreError> {
+         let mut tx = self.begin().await?;
+-        let done = undo_enrollment_tx(&mut tx, person_id, instance_id, enrollment, prior).await?;
++        let done = undo_enrollment_tx(&mut tx, person_id, instance_id, enrollment, prior, own).await?;
+         if done != Undone::Nothing {
+             self.commit(tx).await?;
+         }
+@@ -228,7 +333,7 @@ impl FedStore {
+         enrollment: &str,
+     ) -> Result<Undone, StoreError> {
+         let mut tx = self.begin().await?;
+-        let done = undo_enrollment_tx(&mut tx, person_id, instance_id, enrollment, None).await?;
++        let done = undo_enrollment_tx(&mut tx, person_id, instance_id, enrollment, None, false).await?;
+         note_join_tx(&mut tx, enrollment, person_id, instance_id, true).await?;
+         self.commit(tx).await?;
+         Ok(done)
+diff --git a/crates/aionui-federation/src/store_tests.rs b/crates/aionui-federation/src/store_tests.rs
+index ecc2e3094e6d2472e1afb9cce386b565cc7a513a..ba72e54af48c9ad761cf1534623250a9be55c49d 100644
+--- a/crates/aionui-federation/src/store_tests.rs
++++ b/crates/aionui-federation/src/store_tests.rs
+@@ -643,6 +643,21 @@ async fn only_the_pairing_that_stored_a_device_can_take_it_back() {
+     assert!(admitted(&s, &a, "dev").await.is_err());
+ }
+ 
++/// An own PC that's only known by its certificate, because another own PC passed it on, keeps its name too when it's unpaired.
++#[tokio::test]
++async fn an_unpaired_pc_that_was_only_pending_keeps_its_name() {
++    let a = P::new("a");
++    let s = store_with(&[&a]).await;
++    s.accept_cert(&a.cert("dev", 1, "Laptop", 1), NOW).await.unwrap();
++    s.remove_own_instance(&a.id, &id_of("dev")).await.unwrap();
++    let left = s.unpaired_of(&a.id).await.unwrap();
++    let left: Vec<_> = left
++        .iter()
++        .map(|d| (d.instance_id.as_str(), d.label.as_str()))
++        .collect();
++    assert_eq!(left, [(id_of("dev").as_str(), "Laptop")]);
++}
++
+ /// A revocation whose status can't be applied doesn't tombstone the device either.
+ #[tokio::test]
+ async fn a_revocation_and_its_status_are_written_together() {
+@@ -660,3 +675,83 @@ async fn a_revocation_and_its_status_are_written_together() {
+     assert!(s.is_revoked(&a.id, &id_of("dev1")).await.unwrap());
+     assert_eq!(s.signed_status(&a.id).await.unwrap().unwrap().payload.seq, 4);
+ }
++
++fn names(n: std::ops::Range<usize>) -> Vec<String> {
++    n.map(|i| format!("gone{i}")).collect()
++}
++
++fn listing(p: &P, seq: u64, names: &[String]) -> SignedPersonStatus {
++    p.status(seq, &names.iter().map(String::as_str).collect::<Vec<_>>(), false)
++}
++
++/// Of devices this PC never had on record, a person can have so many revoked ones here and no more. Their status is taken all the
++/// same, and none of the devices it lists gets in.
++#[tokio::test]
++async fn revoked_devices_unknown_here_are_recorded_up_to_a_maximum() {
++    let a = P::new("a");
++    let s = store_with(&[&a]).await;
++    let all = names(0..MAX_REVOKED + 20);
++    let done = s.apply_status(&listing(&a, 5, &all), NOW).await.unwrap();
++    assert_eq!(done.revoked.len(), MAX_REVOKED);
++    assert_eq!(s.revoked_of(&a.id).await.unwrap().len(), MAX_REVOKED);
++    assert_eq!(s.status_seq(&a.id).await.unwrap(), 5);
++    let last = a.cert(&all[MAX_REVOKED + 19], 1, "l", 1);
++    assert!(matches!(s.accept_cert(&last, NOW).await, Err(StoreError::Revoked(_))));
++    // an older one adds nothing either
++    assert!(matches!(
++        s.apply_status(&listing(&a, 4, &names(5000..5010)), NOW).await,
++        Err(StoreError::StaleStatus { .. })
++    ));
++    assert_eq!(s.revoked_of(&a.id).await.unwrap().len(), MAX_REVOKED);
++    // another person has a room of their own
++    let b = P::new("b");
++    pin(&s, &b.id, "b", &b.root_pub(), 0).await.unwrap();
++    let done = s.apply_status(&listing(&b, 1, &all[..3]), NOW).await.unwrap();
++    assert_eq!(done.revoked.len(), 3);
++}
++
++/// However long the list is already, a device this PC has on record can still be revoked: by a status, by an older one, and by the
++/// person's own PC.
++#[tokio::test]
++async fn a_device_on_record_is_revoked_however_many_there_are() {
++    let a = P::new("a");
++    let s = store_with(&[&a]).await;
++    for dev in ["one", "two", "three"] {
++        s.accept_cert(&a.cert(dev, 1, "l", 1), NOW).await.unwrap();
++    }
++    let full = names(0..MAX_REVOKED + 20);
++    s.apply_status(&listing(&a, 5, &full), NOW).await.unwrap();
++    let with = |more: &[&str]| {
++        let mut all = full.clone();
++        all.extend(more.iter().map(|m| (*m).to_owned()));
++        all
++    };
++    let done = s.apply_status(&listing(&a, 6, &with(&["one"])), NOW).await.unwrap();
++    assert_eq!(done.revoked, vec![id_of("one")]);
++    let late = s.apply_status(&listing(&a, 3, &with(&["two"])), NOW).await.unwrap();
++    assert!(late.late);
++    assert_eq!(late.revoked, vec![id_of("two")]);
++    s.revoke_with_status(
++        &a.revocation("three"),
++        &listing(&a, 7, &with(&["one", "two", "three"])),
++        NOW,
++    )
++    .await
++    .unwrap();
++    for dev in ["one", "two", "three"] {
++        assert!(matches!(
++            s.accept_cert(&a.cert(dev, 2, "l", 1), NOW).await,
++            Err(StoreError::Revoked(_))
++        ));
++    }
++    assert_eq!(s.revoked_of(&a.id).await.unwrap().len(), MAX_REVOKED + 3);
++}
++
++#[tokio::test]
++async fn a_status_reports_only_the_devices_that_werent_revoked_yet() {
++    let a = P::new("a");
++    let s = store_with(&[&a]).await;
++    s.apply_status(&a.status(1, &["one"], false), NOW).await.unwrap();
++    let done = s.apply_status(&a.status(2, &["one", "two"], false), NOW).await.unwrap();
++    assert_eq!(done.revoked, vec![id_of("two")]);
++}
+diff --git a/crates/aionui-session/src/backend/claude_conn.rs b/crates/aionui-session/src/backend/claude_conn.rs
+index 706e6495aec8b31c663e9306004c45f0fb27f91b..00ccb261c5d901a5120464157700873adc121a4c 100644
+--- a/crates/aionui-session/src/backend/claude_conn.rs
++++ b/crates/aionui-session/src/backend/claude_conn.rs
+@@ -1842,7 +1842,7 @@ async fn reader_task(
+                 // has no confirmation channel at all — see dispatch(SetModel)), and it
+                 // arrives with the first turn of every process run, so a wake's
+                 // re-apply is covered too.
+-                reconcile_init_model(v, &desired_model, &discovered_caps, &session_id);
++                reconcile_init_model(v, &desired_model, &discovered_caps, &session_id, &hosted);
+                 // #98/#101: sniff the `control_request{initialize}` RESPONSE for the
+                 // selectable model list + slash commands (claude's only catalog
+                 // channel — the data init frame above carries neither). Fills
+@@ -2324,6 +2324,7 @@ fn reconcile_init_model(
+     desired_model: &Arc<std::sync::Mutex<Option<String>>>,
+     discovered_caps: &Arc<std::sync::Mutex<DiscoveredCaps>>,
+     session_id: &str,
++    hosted: &HostedGate,
+ ) {
+     let desired = desired_model.lock().unwrap_or_else(|e| e.into_inner()).clone();
+     let resolved = discovered_caps
+@@ -2340,12 +2341,15 @@ fn reconcile_init_model(
+             running_model = %running,
+             "claude session model resolved from the user's claude config (no selection sent)"
+         ),
+-        InitModelCheck::Applied { requested, running } => tracing::info!(
+-            session_id = %session_id,
+-            requested_model = %requested,
+-            running_model = %running,
+-            "claude set_model applied"
+-        ),
++        InitModelCheck::Applied { requested, running } => {
++            tracing::info!(
++                session_id = %session_id,
++                requested_model = %requested,
++                running_model = %running,
++                "claude set_model applied"
++            );
++            hosted.names_another(None);
++        }
+         // Reported, but the catalog row is missing (or carries no `resolvedModel`), so
+         // there is nothing to compare against — still worth naming the running model.
+         InitModelCheck::Unverified { requested, running } => tracing::info!(
+@@ -2358,13 +2362,18 @@ fn reconcile_init_model(
+             requested,
+             expected,
+             running,
+-        } => tracing::warn!(
+-            session_id = %session_id,
+-            requested_model = %requested,
+-            expected_model = %expected,
+-            running_model = %running,
+-            "claude set_model did NOT take effect — the session is running a different model"
+-        ),
++        } => {
++            tracing::warn!(
++                session_id = %session_id,
++                requested_model = %requested,
++                expected_model = %expected,
++                running_model = %running,
++                "claude set_model did NOT take effect — the session is running a different model"
++            );
++            // a smaller context window of the same model isn't another one
++            let smaller = expected.strip_suffix("[1m]") == Some(running.as_str());
++            hosted.names_another((!smaller).then_some(running.as_str()));
++        }
+     }
+ }
+ 
+@@ -3623,6 +3632,10 @@ impl SessionBackend for ClaudeSessionBackend {
+         self.confirmed_mode.get()
+     }
+ 
++    fn other_model(&self) -> Option<String> {
++        self.hosted.other_model()
++    }
++
+     fn pending_timers(&self) -> Option<PendingTimers> {
+         self.timers.pending(aionui_common::now_ms())
+     }
+@@ -6107,6 +6120,65 @@ mod tests {
+         }
+     }
+ 
++    /// A hosted member's owner accepted one model. Another one counts once claude has called it, until the next start; for any other
++    /// agent it never does.
++    #[test]
++    fn a_hosted_member_on_another_model_is_known() {
++        let desired = Arc::new(std::sync::Mutex::new(Some("haiku".to_owned())));
++        let caps = Arc::new(std::sync::Mutex::new(DiscoveredCaps::default()));
++        let row = ("haiku".to_owned(), "claude-haiku-4-5".to_owned());
++        caps.lock().unwrap().resolved_models.extend([row]);
++        let init = |model: &str| serde_json::json!({"type": "system", "subtype": "init", "model": model});
++        let stdin = Arc::new(tokio::sync::Mutex::new(None));
++        let adapter = Arc::new(crate::adapter::ClaudeAdapter::new());
++        let called = |parent: Option<&str>| {
++            let event = serde_json::json!({"type": "message_start", "message": {"id": "msg_1"}});
++            serde_json::json!({"type": "stream_event", "event": event, "parent_tool_use_id": parent})
++        };
++        for hosted in [true, false] {
++            let gate = Arc::new(HostedGate::new(&SessionConfig {
++                hosted: hosted.then(|| crate::backend::HostedMember { tools: Vec::new() }),
++                ..Default::default()
++            }));
++            // a turn that calls no model, then one on the accepted model
++            reconcile_init_model(&init("claude-opus-5"), &desired, &caps, "s", &gate);
++            assert_eq!(gate.other_model(), None);
++            reconcile_init_model(&init("claude-haiku-4-5"), &desired, &caps, "s", &gate);
++            gate.observe(&called(None), "s", &stdin, &adapter);
++            assert_eq!(gate.other_model(), None);
++
++            reconcile_init_model(&init("claude-opus-5"), &desired, &caps, "s", &gate);
++            gate.observe(&called(Some("toolu_1")), "s", &stdin, &adapter);
++            assert_eq!(gate.other_model(), None, "a subagent's call");
++            gate.observe(&called(None), "s", &stdin, &adapter);
++            assert_eq!(gate.other_model(), hosted.then(|| "claude-opus-5".to_owned()));
++            gate.launched();
++            assert_eq!(gate.other_model(), None);
++        }
++
++        // the same model with a smaller context window is the accepted one, with a larger one it isn't
++        let row = ("opus[1m]".to_owned(), "claude-opus-5-5[1m]".to_owned());
++        caps.lock().unwrap().resolved_models.extend([row]);
++        for (accepted, running, other) in [
++            ("opus[1m]", "claude-opus-5-5", false),
++            ("opus[1m]", "claude-opus-5-6", true),
++            ("haiku", "claude-haiku-4-5[1m]", true),
++        ] {
++            let gate = Arc::new(HostedGate::new(&SessionConfig {
++                hosted: Some(crate::backend::HostedMember { tools: Vec::new() }),
++                ..Default::default()
++            }));
++            *desired.lock().unwrap() = Some(accepted.to_owned());
++            reconcile_init_model(&init(running), &desired, &caps, "s", &gate);
++            gate.observe(&called(None), "s", &stdin, &adapter);
++            assert_eq!(
++                gate.other_model(),
++                other.then(|| running.to_owned()),
++                "{accepted}: {running}"
++            );
++        }
++    }
++
+     /// The landed-check compares `system.init.model` against the SELECTED ROW's
+     /// `resolvedModel`, and stays silent whenever it has no ground to stand on.
+     #[test]
+diff --git a/crates/aionui-session/src/backend/claude_hosted.rs b/crates/aionui-session/src/backend/claude_hosted.rs
+index 97c368ab73d2301f0931857b0f73609dda8be806..4cf136f238594994013b64ff391f0211549f3d06 100644
+--- a/crates/aionui-session/src/backend/claude_hosted.rs
++++ b/crates/aionui-session/src/backend/claude_hosted.rs
+@@ -144,6 +144,11 @@ pub(super) struct HostedGate {
+     hook: watch::Sender<Hook>,
+     /// How often a turn was stopped. A text whose turn was stopped since it came isn't sent.
+     stops: watch::Sender<u64>,
++    /// Another model than the accepted one that claude named at the start of a turn, before that turn has called it. claude can change its
++    /// model by itself while it runs, and then only the next turn says so.
++    named_model: StdMutex<Option<String>>,
++    /// The same once a turn has called it.
++    other_model: StdMutex<Option<String>>,
+ }
+ 
+ impl HostedGate {
+@@ -158,6 +163,8 @@ impl HostedGate {
+             asked: StdMutex::new(None),
+             hook: watch::Sender::new(Hook::Waiting),
+             stops: watch::Sender::new(0),
++            named_model: StdMutex::new(None),
++            other_model: StdMutex::new(None),
+         }
+     }
+ 
+@@ -180,8 +187,29 @@ impl HostedGate {
+         content
+     }
+ 
+-    /// A new process has no hook yet.
++    /// `None`: it named the accepted one. For any other agent it's the user's own affair which model runs.
++    pub(super) fn names_another(&self, model: Option<&str>) {
++        if self.is_hosted() {
++            *self.named_model.lock().unwrap_or_else(|e| e.into_inner()) = model.map(str::to_owned);
++        }
++    }
++
++    /// A resumed claude can begin with a turn that calls no model and still names the one from before.
++    fn model_called(&self) {
++        let named = self.named_model.lock().unwrap_or_else(|e| e.into_inner()).take();
++        if named.is_some() {
++            *self.other_model.lock().unwrap_or_else(|e| e.into_inner()) = named;
++        }
++    }
++
++    pub(super) fn other_model(&self) -> Option<String> {
++        self.other_model.lock().unwrap_or_else(|e| e.into_inner()).clone()
++    }
++
++    /// A new process has no hook yet, and hasn't said which model it runs on.
+     pub(super) fn launched(&self) {
++        *self.named_model.lock().unwrap_or_else(|e| e.into_inner()) = None;
++        *self.other_model.lock().unwrap_or_else(|e| e.into_inner()) = None;
+         *self.asked.lock().unwrap_or_else(|e| e.into_inner()) = None;
+         self.set(Hook::Waiting);
+     }
+@@ -295,6 +323,11 @@ impl HostedGate {
+                     }
+                 });
+             }
++            Some("stream_event")
++                if frame["event"]["type"] == "message_start" && frame["parent_tool_use_id"].is_null() =>
++            {
++                self.model_called();
++            }
+             _ => {}
+         }
+     }
+@@ -328,7 +361,7 @@ impl HostedGate {
+             return Verdict::Never(NO_OTHER_MODE);
+         }
+         let now = input["permission_mode"].as_str().unwrap_or("default");
+-        if !asks_in(&rules.mode) && !asks_in(now) {
++        if !asks_in(&rules.mode) && !asks_in(now) && covers(&rules.mode, now) {
+             // Its owner accepted a mode that doesn't ask. This one does, for anything but edits in the folder.
+             let asks = [rules.mode.as_str(), now].contains(&"acceptEdits");
+             if !asks
+@@ -347,6 +380,12 @@ impl HostedGate {
+     }
+ }
+ 
++/// Whether an owner who accepted a mode that doesn't ask has accepted `now` with it. `acceptEdits` does so for edits in the folder alone,
++/// which the caller checks. `dontAsk` and `auto` decide by themselves what may run, so they stand only for themselves.
++fn covers(accepted: &str, now: &str) -> bool {
++    accepted == now || ["bypassPermissions", "acceptEdits"].contains(&accepted)
++}
++
+ /// Whether everything is asked about in this mode. Not `mode_asks`, which leaves `plan` out because claude can leave it by itself: here
+ /// both the accepted mode and the present one are looked at, at every call.
+ fn asks_in(mode: &str) -> bool {
+diff --git a/crates/aionui-session/src/backend/claude_hosted_test.rs b/crates/aionui-session/src/backend/claude_hosted_test.rs
+index 9b17139737a4db684dd95dfef9d07a3d17925b79..514a78753b77a9898a536fed52880097c0a384ed 100644
+--- a/crates/aionui-session/src/backend/claude_hosted_test.rs
++++ b/crates/aionui-session/src/backend/claude_hosted_test.rs
+@@ -175,6 +175,20 @@ async fn a_mode_that_does_not_ask_counts_only_when_it_was_accepted() {
+         );
+     }
+ 
++    // these two decide by themselves what may run, so no other mode comes with them
++    for accepted in ["dontAsk", "auto"] {
++        assert_eq!(verdict(Some(accepted), accepted, "Bash").await, Verdict::Pass);
++        for now in ["bypassPermissions", "acceptEdits"] {
++            for tool in ["Bash", "Write"] {
++                assert_eq!(
++                    verdict(Some(accepted), now, tool).await,
++                    Verdict::Ask,
++                    "{accepted} {now} {tool}"
++                );
++            }
++        }
++    }
++
+     let outside = dir.path().parent().unwrap().join("a.txt");
+     let gate = HostedGate::new(&hosted(dir.path(), Some("acceptEdits")));
+     for args in [
+diff --git a/crates/aionui-session/src/backend/mod.rs b/crates/aionui-session/src/backend/mod.rs
+index e227748382131468d7140c7c8ec56b2a9239686a..f217c96d7fab89762e93a2ecb9a4be875db8cacb 100644
+--- a/crates/aionui-session/src/backend/mod.rs
++++ b/crates/aionui-session/src/backend/mod.rs
+@@ -113,6 +113,11 @@ pub trait SessionBackend: Send + Sync {
+         self.capabilities().current_mode
+     }
+ 
++    /// The model a hosted member's agent says it runs on, when that isn't the one it was started with. `None` also when it can't be told.
++    fn other_model(&self) -> Option<String> {
++        None
++    }
++
+     /// AionDX core-0010: the timers that wait in the agent's own process and will start a turn there. They end with the process.
+     fn pending_timers(&self) -> Option<PendingTimers> {
+         None
+diff --git a/crates/aionui-team/src/event_loop.rs b/crates/aionui-team/src/event_loop.rs
+index c8e800554e506207076107e9a8833bddc9ddfac4..35e51af6e23e45db4a4157a86910a5375f5cefbe 100644
+--- a/crates/aionui-team/src/event_loop.rs
++++ b/crates/aionui-team/src/event_loop.rs
+@@ -8,6 +8,7 @@ use tokio::task::JoinHandle;
+ use tracing::{debug, info, warn};
+ 
+ use aionui_api_types::{TeamChildTurnPayload, TeamRunStatus};
++use aionui_common::hosted_mode::HostedModeError;
+ use aionui_common::remote_delivery::SendAdmission;
+ 
+ use crate::events::{TEAM_CHILD_TURN_CANCELLED_EVENT, TEAM_CHILD_TURN_COMPLETED_EVENT, TEAM_CHILD_TURN_STARTED_EVENT};
+@@ -359,6 +360,17 @@ async fn execute_and_finalize(ctx: &AgentLoopContext, batch: WorkBatch, input: W
+     }
+     ctx.session
+         .hosted_turn(Some(result.as_ref().is_ok_and(|outcome| outcome.status.is_success())));
++    if let Ok(outcome) = &result {
++        if outcome.status.is_success() {
++            ctx.session.hosted_model_held(true);
++        } else if outcome
++            .error_message
++            .as_deref()
++            .is_some_and(HostedModeError::is_for_the_model)
++        {
++            ctx.session.hosted_model_held(false);
++        }
++    }
+     if let Some(admission) = &admission {
+         let refused = result
+             .as_ref()
+diff --git a/crates/aionui-team/src/service.rs b/crates/aionui-team/src/service.rs
+index 4705c382e07d412ff5ca1c123fcc9a9d7c32eb11..eea23b181b101342506d23ee73b783594a56c0e6 100644
+--- a/crates/aionui-team/src/service.rs
++++ b/crates/aionui-team/src/service.rs
+@@ -196,6 +196,7 @@ pub struct TeamSessionService {
+     proxy_states: DashMap<String, ProxyState>,
+     sent_to_proxies: members::SentToProxies,
+     hosted_spoken: hosted::Spoken,
++    model_stops: hosted::ModelStops,
+     /// AionDX core-0042: one change to remote mail at a time.
+     remote_mail_lock: tokio::sync::Mutex<()>,
+     /// Back-pointer used by [`TeamSession::spawn_agent`] to reach DB-facing
+@@ -337,6 +338,7 @@ impl TeamSessionService {
+             proxy_states: DashMap::new(),
+             sent_to_proxies: members::SentToProxies::default(),
+             hosted_spoken: hosted::Spoken::default(),
++            model_stops: hosted::ModelStops::default(),
+             remote_mail_lock: tokio::sync::Mutex::new(()),
+             self_ref: weak.clone(),
+         })
+diff --git a/crates/aionui-team/src/service/hosted.rs b/crates/aionui-team/src/service/hosted.rs
+index 9edfd4d238bc91e7fe685ca5cd886eb2bf2c8ef6..de3aca218bf4d307b19cf8b22153fceee961b2b5 100644
+--- a/crates/aionui-team/src/service/hosted.rs
++++ b/crates/aionui-team/src/service/hosted.rs
+@@ -3,7 +3,7 @@
+ //! It is the only agent of a local team made for its seat. The seat's mark in the roster is set when the team is made and never
+ //! taken off, also not when the seat ends: such an agent never becomes an ordinary lead.
+ 
+-use std::collections::HashSet;
++use std::collections::{HashMap, HashSet};
+ use std::sync::Mutex;
+ 
+ use aionui_common::member_slots::SeatChats;
+@@ -30,6 +30,20 @@ impl Spoken {
+     }
+ }
+ 
++/// After so many stops in a row a hosted member isn't started for its team's mail any more: each start would give the mail to the
++/// wrong model again.
++const MODEL_STOPS: u8 = 3;
++
++/// How often in a row a hosted member was stopped for its model, by acceptance. Lost with a restart, which lets it try again.
++#[derive(Default)]
++pub(super) struct ModelStops(Mutex<HashMap<String, u8>>);
++
++impl ModelStops {
++    fn with<R>(&self, run: impl FnOnce(&mut HashMap<String, u8>) -> R) -> R {
++        run(&mut self.0.lock().unwrap_or_else(|e| e.into_inner()))
++    }
++}
++
+ fn fail(operation: &'static str, seat: &HostedSeat, error: impl Into<TeamError>) -> MemberError {
+     let error = error.into();
+     if matches!(error, TeamError::TeamNotFound(_)) {
+@@ -154,6 +168,29 @@ impl TeamSessionService {
+             .with(|spoken| spoken.insert(seat.acceptance_id.clone()));
+     }
+ 
++    /// A turn of a hosted agent ran to its end (`true`), or its agent was stopped for its model.
++    pub(crate) fn model_held(&self, seat: &HostedSeat, held: bool) {
++        self.model_stops.with(|stops| {
++            if held {
++                stops.remove(&seat.acceptance_id);
++            } else {
++                let count = stops.entry(seat.acceptance_id.clone()).or_default();
++                *count = count.saturating_add(1);
++            }
++        });
++    }
++
++    /// Whether it isn't started for mail any more once it is stopped for its model now.
++    pub(super) fn is_last_model_try(&self, seat: &HostedSeat) -> bool {
++        self.model_stops
++            .with(|stops| stops.get(&seat.acceptance_id).is_some_and(|count| *count + 1 >= MODEL_STOPS))
++    }
++
++    fn model_never_holds(&self, seat: &HostedSeat) -> bool {
++        self.model_stops
++            .with(|stops| stops.get(&seat.acceptance_id).is_some_and(|count| *count >= MODEL_STOPS))
++    }
++
+     /// A turn of a hosted agent begins (`None`) or has ended, `Some(true)` for one that ran to its end.
+     pub(crate) fn hosted_turn(&self, owner_user_id: &str, seat: &HostedSeat, ended: Option<bool>) {
+         let spoke = self.hosted_spoken.with(|spoken| spoken.remove(&seat.acceptance_id));
+@@ -230,9 +267,11 @@ impl HostedMembers for TeamSessionService {
+             return Ok(false);
+         };
+         let mode = instance.known_mode().await;
+-        let as_accepted = seat.runs_as_accepted(&agent.backend, mode.as_deref().map(str::trim));
++        let other_model = instance.other_model();
++        let as_accepted =
++            other_model.is_none() && seat.runs_as_accepted(&agent.backend, mode.as_deref().map(str::trim));
+         if !as_accepted {
+-            info!(slot_id = %agent.slot_id, seat_id = %seat.link.seat_id, mode = mode.as_deref().unwrap_or("unknown"), "a hosted member isn't in its accepted mode; its mail waits");
++            info!(slot_id = %agent.slot_id, seat_id = %seat.link.seat_id, mode = mode.as_deref().unwrap_or("unknown"), other_model, "a hosted member isn't in its accepted mode or on its accepted model; its mail waits");
+         }
+         Ok(as_accepted)
+     }
+@@ -242,7 +281,7 @@ impl HostedMembers for TeamSessionService {
+         let Some((_, agent)) = self.hosted_of(owner_user_id, seat).await.map_err(failed)? else {
+             return Err(MemberError::NoSeat);
+         };
+-        if self.is_put_away(owner_user_id, &agent.conversation_id).await {
++        if self.model_never_holds(seat) || self.is_put_away(owner_user_id, &agent.conversation_id).await {
+             return Ok(false);
+         }
+         // Every start is in the accepted mode, whatever its chat says (`launch_mode`, `row_in_accepted_mode`). A stored mode says nothing:
+@@ -374,6 +413,7 @@ impl TeamSessionService {
+                 Ok(Some((team, _))) => {
+                     let stopped = self.stop_team_surely(&team.id, &team, AgentKillReason::Archived).await;
+                     self.hosted_spoken.with(|spoken| spoken.remove(&seat.acceptance_id));
++                    self.model_stops.with(|stops| stops.remove(&seat.acceptance_id));
+                     // Not done until it's known to have ended: whoever asked tries again.
+                     if let Err(error) = stopped {
+                         ended = Err(fail("end", seat, error));
+diff --git a/crates/aionui-team/src/service/members.rs b/crates/aionui-team/src/service/members.rs
+index 13cc546c935b9edf48a043a3cb706a786a5db51b..7b5fedd18ff28f102dc0e28bb902a760f7f4ca12 100644
+--- a/crates/aionui-team/src/service/members.rs
++++ b/crates/aionui-team/src/service/members.rs
+@@ -169,6 +169,13 @@ impl HostedModes for TeamSessionService {
+                 HostedModeError::Unknown
+             })
+     }
++
++    async fn is_last_try(&self, owner_user_id: &str, conversation_id: &str) -> bool {
++        match self.member_slot_of(owner_user_id, conversation_id).await {
++            Ok(Some(slot)) => self.is_last_model_try(&slot.seat),
++            _ => false,
++        }
++    }
+ }
+ 
+ #[async_trait::async_trait]
+diff --git a/crates/aionui-team/src/session.rs b/crates/aionui-team/src/session.rs
+index 25f4dacdc08652529037903c283d362d77e193dd..07bfc2cde1bbe7150996804abeac0cf68caba46b 100644
+--- a/crates/aionui-team/src/session.rs
++++ b/crates/aionui-team/src/session.rs
+@@ -435,6 +435,14 @@ impl TeamSession {
+         }
+     }
+ 
++    /// See `TeamSessionService::model_held`.
++    pub(crate) fn hosted_model_held(&self, held: bool) {
++        if let (Some(seat), Some(service)) = (crate::hosted_member::seat_of(&self.team.agents), self.service.upgrade())
++        {
++            service.model_held(&seat, held);
++        }
++    }
++
+     /// AionDX core-0043: whether this is the local team of a member of a team on another PC, also once its seat has ended.
+     pub(crate) fn is_hosted(&self) -> bool {
+         crate::hosted_member::seat_of(&self.team.agents).is_some()
+diff --git a/crates/aionui-team/tests/session_service_integration/hosted.rs b/crates/aionui-team/tests/session_service_integration/hosted.rs
+index 7f6fd1a47a398e8ea110b8e68ee60ae59e2dda43..849649e62fbe80def28f7d2286b75208c9a809a3 100644
+--- a/crates/aionui-team/tests/session_service_integration/hosted.rs
++++ b/crates/aionui-team/tests/session_service_integration/hosted.rs
+@@ -2,7 +2,7 @@
+ 
+ use aionui_ai_agent::member_runs::MemberRuns;
+ use aionui_api_types::{TeamToolCall, TeamToolErrorCode, TeamToolErrorPayload, TeamToolTransport};
+-use aionui_common::hosted_mode::HostedModeError;
++use aionui_common::hosted_mode::{HostedModeError, HostedModes};
+ use aionui_common::member_slots::{MemberSlots, SeatChats, WorksFor};
+ use aionui_common::remote_delivery::{
+     RemoteDispatchGate, RemoteMessage, RemotePeer, RemoteSender, RemoteTeamDelivery, RemoteVerdict,
+@@ -968,6 +968,59 @@ async fn an_order_that_failed_never_waits_for_its_owner_to_write() {
+     assert_eq!(h.unread(&team.team_id, &slot).await, Vec::<String>::new());
+ }
+ 
++/// Each start would give its team's mail to the wrong model again. A turn that runs to its end, as for its owner, lets it start again.
++#[tokio::test]
++async fn one_stopped_for_its_model_three_times_isnt_started_for_mail() {
++    let h = host().await;
++    h.svc.with_remote_dispatch_gate(Arc::new(Gate::default()));
++    let (team, link, _) = h.seat(S1).await;
++    let peer = RemotePeer {
++        instance_id: PC.into(),
++        label: "PC".into(),
++        person_id: BOB.into(),
++        person_label: "Bob".into(),
++    };
++    let from = RemoteSender {
++        person_id: BOB.into(),
++        instance_id: PC.into(),
++    };
++    let order = RemoteMessage::new_to_member(S2, peer, "Bob's team", "home's order").unwrap();
++    h.svc.store_remote(USER, &team.team_id, order, None).await.unwrap();
++    // whether it could be started for mail after its turn, with nothing of it running any more
++    let after = async |turn: usize| {
++        h.told(turn).await;
++        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
++        assert_eq!(h.turns.told.lock().unwrap().len(), turn);
++        h.agents.reset().await;
++        h.startable(&link).await.unwrap()
++    };
++    let wrong_model = HostedModeError::ModelNotHeld.to_string();
++    // found so before the turn
++    let before = format!("Conflict: {wrong_model}");
++    let never = HostedModeError::ModelNeverHeld.to_string();
++    // the third stop is the one its owner is told about
++    let is_last = async || HostedModes::is_last_try(&*h.svc, USER, &team.conversation_id).await;
++    for (turn, (fails, startable, last)) in [
++        ("you've hit your limit", true, false),
++        (&wrong_model, true, false),
++        (&before, true, true),
++        (&never, false, true),
++    ]
++    .into_iter()
++    .enumerate()
++    {
++        *h.turns.fails.lock().unwrap() = Some(fails.into());
++        h.svc.wake_remote(USER, &team.team_id, &from, None).await.unwrap();
++        assert_eq!(after(turn + 1).await, startable, "turn {}", turn + 1);
++        assert_eq!(is_last().await, last, "after turn {}", turn + 1);
++    }
++
++    *h.turns.fails.lock().unwrap() = None;
++    h.svc.send_message(USER, &team.team_id, "go on", None).await.unwrap();
++    assert!(after(5).await);
++    assert!(!is_last().await);
++}
++
+ /// A team made for one acceptance is never found for another, of the same seat or not.
+ #[tokio::test]
+ async fn another_acceptance_of_the_seat_gets_another_team() {
+@@ -1024,7 +1077,6 @@ async fn its_mode_cant_be_changed_on_the_teams_routes() {
+         .await
+         .expect("the accepted one");
+ 
+-    use aionui_common::hosted_mode::HostedModes;
+     let mode = async |owner: &str, chat: &str| {
+         let run = h.svc.accepted_run(owner, chat).await.unwrap();
+         run.map(|run| (run.backend, run.mode))

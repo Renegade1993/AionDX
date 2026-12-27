@@ -167,10 +167,19 @@ async function pageTarget() {
     check('the wake phrase moves to the listening stage',
       await waitFor('window.__aionDxVoiceUI.hfState().state === "listening"', 40));
 
+    // ---- the user is typing somewhere else meanwhile: the cursor stays there (a field inside a shadow root, then a code editor's) ----
+    const elsewhere = (kind) => js(`(() => { const e = document.createElement('div'); e.id = 'elsewhere'; document.body.append(e);
+      if (${JSON.stringify(kind)} === 'shadow') { e.attachShadow({ mode: 'open' }).innerHTML = '<input>'; e.shadowRoot.firstChild.focus(); }
+      else { e.tabIndex = 0; e.editContext = new EditContext(); e.focus(); }
+      return document.activeElement === e; })()`);
+    const stillThere = () => js(`(() => { const e = document.querySelector('#elsewhere'), ok = document.activeElement === e && (!e.shadowRoot || !!e.shadowRoot.activeElement); e.remove(); return ok; })()`);
+    check('the cursor is in a field inside a shadow root', await elsewhere('shadow'));
+
     // ---- the captured utterance is sent the same way the mic button's transcript is ----
     await speak('What is the weather today');
     check('the utterance was auto-sent (the composer\'s send button fired)',
       await waitFor('(window.__sentMessages || []).includes("What is the weather today")', 40));
+    check('and the cursor stayed in the field inside the shadow root', await stillThere());
     check('the box was cleared after sending (the real send button\'s own behaviour)',
       await js('document.querySelector("[data-testid=\\"sendbox-input\\"]").value === ""'));
     check('hands-free moved to waiting for the reply',
@@ -206,9 +215,11 @@ async function pageTarget() {
 
     // ---- the wake phrase said again at the start of a message is not sent with it ----
     await js(`window.__conv.status = 'running'`);   // hold the reply, so the next steps do not replay the long one above
+    check('the cursor is in a code editor\'s field', await elsewhere('editor'));
     await speak('Hey AionDX, what is the time');
     check('a message that starts with the wake phrase is sent without it',
       await waitFor('(window.__sentMessages || []).includes("what is the time")', 40), JSON.stringify(await js('window.__sentMessages')));
+    check('and the cursor stayed in the code editor\'s field', await stillThere());
     check('and the phrase itself never reaches the chat', !(await js('window.__sentMessages')).some((m) => /aion/i.test(m)));
     await waitFor('window.__aionDxVoiceUI.hfState().state === "waiting-reply"', 20);
     await js(`window.__agentReply('It is noon.')`);

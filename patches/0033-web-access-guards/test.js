@@ -11,7 +11,7 @@ const http = require('node:http');
 const net = require('node:net');
 const os = require('node:os');
 const path = require('node:path');
-const { patch, find } = require('./apply.js');
+const { patch, patchPage, find } = require('./apply.js');
 
 // ---- the process with the server
 if (process.argv[2] === '--serve') {
@@ -30,6 +30,7 @@ if (process.argv[2] === '--serve') {
   let connections = 0;
   let running = 0;
   let live = 0;
+  let further = 0;
   let finished = 0;
   let half = 0;
   const core = http.createServer((req, res) => {
@@ -55,12 +56,26 @@ if (process.argv[2] === '--serve') {
       if (req.url === '/api/silent') { running += 1; res.on('close', () => { running -= 1; }); return; }
       if (req.url === '/api/stream') { res.write('one'); setTimeout(() => res.end('two'), 200); return; }
       res.writeHead(201, { 'x-core': 'yes' });
-      res.end(JSON.stringify({ url: req.url, method: req.method, size, connections }));
+      res.end(JSON.stringify({ url: req.url, method: req.method, size, connections, origin: req.headers.origin }));
     });
   });
   core.on('connection', () => { connections += 1; });
-  core.on('upgrade', (req, socket) => {
-    const answer = 'HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\nhello';
+  core.on('upgrade', (req, socket, head) => { // head: what came together with the request's head
+    const answer = 'HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\nhello, origin ' + req.headers.origin;
+    if (req.url === '/ws?no') {
+      further += head.length;
+      socket.on('data', (d) => { further += d.length; });
+      socket.on('error', () => {});
+      socket.write('HTTP/1.1 400 Bad Request\r\nContent-Length: 2\r\n\r\nno');
+      return;
+    }
+    if (req.url === '/ws?back') {
+      socket.write(answer);
+      socket.on('error', () => {});
+      if (head.length) socket.end('|' + head);
+      else socket.on('data', (d) => socket.end('|' + d));
+      return;
+    }
     if (req.url !== '/ws?stay') { socket.end(answer); return; }
     live += 1;
     socket.on('close', () => { live -= 1; });
@@ -84,7 +99,7 @@ if (process.argv[2] === '--serve') {
       const begun = Date.now();
       if (what === 'stop') await s.stop();
       if (what === 'clear') s.clearAuthSessions();
-      process.send({ did: what, ms: Date.now() - begun, running, live, finished, half });
+      process.send({ did: what, ms: Date.now() - begun, running, live, finished, half, further });
     });
   });
   process.on('disconnect', () => process.exit(0));
@@ -302,7 +317,7 @@ async function pairing() {
   const status = await ask(port, '/auth/status', { headers: { cookie } });
   check('and the page knows', JSON.parse(status.text).authenticated === true, short(status));
   const socket = await raw(port, 'GET /ws HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nCookie: ' + cookie + '\r\n\r\n');
-  check('the live connection', socket.startsWith('HTTP/1.1 101') && socket.endsWith('hello'), socket);
+  check('the live connection', socket.startsWith('HTTP/1.1 101') && socket.endsWith('hello, origin undefined'), socket);
   const big = JSON.stringify({ code: '123456', more: 'x'.repeat(100000) });
   const large = await pair(big, { 'content-length': Buffer.byteLength(big) });
   check('a pairing request over 16 KB is refused', large.status === 413 || large.text === 'ECONNRESET' && !old, short(large));
@@ -375,7 +390,7 @@ async function switchedOff() {
   v.half = await hold(port, '');
   v.half.send('GET / HT');
   await pause(100);
-  check('before switching off, everything is open', ended(v) === '' && v.live.got.endsWith('hello') && v.answer.got.includes('one') && v.kept.got.includes('200 OK'), [ended(v), v.live.got]);
+  check('before switching off, everything is open', ended(v) === '' && v.live.got.endsWith('hello, origin undefined') && v.answer.got.includes('one') && v.kept.got.includes('200 OK'), [ended(v), v.live.got]);
   const r = await tell(child, 'stop');
   await pause(200);
   check('switching off is done within a second', r.did === 'stop' && r.ms < 1000, r);
@@ -430,10 +445,69 @@ async function signedOutInTheBrowser() {
   child.kill();
 }
 
+async function origins() {
+  const { child, port } = await serve('password');
+  const here = '127.0.0.1:' + port;
+  const cases = [
+    ['no origin', {}, true],
+    ['the server\'s own page', { origin: 'http://' + here }, true],
+    ['its page under a name', { host: 'my-pc:' + port, origin: 'http://my-pc:' + port }, true],
+    ['its page on the usual port', { host: 'my-pc', origin: 'http://my-pc' }, true],
+    ['the same with the port written out', { host: 'my-pc:80', origin: 'http://my-pc' }, true],
+    ['its page behind a proxy with https', { host: here, 'x-forwarded-host': 'pc.example.org', origin: 'https://pc.example.org' }, true],
+    ['a proxy that keeps the host', { host: 'pc.example.org', origin: 'https://pc.example.org' }, true],
+    ['another host', { origin: 'http://example.org' }, false],
+    ['another port of the same host', { origin: 'http://127.0.0.1:' + (port === 80 ? 81 : 80) }, false],
+    ['null', { origin: 'null' }, false],
+    ['a file', { origin: 'file://' }, false],
+    ['an empty one', { origin: '' }, false],
+  ];
+  for (const [name, headers, may] of cases) {
+    const post = await ask(port, '/api/x', { method: 'POST', headers, body: '{}' });
+    const none = post.status === 201 && JSON.parse(post.text).origin === undefined;
+    check(`a request, ${name}: ${may ? 'goes on without the header' : '403'}`, may ? none : post.status === 403 && !post.headers['access-control-allow-origin'], short(post));
+    const lines = Object.entries({ host: here, ...headers }).map(([k, v]) => k + ': ' + v + '\r\n').join('');
+    for (const route of ['/ws', '/api/stt/stream?a=1']) {
+      const live = await raw(port, 'GET ' + route + ' HTTP/1.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n' + lines + '\r\n');
+      check(`a live connection to ${route}, ${name}: ${may ? 'goes on without the header' : '403'}`,
+        may ? live.startsWith('HTTP/1.1 101') && live.endsWith('hello, origin undefined') : live.startsWith('HTTP/1.1 403'), live.slice(0, 60));
+    }
+  }
+  const other = { origin: 'http://example.org' };
+  for (const [method, url] of [['OPTIONS', '/api/x'], ['GET', '/api/x'], ['POST', '/login'], ['POST', '/logout'], ['POST', '/auth/pair'], ['GET', '/auth/status']]) {
+    const r = await ask(port, url, { method, headers: other });
+    check(`${method} ${url} from another page: 403`, r.status === 403 && !Object.keys(r.headers).some((h) => h.startsWith('access-control')), short(r));
+  }
+  const file = await ask(port, '/assets/c.css', { headers: other });
+  check('a file is a file for everybody', file.status === 200, short(file));
+  const twice = await raw(port, `GET /ws HTTP/1.1\r\nHost: ${here}\r\nOrigin: http://example.org\r\nOrigin: http://${here}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n`);
+  check('two origins: 403', twice.startsWith('HTTP/1.1 403'), twice.slice(0, 60));
+  const reason = await ask(port, '/auth/pair', { method: 'POST', headers: other, body: '{}' });
+  check('a refusal says what to do', /proxy.*Host.*X-Forwarded-Host/.test(JSON.parse(reason.text).message || ''), short(reason));
+  const live = (url, more) => `GET ${url} HTTP/1.1\r\nHost: ${here}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n${more}`;
+  const no = await raw(port, live('/ws?no', 'GET /api/x HTTP/1.1\r\nHost: x\r\n\r\n'));
+  const seen = await tell(child, 'look');
+  check('a live connection the core refuses: its answer comes, and nothing further goes to the core', no.startsWith('HTTP/1.1 400') && no.endsWith('no') && seen.further === 0, [no.slice(0, 40), seen.further]);
+  const back = await raw(port, live('/ws?back', 'first words'));
+  check('what comes right after the head goes on once the core has answered', back.startsWith('HTTP/1.1 101') && back.endsWith('|first words'), back.slice(-40));
+  for (const [name, end] of [['LF', '\n'], ['CR', '\r']]) {
+    const r = await raw(port, `GET /ws HTTP/1.1\r\nHost: ${here}\r\nX-A: b${end}X-B: c\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n`);
+    check(`a live connection with a bare ${name} in its head: 400 from the server itself`, r === 'HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n', r.slice(0, 60));
+  }
+  const plain = await ask(port, '/ws');
+  check('/ws without a live connection is an address like any other', isPage(plain), short(plain));
+  child.disconnect();
+}
+
 (async () => {
   try {
     check('applied twice is applied once', patch(patch(source)) === patch(source));
-    await Promise.all([pages(), anyAddress(), passedOn(), pairing(), leavesAfterSending(), brokenOff(), coreBreaksOff(), switchedOff(), signedOutOnTheDesktop(), signedOutInTheBrowser()]);
+    const assets = path.join(work, 'copy', 'out', 'renderer', 'assets');
+    fs.mkdirSync(assets, { recursive: true });
+    const changed = patchPage(root);
+    for (const [file, text] of changed) fs.writeFileSync(path.join(assets, path.basename(file)), text);
+    check('the page shows the reason: two places, once', changed.length === 2 && patchPage(path.join(work, 'copy')).length === 0, changed.map(([f]) => path.basename(f)));
+    await Promise.all([pages(), anyAddress(), passedOn(), pairing(), leavesAfterSending(), origins(), brokenOff(), coreBreaksOff(), switchedOff(), signedOutOnTheDesktop(), signedOutInTheBrowser()]);
   } catch (e) {
     check('the run itself', false, String(e && e.stack));
   }

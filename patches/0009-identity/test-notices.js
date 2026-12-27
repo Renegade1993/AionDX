@@ -1,4 +1,5 @@
 'use strict';
+require('../../tools/test-user.js');   // a made-up user: nothing real is found
 // test-notices.js - the notification bell's checks (aiondx-notices.js) on a made-up data folder: each notice appears only while its
 // condition holds and is gone when it stops holding. Nothing real is read.
 //   node patches\0009-identity\test-notices.js

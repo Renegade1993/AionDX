@@ -142,8 +142,10 @@ function readMcp(p, loc) {
   return { servers };
 }
 
+const system32 = (name) => path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', name);
 function run(cmd, argv, timeout = 20000) {
-  try { return execFileSync(cmd, argv, { encoding: 'utf8', windowsHide: true, timeout, stdio: ['ignore', 'pipe', 'ignore'] }); }
+  // everything the scan starts runs in the user's own folder
+  try { return execFileSync(cmd, argv, { cwd: os.homedir(), encoding: 'utf8', windowsHide: true, timeout, stdio: ['ignore', 'pipe', 'ignore'] }); }
   catch { return ''; }
 }
 
@@ -167,9 +169,9 @@ function breadcrumbs() {
   }
   if (opt('--home')) return out;               // tests: no system queries
   if (PLATFORM === 'win') {
-    const csv = run('schtasks.exe', ['/query', '/fo', 'csv', '/nh']);
+    const csv = run(system32('schtasks.exe'), ['/query', '/fo', 'csv', '/nh']);
     out.scheduledTasks = [...new Set(csv.split(/\r?\n/).map((l) => (l.match(/^"([^"]+)"/) || [])[1]).filter((t) => t && !/^\\Microsoft\\/i.test(t)))].slice(0, 80);
-    const runKey = run('reg.exe', ['query', 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run']);
+    const runKey = run(system32('reg.exe'), ['query', 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run']);
     out.runKeyEntries = runKey.split(/\r?\n/).map((l) => l.trim()).filter((l) => /REG_(SZ|EXPAND_SZ)/.test(l)).map((l) => l.split(/\s{2,}/)[0]);
     const startup = expand('%APPDATA%\\Microsoft\\Windows\\Start Menu\\Programs\\Startup');
     out.startupFolder = describe(startup, null).entries || [];

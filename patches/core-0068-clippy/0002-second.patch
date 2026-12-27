@@ -1,0 +1,73 @@
+diff --git a/crates/aionui-ai-agent/tests/member_start_integration.rs b/crates/aionui-ai-agent/tests/member_start_integration.rs
+index aa911d353840f9536b0e0d4724953b44202a9d9e..f2a8d472db6e4e1f79a11deb8bed64902cc36070 100644
+--- a/crates/aionui-ai-agent/tests/member_start_integration.rs
++++ b/crates/aionui-ai-agent/tests/member_start_integration.rs
+@@ -352,7 +352,7 @@ async fn it_gets_its_skills_copies_and_not_their_own_folders() {
+         given.map(|pair| PathBuf::from(&pair[1])).collect::<Vec<_>>()
+     };
+     let view = aionui_extension::skill_view::view_dir(pc.dir.path(), USER, CHAT).unwrap();
+-    assert_eq!(of("--plugin-dir"), [view.clone()], "{args:?}");
++    assert_eq!(of("--plugin-dir"), std::slice::from_ref(&view), "{args:?}");
+     assert_eq!(of("--add-dir"), [view.join("skills").join("own")], "{args:?}");
+     assert!(pc.stopped_within(30).await);
+ }
+diff --git a/crates/aionui-mobile/src/approvals.rs b/crates/aionui-mobile/src/approvals.rs
+index 630a608d560eaf0da29be59b4f17a4d94d34e5c7..14d5de08de5ddf230d9cbacff9eb295d97775cea 100644
+--- a/crates/aionui-mobile/src/approvals.rs
++++ b/crates/aionui-mobile/src/approvals.rs
+@@ -1559,7 +1559,7 @@ mod tests {
+             .on_frame(frame(BackendKind::ClaudeSession, "acp_permission", d, 100))
+             .0
+             .unwrap();
+-        assert_eq!(t.list("u1", None), [new.clone()]);
++        assert_eq!(t.list("u1", None), std::slice::from_ref(&new));
+         // whatever the phone gets, an Allow goes back as it came and a refusal is one
+         let kept = t.get(&new.approval_id).unwrap();
+         assert_eq!(data_of(&map_answer(&kept, opt("ok1")).unwrap()).0, &json!("ok1"));
+@@ -1794,7 +1794,7 @@ mod tests {
+         assert_eq!(replaced.as_ref(), Some(&first.approval_id));
+         assert_ne!(second.approval_id, first.approval_id);
+         assert_eq!(second.input_summary.as_deref(), Some("rm x"));
+-        assert_eq!(t.list("u1", None), [second.clone()]);
++        assert_eq!(t.list("u1", None), std::slice::from_ref(&second));
+         assert!(
+             t.get(&first.approval_id).is_none(),
+             "an answer to the old text finds nothing"
+@@ -2186,7 +2186,7 @@ mod tests {
+             assert_eq!(t.on_removed("c1", "c1"), Some(old.clone()));
+             let new = send(1, "+ other");
+             assert_ne!(new, old);
+-            assert_eq!(t.on_turn_ended("c1"), [new.clone()]);
++            assert_eq!(t.on_turn_ended("c1"), std::slice::from_ref(&new));
+             let newer = send(1, "+ other");
+             assert!(newer != new && newer != old);
+             assert!(t.get(&new).is_none() && t.get(&old).is_none());
+diff --git a/crates/aionui-runtime/src/agent_env.rs b/crates/aionui-runtime/src/agent_env.rs
+index 732ca277e0397e131a4957d3163457cc9e8af502..07c34b49b8ffeafcfd75b184b84829fa5511cdf0 100644
+--- a/crates/aionui-runtime/src/agent_env.rs
++++ b/crates/aionui-runtime/src/agent_env.rs
+@@ -253,9 +253,12 @@ fn is_valid_env_key(key: &str) -> bool {
+ #[cfg(test)]
+ mod tests {
+     use super::*;
++    #[cfg(unix)]
+     use std::ffi::OsStr;
++    #[cfg(unix)]
+     use std::path::Path;
+ 
++    #[cfg(unix)]
+     const CHILD_MARKER: &str = "AIONUI_RUNTIME_AGENT_ENV_TEST_CHILD";
+ 
+     /// AionDX core-0028: AionCore's bootstrap secret authenticates the user-admin routes and must never reach an agent.
+diff --git a/crates/aionui-runtime/src/spawn.rs b/crates/aionui-runtime/src/spawn.rs
+index f6dc0c1a337d87a99199535fd3e397d5e9890d92..dc32cc86877a0a83340d847a39e6f5e27eaa9868 100644
+--- a/crates/aionui-runtime/src/spawn.rs
++++ b/crates/aionui-runtime/src/spawn.rs
+@@ -421,6 +421,7 @@ fn resolve_program(program: &OsStr) -> OsString {
+ mod tests {
+     use super::*;
+     use crate::ResolvedCommand;
++    #[cfg(unix)]
+     use std::time::{Duration, Instant};
+ 
+     #[tokio::test]

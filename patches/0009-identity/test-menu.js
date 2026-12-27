@@ -6,6 +6,7 @@
  *   node patches\0009-identity\test-menu.js
  */
 'use strict';
+require('../../tools/test-user.js');   // a made-up user: nothing real is found
 const { buildTemplate, askPage, askUndo, setupSpellcheck } = require('./aiondx-menu');
 
 let pass = 0, fail = 0;
@@ -52,6 +53,13 @@ const click = (t, label) => { const i = t.find((x) => x.label === label); log.le
   t = buildTemplate({ linkURL: 'https://example.com/a?b=1', selectionText: '' }, deps());
   check('a web link: Open link in browser, Copy link', JSON.stringify(labels(t)) === JSON.stringify(['Open link in browser', 'Copy link']), JSON.stringify(labels(t)));
   check('Copy link puts the address on the clipboard', JSON.stringify(click(t, 'Copy link')) === JSON.stringify(['clip:https://example.com/a?b=1']));
+  {
+    // from Electron 44 on, the clipboard answers later
+    const loose = []; const note = (e) => loose.push(String(e)); process.on('unhandledRejection', note);
+    click(buildTemplate({ linkURL: 'https://example.com/' }, deps({ clipboard: { writeText: () => Promise.reject(new Error('held')) } })), 'Copy link');
+    await new Promise((r) => setTimeout(r, 30)); process.removeListener('unhandledRejection', note);
+    check('Copy link: a clipboard that refuses later is no error', !loose.length, loose);
+  }
   check('Open link in browser asks the system', JSON.stringify(click(t, 'Open link in browser')) === JSON.stringify(['open:https://example.com/a?b=1']));
   t = buildTemplate({ linkURL: 'mailto:someone@example.com?subject=x' }, deps());
   check('a mail link: Copy email address, with only the address', JSON.stringify(labels(t)) === JSON.stringify(['Copy email address']) && JSON.stringify(click(t, 'Copy email address')) === JSON.stringify(['clip:someone@example.com']));

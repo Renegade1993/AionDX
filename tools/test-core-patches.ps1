@@ -44,6 +44,15 @@ try {
   Check 'a patch named twice is refused' ((Get-Refusal) -like "*twice: $b") (Get-Refusal)
   Set-Order $a, $b, $c, '../0001-first.patch'
   Check 'a line that names no core patch is refused' ((Get-Refusal) -like '*name no core patch: ../0001-first.patch') (Get-Refusal)
+
+  # what a core's record says it was built from, against the folders
+  function Get-Said($core, $engine) { @(Get-CoreMismatch ([pscustomobject]@{ patches = $core; engine = $(if ($engine) { [pscustomobject]@{ patches = $engine } } else { $null }) }) $t) -join '; ' }
+  $both = @('core-0002-second', 'core-0001-first'); $own = @('engine-0001-other')
+  Check 'a core with the same patches fits' ((Get-Said $both $own) -eq '') (Get-Said $both $own)
+  Check 'a core without one of them doesn''t' ((Get-Said @('core-0001-first') $own) -eq 'the core was built without core-0002-second') (Get-Said @('core-0001-first') $own)
+  Check 'a core with one more doesn''t' ((Get-Said ($both + 'core-0003-third') $own) -like 'the core was built with core-0003-third,*') (Get-Said ($both + 'core-0003-third') $own)
+  Check 'a core without the engine''s patch doesn''t' ((Get-Said $both $null) -eq 'the engine was built without engine-0001-other') (Get-Said $both $null)
+  Check 'a record that names no patches doesn''t fit' ((Get-Said $null $null) -like 'the core was built without core-0001-first, core-0002-second*') (Get-Said $null $null)
 } finally { if (Test-Path -LiteralPath $t) { Remove-Item -LiteralPath $t -Recurse -Force } }
 if ($fails) { Write-Output "$fails failed"; exit 1 }
 Write-Output 'all pass'

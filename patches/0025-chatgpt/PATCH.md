@@ -58,3 +58,9 @@ provider that signs in through the browser, with the name typed at the top and n
 Delete `%LOCALAPPDATA%\AionDX\bin\codex.exe` (AionCore then finds npm's `codex.cmd` again). Remove the `0025-chatgpt` lines from
 `tools\build-release.ps1` and rebuild. The ChatGPT accounts' folders (`%USERPROFILE%\.codex-<name>`) and `aiondx-codex-accounts.json` stay
 until removed by hand or with Remove in Settings > Account.
+
+## December 24th, 2026: full PATH folders
+
+Codex is looked for in PATH folders given in full; empty and relative entries are passed over. Where only `codex.cmd` is found, it runs with
+`NoDefaultCurrentDirectoryInExePath=1` and a PATH of only those folders, so the Node.js it calls comes from one of them.
+A command that Codex then runs through `cmd.exe` calls a script in the current folder as `.\name.bat`. Test: `node tools\test-planted-programs.js`.

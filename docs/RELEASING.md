@@ -24,6 +24,7 @@ the GitHub sign-in that git already has on the PC (Git Credential Manager), and 
    - The data folder: `node patches\0015-data-folder\test-portable-start.js`, `node patches\0016-data-move\test-data-move.js`,
      `node patches\0016-data-move\test-portable-move.js` (the last two use a second drive when one is there; `AIONDX_TEST_DRIVE` picks it).
    - The main process: `node patches\0009-identity\test-signin.js`, `test-portable.js`, `test-cache-bridge.js`.
+     `node tools\test-test-user.js`: every test of 0002 and 0009 runs as a made-up user (`tools\test-user.js`, its first line).
    - Voice and mobile: `node patches\0011-voice\test-voice.js` (and its other `test-*.js`), `node patches\0020-mobile-settings\test-firewall.js`,
      `node tools\test-core-contract.js`.
 4. Build: `powershell -File tools\build-release.ps1 -Version X.Y.Z -AionDxCore`. It writes `dist\X.Y.Z\` (the installer `AionDX-X.Y.Z-setup.exe`,

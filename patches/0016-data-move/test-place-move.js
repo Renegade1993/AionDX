@@ -3,7 +3,7 @@
 /**
  * test-place-move.js - aiondx-place-move.js on a made-up AionDX folder (nothing of this PC's chats is touched).
  *
- *   node patches\0016-data-move\test-place-move.js
+ *   node patches\0016-data-move\test-place-move.js [folder with the tools to test]
  *
  * A chat, a team and their neighbours in a database with the real tables; working folders with files; Claude history; another agent's
  * file. Moves to a folder on this drive and (when there) to a second drive (H: by default, AIONDX_TEST_DRIVE), back, undo, a failure
@@ -13,16 +13,30 @@
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
+
+if (process.env.AIONDX_PLACE_OWN_LIST) {   // loaded into the tool (node -r): notes each try to write a list of chats at the root of the PC's own drive, and holds it back
+  const list = path.join(path.parse(os.homedir()).root, 'AionDX-chats.json').toLowerCase(), log = process.env.AIONDX_PLACE_OWN_LIST;
+  const append = fs.appendFileSync;
+  append(log, 'loaded\n');
+  const wrap = (name, args) => { const real = fs[name]; fs[name] = (...a) => (args.some((i) => typeof a[i] === 'string' && path.resolve(a[i]).toLowerCase() === list) ? append(log, 'tried ' + name + '\n') : real(...a)); };
+  for (const n of ['writeFileSync', 'appendFileSync', 'rmSync', 'unlinkSync']) wrap(n, [0]);
+  wrap('renameSync', [0, 1]); wrap('copyFileSync', [1]);
+  const open = fs.openSync;
+  fs.openSync = (f, flags, ...a) => { if (typeof f === 'string' && path.resolve(f).toLowerCase() === list && flags && flags !== 'r') { append(log, 'tried openSync\n'); throw new Error('held back by the test'); } return open(f, flags, ...a); };
+  return;
+}
 const { spawnSync } = require('child_process');
 const { DatabaseSync } = require('node:sqlite');
 
-const TOOL = path.join(__dirname, 'aiondx-place-move.js');
+const TOOL = path.join(process.argv[2] ? path.resolve(process.argv[2]) : __dirname, 'aiondx-place-move.js');
 const BASE = fs.mkdtempSync(path.join(os.tmpdir(), 'aiondx-place-'));
 const DRIVE = process.env.AIONDX_TEST_DRIVE || 'H:\\';
 const haveDrive = fs.existsSync(DRIVE) && path.parse(DRIVE).root.toLowerCase() !== path.parse(os.tmpdir()).root.toLowerCase();
 const DRIVE_DIR = haveDrive ? path.join(DRIVE, 'aiondx-place-test-' + process.pid) : null;
 const DRIVE_INDEX = haveDrive ? path.join(DRIVE, 'AionDX-chats.json') : null;
 const indexBefore = haveDrive && fs.existsSync(DRIVE_INDEX) ? fs.readFileSync(DRIVE_INDEX) : null;
+const OWN_LIST = path.join(BASE, 'own-list.log');
+const ownList = () => { const l = fs.existsSync(OWN_LIST) ? fs.readFileSync(OWN_LIST, 'utf8').trim().split('\n') : []; return { runs: l.filter((x) => x === 'loaded').length, tries: l.filter((x) => x !== 'loaded') }; };
 let pass = 0, fail = 0;
 const check = (name, ok, detail) => { if (ok) pass++; else fail++; console.log((ok ? 'PASS  ' : 'FAIL  ') + name + (ok || detail === undefined ? '' : '   [' + String(detail).slice(0, 600) + ']')); };
 const deadline = setTimeout(() => { console.log('DEADLINE'); process.exit(2); }, 240000);
@@ -99,8 +113,8 @@ makeDb(dbFile, true).close();
 function run(cmd, args, env, dbOverride, homeOverride) {
   const jf = path.join(BASE, 'args-' + Date.now() + '-' + Math.random().toString(36).slice(2) + '.json');
   fs.writeFileSync(jf, JSON.stringify(args));
-  const r = spawnSync(process.execPath, [TOOL, cmd, '--db', dbOverride || dbFile, '--home', homeOverride || home, '--work', work, '--json-file', jf],
-    { encoding: 'utf8', timeout: 120000, windowsHide: true, env: Object.assign({}, process.env, env || {}) });
+  const r = spawnSync(process.execPath, ['-r', __filename, TOOL, cmd, '--db', dbOverride || dbFile, '--home', homeOverride || home, '--work', work, '--json-file', jf],
+    { encoding: 'utf8', timeout: 120000, windowsHide: true, env: Object.assign({}, process.env, env || {}, { AIONDX_PLACE_OWN_LIST: OWN_LIST }) });
   let out = null; try { out = JSON.parse((r.stdout || '').trim().split('\n').pop()); } catch { /* not JSON */ }
   return { code: r.status, out, raw: (r.stdout || '') + (r.stderr || '') };
 }
@@ -149,7 +163,7 @@ check('move: on this PC\'s own drive no second copy of its history, and the mani
   check('history: copied when another PC wrote the package, also long ago', sharedPlace(here, { exportedBy: 'OTHER' }) && sharedPlace(here, { exportedBy: me, history: [{ by: 'OTHER' }, { by: me }] }) && sharedPlace(here, { exportedBy: me, otherPc: true }));
   check('history: copied in a cloud folder', ['OneDrive', 'OneDrive - Contoso', 'Dropbox', 'Google Drive', 'My Drive'].every((d) => sharedPlace(path.join(path.parse(os.homedir()).root, 'Data', d, 'One (1)'), {})));
 }
-check('move: no drive index on the PC\'s own drive', !fs.existsSync(path.join(path.parse(pkg1).root, 'AionDX-chats.json')) || true);
+{ const l = ownList(); check('move: no try to write a list at the root of the PC\'s own drive', l.runs === 1 && !l.tries.length, JSON.stringify(l)); }
 
 {
   const s = run('status', {});
@@ -480,6 +494,8 @@ else {
   check('history: a missing one is copied', read('to', 'new.jsonl') === 'only there');
   fs.rmSync(dir, { recursive: true, force: true });
 }
+
+{ const l = ownList(); check('nor in any later step (' + l.runs + ' runs of the tool)', l.runs > 1 && !l.tries.length, l.tries.length + ' tries in ' + l.runs + ' runs'); }
 
 clearTimeout(deadline);
 console.log('\n' + pass + ' passed, ' + fail + ' failed');

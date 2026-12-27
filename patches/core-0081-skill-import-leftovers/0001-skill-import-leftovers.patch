@@ -1,0 +1,601 @@
+diff --git a/crates/aionui-app/src/services.rs b/crates/aionui-app/src/services.rs
+index cd255cc377f6ad8239f0ae5302c24a49041a2d0b..e2be6c4825c9c2e8e56b31396d2b3d907f74d42f 100644
+--- a/crates/aionui-app/src/services.rs
++++ b/crates/aionui-app/src/services.rs
+@@ -362,6 +362,18 @@ impl AppServices {
+                 .map_err(|e| anyhow::anyhow!("Failed to synchronize skill catalog: {e}"))?;
+         }
+ 
++        // Folders of skill imports that were cut off. Beside the start: one can be large.
++        {
++            let (skill_paths, skill_repo) = (skill_paths.clone(), skill_repo.clone());
++            tokio::spawn(async move {
++                match aionui_extension::clear_import_leftovers(skill_paths.as_ref(), skill_repo.as_ref()).await {
++                    Ok(0) => {}
++                    Ok(removed) => tracing::info!(removed, "startup: removed left-over skill import folders"),
++                    Err(error) => tracing::warn!(error = %error, "startup: left-over skill import folders stay"),
++                }
++            });
++        }
++
+         // Reap per-conversation skill view directories whose conversation is gone.
+         //
+         // A view outlives its conversation only when the delete hook did not run
+diff --git a/crates/aionui-db/src/repository/skill.rs b/crates/aionui-db/src/repository/skill.rs
+index 3f4d09202134af6aa09a0b30058c0d78b6491000..a7c3a0cac6a6f3752f00cd9d97bd44a6a1166d04 100644
+--- a/crates/aionui-db/src/repository/skill.rs
++++ b/crates/aionui-db/src/repository/skill.rs
+@@ -10,6 +10,12 @@ pub trait ISkillRepository: Send + Sync {
+     /// Returns active global and user-owned skills for `user_id`.
+     async fn list_for_user(&self, user_id: &str) -> Result<Vec<SkillRow>, DbError>;
+ 
++    /// AionDX: the path of every skill of every user, also of disabled and deleted ones. A
++    /// store that can't say it gives an error, never an incomplete list.
++    async fn list_all_paths(&self) -> Result<Vec<String>, DbError> {
++        Err(DbError::Init("this skill store does not list all paths".to_owned()))
++    }
++
+     /// Finds an active skill by name.
+     async fn find_by_name(&self, name: &str) -> Result<Option<SkillRow>, DbError>;
+ 
+diff --git a/crates/aionui-db/src/repository/sqlite_skill.rs b/crates/aionui-db/src/repository/sqlite_skill.rs
+index a40452e6814d24c66295512ba891d57d00e05b04..a5031f0781023ae6915cfd4d6b63f6242e1a0a23 100644
+--- a/crates/aionui-db/src/repository/sqlite_skill.rs
++++ b/crates/aionui-db/src/repository/sqlite_skill.rs
+@@ -24,6 +24,13 @@ impl ISkillRepository for SqliteSkillRepository {
+         self.list_for_user(DEFAULT_USER_ID).await
+     }
+ 
++    async fn list_all_paths(&self) -> Result<Vec<String>, DbError> {
++        let paths = sqlx::query_scalar::<_, String>("SELECT path FROM skills")
++            .fetch_all(&self.pool)
++            .await?;
++        Ok(paths)
++    }
++
+     async fn list_for_user(&self, user_id: &str) -> Result<Vec<SkillRow>, DbError> {
+         let rows = sqlx::query_as::<_, SkillRow>(
+             "SELECT * FROM skills \
+diff --git a/crates/aionui-extension/src/lib.rs b/crates/aionui-extension/src/lib.rs
+index 68f4e5d9264c1a66ac32090152ed09b4566c0671..d0108666ab58f0c1462f555b8010b032034cc27a 100644
+--- a/crates/aionui-extension/src/lib.rs
++++ b/crates/aionui-extension/src/lib.rs
+@@ -22,6 +22,7 @@ pub mod resolvers;
+ pub mod routes;
+ mod skill_commands;
+ mod skill_fingerprint;
++mod skill_import_leftovers;
+ pub mod skill_routes;
+ pub mod skill_service;
+ pub mod skill_view;
+@@ -57,6 +58,7 @@ pub use hub_routes::{HubRouterState, hub_routes};
+ pub use routes::{ExtensionRouterState, extension_routes};
+ pub use skill_commands::skill_brings_commands;
+ pub use skill_fingerprint::{shipped_skill_fingerprint, skill_fingerprint};
++pub use skill_import_leftovers::clear_import_leftovers;
+ pub use skill_routes::{SkillRouterState, skill_routes};
+ pub use skill_service::{
+     BUILTIN_SKILLS_ENV_VAR, ExternalSkillSource, NamedPath, ResolvedAgentSkill, ScannedSkill, SkillListItem,
+diff --git a/crates/aionui-extension/src/skill_import_leftovers.rs b/crates/aionui-extension/src/skill_import_leftovers.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..52044d7df247cd32c854f3e38454da501c0ac92e
+--- /dev/null
++++ b/crates/aionui-extension/src/skill_import_leftovers.rs
+@@ -0,0 +1,453 @@
++//! AionDX: folders an import left behind because the core ended, or the request was
++//! dropped, while it ran.
++//!
++//! An import unpacks into `.import-tmp/skills-<process>-<time>` and removes that folder
++//! at its end. What stayed is removed at a later start. A folder stays when anything
++//! about it is unclear.
++
++use std::collections::HashSet;
++use std::path::{Path, PathBuf};
++use std::time::{Duration, SystemTime, UNIX_EPOCH};
++
++use aionui_db::ISkillRepository;
++use fs2::FileExt;
++use tracing::warn;
++
++use crate::error::ExtensionError;
++use crate::skill_service::SkillPaths;
++
++const IMPORT_TMP_DIR: &str = ".import-tmp";
++const IMPORT_LOCK_FILE: &str = ".import.lock";
++/// Versions before this one import without the lock; none of their imports takes a day.
++const LEFTOVER_MIN_AGE: Duration = Duration::from_secs(24 * 60 * 60);
++const IMPORT_LOCK_WAIT: Duration = Duration::from_secs(10);
++const IMPORT_LOCK_POLL: Duration = Duration::from_millis(50);
++
++pub(crate) fn import_tmp_root(paths: &SkillPaths) -> PathBuf {
++    paths.user_skills_dir.join(IMPORT_TMP_DIR)
++}
++
++/// The name of a new import's own folder. [`leftover_time`] reads it again.
++pub(crate) fn import_tmp_name() -> String {
++    let nonce = SystemTime::now()
++        .duration_since(UNIX_EPOCH)
++        .unwrap_or_default()
++        .as_nanos();
++    format!("skills-{}-{nonce}", std::process::id())
++}
++
++/// Held while an import uses its folder, by any number of imports in any number of
++/// cores. The system lets go of it when the process ends.
++pub(crate) struct ImportInUse(std::fs::File);
++
++impl Drop for ImportInUse {
++    fn drop(&mut self) {
++        let _ = FileExt::unlock(&self.0);
++    }
++}
++
++fn open_lock(paths: &SkillPaths) -> std::io::Result<std::fs::File> {
++    std::fs::OpenOptions::new()
++        .create(true)
++        .truncate(false)
++        .read(true)
++        .write(true)
++        .open(paths.user_skills_dir.join(IMPORT_LOCK_FILE))
++}
++
++/// Taken before an import makes its folder. An import works without it too, where files
++/// can't be locked: its folder is too young to be removed.
++pub(crate) async fn import_in_use(paths: &SkillPaths) -> Option<ImportInUse> {
++    let started = std::time::Instant::now();
++    let error = match open_lock(paths) {
++        Ok(file) => loop {
++            match FileExt::try_lock_shared(&file) {
++                Ok(()) => return Some(ImportInUse(file)),
++                // Held by a core that is clearing just now.
++                Err(error)
++                    if error.raw_os_error() == fs2::lock_contended_error().raw_os_error()
++                        && started.elapsed() < IMPORT_LOCK_WAIT =>
++                {
++                    tokio::time::sleep(IMPORT_LOCK_POLL).await;
++                }
++                Err(error) => break error,
++            }
++        },
++        Err(error) => error,
++    };
++    warn!(%error, "skill import goes on without its lock");
++    None
++}
++
++/// When the import with this folder began, if the name is one an import makes.
++fn leftover_time(name: &str) -> Option<SystemTime> {
++    let (process, nonce) = name.strip_prefix("skills-")?.split_once('-')?;
++    let (process, nonce): (u32, u128) = (process.parse().ok()?, nonce.parse().ok()?);
++    // Written the same way again: no plus sign, no zeros in front.
++    if format!("skills-{process}-{nonce}") != name {
++        return None;
++    }
++    UNIX_EPOCH.checked_add(Duration::from_nanos(u64::try_from(nonce).ok()?))
++}
++
++/// A folder of its own, not a link or a junction to one.
++fn is_own_dir(path: &Path) -> bool {
++    path.symlink_metadata().is_ok_and(|m| m.is_dir() && !m.is_symlink())
++}
++
++fn is_leftover(path: &Path, now: SystemTime) -> bool {
++    let old = |time: SystemTime| now.duration_since(time).is_ok_and(|age| age >= LEFTOVER_MIN_AGE);
++    let begun = path.file_name().and_then(|n| n.to_str()).and_then(leftover_time);
++    begun.is_some_and(old) && is_own_dir(path) && path.symlink_metadata().and_then(|m| m.modified()).is_ok_and(old)
++}
++
++/// Removes the folders earlier imports left behind, and says how many. To be called at
++/// the core's start.
++pub async fn clear_import_leftovers(paths: &SkillPaths, repo: &dyn ISkillRepository) -> Result<usize, ExtensionError> {
++    clear_import_leftovers_at(paths, repo, SystemTime::now()).await
++}
++
++async fn clear_import_leftovers_at(
++    paths: &SkillPaths,
++    repo: &dyn ISkillRepository,
++    now: SystemTime,
++) -> Result<usize, ExtensionError> {
++    let root = import_tmp_root(paths);
++    if !is_own_dir(&root) {
++        return Ok(0);
++    }
++    let mut leftovers = Vec::new();
++    for entry in std::fs::read_dir(&root)? {
++        let path = entry?.path();
++        if is_leftover(&path, now) {
++            leftovers.push(path);
++        }
++    }
++    if leftovers.is_empty() {
++        return Ok(0);
++    }
++
++    // Any import that runs, here or in another core, holds it.
++    let lock = open_lock(paths)?;
++    if FileExt::try_lock_exclusive(&lock).is_err() {
++        return Ok(0);
++    }
++    let lock = ImportInUse(lock);
++
++    // Read after the lock. Without the list nothing is removed.
++    let skills: HashSet<PathBuf> = repo.list_all_paths().await?.into_iter().map(PathBuf::from).collect();
++
++    tokio::task::spawn_blocking(move || {
++        let _lock = lock;
++        let mut removed = 0;
++        for leftover in leftovers {
++            if holds_a_skill(&leftover, &skills) || !is_own_dir(&root) || !is_leftover(&leftover, now) {
++                continue;
++            }
++            // Links inside are removed, not followed.
++            match std::fs::remove_dir_all(&leftover) {
++                Ok(()) => removed += 1,
++                Err(error) => warn!(path = %leftover.display(), %error, "a left-over import folder stays"),
++            }
++        }
++        // Only when it is empty.
++        let _ = std::fs::remove_dir(&root);
++        removed
++    })
++    .await
++    .map_err(|error| ExtensionError::Io(std::io::Error::other(error)))
++}
++
++/// Whether a skill is loaded from this folder, by its path or through a link. A folder
++/// that can't be resolved counts as used.
++fn holds_a_skill(folder: &Path, skills: &HashSet<PathBuf>) -> bool {
++    let Ok(real) = folder.canonicalize() else { return true };
++    let overlaps = |a: &Path, b: &Path| a.starts_with(b) || b.starts_with(a);
++    skills
++        .iter()
++        .any(|skill| overlaps(skill, folder) || skill.canonicalize().is_ok_and(|skill| overlaps(&skill, &real)))
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use aionui_db::{
++        IUserRepository, SqliteSkillRepository, SqliteUserRepository, UpsertSkillParams, init_database_memory,
++    };
++    use tempfile::TempDir;
++
++    struct Place {
++        _tmp: TempDir,
++        base: PathBuf,
++        paths: SkillPaths,
++        repo: SqliteSkillRepository,
++        db: aionui_db::Database,
++        another_user: String,
++    }
++
++    async fn place() -> Place {
++        let tmp = TempDir::new().unwrap();
++        let base = tmp.path().to_path_buf();
++        let paths = crate::skill_service::resolve_skill_paths(&base.join("app"), &base.join("data"));
++        std::fs::create_dir_all(import_tmp_root(&paths)).unwrap();
++        let db = init_database_memory().await.unwrap();
++        let repo = SqliteSkillRepository::new(db.pool().clone());
++        let users = SqliteUserRepository::new(db.pool().clone());
++        let another_user = users.create_user("another-user", "hash").await.unwrap().id;
++        Place {
++            _tmp: tmp,
++            base,
++            paths,
++            repo,
++            db,
++            another_user,
++        }
++    }
++
++    impl Place {
++        /// A folder with a skill in it.
++        fn folder(&self, name: &str) -> PathBuf {
++            let path = import_tmp_root(&self.paths).join(name);
++            write_skill(&path.join("one"));
++            path
++        }
++
++        /// The start of a core two days later.
++        async fn clear(&self) -> usize {
++            clear_import_leftovers_at(&self.paths, &self.repo, in_two_days())
++                .await
++                .unwrap()
++        }
++
++        async fn load_skill_from(&self, path: &Path, enabled: bool) {
++            let path = path.to_string_lossy();
++            let skill = UpsertSkillParams {
++                name: "one",
++                description: None,
++                path: &path,
++                source: "user",
++                enabled,
++            };
++            self.repo.upsert_for_user(&self.another_user, skill).await.unwrap();
++        }
++    }
++
++    fn in_two_days() -> SystemTime {
++        SystemTime::now() + 2 * LEFTOVER_MIN_AGE
++    }
++
++    fn write_skill(dir: &Path) {
++        std::fs::create_dir_all(dir).unwrap();
++        std::fs::write(dir.join("SKILL.md"), "---\nname: one\ndescription: d\n---\n").unwrap();
++    }
++
++    /// On Windows a junction, which needs no rights.
++    fn link_folder(link: &Path, to: &Path) {
++        #[cfg(windows)]
++        {
++            let made = std::process::Command::new("cmd")
++                .args(["/c", "mklink", "/J"])
++                // mklink takes a / for the start of a switch.
++                .args([link, to].map(|p| p.to_string_lossy().replace('/', "\\")))
++                .output()
++                .expect("mklink runs");
++            assert!(made.status.success(), "{made:?}");
++        }
++        #[cfg(unix)]
++        std::os::unix::fs::symlink(to, link).unwrap();
++    }
++
++    #[tokio::test]
++    async fn a_leftover_folder_is_removed() {
++        let p = place().await;
++        let left = p.folder(&import_tmp_name());
++        assert_eq!(p.clear().await, 1);
++        assert!(!left.exists());
++        assert!(!import_tmp_root(&p.paths).exists(), "the empty working place goes too");
++        assert_eq!(p.clear().await, 0);
++    }
++
++    /// The core's start fills the list of skills from the folders first.
++    #[tokio::test]
++    async fn a_leftover_never_becomes_an_installed_skill() {
++        let p = place().await;
++        let left = p.folder(&import_tmp_name());
++        let installed = p.paths.user_skills_dir.join("two");
++        std::fs::create_dir_all(&installed).unwrap();
++        std::fs::write(installed.join("SKILL.md"), "---\nname: two\ndescription: d\n---\n").unwrap();
++
++        crate::skill_service::sync_skill_catalog_into_repo(&p.paths, &p.repo)
++            .await
++            .unwrap();
++        let listed = p.repo.list_all_paths().await.unwrap();
++        assert!(listed.iter().any(|path| Path::new(path) == installed), "{listed:?}");
++        assert!(!listed.iter().any(|path| Path::new(path).starts_with(&left)), "{listed:?}");
++        assert_eq!(p.clear().await, 1);
++        assert!(!left.exists() && installed.exists());
++    }
++
++    #[tokio::test]
++    async fn only_folders_in_the_imports_own_place_are_removed() {
++        let p = place().await;
++        let name = import_tmp_name();
++        p.folder(&name);
++        let elsewhere = [
++            p.paths.user_skills_dir.join(&name),
++            p.paths.user_skills_dir.join("users").join(&name),
++            import_tmp_root(&p.paths).join("own").join(&name),
++        ];
++        elsewhere.iter().for_each(|dir| write_skill(dir));
++        assert_eq!(p.clear().await, 1);
++        assert!(elsewhere.iter().all(|dir| dir.join("SKILL.md").exists()));
++    }
++
++    #[tokio::test]
++    async fn only_names_an_import_makes_are_removed() {
++        let p = place().await;
++        let names = [
++            "skills",
++            "skills-",
++            "skills-7",
++            "skills-7-",
++            "skills--5",
++            "skills-7-x",
++            "skills-x-5",
++            "skills-07-5",
++            "skills-7-05",
++            "skills-+7-5",
++            "skills-7-5-1",
++            "skills-7-5.bak",
++            "Skills-7-5",
++            "myskills-7-5",
++            "skills-4294967296-5",
++            "skills-7-99999999999999999999999",
++        ];
++        let kept = names.map(|name| p.folder(name));
++        let file = import_tmp_root(&p.paths).join("skills-8-5");
++        std::fs::write(&file, "a file").unwrap();
++        assert_eq!(p.clear().await, 0);
++        assert!(kept.iter().all(|dir| dir.join("one/SKILL.md").exists()) && file.exists());
++        assert!(leftover_time("skills-7-5").is_some());
++    }
++
++    #[tokio::test]
++    async fn a_young_folder_stays() {
++        let p = place().await;
++        let clear = |now| clear_import_leftovers_at(&p.paths, &p.repo, now);
++        // Old by its name, but something was written there just now.
++        let written = p.folder("skills-7-5");
++        assert_eq!(clear(SystemTime::now()).await.unwrap(), 0);
++        assert!(written.exists());
++        // Young, or from the future, by its name.
++        std::fs::remove_dir_all(&written).unwrap();
++        let young = p.folder(&import_tmp_name());
++        let almost = SystemTime::now() + LEFTOVER_MIN_AGE - Duration::from_secs(60);
++        assert_eq!(clear(almost).await.unwrap(), 0);
++        assert_eq!(clear(UNIX_EPOCH).await.unwrap(), 0);
++        assert!(young.exists());
++    }
++
++    #[tokio::test]
++    async fn nothing_is_removed_while_an_import_runs() {
++        let p = place().await;
++        let left = p.folder(&import_tmp_name());
++        let first = import_in_use(&p.paths).await.unwrap();
++        let second = import_in_use(&p.paths).await.expect("imports run side by side");
++        drop(first);
++        assert_eq!(p.clear().await, 0);
++        assert!(left.join("one/SKILL.md").exists());
++        drop(second);
++        assert_eq!(p.clear().await, 1);
++    }
++
++    /// The import itself takes the lock, before it makes its folder.
++    #[tokio::test]
++    async fn an_import_waits_until_the_clearing_is_done() {
++        let p = place().await;
++        std::fs::remove_dir(import_tmp_root(&p.paths)).unwrap();
++        let zip = p.base.join("one.zip");
++        let mut writer = zip::ZipWriter::new(std::fs::File::create(&zip).unwrap());
++        writer
++            .start_file("one/SKILL.md", zip::write::SimpleFileOptions::default())
++            .unwrap();
++        std::io::Write::write_all(&mut writer, b"---\nname: one\ndescription: d\n---\n").unwrap();
++        writer.finish().unwrap();
++
++        for with_repo in [false, true] {
++            let clearing = open_lock(&p.paths).unwrap();
++            FileExt::try_lock_exclusive(&clearing).unwrap();
++            let import = async {
++                if with_repo {
++                    crate::skill_service::import_skills_with_repo(&p.paths, &p.repo, &zip).await
++                } else {
++                    crate::skill_service::import_skills(&p.paths, &zip).await
++                }
++            };
++            tokio::pin!(import);
++            let early = tokio::time::timeout(Duration::from_millis(400), &mut import).await;
++            assert!(early.is_err(), "it waits");
++            assert!(!import_tmp_root(&p.paths).exists());
++            FileExt::unlock(&clearing).unwrap();
++            assert_eq!(import.await.unwrap().imported, ["one"]);
++        }
++    }
++
++    #[tokio::test]
++    async fn a_folder_a_skill_is_loaded_from_stays() {
++        let p = place().await;
++        let left = p.folder("skills-7-5");
++        let other = p.folder("skills-7-6");
++        p.load_skill_from(&left.join("one"), true).await;
++        assert_eq!(p.clear().await, 1);
++        assert!(left.join("one/SKILL.md").exists() && !other.exists());
++
++        // Also while it is switched off.
++        p.load_skill_from(&left.join("one"), false).await;
++        assert_eq!(p.clear().await, 0);
++
++        // The same through a link.
++        let link = p.paths.user_skills_dir.join("one");
++        link_folder(&link, &left.join("one"));
++        p.load_skill_from(&link, true).await;
++        assert_eq!(p.clear().await, 0);
++        assert!(left.join("one/SKILL.md").exists());
++    }
++
++    #[tokio::test]
++    async fn nothing_is_removed_when_the_skills_cannot_be_read() {
++        let p = place().await;
++        let left = p.folder("skills-7-5");
++        p.db.pool().close().await;
++        let result = clear_import_leftovers_at(&p.paths, &p.repo, in_two_days()).await;
++        assert!(result.is_err());
++        assert!(left.exists());
++    }
++
++    #[tokio::test]
++    async fn nothing_is_removed_through_a_link() {
++        let p = place().await;
++        let outside = p.base.join("outside");
++        write_skill(&outside);
++        let root = import_tmp_root(&p.paths);
++
++        // The folder itself is a link.
++        let link = root.join("skills-7-5");
++        link_folder(&link, &outside);
++        assert_eq!(p.clear().await, 0);
++        assert!(link.symlink_metadata().unwrap().is_symlink());
++
++        // A link inside a left-over folder goes, what it points to stays.
++        link_folder(&p.folder("skills-7-6").join("inside"), &outside);
++        assert_eq!(p.clear().await, 1);
++        assert!(!root.join("skills-7-6").exists());
++        assert!(outside.join("SKILL.md").exists());
++
++        // The working place is a link.
++        std::fs::remove_dir(&link).unwrap();
++        let _ = std::fs::remove_dir(&root);
++        write_skill(&outside.join("skills-7-5"));
++        link_folder(&root, &outside);
++        assert_eq!(p.clear().await, 0);
++        assert!(outside.join("skills-7-5/SKILL.md").exists());
++    }
++}
+diff --git a/crates/aionui-extension/src/skill_service.rs b/crates/aionui-extension/src/skill_service.rs
+index 7fa4577ff0843fa246f326901c8812a94319e15f..cd105de4f426958ebe95d91541d4faaf9ce0ce93 100644
+--- a/crates/aionui-extension/src/skill_service.rs
++++ b/crates/aionui-extension/src/skill_service.rs
+@@ -14,6 +14,7 @@ use crate::constants::{
+     COMMON_SKILL_DIRS, CRON_SKILLS_DIR_NAME, SKILL_MANIFEST_FILE, SKILLS_DIR_NAME,
+ };
+ use crate::error::ExtensionError;
++use crate::skill_import_leftovers::{import_in_use, import_tmp_name, import_tmp_root};
+ 
+ /// Built-in skill corpus embedded into the binary at compile time.
+ ///
+@@ -863,14 +864,12 @@ pub async fn import_skills_with_repo_by(
+     let source_path_text = source_path.to_string_lossy().into_owned();
+ 
+     if is_zip_path(source_path) {
+-        let temp_root = paths.user_skills_dir.join(".import-tmp");
++        tokio::fs::create_dir_all(&paths.user_skills_dir).await?;
++        let _in_use = import_in_use(paths).await;
++        let temp_root = import_tmp_root(paths);
+         tokio::fs::create_dir_all(&temp_root).await?;
+ 
+-        let nonce = SystemTime::now()
+-            .duration_since(UNIX_EPOCH)
+-            .unwrap_or_default()
+-            .as_nanos();
+-        let extract_dir = temp_root.join(format!("skills-{}-{nonce}", std::process::id()));
++        let extract_dir = temp_root.join(import_tmp_name());
+         tokio::fs::create_dir_all(&extract_dir).await?;
+ 
+         let archive = source_path.to_path_buf();
+@@ -958,14 +957,12 @@ pub async fn import_skills_with_repo_by(
+ }
+ 
+ async fn import_skills_from_zip(paths: &SkillPaths, archive_path: &Path) -> Result<SkillImportOutcome, ExtensionError> {
+-    let temp_root = paths.user_skills_dir.join(".import-tmp");
++    tokio::fs::create_dir_all(&paths.user_skills_dir).await?;
++    let _in_use = import_in_use(paths).await;
++    let temp_root = import_tmp_root(paths);
+     tokio::fs::create_dir_all(&temp_root).await?;
+ 
+-    let nonce = SystemTime::now()
+-        .duration_since(UNIX_EPOCH)
+-        .unwrap_or_default()
+-        .as_nanos();
+-    let extract_dir = temp_root.join(format!("skills-{}-{nonce}", std::process::id()));
++    let extract_dir = temp_root.join(import_tmp_name());
+     tokio::fs::create_dir_all(&extract_dir).await?;
+ 
+     let archive = archive_path.to_path_buf();
+@@ -1870,8 +1867,13 @@ async fn sync_disk_user_skills_into_repo_for_user(
+ 
+     let scanned = scan_skill_dirs(&paths.user_skills_dir).await?;
+     let mut backfilled = 0usize;
++    // AionDX: what an import that was cut off has unpacked there isn't an installed skill.
++    let import_tmp = import_tmp_root(paths);
+ 
+     for skill in scanned {
++        if Path::new(&skill.path).starts_with(&import_tmp) {
++            continue;
++        }
+         if is_user_scoped_skill_storage_path(Path::new(&skill.path)) || names_a_jobs_skill(&skill.name) {
+             continue;
+         }

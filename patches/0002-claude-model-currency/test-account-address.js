@@ -1,4 +1,5 @@
 'use strict';
+require('../../tools/test-user.js');   // a made-up user: nothing real is found
 // test-account-address.js - an account's sign-in goes to no address that the account doesn't name: which account a chat gets, and which of the
 // start's variables, when the start, the chat's agent or the account's settings file names another provider. A made-up data folder and a
 // stand-in Claude (a copy of Node named claude.exe that prints Claude's variables). No network, no real sign-in.

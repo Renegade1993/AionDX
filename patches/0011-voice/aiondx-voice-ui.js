@@ -180,11 +180,33 @@
     ta.dispatchEvent(new Event('input', { bubbles: true }));
   }
 
-  function insertTranscript(ta, text) {
+  // Where the user last clicked or put the cursor, and when. Noted with everything around it: a menu entry or a dialog's button is often
+  // gone from the page right after the click.
+  var touched = null;
+  ['pointerdown', 'focusin'].forEach(function (type) {
+    document.addEventListener(type, function (ev) { if (ev.isTrusted) touched = { path: ev.composedPath(), at: performance.now() }; }, { capture: true, passive: true });
+  });
+
+  // What one types or chooses in. A page in a frame counts whole: from here nobody can see where in it the cursor is.
+  var FIELDS = 'textarea, select, iframe, webview, embed, object, input:not([type=checkbox], [type=radio], [type=button], [type=submit], [type=reset], [type=range], [type=color], [type=file], [type=image])';
+
+  /** Whether the user is busy outside this message box: the cursor is in another field, or (with `since`) the last thing they clicked
+   *  after that moment lies outside it. */
+  function isElsewhere(ta, since) {
+    var own = ta.closest('.sendbox-panel') || ta.parentElement, now = document.activeElement;
+    if (now && own.contains(now)) return false;
+    while (now && now.shadowRoot && now.shadowRoot.activeElement) now = now.shadowRoot.activeElement;
+    if (now && (now.isContentEditable || now.editContext || now.matches(FIELDS))) return true;   // editContext: a code editor's own way to take typing
+    return since !== undefined && !!touched && touched.at >= since && touched.path.indexOf(own) < 0;
+  }
+
+  /** The text goes into its own message box. The cursor goes there too, unless the user has gone on elsewhere. */
+  function insertTranscript(ta, text, since) {
     text = String(text || '').trim();
     if (!text) return;
     var cur = ta.value || '';
     setComposerValue(ta, cur && cur.trim() ? cur.replace(/\s+$/, '') + ' ' + text : text);
+    if (isElsewhere(ta, since)) return;
     try { ta.focus(); ta.selectionStart = ta.selectionEnd = ta.value.length; } catch (e) {}
   }
 
@@ -381,7 +403,7 @@
 
   function startRecording(wrap, ta) {
     if (activeMic && activeMic !== wrap) stopRecording(activeMic, true);
-    var st = wrap.__st;
+    var st = wrap.__st, since = performance.now();
     navigator.mediaDevices.getUserMedia({ audio: true }).then(function (stream) {
       if (wrap.__st !== st) { stream.getTracks().forEach(function (t) { t.stop(); }); return; }   // the button moved under us
       st.stream = stream;
@@ -398,7 +420,7 @@
         var p = call('transcribe', blob, { languageCode: speechLanguage() });
         (p || Promise.reject(new Error('no voice module'))).then(function (text) {
           activeMic = null;
-          insertTranscript(ta, text);
+          insertTranscript(ta, text, since);
           setMicState(wrap, 'idle');
         }, function (e) {
           activeMic = null;
@@ -1361,9 +1383,10 @@
   function ensureSettingsLoaded(ttl) {
     if (settingsCache.loading || (settingsCache.at && Date.now() - settingsCache.at < (ttl || SETTINGS_TTL_MS))) return;
     settingsCache.loading = true;
-    var sessionWasReady = coreSessionReady();
+    var sessionWasReady = coreSessionReady(), before = saves;
     Promise.resolve(call('getSettings') || {}).then(function (s) {
       settingsCache.loading = false;
+      if (saves !== before) { settingsCache.at = Date.now(); return; }   // a save began or ended meanwhile: its own answer is newer
       settingsCache.data = s || {};
       var empty = !Object.keys(settingsCache.data).length;
       settingsCache.at = (empty && !sessionWasReady) ? Date.now() - (ttl || SETTINGS_TTL_MS) + SETTINGS_RETRY_MS : Date.now();
@@ -1391,10 +1414,7 @@
     if (healing || !s || !s.apiKey || s.provider || !voice() || typeof voice().setSettings !== 'function') return;
     healing = true;
     var id = defaultProviderId();
-    Promise.resolve(call('setSettings', { provider: id })).then(function (merged) {
-      healing = false;
-      if (merged && typeof merged === 'object') { settingsCache.data = merged; settingsCache.at = Date.now(); schedule(); }
-    }, function (e) { healing = false; console.log('[dx-voice] could not save the provider for a stored key', e); });
+    store({ provider: id }).then(function () { healing = false; schedule(); }, function (e) { healing = false; console.log('[dx-voice] could not save the provider for a stored key', e); });
   }
 
   function voiceAnchor() {
@@ -1458,11 +1478,7 @@
       voiceCache = { at: 0, key: null, list: null, unsupported: false };   // the new provider's voices have not been fetched yet
       refreshVoicePanel();
     });
-    var keyTimer = null;
-    keyInput.addEventListener('input', function () {
-      if (keyTimer) clearTimeout(keyTimer);
-      keyTimer = setTimeout(function () { keyTimer = null; saveSettings({ apiKey: keyInput.value }); }, 400);
-    });
+    savesTyped(keyInput, 'apiKey', function () { return keyInput.value; });
     reveal.addEventListener('click', function (ev) {
       ev.preventDefault();
       var show = keyInput.type === 'password';
@@ -1476,11 +1492,7 @@
       if (!handsFreeBox.checked) hf.lastError = '';   // the user's own deliberate off: any earlier error is no longer the reason
       saveSettings({ handsFree: handsFreeBox.checked });
     });
-    var wakeTimer = null;
-    wakeInput.addEventListener('input', function () {
-      if (wakeTimer) clearTimeout(wakeTimer);
-      wakeTimer = setTimeout(function () { wakeTimer = null; saveSettings({ wakePhrase: wakeInput.value.trim() || DEFAULT_WAKE_PHRASE }); }, 400);
-    });
+    savesTyped(wakeInput, 'wakePhrase', function () { return wakeInput.value.trim() || DEFAULT_WAKE_PHRASE; });
     return el;
   }
 
@@ -1502,8 +1514,55 @@
     setTimeout(function () { if (statusToken === token) setStatus(''); }, holdMs || 2500);
   }
 
+  // Text typed into the panel, by setting, until exactly that text is stored. So long, nothing puts another text into its field, and the
+  // panel doesn't say "Saved.".
+  var typed = {};   // { apiKey: { text, waiting, timer, error } }
+
+  /** Saves a text field a moment after the last key, or at once when the user leaves it. A text that could not be saved is tried again then. */
+  function savesTyped(input, name, read) {
+    function save() {
+      var t = typed[name];
+      if (!t || !t.waiting) return;
+      clearTimeout(t.timer);
+      t.waiting = false;
+      var patch = {};
+      patch[name] = t.text;
+      saveSettings(patch);
+    }
+    input.addEventListener('input', function () {
+      if (typed[name]) clearTimeout(typed[name].timer);
+      typed[name] = { text: read(), waiting: true, timer: setTimeout(save, 400), error: '' };
+      setStatus('Saving...');
+    });
+    input.addEventListener('blur', save);
+  }
+
+  /** One save after the other: the store reads its one record, changes it and writes it back, so of two at once one would undo the other. */
+  var storing = [], lastStored = Promise.resolve(), saves = 0;   // saves: counts each beginning and each end
+  function store(patch) {
+    saves++;
+    storing.push(patch);
+    function done(merged) {
+      saves++;
+      storing.shift();
+      if (merged) settingsCache.data = Object.assign.apply(null, [{}, merged].concat(storing));   // with what is still on its way
+      settingsCache.at = Date.now();
+    }
+    var result = lastStored.then(function () { return call('setSettings', patch); }).then(function (merged) {
+      if (!merged || typeof merged !== 'object') throw new Error('no answer from the voice module');
+      done(merged);
+      return merged;
+    }).catch(function (e) { if (storing[0] === patch) done(null); throw e; });
+    lastStored = result.catch(function () {});
+    return result;
+  }
+
   function saveSettings(patch) {
-    if (!voice() || typeof voice().setSettings !== 'function') { setStatus('Voice module not loaded: nothing was saved.', false); return; }
+    if (!voice() || typeof voice().setSettings !== 'function') {
+      Object.keys(typed).forEach(function (name) { typed[name].waiting = true; });
+      setStatus('Voice module not loaded: nothing was saved.', false);
+      return;
+    }
     // A key saved with no provider chosen yet goes with the provider the panel is showing (see healMissingProvider).
     if (patch.provider === undefined && !(settingsCache.data || {}).provider && (patch.apiKey || (settingsCache.data || {}).apiKey)) {
       patch = Object.assign({ provider: defaultProviderId() }, patch);
@@ -1519,15 +1578,26 @@
     // nothing in the UI explaining why - indistinguishable from "the toggle did nothing."
     settingsCache.at = Date.now();
     setStatus('Saving...');
-    Promise.resolve(call('setSettings', patch)).then(function (merged) {
-      if (merged && typeof merged === 'object') settingsCache.data = merged;
-      settingsCache.at = Date.now();
-      flashStatus('Saved.', true);
+    // The typed texts that go with this save and haven't been changed since.
+    function texts() { return Object.keys(patch).filter(function (name) { return typed[name] && !typed[name].waiting && typed[name].text === patch[name]; }); }
+    store(patch).then(function (merged) {
+      if (texts().some(function (name) { return merged[name] !== patch[name]; })) throw new Error('something else was stored');
+      texts().forEach(function (name) { delete typed[name]; });
+      if (!Object.keys(typed).length && !storing.length) flashStatus('Saved.', true);
+      else tellUnsaved();
       schedule();
-    }, function (e) {
+    }).catch(function (e) {
       console.log('[dx-voice] setSettings error', e);
-      flashStatus('Could not save: ' + ((e && e.message) || e), false, 4000);
+      var said = 'Could not save: ' + ((e && e.message) || e), left = texts();
+      left.forEach(function (name) { typed[name].waiting = true; typed[name].error = said; });
+      if (left.length) setStatus(said, false);   // stays, as the text in the field does; leaving the field tries again
+      else flashStatus(said, false, 4000);
     });
+  }
+  /** After another setting was saved: what still holds for a typed text. */
+  function tellUnsaved() {
+    var errors = Object.keys(typed).map(function (name) { return typed[name].error; }).filter(Boolean);
+    if (errors.length) setStatus(errors[0], false); else setStatus('Saving...');
   }
 
   function fillSelect(sel, items, current, placeholder) {
@@ -1568,9 +1638,9 @@
 
     ensureSettingsLoaded();
     var settings = settingsCache.data || {};
-    if (document.activeElement !== keyInput && typeof settings.apiKey === 'string' && keyInput.value !== settings.apiKey) keyInput.value = settings.apiKey;
+    if (document.activeElement !== keyInput && !typed.apiKey && typeof settings.apiKey === 'string' && keyInput.value !== settings.apiKey) keyInput.value = settings.apiKey;
     if (handsFreeBox.checked !== !!settings.handsFree) handsFreeBox.checked = !!settings.handsFree;
-    if (document.activeElement !== wakeInput) {
+    if (document.activeElement !== wakeInput && !typed.wakePhrase) {
       var wantWake = settings.wakePhrase || DEFAULT_WAKE_PHRASE;
       if (wakeInput.value !== wantWake) wakeInput.value = wantWake;
     }

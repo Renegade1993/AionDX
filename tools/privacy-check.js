@@ -13,11 +13,12 @@
  * What counts: every regular expression in the private list, "! LLM Files/private-terms.txt" (one per line; that folder
  * never goes to GitHub, so the words themselves are never published), this PC's user name and computer name,
  * e-mail addresses other than example and no-reply ones, user folders (C:\Users\<name>) other than placeholders, and
- * key-shaped strings. Prints file:line and what matched; exit 1 on any hit, 0 when clean.
+ * key-shaped strings. Let through: two made-up addresses and one licence line, see "Known" below. Prints file:line and what matched; exit 1 on any hit, 0 when clean.
  */
 'use strict';
 const fs = require('fs');
 const path = require('path');
+const crypto = require('crypto');
 const { execFileSync } = require('child_process');
 
 const ROOT = path.join(__dirname, '..');
@@ -77,11 +78,26 @@ function identityHits(label, emails, hits) {
   }
 }
 
-function scan(label, text, rules, hits) {
+/** Known e-mail addresses that may stay; every other check still reads the same line, and any other address on it is a hit.
+ *  - Two made-up ones in AionUi's own public tests, which a patch for AionCore repeats. Only in double quotes with nothing else inside
+ *    them, and only in a text file: a binary one is read in pieces, whose edges say nothing about what stood beside them.
+ *  - The copyright line of fastdom, whose MIT licence has to stay as it is: this one file of this repository, and this whole line by its SHA-256. */
+const MADE_UP = new Set(["test@test.com", "scm@test.local"]);
+const LICENCE = { file: path.join(ROOT, 'patches', '0039-diagrams', 'LICENSES.txt'), line: 'cdc020d0f45feacc0c0ecb7951cf3b51603ec032fe2c50af55c3bbb172cfc16c' };
+function knownAddress(file, line, m) {
+  if (!file) return false;
+  // "..."@domain is an address too: its quotes belong to the name
+  if (MADE_UP.has(m[0]) && line[m.index - 1] === '"' && /^"(?!@)/.test(line.slice(m.index + m[0].length))) return true;
+  return path.resolve(file) === LICENCE.file && crypto.createHash('sha256').update(line + '\n').digest('hex') === LICENCE.line;
+}
+
+/** file: the full path of a text file, for what may stay in it; none for anything else (binary files, a commit's message). */
+function scan(label, text, rules, hits, file = '') {
   const lines = text.split(/\r?\n/);
   for (let i = 0; i < lines.length; i++) {
     for (const r of rules) {
-      const m = r.re.exec(lines[i]);
+      const all = r.name === 'e-mail address' ? [...lines[i].matchAll(new RegExp(r.re, 'g'))].filter((m) => !knownAddress(file, lines[i], m)) : [r.re.exec(lines[i])];
+      const m = all[0];
       if (m) hits.push(`${label}:${i + 1}: ${r.name}: "${m[0].slice(0, 60)}"`);
     }
   }
@@ -108,7 +124,7 @@ if (mode === '--staged') {
   for (const f of git(['diff', '--cached', '--name-only', '--diff-filter=ACMR', '-z']).split('\0').filter(Boolean)) {
     const buf = execFileSync('git', ['show', ':' + f], { cwd: ROOT, maxBuffer: 256 * 1024 * 1024, windowsHide: true });
     files++;
-    scan(f, isText(buf) ? buf.toString('utf8') : printable(buf), rules, hits);
+    scan(f, isText(buf) ? buf.toString('utf8') : printable(buf), rules, hits, isText(buf) ? path.join(ROOT, f) : '');
   }
 } else if (mode === '--commits') {
   trackedButIgnored(hits);
@@ -119,7 +135,7 @@ if (mode === '--staged') {
     for (const f of changed) {
       const buf = execFileSync('git', ['show', rev + ':' + f], { cwd: ROOT, maxBuffer: 256 * 1024 * 1024, windowsHide: true });
       files++;
-      scan(rev.slice(0, 8) + ':' + f, isText(buf) ? buf.toString('utf8') : printable(buf), rules, hits);
+      scan(rev.slice(0, 8) + ':' + f, isText(buf) ? buf.toString('utf8') : printable(buf), rules, hits, isText(buf) ? path.join(ROOT, f) : '');
     }
   }
 } else if (mode === '--files' || mode === '--dir' || mode === '--block') {
@@ -134,7 +150,7 @@ if (mode === '--staged') {
       if (a < 0 || b < a) { hits.push(f + ': the AIONDX-0009 block was not found'); continue; }
       text = text.slice(a, b);
     }
-    scan(f, text, rules, hits);
+    scan(f, text, rules, hits, path.resolve(f));
   }
 } else {
   console.error('usage: node tools/privacy-check.js --staged | --commits REV... | --files F... | --dir D... | --block F');

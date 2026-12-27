@@ -1,4 +1,5 @@
 'use strict';
+require('../../tools/test-user.js');   // a made-up user: nothing real is found
 // test-model-refresh.js - aiondx-model-refresh.js against a temporary AionUi database and a stand-in for Claude Code. Nothing real is touched.
 const fs = require('fs');
 const os = require('os');

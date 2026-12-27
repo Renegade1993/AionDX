@@ -7,6 +7,7 @@
  * fs, path and a stand-in realProfileDir(). No Claude is started and no real credentials are read.
  */
 'use strict';
+require('../../tools/test-user.js');   // a made-up user: nothing real is found
 const fs = require('fs');
 const os = require('os');
 const path = require('path');

@@ -71,6 +71,9 @@ function Ask([scriptblock]$ask) {
   $answer.Trim()
 }
 
+# The first line a program answers to --version. Notes such as rustup's "info: ..." come on its error output and aren't part of it.
+function Get-VersionLine([string]$program) { ((Ask { & $program --version }) -split "`n")[0].Trim() }
+
 # The packages of a Cargo.lock. Their order doesn't count: the renaming changes it, which is also why --locked can't be used.
 function Get-LockedPackages([string]$file) {
   $blocks = @(((Get-Content -LiteralPath $file -Raw) -split '(?m)^\[\[package\]\]') | Select-Object -Skip 1)
@@ -149,7 +152,7 @@ try {
     $c = Run $init @('-y', '--no-modify-path', '--default-toolchain', 'none', '--profile', 'minimal') $env:TEMP $null
     if ($c -ne 0) { throw "rustup-init exit $c" }
   }
-  Say ('rustup: ' + ((& $rustup --version 2>&1 | Select-Object -First 1) -join ''))
+  Say ('rustup: ' + (Get-VersionLine $rustup))
 
   # 2. The source, in its own worktree.
   if (-not (Test-Path (Join-Path $wt '.git'))) {
@@ -272,7 +275,7 @@ try {
   $exe = Join-Path $TargetDir "$target\release\aioncore.exe"
   $h = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant()
   Say ('built {0}, {1} bytes, sha256 {2}' -f $exe, (Get-Item $exe).Length, $h)
-  $ver = ((& $exe --version 2>&1 | Select-Object -First 1) -join '').Trim()
+  $ver = Get-VersionLine $exe
   Say ('version: ' + $ver)
   # A patched build goes where the installer build and AionDX Apply Update look for it, with a record of what
   # it is: the tag, the patches, and the hash of the stock binary it replaces (AionUi's own, pinned below).

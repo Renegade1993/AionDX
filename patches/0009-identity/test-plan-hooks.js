@@ -1,4 +1,5 @@
 'use strict';
+require('../../tools/test-user.js');   // a made-up user: nothing real is found
 // test-plan-hooks.js - the planning hooks (aiondx-plan-hooks.js, R-127) run as Claude Code runs them: JSON on stdin, JSON or nothing on
 // stdout. A made-up data folder (registry, asks ledger, approved plans). Nothing real is read or written.
 //   node patches\0009-identity\test-plan-hooks.js

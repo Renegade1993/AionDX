@@ -6,6 +6,7 @@
  *   node patches\0009-identity\test-window-guard.js
  */
 'use strict';
+require('../../tools/test-user.js');   // a made-up user: nothing real is found
 const { install, ownMayReach, viewMayReach, portHere, serverOf, serverOfPath, mayLoad, ownMayLoad, samePage, isCore, sessionFor, previewMayLoad, PREVIEW, BROWSER } = require('./aiondx-window-guard');
 const { withRule, wrong, inline, hash } = require('./script-rule');
 
@@ -90,7 +91,7 @@ const check = (name, ok, detail) => { if (ok) pass++; else fail++; console.log((
 
   const asked = [], on = {}, opened = [],
     main = { name: 'default' }, other = { name: 'other' }, prev = { name: 'preview' }, brow = { name: 'browser' };
-  for (const s of [main, other, prev, brow]) { s.sets = 0; s.webRequest = { onBeforeSendHeaders: (filter, f) => { s.mainPages = filter; s.goTo = (url, more) => { let r; f({ url, resourceType: 'mainFrame', ...more }, (x) => { r = x.cancel; }); return r; }; }, onBeforeRequest: (filter, f) => { s.sets++; s.asks = filter.urls; s.ask = (url, more) => { let r; f({ url, resourceType: 'image', ...more }, (x) => { r = x.cancel; }); return r; }; } }; }
+  for (const s of [main, other, prev, brow]) { s.sets = 0; s.webRequest = { onBeforeSendHeaders: (filter, f) => { s.mainPages = filter; s.goTo = (url, more) => { let r; f({ url, resourceType: 'mainFrame', ...more }, (x) => { r = x.cancel; }); return r; }; }, onBeforeRequest: (filter, f) => { s.sets++; s.asks = filter.urls; s.typed = 'types' in filter; s.ask = (url, more) => { let r; f({ url, resourceType: 'image', ...more }, (x) => { r = x.cancel; }); return r; }; } }; }
   for (const s of [prev, brow]) { s.setPermissionRequestHandler = (f) => { s.request = f; }; s.setPermissionCheckHandler = (f) => { s.may = f; }; s.setDevicePermissionHandler = (f) => { s.device = f; }; s.setProxy = (p) => { s.proxy = p; return Promise.resolve(); }; }
   const switches = [], told = [], page8 = { isDestroyed: () => false, send: (...a) => told.push(a) };
   const view = (id) => ({ id, at: '', session: prev, hostWebContents: page8, once() {}, isDestroyed: () => false, getType: () => 'webview', getURL() { return this.at; } }), views = { 5: view(5), 6: view(6), 7: view(7), 9: view(9) }, ipc = {};
@@ -169,6 +170,9 @@ const check = (name, ok, detail) => { if (ok) pass++; else fail++; console.log((
   check('and opens no window', look.open({ url: 'https://example.com/' }).action === 'deny');
   check('the Docs pane\'s sign-in windows are left alone', page('window', 'https://claude.ai/login', other).go('https://accounts.google.com/x') === 'goes');
   check('names aren\'t looked up ahead of time, and a setting given at the start stays', switches.join() === 'blink-settings a=b,dnsPrefetchingEnabled=false', switches);
+  { const cert = (wc) => { let stopped = false, got = 'no answer'; if (on['select-client-certificate']) on['select-client-certificate']({ preventDefault: () => { stopped = true; } }, wc, 'https://example.com/', [{ subjectName: 'made up' }], (...a) => { got = a.length; }); return stopped + ' ' + got; };
+    check('a server that asks the main process for a certificate gets none, and a window is left as it is', cert(null) === 'true 0' && cert({}) === 'false no answer', [cert(null), cert({})]); }
+  for (const s of [main, prev, brow]) check('the ' + s.name + '\'s listener names no types', !s.typed, s.name);
   // links in a web view
   const web = page('webview', 'file:///C:/work/page.html', prev), press = (type, key) => web.h['input-event']({}, { type: type || 'mouseUp', key }), want = (url) => { opened.length = 0; const r = web.open({ url }); return r.action + ' ' + opened.join(); };
   check('a web view makes no direct connections', web.rtc === 'disable_non_proxied_udp');

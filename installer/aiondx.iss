@@ -38,6 +38,8 @@
 ; newer chats database may not open. The result is written to the run log and shown on the last page.
 
 #include "generated.iss"
+; The folder of the Node.js that AionDX brings: $NODE_VER in tools\build-release.ps1.
+#define NodeDir "node-v24.24.0-win-x64"
 
 [Setup]
 ; Inno Setup 6.7 turns Windows' RedirectionGuard on for Setup, and up to 6.7.3 the app started by "Start AionDX now" (and by an
@@ -83,6 +85,15 @@ WelcomeLabel2=This installs AionDX {#AppVer}: one app for Claude Code, Codex, Ge
 
 [Tasks]
 Name: "desktopicon"; Description: "Put an AionDX shortcut on the desktop"; GroupDescription: "Shortcuts:"
+
+[InstallDelete]
+; An update over a version with another Electron: files that Electron no longer has, and the module that came with it.
+Type: files; Name: "{app}\libEGL.dll"
+Type: files; Name: "{app}\libGLESv2.dll"
+Type: files; Name: "{app}\dxil.dll"
+Type: filesandordirs; Name: "{app}\resources\app.asar.unpacked\node_modules\better-sqlite3"
+; The Node.js of the versions before: AionDX uses only the one it brings.
+Type: filesandordirs; Name: "{app}\resources\bundled-aioncore\win32-x64\managed-resources\node\node-v24.11.0-win-x64"
 
 [Files]
 Source: "{#StageDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
@@ -567,7 +578,7 @@ begin
   if Running('AionUi.exe') > 0 then begin Say('data folder: AionUi is running; not moved'); Exit; end;
   if Running('AionDX.exe') > 0 then begin Say('data folder: AionDX is running; not moved (it keeps using the AionUi folder where it is)'); Exit; end;
   Node := Param('NODE');
-  if Node = '' then Node := ExpandConstant('{app}\resources\bundled-aioncore\win32-x64\managed-resources\node\node-v24.11.0-win-x64\node.exe');
+  if Node = '' then Node := ExpandConstant('{app}\resources\bundled-aioncore\win32-x64\managed-resources\node\{#NodeDir}\node.exe');
   Tool := ExpandConstant('{app}\resources\aiondx\bin\aiondx-data-move.js');
   if (not FileExists(Node)) or (not FileExists(Tool)) then begin Say('data folder: the move tool is missing (' + Node + ' / ' + Tool + '); not moved'); Exit; end;
   Args := '--no-warnings "' + Tool + '" run --roaming "' + Root + '" --home "' + Home + '" --local "' + Loc + '"';
@@ -613,7 +624,7 @@ begin
   Loc := Param('DATALOCAL');
   if Loc = '' then Loc := ExpandConstant('{localappdata}');
   Node := Param('NODE');
-  if Node = '' then Node := ExpandConstant('{app}\resources\bundled-aioncore\win32-x64\managed-resources\node\node-v24.11.0-win-x64\node.exe');
+  if Node = '' then Node := ExpandConstant('{app}\resources\bundled-aioncore\win32-x64\managed-resources\node\{#NodeDir}\node.exe');
   Tool := ExpandConstant('{app}\resources\aiondx\bin\aiondx-refresh-launcher.js');
   if (not FileExists(Node)) or (not FileExists(Tool)) then begin Say('launcher: the refresh tool is missing; not refreshed'); Exit; end;
   if not Exec(Node, '--no-warnings "' + Tool + '" --roaming "' + Root + '" --local "' + Loc + '"', '', SW_HIDE, ewWaitUntilTerminated, Rc) then

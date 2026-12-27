@@ -1,0 +1,326 @@
+diff --git a/crates/aionui-app/src/config.rs b/crates/aionui-app/src/config.rs
+index a1d7e3696f66e9dc6ad3e0901777fd853d394214..adc698c02c3729c4b3b54c9951b314db53514ec9 100644
+--- a/crates/aionui-app/src/config.rs
++++ b/crates/aionui-app/src/config.rs
+@@ -98,10 +98,10 @@ fn adopt_legacy_database(target: &Path) {
+     for suffix in ["", "-wal", "-shm"] {
+         let from = PathBuf::from(format!("{}{suffix}", legacy.display()));
+         let to = PathBuf::from(format!("{}{suffix}", target.display()));
+-        if from.exists() {
+-            if let Err(error) = std::fs::rename(&from, &to) {
+-                tracing::warn!(from = %from.display(), to = %to.display(), error = %error, "could not move the earlier database file");
+-            }
++        if from.exists()
++            && let Err(error) = std::fs::rename(&from, &to)
++        {
++            tracing::warn!(from = %from.display(), to = %to.display(), error = %error, "could not move the earlier database file");
+         }
+     }
+ }
+diff --git a/crates/aionui-app/src/federation_exchange.rs b/crates/aionui-app/src/federation_exchange.rs
+index 4e73bd8d87bf3a0dc37792fc3ce1c53bd3aa0fd9..946ea0d6c906555e9a89005245406315e0facc91 100644
+--- a/crates/aionui-app/src/federation_exchange.rs
++++ b/crates/aionui-app/src/federation_exchange.rs
+@@ -10,7 +10,7 @@ use aionui_common::remote_delivery::{
+ };
+ use aionui_conversation::ConversationService;
+ use aionui_db::models::MessageRow;
+-use aionui_db::{IConversationRepository, ITeamRepository, SqliteTeamRepository};
++use aionui_db::{IConversationRepository, SqliteTeamRepository};
+ use aionui_federation::admin_routes::FedAdminState;
+ use aionui_federation::askfirst::AskFirst;
+ use aionui_federation::exchange::{Exchange, Handlers, Links, LocalChats};
+@@ -41,9 +41,8 @@ impl FederationParts {
+         svc: Arc<FederationService>,
+         team: &Arc<TeamSessionService>,
+     ) -> Arc<Self> {
+-        let team_repo: Arc<dyn ITeamRepository> = Arc::new(SqliteTeamRepository::new(services.database.pool().clone()));
+         let board: Arc<dyn HandoffBoard> = Arc::new(FederationBoard {
+-            repo: team_repo.clone(),
++            repo: Arc::new(SqliteTeamRepository::new(services.database.pool().clone())),
+             teams: Arc::downgrade(team),
+             events: services.event_bus.clone(),
+         });
+@@ -55,7 +54,6 @@ impl FederationParts {
+             profile: services.profile_owner.clone(),
+             team: team.clone() as Arc<dyn RemoteTeamDelivery>,
+             chats: Arc::new(Chats {
+-                teams: team_repo,
+                 team: Arc::clone(team),
+                 messages: services.conversation_repo.clone(),
+                 conversations: services.conversation_service.clone(),
+@@ -131,7 +129,6 @@ fn fault(e: impl std::fmt::Display) -> PortError {
+ }
+ 
+ struct Chats {
+-    teams: Arc<dyn ITeamRepository>,
+     team: Arc<TeamSessionService>,
+     messages: Arc<dyn IConversationRepository>,
+     conversations: ConversationService,
+diff --git a/crates/aionui-app/tests/hosted_member_access_e2e.rs b/crates/aionui-app/tests/hosted_member_access_e2e.rs
+index c651b0a2f6c41d0d90420f67f655fcbf5eb76461..a6cf388efebeaa974c8d07b6748de6d3c5945b1a 100644
+--- a/crates/aionui-app/tests/hosted_member_access_e2e.rs
++++ b/crates/aionui-app/tests/hosted_member_access_e2e.rs
+@@ -1949,12 +1949,15 @@ impl Other<'_> {
+ /// The routes whose handler has a rule of its own for this chat, besides the lists in `aionui-auth`.
+ fn has_its_own_rule(method: &str, path: &str, body: &Value) -> bool {
+     let parts: Vec<_> = path.trim_matches('/').split('/').skip(1).collect();
+-    let since_0049 = match (method, parts.as_slice()) {
+-        ("POST", ["conversations", _, "messages" | "reset"] | ["teams", _, "agents", _, "steer"]) => true,
+-        ("PATCH" | "DELETE", ["conversations", _]) | ("DELETE", ["teams", _]) => true,
+-        (_, ["sidebar", ..]) => true,
+-        _ => false,
+-    };
++    let since_0049 = matches!(
++        (method, parts.as_slice()),
++        (
++            "POST",
++            ["conversations", _, "messages" | "reset"] | ["teams", _, "agents", _, "steer"]
++        ) | ("PATCH" | "DELETE", ["conversations", _])
++            | ("DELETE", ["teams", _])
++            | (_, ["sidebar", ..])
++    );
+     since_0049 || aionui_auth::human_only::refusal(&method.parse().unwrap(), path, Some(body)).is_none()
+ }
+ 
+diff --git a/crates/aionui-conversation/src/service.rs b/crates/aionui-conversation/src/service.rs
+index 30fc7049b1eefa7340f02531e70c74f2d20caa2d..31820895ddcedc759f25ea282adc1ac5bc87ab83 100644
+--- a/crates/aionui-conversation/src/service.rs
++++ b/crates/aionui-conversation/src/service.rs
+@@ -4612,6 +4612,7 @@ impl ConversationService {
+     /// `record_message` true writes the user's message into the chat first (a new message from the user);
+     /// false leaves the chat as it is (a message already shown there, moved up from the team's queue).
+     /// Whatever is not possible is reported as `NotAvailable` before anything is written.
++    #[allow(clippy::too_many_arguments)]
+     pub async fn steer_active_turn(
+         &self,
+         user_id: &str,
+diff --git a/crates/aionui-conversation/src/skill_layers.rs b/crates/aionui-conversation/src/skill_layers.rs
+index 5369510a8eda7315525e8921aabd23c7f929c22e..363ba1b3f28d7b306517307543c4a23661f23f8f 100644
+--- a/crates/aionui-conversation/src/skill_layers.rs
++++ b/crates/aionui-conversation/src/skill_layers.rs
+@@ -50,39 +50,39 @@ pub fn layer_roots(work_dir: &Path, home: Option<&Path>, conversation_id: &str,
+         .and_then(|b| b.get(format!("conv:{conversation_id}")))
+         .and_then(|v| v.as_str())
+         .map(str::to_owned);
+-    if name.is_none() {
+-        if let Some(t) = team_id {
+-            name = bindings.and_then(|b| b.get(format!("team:{t}"))).and_then(|v| v.as_str()).map(str::to_owned);
+-        }
++    if name.is_none()
++        && let Some(t) = team_id
++    {
++        name = bindings.and_then(|b| b.get(format!("team:{t}"))).and_then(|v| v.as_str()).map(str::to_owned);
+     }
+-    if name.is_none() {
+-        if let (Some(tn), Some(projects)) = (team_name, projects) {
+-            let words: Vec<String> = tn
+-                .to_lowercase()
+-                .split(|c: char| !c.is_ascii_alphanumeric())
+-                .filter(|w| w.len() >= 3 && !matches!(*w, "team" | "dev" | "development"))
+-                .map(str::to_owned)
+-                .collect();
+-            let (mut best, mut best_score, mut tie) = (None::<String>, 0usize, false);
+-            for (key, p) in projects {
+-                let hay = p
+-                    .get("root")
+-                    .and_then(|v| v.as_str())
+-                    .and_then(|r| Path::new(r).file_name().map(|f| f.to_string_lossy().to_lowercase()))
+-                    .unwrap_or_else(|| key.to_lowercase());
+-                let score = words.iter().filter(|w| hay.contains(w.as_str())).count();
+-                if score > best_score {
+-                    best = Some(key.clone());
+-                    best_score = score;
+-                    tie = false;
+-                } else if score > 0 && score == best_score {
+-                    tie = true;
+-                }
+-            }
+-            if !tie {
+-                name = best;
++    if name.is_none()
++        && let (Some(tn), Some(projects)) = (team_name, projects)
++    {
++        let words: Vec<String> = tn
++            .to_lowercase()
++            .split(|c: char| !c.is_ascii_alphanumeric())
++            .filter(|w| w.len() >= 3 && !matches!(*w, "team" | "dev" | "development"))
++            .map(str::to_owned)
++            .collect();
++        let (mut best, mut best_score, mut tie) = (None::<String>, 0usize, false);
++        for (key, p) in projects {
++            let hay = p
++                .get("root")
++                .and_then(|v| v.as_str())
++                .and_then(|r| Path::new(r).file_name().map(|f| f.to_string_lossy().to_lowercase()))
++                .unwrap_or_else(|| key.to_lowercase());
++            let score = words.iter().filter(|w| hay.contains(w.as_str())).count();
++            if score > best_score {
++                best = Some(key.clone());
++                best_score = score;
++                tie = false;
++            } else if score > 0 && score == best_score {
++                tie = true;
+             }
+         }
++        if !tie {
++            name = best;
++        }
+     }
+     if let Some(root) = name
+         .as_deref()
+diff --git a/crates/aionui-extension/src/skill_view.rs b/crates/aionui-extension/src/skill_view.rs
+index 6bff633654e0ff5ec69fa73178f9380724d1c1b3..404f660a752417a53d32a78acccc7d8d682f952e 100644
+--- a/crates/aionui-extension/src/skill_view.rs
++++ b/crates/aionui-extension/src/skill_view.rs
+@@ -111,10 +111,10 @@ fn mirror_dir(src: &Path, dst: &Path, depth: usize) -> std::io::Result<()> {
+             mirror_dir(&from, &to, depth + 1)?;
+         } else if meta.is_file() && std::fs::hard_link(&from, &to).is_err() {
+             std::fs::copy(&from, &to)?;
+-            if let Ok(when) = meta.modified() {
+-                if let Ok(f) = std::fs::OpenOptions::new().write(true).open(&to) {
+-                    let _ = f.set_modified(when);
+-                }
++            if let Ok(when) = meta.modified()
++                && let Ok(f) = std::fs::OpenOptions::new().write(true).open(&to)
++            {
++                let _ = f.set_modified(when);
+             }
+         }
+     }
+diff --git a/crates/aionui-session-message/src/targets.rs b/crates/aionui-session-message/src/targets.rs
+index 971ca9d426bcbeb0d52dbddb49e0c1d79c4ae133..a1371214138bdef4e81edc789edc4519a949ddbe 100644
+--- a/crates/aionui-session-message/src/targets.rs
++++ b/crates/aionui-session-message/src/targets.rs
+@@ -159,20 +159,20 @@ impl MentionableTargets {
+             if lead == current_conversation_id {
+                 continue;
+             }
+-            if let Some(id) = id_scope {
+-                if id != lead {
+-                    continue;
+-                }
++            if let Some(id) = id_scope
++                && id != lead
++            {
++                continue;
+             }
+-            if let Some(project) = project_scope {
+-                if team.project_id.as_deref() != Some(project) {
+-                    continue;
+-                }
++            if let Some(project) = project_scope
++                && team.project_id.as_deref() != Some(project)
++            {
++                continue;
+             }
+-            if let Some(q) = query.as_deref() {
+-                if !team.name.to_lowercase().contains(q) {
+-                    continue;
+-                }
++            if let Some(q) = query.as_deref()
++                && !team.name.to_lowercase().contains(q)
++            {
++                continue;
+             }
+             out.push(TargetCandidate {
+                 id: lead,
+@@ -212,24 +212,25 @@ impl MentionableTargets {
+             if hidden.is_some_and(|chats| is_hosted_team(&team.agents, chats)) {
+                 continue;
+             }
+-            if let Some(project) = project_scope {
+-                if team.project_id.as_deref() != Some(project) {
+-                    continue;
+-                }
++            if let Some(project) = project_scope
++                && team.project_id.as_deref() != Some(project)
++            {
++                continue;
+             }
+             for (lane, conversation_id) in team_lanes(&team.agents) {
+                 if conversation_id == current_conversation_id {
+                     continue;
+                 }
+-                if let Some(id) = id_scope {
+-                    if id != conversation_id {
+-                        continue;
+-                    }
++                if let Some(id) = id_scope
++                    && id != conversation_id
++                {
++                    continue;
+                 }
+-                if let Some(q) = query.as_deref() {
+-                    if !team.name.to_lowercase().contains(q) && !lane.to_lowercase().contains(q) {
+-                        continue;
+-                    }
++                if let Some(q) = query.as_deref()
++                    && !team.name.to_lowercase().contains(q)
++                    && !lane.to_lowercase().contains(q)
++                {
++                    continue;
+                 }
+                 out.push(TargetCandidate {
+                     id: conversation_id,
+diff --git a/crates/aionui-team/src/session.rs b/crates/aionui-team/src/session.rs
+index 0a697531c5984fa496c49e50abcd9b5e06cc5398..25f4dacdc08652529037903c283d362d77e193dd 100644
+--- a/crates/aionui-team/src/session.rs
++++ b/crates/aionui-team/src/session.rs
+@@ -854,10 +854,11 @@ impl TeamSession {
+     ) -> Result<TeamRunAckResponse, TeamError> {
+         self.check_hosted_text(slot_id, content).await?;
+         let ack = self.enqueue_message(slot_id, role, content, files, by_user).await?;
+-        if matches!(ack.enqueue_status, TeamMessageEnqueueStatus::Queued) && !content.trim_start().starts_with('/') {
+-            if let Err(error) = self.hand_queued_message_to_running_turn(slot_id, &ack.message_id).await {
+-                debug!(team_id = %self.team.id, slot_id, error = %error, "could not hand the new user message to the running turn");
+-            }
++        if matches!(ack.enqueue_status, TeamMessageEnqueueStatus::Queued)
++            && !content.trim_start().starts_with('/')
++            && let Err(error) = self.hand_queued_message_to_running_turn(slot_id, &ack.message_id).await
++        {
++            debug!(team_id = %self.team.id, slot_id, error = %error, "could not hand the new user message to the running turn");
+         }
+         Ok(ack)
+     }
+@@ -1406,14 +1407,13 @@ impl TeamSession {
+             .await
+         {
+             Ok(AgentTurnSteerOutcome::Delivered { turn_id }) => {
+-                if self.work_coordinator.take_queued_message(to_slot_id, mailbox_message_id) {
+-                    if let Err(error) = self
++                if self.work_coordinator.take_queued_message(to_slot_id, mailbox_message_id)
++                    && let Err(error) = self
+                         .mailbox
+                         .mark_read_batch(&self.team.id, &[mailbox_message_id.to_owned()])
+                         .await
+-                    {
+-                        warn!(team_id = %self.team.id, to_slot_id, error = %error, "mid-turn teammate message: mark read failed");
+-                    }
++                {
++                    warn!(team_id = %self.team.id, to_slot_id, error = %error, "mid-turn teammate message: mark read failed");
+                 }
+                 info!(
+                     team_id = %self.team.id,
+diff --git a/crates/aionui-team/tests/session_service_integration/members.rs b/crates/aionui-team/tests/session_service_integration/members.rs
+index 00b55338e022a16a64e215c51e50d24685b5d543..c66102c26fd970ffa8bef5238db0c7da24d5013d 100644
+--- a/crates/aionui-team/tests/session_service_integration/members.rs
++++ b/crates/aionui-team/tests/session_service_integration/members.rs
+@@ -615,7 +615,7 @@ async fn two_seats_side_by_side_are_two_members() {
+     );
+ 
+     h.svc.remove_agent(USER, &h.team, &slot_one).await.expect("end one");
+-    assert_eq!(h.link.removed.lock().unwrap().as_slice(), [one.clone()]);
++    assert_eq!(h.link.removed.lock().unwrap().as_slice(), std::slice::from_ref(&one));
+     assert_eq!(h.svc.waiting_mail(USER, &one).await.unwrap_err(), MemberError::NoSeat);
+     assert_eq!(h.waiting(&two).await.len(), 1);
+     h.send(&slot_two, "And still for the second one.")
+@@ -660,7 +660,7 @@ async fn a_seat_ends_before_its_member_goes_and_a_failure_changes_nothing() {
+     h.lead_calls("team_shutdown_agent", json!({ "slot_id": slot }))
+         .await
+         .expect("shutdown");
+-    assert_eq!(h.link.removed.lock().unwrap().as_slice(), [link.clone()]);
++    assert_eq!(h.link.removed.lock().unwrap().as_slice(), std::slice::from_ref(&link));
+     assert!(!h.slots().await.contains(&slot));
+     assert!(h.chats.get_extra(&format!("seat-{S1}")).is_none(), "its chat is gone");
+ 

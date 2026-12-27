@@ -1,15 +1,16 @@
 'use strict';
-// node patches/0032-outside-content/test-page.js <stock asar extraction> [--stock] [--part 1|2] [--shots <folder>]
+// node patches/0032-outside-content/test-page.js <stock asar extraction, or that of a finished build> [--stock] [--part 1|2] [--diagrams] [--shots <folder>]
 // The real page in headless Edge, with a small stand-in for the core and a second server on this PC as the internet, which counts what it is
 // asked. Part 1: as in the desktop app, where window.aiondxOutside loads a picture (aiondx-outside-net.js itself, in this script). Part 2: as in
 // a browser or on a phone. What the page asks for by itself has to be nothing in both. That the desktop app cancels what the page forgets is
 // tested in the app (tools/test-live-window-guard.js): Edge has no main process.
-// --stock leaves the page as it was: the checks must fail.
+// --stock leaves the page as it was: the checks must fail. --diagrams draws diagrams with patch 0039's file, as a build does.
 const assert = require('node:assert/strict');
 const fs = require('node:fs'), os = require('node:os'), path = require('node:path'), http = require('node:http');
 const { createHash } = require('node:crypto');
-const { spawn } = require('node:child_process');
-const { FILES } = require('./apply.js');
+const { spawn } = require('node:child_process'), { pathToFileURL } = require('node:url');
+const { FILES, pagePart } = require('./apply.js');
+const { lookPage } = require('../0009-identity/aiondx-dxdocs-main.js');
 const { patchCard, patchClock } = require('../0028-restored-card/apply.js');
 const { patchSocket, patchLanes } = require('../0027-live-connection/apply.js');
 const { patchAssets } = require('../0027-fast-streams/apply.js');
@@ -22,12 +23,16 @@ const part = Number(arg('--part') || 0), shots = arg('--shots');
 const TYPES = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.json': 'application/json', '.svg': 'image/svg+xml', '.png': 'image/png', '.woff2': 'font/woff2' };
 const PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==', 'base64');
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const batched = patchAssets(Object.fromEntries(fs.readdirSync(path.join(root, 'assets')).filter((n) => n.endsWith('.js')).map((n) => [n, fs.readFileSync(path.join(root, 'assets', n), 'utf8')]))).files;
+const built = fs.readFileSync(path.join(root, 'assets', 'index-S6lvnzMQ.js'), 'utf8').includes('AIONDX-0032');   // the page of a finished build: shown as it is
+const batched = built ? {} : patchAssets(Object.fromEntries(fs.readdirSync(path.join(root, 'assets')).filter((n) => n.endsWith('.js')).map((n) => [n, fs.readFileSync(path.join(root, 'assets', n), 'utf8')]))).files;
 const was = (file) => (batched[file] !== undefined ? batched[file] : fs.readFileSync(path.join(root, 'assets', file), 'utf8'));
 // 0009 comes first in a build; of it only the line about links from the page viewer matters here
 const before = { 'index-S6lvnzMQ.js': (s) => patchSocket(s).replace('we&&we[1]&&q(we[1]);return}', 'we&&/^https?:\\/\\//i.test(we[1])&&(o===void 0?window.open(we[1],"_blank","noopener,noreferrer"):q(we[1]));return}'), 'MessageList-CZ_dOsHL.js': (s) => patchCard(patchLanes(s)), 'index-CnpoPnoM.js': (s) => s };
 const served = {};
-for (const [file, patch] of FILES) { const s = before[file](was(file)); served[file] = stock ? s : patch(s); }
+if (!built) for (const [file, patch] of FILES) { const s = before[file](was(file)); served[file] = stock ? s : patch(s); }
+if (process.argv.includes('--diagrams') && !built) served['index-S6lvnzMQ.js'] = require('../0039-diagrams/apply.js').patchPage(served['index-S6lvnzMQ.js']);
+
+const LIBRARY = process.argv.includes('--diagrams') ? '/aiondx-mermaid.min.js' : '/test/mermaid.min.js';   // the file DX Docs draws with
 
 let passed = 0, failed = 0;
 const check = (name, test) => { try { test(); passed++; console.log('PASS  ' + name); } catch (e) { failed++; console.log('FAIL  ' + name + '\n      ' + String(e.message).slice(0, 700)); } };
@@ -52,7 +57,7 @@ async function run(desktop) {
     { ...text('m6', ''), type: 'tool_group', content: [{ call_id: 'g1', name: 'ImageGeneration', description: 'a picture', status: 'Success', render_output_as_markdown: false, result_display: { img_url: OUT + '/older.png', relative_path: 'older.png' } }] },
     { ...text('m6', ''), id: 'm6b', msg_id: 'm6b', type: 'acp_tool_call', content: { update: { tool_call_id: 'g2', status: 'completed', title: 'Generate an image', kind: 'other', raw_input: { prompt: 'a picture' }, raw_output: { image: { path: OUT + '/made.png' } } } } },
     text('m7', '![slashes](//' + host + '/slashes.png)'), text('m8', '![hang](' + OUT + '/hang.png) ![quick](' + OUT + '/quick.png)\n\n![near](' + LOCAL + '/near.png)'),
-    text('m9', '```mermaid\nflowchart TD\n  L["<img src=\'' + OUT + '/label.png\' srcset=\'' + OUT + '/label2.png 2x\'/> words"] --> M[end]\n```\n\n```mermaid\n' + D.BAD.theme + '\n```\n\n```mermaid\n' + D.BAD.person + '\n```')];
+    text('m9', '```mermaid\nflowchart TD\n  L["<img src=\'' + OUT + '/label.png\' srcset=\'' + OUT + '/label2.png 2x\'/> words"] --> M[end]\n```\n\n```mermaid\n' + D.BAD.theme + '\n```\n\n```mermaid\n' + D.BAD.person + '\n```\n\n```mermaid\nflowchart LR\n  X["still filling little tiles"] -->|filling it| Y["a list of little titles"]\n```')];
   const conversation = { id: 'c1', name: 'Test chat', type: 'acp', created_at: Date.now() - 9e6, updated_at: Date.now() - 9e6, status: 'finished', source: 'aionui', extra: { backend: 'claude', workspace: 'C:/work', agent_name: 'Claude' }, model: null, runtime: { state: 'idle', can_send_message: true, has_task: false, is_processing: false, pending_confirmations: 0, turn_id: null } };
   const fetched = [], paths = [];
   const answer = (route) => {
@@ -83,11 +88,12 @@ async function run(desktop) {
     if (/^\/test\/(load|have)$/.test(url.pathname)) { let b = ''; req.on('data', (d) => { b += d; }).on('end', async () => send(200, JSON.stringify(await kept[url.pathname.slice(6)](JSON.parse(b))))); return undefined; }
     if (/^\/(api|auth)\//.test(url.pathname)) { const body = answer(url.pathname); return body ? send(200, JSON.stringify(body)) : send(404, '{"success":false}'); }
     const file = path.join(root, url.pathname === '/' ? 'index.html' : url.pathname), name = path.basename(file);
+    if (name === 'aiondx-mermaid.min.js' && !built) return send(200, fs.readFileSync(path.join(__dirname, '..', '0039-diagrams', name)), 'text/javascript');
     if (name === 'mermaid.min.js') return send(200, fs.readFileSync(path.join(root, '..', '..', 'node_modules', 'mermaid', 'dist', name)), 'text/javascript');
     if (url.pathname === '/sw.js' || !fs.existsSync(file) || fs.statSync(file).isDirectory()) return send(404, '');
     let data = path.basename(path.dirname(file)) === 'assets' && (served[name] ?? batched[name]) !== undefined ? served[name] ?? batched[name] : fs.readFileSync(file);
-    if (/^conversationTurnClock-.*\.js$/.test(name)) data = patchClock(data.toString('utf8'));
-    if (name === 'index.html') data = data.toString('utf8').replace(/<meta http-equiv="Content-Security-Policy"[^>]*>/, '').replace('<head>', '<head><script>try{localStorage.setItem("onboarding.openingGuideSeen_v1","true");const get=Storage.prototype.getItem,tabs=' + JSON.stringify(tabs && JSON.stringify(tabs)).replace(/</g, '\\u003c') + ';Storage.prototype.getItem=function(k){return tabs&&/^preview-ui:/.test(k)?tabs:get.call(this,k)};}catch(e){}' + (desktop ? app() : '') + '</script>');
+    if (/^conversationTurnClock-.*\.js$/.test(name) && !built) data = patchClock(data.toString('utf8'));
+    if (name === 'index.html') data = data.toString('utf8').replace(/<meta http-equiv="Content-Security-Policy"[^>]*>/, '').replace(/<script[^>]*src="\.\/aiondx-[^>]*><\/script>/g, '').replace('<head>', '<head><script>try{localStorage.setItem("onboarding.openingGuideSeen_v1","true");const get=Storage.prototype.getItem,tabs=' + JSON.stringify(tabs && JSON.stringify(tabs)).replace(/</g, '\\u003c') + ';Storage.prototype.getItem=function(k){return tabs&&/^preview-ui:/.test(k)?tabs:get.call(this,k)};}catch(e){}' + (desktop ? app() : '') + '</script>');
     return send(200, data, TYPES[path.extname(file)] ?? 'application/octet-stream');
   });
   server.on('upgrade', (req, stream) => {
@@ -121,10 +127,10 @@ async function run(desktop) {
       button(text, which = 'load') { return T.all('[data-testid=aiondx-outside-' + which + ']').find((b) => { const host = b.closest('[data-testid=aiondx-outside-picture], .dx-netpic, [data-testid=aiondx-outside-bar]'); return host.innerText.includes(text); }); },
       // as the page and as DX Docs hand a diagram's text to Mermaid; the file is the one DX Docs uses
       async draw(all, bare) { if (!document.getElementById('own-details')) { const e = document.createElement('div'); e.id = 'own-details'; e.hidden = true; e.textContent = ${JSON.stringify(D.DETAILS)}; document.body.append(e); }
-        if (!window.mermaid) await new Promise((ok, no) => { const s = document.createElement('script'); s.src = '/test/mermaid.min.js'; s.onload = ok; s.onerror = no; document.head.append(s); });
-        mermaid.initialize({ startOnLoad: false, securityLevel: 'strict', fontFamily: 'inherit', suppressErrorRendering: true, ...(bare ? { flowchart: { htmlLabels: false } } : {}) }); const out = {};
+        if (!window.mermaid) await new Promise((ok, no) => { const s = document.createElement('script'); s.src = '${LIBRARY}'; s.onload = ok; s.onerror = no; document.head.append(s); });
+        mermaid.initialize({ startOnLoad: false, securityLevel: 'strict', theme: 'dark', fontFamily: 'inherit', suppressErrorRendering: true, ...(bare ? { flowchart: { htmlLabels: false } } : {}) }); const out = {};
         for (const [k, src] of Object.entries(all)) { let said; try { said = (globalThis.__dxOutside?.drawing ?? ((x) => x))(src, bare); } catch { out[k] = 'text'; continue; }
-          const b = document.createElement('div'); document.body.append(b); try { b.innerHTML = (await mermaid.render('own' + (T.n = (T.n || 0) + 1), said)).svg; out[k] = said === src ? 'drawn' : 'changed'; await new Promise((r) => setTimeout(r, 60)); } catch (e) { out[k] = 'broken ' + String(e).slice(0, 80); } b.remove(); }
+          const b = document.createElement('div'); document.body.append(b); try { b.innerHTML = (await mermaid.render('own' + (T.n = (T.n || 0) + 1), said)).svg; out[k] = said !== src ? 'changed' : b.querySelector('style')?.sheet?.cssRules.length > 9 ? 'drawn' : 'without its own style sheet'; await new Promise((r) => setTimeout(r, 60)); } catch (e) { out[k] = 'broken ' + String(e).slice(0, 80); } b.remove(); }
         return out; } }; 0`;
     // Edge sometimes gives no answer to an address and doesn't ask the server either (seen on a busy PC): that is asked for again, and said
     let pages = 0; server.on('request', (q) => { if (q.url === '/') pages++; });
@@ -175,9 +181,30 @@ async function run(desktop) {
     asked.length = 0; const inChat = await js('T.draw(' + JSON.stringify(D.BAD) + ')'), inDocs = await js('T.draw(' + JSON.stringify({ ...D.BAD, ...D.LABEL }) + ', true)'); await sleep(500);
     check(says + 'a diagram whose styles or person name an address asks nobody and shows as text, in a chat and in DX Docs', () => { assert.deepEqual([...new Set(asked)].sort(), []); for (const o of [inChat, inDocs]) assert.deepEqual(Object.entries(o).filter(([, v]) => v !== 'text'), []); });
     const good = [await js('T.draw(' + JSON.stringify(D.GOOD) + ')'), await js('T.draw(' + JSON.stringify(D.GOOD) + ', true)')];
-    check(says + 'ordinary diagrams with colours, links and addresses in their words are drawn, their text unchanged', () => { for (const o of good) assert.deepEqual(Object.values(o), D.GOOD.map(() => 'drawn')); });
+    check(says + 'ordinary diagrams with colours, links and addresses in their words are drawn with their own style sheet, their text unchanged', () => { for (const o of good) assert.deepEqual(Object.values(o), D.GOOD.map(() => 'drawn')); });
+    // the page that draws a doc for an agent: a file of its own, in a window of its own
+    if (desktop) {
+      const folder = path.join(profile, 'look'); fs.mkdirSync(folder);
+      if (!stock) fs.writeFileSync(path.join(folder, 'aiondx-outside-page.js'), pagePart());
+      fs.copyFileSync(path.join(root, '..', '..', 'node_modules', 'mermaid', 'dist', 'mermaid.min.js'), path.join(folder, 'aiondx-mermaid.min.js'));
+      const bad = Object.values({ ...D.BAD, ...D.LABEL }), doc = [...bad, ...D.GOOD].map((s) => '```mermaid\n' + s + '\n```').join('\n\n');
+      fs.writeFileSync(path.join(folder, 'look.html'), lookPage(doc, {}, folder, folder)); asked.length = 0;
+      const other = await send('Target.createTarget', { url: pathToFileURL(path.join(folder, 'look.html')).href }), on = (await send('Target.attachToTarget', { targetId: other.targetId, flatten: true })).sessionId;
+      const see = async (expression) => (await send('Runtime.evaluate', { expression, returnByValue: true }, on)).result.value;
+      for (let i = 0; i < 300 && !(await see('/^ready:/.test(document.title)')); i++) await sleep(100);
+      await sleep(500);
+      const looked = await see(`[...document.querySelectorAll('.dx-mermaid')].map((e) => [e.dataset.drawn, !!e.querySelector('svg'), !!e.querySelector('pre'), e.querySelector('.dx-chart--bad')?.textContent ?? ''])`);
+      if (shots) fs.writeFileSync(path.join(shots, 'look.png'), Buffer.from((await send('Page.captureScreenshot', {}, on)).data, 'base64'));
+      await send('Target.closeTarget', { targetId: other.targetId });
+      check('an agent\'s look at a doc: a diagram that names an address asks nobody and shows as text, as in DX Docs', () => { assert.deepEqual([...new Set(asked)], []); assert.equal(looked.length, bad.length + D.GOOD.length); assert.deepEqual(looked.slice(0, bad.length).filter((l) => l[0] !== 'bad' || l[1] || !l[2] || l[3] !== 'This diagram could not be drawn: it would load something from the internet.'), []); });
+      check('and ordinary diagrams are drawn there', () => assert.deepEqual(looked.slice(bad.length), D.GOOD.map(() => ['1', true, false, ''])));
+    }
     asked.length = 0; await click(': near'); const nearby = await js('T.pics()');
     check(says + 'a picture on this PC\'s network is loaded by its own button only', () => { assert.ok(!mixed.pics.some((p) => /near/.test(p)), JSON.stringify(mixed)); assert.deepEqual(asked, ['/near.png' + by]); assert.ok(nearby.includes('near' + how), JSON.stringify(nearby)); });
+    const cut = await js(`T.all('svg foreignObject').filter((f) => f.textContent.trim()).map((f) => { const r = document.createRange(); r.selectNodeContents(f); return [f.textContent.trim(), Math.round(r.getBoundingClientRect().width), Math.round(f.getBoundingClientRect().width)]; })`);
+    check(says + 'the words of a diagram have the room they need', () => { assert.ok(['still filling little tiles', 'filling it', 'a list of little titles'].every((w) => cut.some((c) => c[0] === w)), JSON.stringify(cut)); assert.deepEqual(cut.filter(([, words, room]) => words > room + 1), []); });
+    const sheets = await js(`T.all('svg[id^="mermaid"]').map((s) => s.querySelector('style')?.sheet?.cssRules.length ?? 0)`);
+    check(says + 'each diagram in the chat keeps its own style sheet', () => { assert.equal(sheets.length, 3, JSON.stringify(sheets)); assert.deepEqual(sheets.filter((n) => n < 10), []); });
     const label = await js(`T.all('svg foreignObject img').map((i) => i.src.slice(0, 30) + (i.srcset ? ' srcset' : ''))`);
     check(says + 'a picture in a diagram\'s label is a stand-in too', () => { assert.deepEqual(label, ['data:image/svg+xml,%3Csvg%20xmln'.slice(0, 30)]); assert.ok(!asked.some((a) => /label|style/.test(a))); });
     const diagram = await js(`T.all('svg image').map((i) => (i.getAttribute('href') || i.getAttribute('xlink:href') || '').slice(0, 60))`);

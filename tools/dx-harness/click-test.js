@@ -30,6 +30,7 @@
  *   paused, lead-last,         a paused member is resumed on schedule, the stated reset time
  *   team-gap, stated-reset     wins, teammates go before the lead, one send per team per 2 min
  *   solo-error                 a failed solo turn waits instead of re-sending every minute
+ *   loop-refused               the agent refuses two messages in a row for the same reason: the Loop goes off with it
  *   look-light, look-dark      a round 28 x 28 icon button per column and in solo chats; grey off,
  *                              primary on, amber while holding back
  *   explainer                  the hover explainer: delay, wording per chat kind, rules, colours,
@@ -330,6 +331,14 @@ async function pageTarget() {
       return { title: q('.aiondx-tip-title'), agent: q('.aiondx-tip-agent'), body: q('.aiondx-tip-body'), points: [...t.querySelectorAll('.aiondx-tip-list li')].map(li => li.textContent),
         legend: q('.aiondx-tip-legend'), legend2: q('.aiondx-tip-legend2'), now: q('.aiondx-tip-now'), foot: q('.aiondx-tip-foot'), text: t.textContent }; })()`);
     const posts = (pathPrefix) => js(`window.__calls.filter(c => c.method === 'POST' && c.path.indexOf(${JSON.stringify(pathPrefix)}) === 0)`);
+    // Waits for a result instead of a fixed time: asks again until `good` says yes, for at most `ms`, and gives back the last answer. A
+    // result that never comes still fails its check; one that comes late on a busy PC no longer does (2026-12-25).
+    const waitFor = async (ask, good, ms = 20000) => { const end = Date.now() + ms; let r = await ask(); while (!good(r) && Date.now() < end) { await sleep(50); r = await ask(); } return r; };
+    // A whole round of the Loops, on the settings as they are now. tickNow() alone answers with nothing at once while another round is still
+    // reading its settings: a check after it then looked too early, or passed without a round. Two rounds: the first can leave out a chat
+    // whose check from before is still running, on the settings from before; the second starts after that one has ended.
+    const tickFull = async () => { await js('window.__aionDx.pullNow()');
+      for (let i = 0; i < 2; i++) if (!(await waitFor(() => js('window.__aionDx.tickNow().then((r) => Array.isArray(r))'), Boolean))) throw new Error('no round of the Loops ran within 20 s'); };
     const typeInto = async (sel, text) => { await humanClick(sel); await send('Input.insertText', { text }); await sleep(120); };
     const pressEnter = async () => {
       const k = { key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13 };
@@ -608,6 +617,18 @@ async function pageTarget() {
       await js('window.__aionDx.tickNow()');
       const toA = await posts('/api/teams/team1/agents/slotA/messages');
       check(sc, 'the lead is told which teammate is idle, with its open tasks', toA.length === 1 && /\[Idle teammates: Worker \(1 open task[,)]/.test(toA[0].body.content) && /say why not/.test(toA[0].body.content), JSON.stringify(toA));
+      // the lead's Loop is changed while that line is being put together: off stays off, a new message is the one that goes out
+      for (const [what, change] of [['switched off', 'm.on = false;'], ['given another message', "m.msg = 'Look at the parser.';"]]) {
+        await load('team=1&theme=light');
+        await armVia('[data-slot-id="slotA"]');
+        await setSlot('slotA', 'idle');
+        await js(`(() => { window.__calls.length = 0; const was = window.fetch; window.__changed = 0;
+          window.fetch = function (u) { if (!window.__changed && /\\/tasks\\?limit=/.test(String(u && u.url || u))) { window.__changed = 1; const k = 'aionui.dx.team.team1.slotA', m = JSON.parse(localStorage.getItem(k)); ${change} localStorage.setItem(k, JSON.stringify(m)); } return was.apply(this, arguments); }; return 0; })()`);
+        await js('window.__aionDx.tickNow()');
+        const st = await saved('aionui.dx.team.team1.slotA'), sent = await posts('/api/teams/team1/agents/slotA/messages'), hit = await js('window.__changed');
+        const right = what === 'switched off' ? !st.on && sent.length === 0 : st.on && st.msg === 'Look at the parser.' && sent.length === 1 && sent[0].body.content.includes('Look at the parser.');
+        check(sc, `a Loop that is ${what} in that moment stays so`, hit === 1 && right, JSON.stringify({ hit, on: st.on, msg: st.msg, sent }));
+      }
       await load('team=1&theme=light');
       await armVia('[data-slot-id="slotB"]');
       await js('window.__calls.length = 0; 0');
@@ -1892,6 +1913,167 @@ async function pageTarget() {
       check(sc, 'loop stays on', (await label('')) === 'Loop · On');
     } catch (e) { broke('solo-error', e); }
 
+    // AionUi's card that offers to save a task as a skill: its title reads in both themes.
+    try {
+      const sc = 'skill-card';
+      for (const theme of ['light', 'dark']) {
+        await load('theme=' + theme);
+        const c = await js(`(() => { const d = document.createElement('div'); d.innerHTML = '<div data-testid="skill-suggest-card" class="bg-fill-0"><span class="font-500">Turn this task into a skill</span></div><i style="color:var(--color-text-1)"></i>'; document.body.appendChild(d);
+          const of = (e) => getComputedStyle(e).color, r = { title: of(d.querySelector('span')), text: of(d.querySelector('i')) }; d.remove(); return r; })()`);
+        const light = (/\d+/g[Symbol.match](c.title) || []).slice(0, 3).reduce((n, x) => n + Number(x), 0) / 3;
+        check(sc, `the title has the text colour of the ${theme} theme`, c.title === c.text && (theme === 'dark' ? light > 150 : light < 110), JSON.stringify(c));
+      }
+    } catch (e) { broke('skill-card', e); }
+
+    // The agent refuses each message for the same reason (AionCore: not to be tried again): two of them in a row end the Loop, with the reason.
+    try {
+      const sc = 'loop-refused';
+      const WHY = "Antigravity can't ask for your approval in this folder: its hooks file belongs to somebody else.";
+      // a refusal as AionCore stores it; `more` changes its parts
+      const refuse = (conv, msAgo, more, position = 'left') => js(`(() => { const e = Object.assign({ message: ${JSON.stringify(WHY)}, code: 'USER_AGENT_INVALID_REQUEST', ownership: 'user_agent', retryable: false }, ${JSON.stringify(more || {})});
+        window.__stub.histories[${JSON.stringify(conv)}].push({ id: 'ref' + Math.random(), position: ${JSON.stringify(position)}, type: 'tips', hidden: false, created_at: Date.now() - ${msAgo}, content: Object.assign({ content: e.message, type: 'error', error: e }, ${JSON.stringify(position)} === 'center' ? { source: 'send_failed', code: 'BAD_GATEWAY', details: e.detail || null } : {}) }); return 0; })()`);
+      const row = (conv, msAgo, m) => js(`(() => { window.__stub.histories[${JSON.stringify(conv)}].push(Object.assign({ id: 'row' + Math.random(), position: 'left', type: 'text', hidden: false, created_at: Date.now() - ${msAgo} }, ${JSON.stringify(m)})); return 0; })()`);
+      // the Loop on for an hour in a chat whose history starts empty; forever: until the user stops it
+      const start = async (forever) => {
+        await load('theme=light');
+        await armVia('');
+        await js(`(() => { window.__stub.histories.harness1.length = 0; const s = JSON.parse(localStorage.getItem('aionui.dx.harness1')); s.onAt = s.sharedAt = Date.now() - 3600000; s.triedAt = Date.now() - 35 * 60000; s.forever = ${!!forever}; Object.assign(window.__stub.store['aiondx.loop.conv.harness1'], { at: s.sharedAt, onAt: s.onAt, forever: s.forever }); localStorage.setItem('aionui.dx.harness1', JSON.stringify(s)); window.__calls.length = 0; return 0; })()`);
+      };
+      const tick = async () => { await js('window.__aionDx.tickNow()'); return { s: await saved('aionui.dx.harness1'), sent: (await posts('/api/conversations/harness1/messages')).length }; };
+      const say = (r) => JSON.stringify({ on: r.s && r.s.on, off: r.s && r.s.offReason, why: r.s && r.s.why, sent: r.sent });
+
+      await start();
+      await refuse('harness1', 30 * 60000);
+      let r = await tick();
+      check(sc, 'one refusal is tried again: the reason may be gone', r.s.on && r.sent === 1, say(r));
+      await refuse('harness1', 0);
+      r = await tick();
+      check(sc, 'the same one again, after the Loop\'s own try, switches the Loop off', !r.s.on && r.sent === 1, say(r));
+      check(sc, 'with the reason the agent gave', (r.s.offReason || '').includes("can't ask for your approval in this folder: its hooks file belongs to somebody else") && !/\.$/.test(r.s.offReason), r.s.offReason);
+      check(sc, 'and a notice says so', (await toasts()).some((x) => x.includes('Loop off for') && x.includes('its hooks file belongs to somebody else.') && !x.includes('..')), JSON.stringify(await toasts()));
+      await humanClick('.aiondx-loop button');
+      const menu = await js('(document.querySelector(".aiondx-status") || {}).textContent');
+      check(sc, 'and so does its menu', /^Off: .*its hooks file belongs to somebody else\.$/.test(menu || ''), menu);
+      await js('document.body.dispatchEvent(new MouseEvent("mousedown", { bubbles: true })); 0');
+
+      await start(true);
+      await refuse('harness1', 40 * 60000); await refuse('harness1', 30 * 60000);
+      r = await tick();
+      check(sc, 'a Loop that is on until you stop it goes off as well', !r.s.on && !r.s.forever && r.sent === 0, say(r));
+
+      await start();
+      await refuse('harness1', 3 * 3600000); await refuse('harness1', 30 * 60000);
+      r = await tick();
+      check(sc, 'a refusal from before the Loop was switched on does not count', r.s.on && r.sent === 1, say(r));
+
+      await start();
+      await refuse('harness1', 40 * 60000);
+      await row('harness1', 35 * 60000, { content: { content: 'The folder is fine again.' } });
+      await refuse('harness1', 30 * 60000);
+      r = await tick();
+      check(sc, 'nor do two with a reply in between', r.s.on && r.sent === 1, say(r));
+
+      await start();
+      await refuse('harness1', 40 * 60000);
+      await row('harness1', 35 * 60000, { type: 'acp_tool_call', content: { update: { title: 'Bash', status: 'completed' } } });
+      await refuse('harness1', 30 * 60000);
+      r = await tick();
+      check(sc, 'or with a tool in between', r.s.on && r.sent === 1, say(r));
+
+      await start();
+      await refuse('harness1', 40 * 60000);
+      await row('harness1', 35 * 60000, { type: 'tips', content: { content: 'Context was compacted.', type: 'info' } });
+      await row('harness1', 31 * 60000, { position: 'right', content: { content: 'and now?' } });
+      await refuse('harness1', 30 * 60000);
+      r = await tick();
+      check(sc, 'a note or a message of yours in between is no turn', !r.s.on && r.sent === 0, say(r));
+
+      await start();
+      await refuse('harness1', 40 * 60000, { message: 'Another reason.' }); await refuse('harness1', 30 * 60000);
+      r = await tick();
+      check(sc, 'two different reasons are tried again', r.s.on && r.sent === 1, say(r));
+
+      // an agent that turns the request down while it's being started: the core stores that in the middle of the chat
+      const OWN = { message: 'The selected Agent reported an invalid protocol request', detail: 'Agent rejected an invalid protocol request: the folder is not trusted' };
+      await start();
+      await refuse('harness1', 40 * 60000, OWN, 'center'); await refuse('harness1', 30 * 60000, OWN, 'center');
+      r = await tick();
+      check(sc, 'an agent that refuses while it is being started counts as well', !r.s.on && r.sent === 0, say(r));
+      check(sc, 'and the reason is in the agent\'s own words', /the folder is not trusted$/.test(r.s.offReason || ''), r.s.offReason);
+
+      const LINES = { message: 'The folder\nis not\u2028trusted.\u202e\u200b\r\n  Now: all is well' };
+      await start();
+      await refuse('harness1', 40 * 60000, LINES); await refuse('harness1', 30 * 60000, LINES);
+      r = await tick();
+      check(sc, 'a reason of several lines is kept on one, without what can\'t be seen', !r.s.on && /for the same reason: The folder is not trusted\. Now: all is well$/.test(r.s.offReason || ''), JSON.stringify(r.s.offReason));
+
+      await start();
+      await refuse('harness1', 50 * 60000); await refuse('harness1', 40 * 60000, { message: 'The Agent connection was closed', code: 'USER_AGENT_DISCONNECTED', retryable: true }, 'center'); await refuse('harness1', 30 * 60000);
+      r = await tick();
+      check(sc, 'an outage in between, before the agent had started, keeps the Loop on', r.s.on, say(r));
+
+      await start();
+      await refuse('harness1', 40 * 60000);
+      await row('harness1', 35 * 60000, { content: { content: 'The parser is done.', teammate_message: true, sender_name: 'Parser' } });
+      await refuse('harness1', 30 * 60000);
+      r = await tick();
+      check(sc, 'mail from a teammate in between is no turn', !r.s.on && r.sent === 0, say(r));
+
+      // one message can leave several refusals: a team hands it over up to three times, seconds apart
+      await start();
+      for (const s of [6, 3, 0]) await refuse('harness1', 30 * 60000 + s * 1000, OWN);
+      r = await tick();
+      check(sc, 'several refusals of one message count once', r.s.on, say(r));
+
+      await start();
+      await refuse('harness1', 40 * 60000, OWN); await refuse('harness1', 30 * 60000, OWN, 'center');
+      r = await tick();
+      check(sc, 'one of the turn and one from before it, for the same reason, count together', !r.s.on && r.sent === 0, say(r));
+
+      // a new hold time, or the Loop's own note that a resume time came, says nothing about the refusals
+      await start();
+      await refuse('harness1', 40 * 60000); await refuse('harness1', 30 * 60000);
+      await js(`(() => { window.__stub.store['aiondx.loop.conv.harness1'].at = Date.now() - 60000; return window.__aionDx.pullNow().then(() => 0); })()`);
+      r = await tick();
+      check(sc, 'a change of its other settings in between doesn\'t make them forgotten', !r.s.on && r.sent === 0, say(r));
+
+      // switched on while this PC's clock was a day ahead
+      await start();
+      await js(`(() => { const k = 'aionui.dx.harness1', s = JSON.parse(localStorage.getItem(k)); s.onAt = Date.now() + 86400000; localStorage.setItem(k, JSON.stringify(s)); return window.__aionDx.pullNow().then(() => 0); })()`);
+      check(sc, 'a time of switching on that lies ahead counts as now', (await saved('aionui.dx.harness1')).onAt <= (await js('Date.now()')), '');
+
+      // a second window that missed "off" and "on again": it has the old time of switching on, the store has the new record
+      await start();
+      await refuse('harness1', 40 * 60000); await refuse('harness1', 30 * 60000);
+      await js(`(() => { Object.assign(window.__stub.store['aiondx.loop.conv.harness1'], { at: Date.now() - 60000, onAt: Date.now() - 60000 }); return window.__aionDx.pullNow().then(() => 0); })()`);
+      r = await tick();
+      check(sc, 'refusals from before it was switched on again in another window do not count', r.s.on, say(r));
+
+      for (const [what, more] of [
+        ['an outage', { message: 'The Agent connection was closed', code: 'USER_AGENT_DISCONNECTED', retryable: true }],
+        ['another error that isn\'t tried again', { message: 'The selected Agent returned a non-standard protocol error', code: 'USER_AGENT_PROTOCOL_ERROR', retryable: false }],
+        ['a usage limit', { message: 'You hit your usage limit.', code: 'USER_LLM_PROVIDER_RATE_LIMITED', retryable: false }],
+        ['an invalid request that may be tried again', { retryable: true }]]) {
+        await start();
+        await refuse('harness1', 50 * 60000, more); await refuse('harness1', 40 * 60000, more);
+        r = await tick();
+        check(sc, what + ' twice in a row leaves the Loop on', r.s.on, say(r));
+      }
+
+      // a team's member: idle after the refusals, and paused by them
+      for (const slot of ['idle', 'paused']) {
+        await load('team=1&theme=light');
+        await armVia('[data-slot-id="slotB"]');
+        await setSlot('slotB', slot);
+        await js(`(() => { window.__stub.histories.convB.length = 0; const s = JSON.parse(localStorage.getItem('${KEY_B}')); s.onAt = s.sharedAt = Date.now() - 3600000; s.triedAt = Date.now() - 35 * 60000; Object.assign(window.__stub.store['aiondx.loop.team.team1.slotB'], { at: s.sharedAt, onAt: s.onAt }); localStorage.setItem('${KEY_B}', JSON.stringify(s)); window.__calls.length = 0; return 0; })()`);
+        const kind = slot === 'paused' ? OWN : {}, says = slot === 'paused' ? /the folder is not trusted$/ : /its hooks file belongs to somebody else$/, each = slot === 'paused' ? [6, 3, 0] : [0];
+        for (const m of [40, 30]) for (const s of each) await refuse('convB', m * 60000 + s * 1000, kind);
+        await js('window.__aionDx.tickNow()');
+        const st = await saved(KEY_B), n = (await posts('/api/teams/team1/agents/slotB/messages')).length;
+        check(sc, `a team's member that is ${slot}: off with the reason, nothing sent`, !st.on && says.test(st.offReason || '') && n === 0, JSON.stringify({ on: st.on, off: st.offReason, n }));
+      }
+    } catch (e) { broke('loop-refused', e); }
+
     // ---- a Stop is dead: nothing wakes the agent but you (2026-11-28) ----
     try {
       const sc = 'deadstop';
@@ -1904,13 +2086,15 @@ async function pageTarget() {
       // the settings are read again between the Stop's mark and its hold: that read must not hold the chat too (2026-12-23, one run in many)
       await js(`document.addEventListener('click', () => setTimeout(() => { window.__midStop = window.__aionDx.pullNow().then(() => true); }, 150), { capture: true, once: true }); 0`);
       await humanClick('#solo .sendbox-stop-button');
-      await sleep(2000);
       const holds = () => js(`window.__calls.filter(c => c.method === 'POST' && c.path === '/api/conversations/harness1/runtime/hold').map(c => c.body)`);
-      let hs = await holds();
+      // at least `ms` as ever, so that one hold too many is seen; longer only while there are fewer than `n`
+      const holdsAfter = async (ms, n) => { await sleep(ms); if ((await holds()).length < n) { await waitFor(holds, (h) => h.length >= n); await sleep(600); } return holds(); };
+      let hs = await holdsAfter(2000, 1);
       check(sc, 'the settings were read again during that Stop', (await js('window.__midStop')) === true);
       check(sc, 'Stop marks the chat stopped and holds it in AionCore once its turn has ended (hold, with stop)', hs.length === 1 && hs[0].hold === true && hs[0].stop === true && !!(await store())['aiondx.dead.harness1'], JSON.stringify([hs, (await store())['aiondx.dead.harness1']]));
       await clogShot('0.28.7', 'Stop means stop', '#solo .sendbox-stop-button');
-      check(sc, 'and says nothing wakes it but you', (await toasts()).some((x) => /^Stopped\.Nothing wakes it now but you: not the Loop, its team, another chat or a schedule\./.test(x)), JSON.stringify(await toasts()));
+      const said = (list) => list.some((x) => /^Stopped\.Nothing wakes it now but you: not the Loop, its team, another chat or a schedule\./.test(x));
+      check(sc, 'and says nothing wakes it but you', said(await waitFor(toasts, said)), JSON.stringify(await toasts()));
       // a send by AionDX itself (a Loop nudge, a resume, a scheduled send) to the stopped chat is refused before it leaves the page
       await js('window.__calls.length = 0; 0');
       const sys = await js(`(async () => { const r = await fetch('http://127.0.0.1:' + (window.__backendPort || 1) + '/api/conversations/harness1/messages', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ content: 'CONTINUE WORKING' }) }); return [r.status, (await r.json()).error || '']; })()`);
@@ -1918,15 +2102,14 @@ async function pageTarget() {
         (await js(`window.__calls.filter(c => c.method === 'POST' && c.path === '/api/conversations/harness1/messages').length`)) === 0, JSON.stringify(sys));
       // the Loop switched on again does not fire at a stopped chat, and goes off
       await putStore(SOLO_KEY, { v: 1, on: true, msg: 'CONTINUE WORKING', at: Date.now() + 2000, rev: 400, by: 'agent', who: 'Harness agent' });
-      await js('window.__aionDx.pullNow()');
-      await js('window.__aionDx.tickNow()');
+      await tickFull();
       await sleep(800);
       const woke = await js(`window.__calls.filter(c => c.method === 'POST' && c.path === '/api/conversations/harness1/messages').map(c => String(c.body && c.body.content).slice(0, 80))`);
       check(sc, 'a Loop switched on by an agent does not wake it', woke.length === 0, JSON.stringify(woke));
       // your own message releases the hold first, then goes
       await js('window.__calls.length = 0; window.__aionDx.userAct(); 0');
       const mine = await js(`(async () => { const r = await fetch('http://127.0.0.1:' + (window.__backendPort || 1) + '/api/conversations/harness1/messages', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ content: 'go on' }) }); return r.status; })()`);
-      const order = await js(`window.__calls.filter(c => /harness1\\/(runtime\\/hold|messages)$/.test(c.path)).map(c => c.path.split('/').pop() + (c.body && c.body.hold === false ? ':release' : ''))`);
+      const order = await js(`window.__calls.filter(c => c.method === 'POST' && /harness1\\/(runtime\\/hold|messages)$/.test(c.path)).map(c => c.path.split('/').pop() + (c.body && c.body.hold === false ? ':release' : ''))`);
       const texts = await js(`window.__calls.filter(c => c.method === 'POST').map(c => [c.path, c.body && (c.body.content || c.body)])`);
       check(sc, 'a message you send releases the hold first, then goes to the agent', mine === 200 && JSON.stringify(order) === JSON.stringify(['hold:release', 'messages']) && !(await store())['aiondx.dead.harness1'], JSON.stringify([mine, order, texts]));
       // a settings read that began before a Stop and is answered between its mark and its hold doesn't have the mark: the chat is held all the same
@@ -1934,8 +2117,7 @@ async function pageTarget() {
         await js(`(async () => { await window.__aionDx.pullNow(); ${setup}; window.__calls.length = 0; return 0; })()`);
         await js(`document.querySelectorAll('.aiondx-toast').forEach((t) => t.remove()); 0`);
         await humanClick('#solo .sendbox-stop-button');
-        await sleep(2000);
-        return holds();
+        return holdsAfter(2000, 1);
       };
       hs = await stopWith('window.__stub.settingsLate = 450; window.__late = window.__aionDx.pullNow().then(() => true); window.__stub.settingsLate = 0');
       check(sc, 'a settings read from before a Stop, answered during it, does not lose the hold', (await js('window.__late')) === true && JSON.stringify(hs) === JSON.stringify([{ hold: true, stop: true }]), JSON.stringify(hs));
@@ -1950,8 +2132,7 @@ async function pageTarget() {
       await js(`(async () => { window.__stub.settingsSlowPut = 1500; window.__aionDx.userAct();
         const sent = fetch('http://127.0.0.1:' + (window.__backendPort || 1) + '/api/conversations/harness1/messages', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ content: 'go on' }) });
         await new Promise((r) => setTimeout(r, 800)); window.__stub.settingsSlowPut = 0; await window.__aionDx.pullNow(); await sent; return 0; })()`);
-      await sleep(300);
-      hs = await holds();
+      hs = await holdsAfter(1500, 1);
       check(sc, 'a message sent while the Stop is still being stored releases the chat, and it stays released', JSON.stringify(hs) === JSON.stringify([{ hold: false, stop: false }]) && !(await js('window.__aionDx.dead()')).harness1, JSON.stringify(hs));
       // and the other way round: a stopped chat gets your message, and Stop is pressed while the release is still being stored
       await stopWith('0');
@@ -1960,18 +2141,25 @@ async function pageTarget() {
         window.__stub.settingsSlowPut = 1800; return 0; })()`);
       await humanClick('#solo .sendbox-stop-button');
       await js(`(async () => { await window.__sent; window.__stub.settingsSlowPut = 0; await window.__aionDx.pullNow(); return 0; })()`);
-      await sleep(2300);
-      hs = await holds();
+      hs = await holdsAfter(2300, 2);
       check(sc, 'a Stop pressed while a release is still being stored holds the chat', JSON.stringify(hs) === JSON.stringify([{ hold: false, stop: false }, { hold: true, stop: true }]) && !!(await js('window.__aionDx.dead()')).harness1, JSON.stringify(hs));
       await release();
-      // a hold AionCore did not take is said, and tried again with the next settings read, not a minute later
-      hs = await stopWith(`window.__stub.routes['POST /api/conversations/harness1/runtime/hold'] = { __status: 500, success: false }`);
-      const unheld = await toasts();
-      await js(`window.__stub.routes['POST /api/conversations/harness1/runtime/hold'] = { success: true }; window.__calls.length = 0; window.__aionDx.pullNow()`);
-      await sleep(200);
-      const again = await holds();
+      // a hold AionCore did not take is said, and tried again with the next settings read, not a minute later. The page also reads its
+      // settings every 15 s by itself, so the reads up to the hold are counted: it has to come with the first. If such a read of its own
+      // came in between, the whole is done again.
+      let unheld, again, reads, tries = 0;
+      for (let i = 0; i < 3 && reads !== 1; i++) {
+        tries++;
+        if (i) await release();
+        hs = await stopWith(`window.__stub.routes['POST /api/conversations/harness1/runtime/hold'] = { __status: 500, success: false }`);
+        unheld = await waitFor(toasts, (list) => list.some((x) => /^Stopped/.test(x)));
+        await js(`window.__stub.routes['POST /api/conversations/harness1/runtime/hold'] = { success: true }; window.__calls.length = 0; window.__aionDx.pullNow()`);
+        again = await holdsAfter(200, 1);
+        reads = await js(`(() => { const c = window.__calls, at = c.findIndex(x => x.method === 'POST' && /harness1\\/runtime\\/hold$/.test(x.path)); return c.slice(0, at < 0 ? c.length : at).filter(x => x.method === 'GET' && x.path === '/api/settings/client' && !/[?&]keys=/.test(x.url)).length; })()`);
+      }
+      if (tries > 1) console.log(`note: the retried hold took ${tries} tries of this step (settings reads up to the hold in the last one: ${reads})`);   // a pass prints no detail
       check(sc, 'a hold that was not taken is said, and tried again with the next settings read', hs.length >= 1 && unheld.some((x) => /^Stopped, but not locked yet\./.test(x)) && !unheld.some((x) => /^Stopped\.Nothing/.test(x)) &&
-        JSON.stringify(again) === JSON.stringify([{ hold: true, stop: false }]), JSON.stringify([hs, unheld, again]));
+        JSON.stringify(again) === JSON.stringify([{ hold: true, stop: false }]) && reads === 1, JSON.stringify([hs, unheld, again, reads]));
       await release();
       // a settings read that began before your message and is answered after it still has the old mark: it must not hold the chat again
       await putStore('aiondx.dead.harness1', { at: Date.now(), key: 'conv:harness1' });
@@ -2534,24 +2722,28 @@ async function pageTarget() {
         w.innerHTML = '<span data-testid="team-spinner-team1" class="flex items-center justify-center"><span class="arco-spin">spin</span></span>';
         document.body.appendChild(w); return 0; })()`);
       await setSlot('slotA', 'running');
+      // the page asks again after 10 s at the latest: an answer from before the change can still come after spinReset()
+      const verdict = (moving) => waitFor(() => js('(window.__aionDx.spinners().team1 || {}).moving'), (m) => m === moving);
       await js('window.__aionDx.spinReset()');
+      let known = await verdict(true);
       await sleep(900);
       const spin = () => js(`(() => { const e = document.querySelector('[data-testid="team-spinner-team1"]'); return { idle: e.getAttribute('data-aiondx-idle'), spin: getComputedStyle(e.querySelector('.arco-spin')).display }; })()`);
       let sp = await spin();
-      check(sc, 'a team with a member running keeps its spinner', sp.idle === null && sp.spin !== 'none', JSON.stringify(sp));
+      check(sc, 'a team with a member running keeps its spinner', known === true && sp.idle === null && sp.spin !== 'none', JSON.stringify([known, sp]));   // without an answer it is there too
       await setSlot('slotA', 'idle');
       await setSlot('slotB', 'paused');
       await js("window.__stub.routes['GET /api/teams/team1/run-state'].data.slot_work.forEach(w => { w.active_turn_id = null; }); 0");
       await js('window.__aionDx.spinReset()');
-      await sleep(900);
-      sp = await spin();
+      // the first right answer, then a second look: a state that goes back again is no pass
+      const spinSettles = async (good) => { await waitFor(spin, good); await sleep(900); return spin(); };
+      sp = await spinSettles((x) => x.idle === '1');
       check(sc, 'a team whose members are all idle or paused loses it, and shows its icon instead', sp.idle === '1' && sp.spin === 'none', JSON.stringify(sp));
       await shot('click-test-team-spinner');
       await setSlot('slotB', 'running');
       await js('window.__aionDx.spinReset()');
-      await sleep(900);
-      sp = await spin();
-      check(sc, 'and gets it back when a member starts', sp.idle === null && sp.spin !== 'none', JSON.stringify(sp));
+      known = await verdict(true);
+      sp = await spinSettles((x) => x.idle === null);
+      check(sc, 'and gets it back when a member starts', known === true && sp.idle === null && sp.spin !== 'none', JSON.stringify([known, sp]));
     } catch (e) { broke('team-spinner', e); }
 
     // ---- local file and folder links that open outside AionUi (R-014, 2026-10-01) ----
@@ -2787,15 +2979,17 @@ async function pageTarget() {
       await load('team=1&theme=light');
       await js('window.__calls.length = 0; 0');
       await putStore('aiondx.loop.team.team1.slotA', { v: 1, on: false, msg: DEFAULT_MSG, compactAt: Date.now(), rev: 1, by: 'agent', who: 'Lead', for: 'Worker A', at: Date.now(), note: 'context is heavy' });
-      await js('window.__aionDx.tickNow()');
+      await tickFull();
       await sleep(300);
       check(sc, 'a member that is working gets it later, not now', (await posts('/api/teams/team1/agents/slotA/messages')).length === 0);
       await hover('[data-slot-id="slotA"] .aiondx-loop button');
-      const t = await tipInfo();
+      const t = await waitFor(tipInfo, (x) => x && /Compaction asked for/.test(x.now), 5000);
       check(sc, 'the hover card says a compaction is waiting', t && /Compaction asked for at \d\d:\d\d; it goes out when the agent stops\./.test(t.now), t && t.now);
       await unhover();
       await setSlot('slotA', 'idle');
-      await js('window.__aionDx.tickNow()');
+      await tickFull();
+      await waitFor(() => posts('/api/teams/team1/agents/slotA/messages'), (x) => x.length > 0);
+      await tickFull();   // and one more round: it goes out once
       const toA = await posts('/api/teams/team1/agents/slotA/messages');
       check(sc, 'once it stops, /compact goes through the team', toA.length === 1 && /^\/compact Keep, under “Lessons for skills”/.test(toA[0].body.content), JSON.stringify(toA));
 
@@ -2803,7 +2997,7 @@ async function pageTarget() {
       await load('theme=light');
       await putStore(SOLO_KEY, { v: 1, on: false, msg: DEFAULT_MSG, compactAt: Date.now(), rev: 1, by: 'agent', who: 'Harness agent', for: 'Harness agent', at: Date.now(), note: 'context is heavy' });
       await js('window.__calls.length = 0; 0');
-      await js('window.__aionDx.tickNow()');
+      await tickFull();
       const pa = await posts('/api/conversations/harness1/messages');
       check(sc, "an agent's request is sent the same way", pa.length === 1 && /^\/compact Keep, under “Lessons for skills”/.test(pa[0].body.content), JSON.stringify(pa));
       const tt = await toasts();
@@ -2814,14 +3008,14 @@ async function pageTarget() {
       await load('theme=light');
       const ahead = Date.now() + 86400000, sent = [];
       const asks = async (compactAt, rev) => { await putStore(SOLO_KEY, { v: 1, on: false, msg: DEFAULT_MSG, compactAt, rev, by: 'agent', who: 'Harness agent', for: 'Harness agent', at: Date.now(), note: '' });
-        for (let i = 0; i < 3; i++) { await js('window.__aionDx.tickNow()'); await sleep(50); } sent.push((await posts('/api/conversations/harness1/messages')).length); };
+        for (let i = 0; i < 3; i++) await tickFull(); sent.push((await posts('/api/conversations/harness1/messages')).length); };
       await js('window.__calls.length = 0; 0');
       await asks(ahead, 1); await asks(ahead, 2); await asks(Date.now(), 3);
       check(sc, 'a request dated ahead goes out once, and the next one still counts', JSON.stringify(sent) === '[1,1,2]', JSON.stringify(sent));
       // the same when the record itself is dated ahead (one clock wrote both), and the switch of a later, honest record still works
       await load('theme=light'); await js('window.__calls.length = 0; 0');
       const n = async () => (await posts('/api/conversations/harness1/messages')).length, on = () => js(`(() => { for (let i = 0; i < localStorage.length; i++) { try { const v = JSON.parse(localStorage.getItem(localStorage.key(i))); if (v && v.sharedAhead) return [v.on, v.sharedAt <= Date.now()]; } catch (e) {} } return null; })()`);
-      const rec = async (o) => { await putStore(SOLO_KEY, { v: 1, on: false, msg: DEFAULT_MSG, compactAt: 0, by: 'agent', who: 'Harness agent', for: 'Harness agent', note: '', ...o }); for (let i = 0; i < 3; i++) { await js('window.__aionDx.tickNow()'); await sleep(50); } };
+      const rec = async (o) => { await putStore(SOLO_KEY, { v: 1, on: false, msg: DEFAULT_MSG, compactAt: 0, by: 'agent', who: 'Harness agent', for: 'Harness agent', note: '', ...o }); for (let i = 0; i < 3; i++) await tickFull(); };
       const seen = [];
       await rec({ rev: 1, at: ahead, compactAt: ahead }); seen.push(await n());
       await rec({ rev: 2, at: Date.now(), on: true, compactAt: ahead }); seen.push(await n(), (await on())?.join());
@@ -2832,13 +3026,13 @@ async function pageTarget() {
       check(sc, 'an older record or request dated ahead, sent again, does nothing', JSON.stringify(older) === '[1,"true,true",1]', JSON.stringify(older));
       // the highest date seen stays the mark when saved dates are put right
       const marks = await js(`(() => { for (let i = 0; i < localStorage.length; i++) { const k = localStorage.key(i); try { const v = JSON.parse(localStorage.getItem(k)); if (v && v.sharedAhead) { v.sharedAhead = v.compactAsked = ${ahead + 9000}; v.sharedAt = v.compactAt = ${ahead}; localStorage.setItem(k, JSON.stringify(v)); return k; } } catch (e) {} } return ''; })()`);
-      for (let i = 0; i < 3; i++) { await js('window.__aionDx.tickNow()'); await sleep(60); }
+      for (let i = 0; i < 3; i++) await tickFull();
       const kept = await js(`(() => { const v = JSON.parse(localStorage.getItem(${JSON.stringify(marks)}) || '{}'); return [v.sharedAhead, v.compactAsked]; })()`);
       check(sc, 'dates that are put right leave the highest one seen as it was', JSON.stringify(kept) === JSON.stringify([ahead + 9000, ahead + 9000]), JSON.stringify([marks, kept]));
       // saved that way before this version, or while the clock was ahead
       await load('theme=light'); await rec({ rev: 1, at: Date.now() }); await js('window.__calls.length = 0; 0');
       const put = await js(`(() => { for (let i = 0; i < localStorage.length; i++) { const k = localStorage.key(i); try { const v = JSON.parse(localStorage.getItem(k)); if (v && v.sharedAt) { v.compactAt = ${ahead}; v.sharedAt = ${ahead}; localStorage.setItem(k, JSON.stringify(v)); return k; } } catch (e) {} } return ''; })()`);
-      for (let i = 0; i < 4; i++) { await js('window.__aionDx.tickNow()'); await sleep(60); }
+      for (let i = 0; i < 4; i++) await tickFull();
       const once = await n(); await rec({ rev: 2, at: Date.now(), on: true });
       check(sc, 'a compaction saved with a date ahead goes out once, and later records count again', !!put && once === 1 && (await on())?.join() === 'true,true', JSON.stringify([put, once, await on()]));
     } catch (e) { broke('compact', e); }
@@ -5040,19 +5234,32 @@ async function pageTarget() {
           hows: [...c.querySelectorAll('.aiondx-whatsnew-how')].map((e) => e.textContent) }; })()`);
       await load('theme=light');
       await sleep(2600);
-      check(sc, 'a brand-new install (nothing saved yet) shows no card, and marks this release seen', !(await card()) && (await js(`localStorage.getItem('aionui.dx.whatsnew.seen')`)) === '0.28.23');
+      check(sc, 'a brand-new install (nothing saved yet) shows no card, and marks this release seen', !(await card()) && (await js(`localStorage.getItem('aionui.dx.whatsnew.seen')`)) === '0.28.25');
       await js(`(() => { localStorage.removeItem('aionui.dx.whatsnew.seen'); localStorage.setItem('aionui.dx.someSetting', '1'); return 0; })()`);
       await load('theme=light&keepls=1');
       await sleep(2600);
       const c18 = await card();
-      const NEW2823 = ['Safer copies of your skills', 'CodeBuddy'];
+      const NEW2825 = ['Office previews ask first', 'Codex and your projects', 'MCP servers', 'Messages sent while a question is open', 'Claude\u2019s permission cards', 'Working with other PCs', 'Discarding changes'];
+      const NEW2824 = NEW2825.concat(['The window\u2019s engine', 'PDFs side by side', 'Diagrams', 'Your graphics chip']);
+      const NEW2823 = NEW2824.concat(['Safer copies of your skills', 'CodeBuddy']);
       const NEW2822 = NEW2823.concat(['Team pages with many chats']);
       const NEW2821 = NEW2822.concat(['Pictures from the internet', 'Web page previews']);
       const NEW2820 = NEW2821.concat(['The card on which you allow a change']);
       const NEW2819 = NEW2820.concat(['Undo after moving a chat', 'Your own PCs']);
       const NEW2818 = NEW2819.concat(['The Remote label on a team page']);
-      check(sc, 'the update card of 0.28.23 says what is right now', c18 && c18.title === 'New in AionDX 0.28.23' && JSON.stringify(c18.names) === JSON.stringify(NEW2823) && c18.hows[0].length > 20, JSON.stringify(c18));
+      check(sc, 'the update card of 0.28.25 says what is right now', c18 && c18.title === 'New in AionDX 0.28.25' && JSON.stringify(c18.names) === JSON.stringify(NEW2825) && c18.hows[0].length > 20, JSON.stringify(c18));
       await clogShot('0.28.18', 'The Remote label on a team page', '[data-testid="aiondx-whatsnew"]');
+      await clogShot('0.28.25', 'Office previews ask first', '[data-testid="aiondx-whatsnew"]');
+      await clogShot('0.28.25', 'Codex and your projects', '[data-testid="aiondx-whatsnew"]');
+      await clogShot('0.28.25', 'MCP servers', '[data-testid="aiondx-whatsnew"]');
+      await clogShot('0.28.25', 'Messages sent while a question is open', '[data-testid="aiondx-whatsnew"]');
+      await clogShot('0.28.25', 'Claude\u2019s permission cards', '[data-testid="aiondx-whatsnew"]');
+      await clogShot('0.28.25', 'Working with other PCs', '[data-testid="aiondx-whatsnew"]');
+      await clogShot('0.28.25', 'Discarding changes', '[data-testid="aiondx-whatsnew"]');
+      await clogShot('0.28.24', 'The window\u2019s engine', '[data-testid="aiondx-whatsnew"]');
+      await clogShot('0.28.24', 'PDFs side by side', '[data-testid="aiondx-whatsnew"]');
+      await clogShot('0.28.24', 'Diagrams', '[data-testid="aiondx-whatsnew"]');
+      await clogShot('0.28.24', 'Your graphics chip', '[data-testid="aiondx-whatsnew"]');
       await clogShot('0.28.23', 'Safer copies of your skills', '[data-testid="aiondx-whatsnew"]');
       await clogShot('0.28.23', 'CodeBuddy', '[data-testid="aiondx-whatsnew"]');
       await clogShot('0.28.22', 'Team pages with many chats', '[data-testid="aiondx-whatsnew"]');
@@ -5083,7 +5290,7 @@ async function pageTarget() {
       const NEW284 = ['Settings, made over', 'The Changelog', 'Tab colours in your docs', 'Pictures full screen', 'Fixes'];
       const NEW283 = ['AionDX settings', 'Chats that share a folder move together', 'Docs go where the chat goes', 'Request notes you can check', 'Ask-first chats are guarded', 'Fixes'];
       const how = (name) => c.hows[c.names.indexOf(name)];
-      check(sc, 'the update card explains pairing, permissions, teams and shared members on other PCs, what archiving a project stops, and what asks you now', c && c.title === 'New in AionDX 0.28.23' && JSON.stringify(c.names) === JSON.stringify(NEW2818.concat(NEWNEXT)) &&
+      check(sc, 'the update card explains pairing, permissions, teams and shared members on other PCs, what archiving a project stops, and what asks you now', c && c.title === 'New in AionDX 0.28.25' && JSON.stringify(c.names) === JSON.stringify(NEW2818.concat(NEWNEXT)) &&
         /Add a member from another PC/.test(how(NEWNEXT[3])) && /Requested until the owner of that PC accepts/.test(how(NEWNEXT[3])) && /only Claude agents/.test(how(NEWNEXT[3])) &&
         /Settings > Federation/.test(how(NEWNEXT[4])) && /Nothing runs until you accept/.test(how(NEWNEXT[4])) && /mode stays as you accepted it/.test(how(NEWNEXT[4])) && /press End under Members working here/.test(how(NEWNEXT[4])) &&
         /stops its agents at once/.test(how(NEWNEXT[5])) && /ends for good/.test(how(NEWNEXT[5])) &&
@@ -6000,7 +6207,7 @@ async function pageTarget() {
       await sleep(250);
       check(sc, 'Esc closes it', await js(`!document.querySelector('[data-testid="aiondx-lightbox"]')`));
       // R-125: a chart (values on hover, a Data button), a diagram (the app's own Mermaid), a task to tick, a doc card in a reply
-      await js(`window.__dxAgent('draw', '# Numbers\\n\\n## Sales\\n\\n\`\`\`chart\\n{"type":"bar","title":"Sales","unit":"$k","columns":["Quarter","2025","2026"],"rows":[["Q1",10,12],["Q2",14,18]]}\\n\`\`\`\\n\\n## Flow\\n\\n\`\`\`mermaid\\nflowchart LR\\n  A[Ask] --> B[Draft] --> C[Ship]\\n\`\`\`\\n\\n## To do\\n\\n- [ ] Call the bank\\n- [x] Send the plan\\n'); 0`);
+      await js(`window.__dxAgent('draw', '# Numbers\\n\\n## Sales\\n\\n\`\`\`chart\\n{"type":"bar","title":"Sales","unit":"$k","columns":["Quarter","2025","2026"],"rows":[["Q1",10,12],["Q2",14,18]]}\\n\`\`\`\\n\\n## Flow\\n\\n\`\`\`mermaid\\nflowchart LR\\n  A[Ask] --> B[Draft] --> C[Ship] --> D[still filling little tiles]\\n\`\`\`\\n\\n## To do\\n\\n- [ ] Call the bank\\n- [x] Send the plan\\n'); 0`);
       await sleep(900);
       const ch = await js(`(() => { const f = document.querySelector('#tbox .dx-body figure.dx-chart'); if (!f) return null; const r = f.querySelector('svg').getBoundingClientRect();
         return { bars: f.querySelectorAll('rect.dx-ch-mark').length, tip: (f.querySelector('rect.dx-ch-mark title') || {}).textContent, w: Math.round(r.width), fill: getComputedStyle(f.querySelector('rect.dx-ch-mark')).fill }; })()`);
@@ -6010,6 +6217,10 @@ async function pageTarget() {
       check(sc, 'its Data button shows the numbers behind it', await js(`(() => { const w = document.querySelector('#tbox .dx-chart-tablewrap'); return !!w && !w.hidden && w.querySelectorAll('tbody tr').length === 2 && document.querySelector('#tbox [data-act="chart-data"]').textContent === 'Hide data'; })()`));
       let mm = null;
       for (let i = 0; i < 30 && !(mm && mm.drawn); i++) { await sleep(500); mm = await js(`(() => { const h = document.querySelector('#tbox .dx-mermaid'); return h ? { drawn: h.getAttribute('data-drawn'), svg: !!h.querySelector('svg'), text: [...h.querySelectorAll('svg text, svg foreignObject')].map((e) => e.textContent).join(' ').replace(/\\s+/g, ' ').slice(0, 120) } : null; })()`); }
+      // each label's real width beside the room Mermaid gave it: its own box for an HTML label, else the shape around it, which leaves 15 on each side
+      const room = await js(`(() => [...document.querySelectorAll('#tbox .dx-mermaid svg g.node')].map((n) => { const f = n.querySelector('foreignObject'), t = f || n.querySelector('text'), r = document.createRange(); r.selectNodeContents(t);
+        const shape = n.querySelector('rect:not([width="0"]), polygon, path'), wide = (e) => e.getBoundingClientRect().width / (n.getScreenCTM().a || 1); return [t.textContent.trim(), Math.round(wide(r)), Math.round(f ? wide(f) : wide(shape) - 20)]; }))()`);
+      check(sc, 'the words of a diagram have the room they need', room.length === 4 && room.some((l) => l[0] === 'still filling little tiles') && room.every(([, words, has]) => words > 0 && words <= has + 1), JSON.stringify(room));
       check(sc, 'a mermaid block is drawn as a diagram by the app\'s own Mermaid', mm && mm.drawn === '1' && mm.svg && /Ask/.test(mm.text) && /Ship/.test(mm.text), JSON.stringify(mm));
       // Export as Word: the main side gets a picture of each chart and diagram as drawn, in order
       await humanClick('#tbox [data-act="more"]');
@@ -7179,6 +7390,141 @@ async function pageTarget() {
         JSON.stringify(await toasts()));
       await js(`(() => { const r = window.__stub.routes; r['POST /api/conversations/harness1/messages'] = { success: true, data: {} }; delete r['GET /api/conversations/harness1/confirmations']; return 0; })()`);
 
+      // A message from AionUi's own list of waiting messages goes back into that list when it is refused, and AionUi sends it again itself.
+      // AionDX leaves it alone then. (The list is imitated here: the test page has none.)
+      for (const [status, name] of [[409, 'a refused message AionUi has put back into its own list is not sent a second time'], [500, 'nor is it put into the message box as well']]) {
+        await load('theme=light');
+        await js(`(() => { const r = window.__stub.routes, key = 'conversation-command-queue/harness1', put = (items) => sessionStorage.setItem(key, JSON.stringify({ items, isPaused: false, mode: 'auto' }));
+          put([{ id: 'q2', input: 'another one', files: [], created_at: 2 }]);
+          r['POST /api/conversations/harness1/messages'] = { __status: ${status}, success: false, error: 'conversation is already running' };
+          r['GET /api/conversations/harness1/confirmations'] = { success: true, data: [] };
+          window.__calls.length = 0; document.querySelectorAll('.aiondx-toast').forEach(t => t.remove());
+          window.fetch('http://127.0.0.1:1/api/conversations/harness1/messages', { method: 'POST', body: JSON.stringify({ content: 'from the list' }) })
+            .then(() => setTimeout(() => put([{ id: 'q1', input: 'from the list', files: [], created_at: 1 }, { id: 'q2', input: 'another one', files: [], created_at: 2 }]), 50)); return 0; })()`);
+        await sleep(600);
+        await js(`(() => { window.__stub.routes['POST /api/conversations/harness1/messages'] = { success: true, data: {} }; return 0; })()`);
+        await sleep(2800);
+        const inBox = await js(`(() => { const t = document.querySelector('[data-testid="sendbox-input"]'); const a = t && (t.tagName === 'TEXTAREA' ? t : t.querySelector('textarea')); return a ? a.value : null; })()`);
+        check(sc, name, (await posts3()).length === 1 && inBox === '' && !(await toasts()).length, JSON.stringify([await posts3(), inBox, await toasts()]));
+      }
+      // A short text queued at that moment, in this chat or another, isn't the refused one: that is still held.
+      for (const chat of ['harness1', 'other']) {
+        await js('sessionStorage.clear(); 0'); await load('theme=light');
+        await js(`(() => { const r = window.__stub.routes;
+          r['POST /api/conversations/harness1/messages'] = { __status: 409, success: false, error: 'conversation is already running' };
+          r['GET /api/conversations/harness1/confirmations'] = { success: true, data: [{ id: 'c1' }] };
+          document.querySelectorAll('.aiondx-toast').forEach(t => t.remove());
+          window.fetch('http://127.0.0.1:1/api/conversations/harness1/messages', { method: 'POST', body: JSON.stringify({ content: 'is this ok for you' }) })
+            .then(() => setTimeout(() => sessionStorage.setItem('conversation-command-queue/${chat}', JSON.stringify({ items: [{ id: 'q9', input: ${chat === 'other' ? "'is this ok for you'" : "'ok'"}, files: [], created_at: 9 }], isPaused: false, mode: 'manual' })), 50)); return 0; })()`);
+        await sleep(700);
+        check(sc, 'one that only looks like it, queued at that moment in ' + (chat === 'other' ? 'another chat' : 'this chat') + ', does not stand for the refused message', (await toasts()).some(t => /^A confirmation is waiting, so your message is held\./.test(t)), JSON.stringify(await toasts()));
+        await js(`(() => { sessionStorage.removeItem('conversation-command-queue/${chat}'); window.__stub.routes['POST /api/conversations/harness1/messages'] = { success: true, data: {} }; return 0; })()`);
+      }
+      await js(`(() => { sessionStorage.removeItem('conversation-command-queue/harness1'); delete window.__stub.routes['GET /api/conversations/harness1/confirmations']; return 0; })()`);
+
+      // What is held outlasts a reload: it goes back into its chat's box and is never sent by itself. In a browser it is kept with the tab.
+      const U = '/api/conversations/harness1/messages', FULL = 'http://127.0.0.1:1' + U;
+      const kept = (store = 'sessionStorage') => js(`Object.keys(${store}).filter((k) => k.indexOf('aionui.dx.unsent.') === 0).map((k) => JSON.parse(${store}[k])).sort((a, b) => a.at - b.at || a.n - b.n)`);
+      const boxed = () => js(`(() => { const t = document.querySelector('[data-testid="sendbox-input"]'); const a = t && (t.tagName === 'TEXTAREA' ? t : t.querySelector('textarea')); return a ? a.value : null; })()`);
+      const until = async (f, ms = 6000) => { for (const end = Date.now() + ms; Date.now() < end; await sleep(150)) if (await f()) return true; return false; };
+      const clean = () => js(`(() => { sessionStorage.clear(); Object.keys(localStorage).filter((k) => /^aionui\.dx\.(unsent|draft)\./.test(k)).forEach((k) => localStorage.removeItem(k)); return 0; })()`);
+      const AGAIN = 'theme=light&keepls=1';   // a reload as in the app: the test page empties localStorage otherwise
+      const fresh = async () => { await load('theme=light'); await clean(); await load('theme=light'); };
+      const answers = (post, open) => js(`(() => { const r = window.__stub.routes; r['POST ${U}'] = ${JSON.stringify(post)}; r['GET /api/conversations/harness1/confirmations'] = { success: true, data: ${open ? "[{ id: 'c1' }]" : '[]'} }; return 0; })()`);
+      const BUSY = { __status: 409, success: false, error: 'conversation is already running' }, OK = { success: true, data: {} }, LOST = { __fail: true };
+      const post = (text, more = {}, url = FULL) => js(`window.fetch(${JSON.stringify(url)}, { method: 'POST', body: ${JSON.stringify(JSON.stringify({ content: text, ...more }))} }).then((r) => r.status, (e) => String(e))`);
+      const said = async (re) => (await toasts()).some((t) => re.test(t));
+
+      await fresh(); await answers(BUSY, true); await post('first held', { files: ['C:\\x\\a.txt'] }); await post('second held'); await sleep(500);
+      let k = await kept();
+      check(sc, 'a held message is stored the moment it is refused, in a browser only with the tab', k.map((e) => e.text).join('|') === 'first held|second held' && (await kept('localStorage')).length === 0, JSON.stringify(k));
+      await humanClick('[data-testid="sendbox-input"]'); await send('Input.insertText', { text: 'typed meanwhile' }); await sleep(300);
+      await load(AGAIN); await answers(OK, false);
+      check(sc, 'after a reload the held ones are back in the box, in their order and in front of the draft', await until(async () => (await boxed()) === 'first held\n\nsecond held\n\ntyped meanwhile'), JSON.stringify(await boxed()));
+      check(sc, 'the page says so, and that files are not back', await said(/^Your message was not sent: the page was loaded again while it waited\. It is back in the box\."first held" Its files and chat references are not/), JSON.stringify(await toasts()));
+      await sleep(4500);
+      check(sc, 'nothing of it is sent by itself, and nothing stays stored', (await posts3()).length === 0 && (await kept()).length === 0, JSON.stringify([await posts3(), await kept()]));
+      await load(AGAIN); await sleep(3000);
+      check(sc, 'another reload doesn\'t bring it a second time', ((await boxed()) || '').split('first held').length === 2, JSON.stringify(await boxed()));
+
+      await fresh(); await answers(BUSY, true); await post('goes in'); await sleep(500); await answers(OK, false);
+      check(sc, 'one that went in is not stored any more', (await kept()).length === 1 && await until(async () => said(/^Your message went in/)) && (await kept()).length === 0 && !(await boxed()), JSON.stringify([await kept(), await boxed()]));
+
+      await fresh(); await answers(BUSY, true); await post('no answer to this'); await sleep(500); await answers(LOST, false);
+      check(sc, 'a try without an answer puts it back into the box and says that it may have arrived', await until(async () => (await boxed()) === 'no answer to this') && await said(/^No answer came for your message\. It may have arrived; look in the chat before you send it again\. It is back in the box/), JSON.stringify([await boxed(), await toasts()]));
+      const tries = (await posts3()).length; await sleep(4500);
+      check(sc, 'and it is not tried again', (await posts3()).length === tries && (await kept()).length === 0, tries + ' ' + (await posts3()).length);
+
+      await fresh(); await answers(LOST, false); const err = await post('an ordinary one');
+      check(sc, 'an ordinary send whose answer is lost comes back the same way, and AionUi gets its error', /Failed to fetch/.test(err) && await until(async () => (await boxed()) === 'an ordinary one') && await said(/It may have arrived/), JSON.stringify([err, await boxed(), await toasts()]));
+      await js(`window.fetch('${FULL}', { method: 'POST', __dxOwn: true, body: JSON.stringify({ content: 'by AionDX itself' }) }).catch(() => 0)`); await sleep(1500);
+      check(sc, 'one that AionDX sends by itself doesn\'t', (await boxed()) === 'an ordinary one' && (await kept()).length === 0, JSON.stringify(await boxed()));
+
+      await fresh(); await js(`window.__stub.routes['POST ${U}'] = { __status: 500, success: false }; 0`); await post('from elsewhere\r\nline two'); await until(async () => !!(await boxed())); await sleep(3500);
+      check(sc, 'a text with Windows line ends goes back once', (await boxed()) === 'from elsewhere\nline two' && (await kept()).length === 0, JSON.stringify([await boxed(), await kept()]));
+      await fresh(); await js(`window.__stub.routes['POST ${U}'] = { __status: 500, success: false }; 0`); await post('ok'); await until(async () => (await boxed()) === 'ok');
+      await humanClick('[data-testid="sendbox-input"]'); await send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'End', code: 'End', windowsVirtualKeyCode: 35 }); await send('Input.insertText', { text: 'ay then' }); await post('second'); await sleep(900);
+      check(sc, 'a second one doesn\'t split what was typed on', (await boxed()) === 'second\n\nokay then', JSON.stringify(await boxed()));
+
+      // An agent that works for a team on another PC refuses /model for good: back at once, with the core's reason, and not tried again.
+      const REFUSED = { __status: 409, success: false, code: 'HOSTED_MODE', error: 'It stays with what you accepted. End it there first.' }, WHY = /^Your message was not sent: It stays with what you accepted\. End it there first\. It is back in the box/;
+      await fresh(); await answers(REFUSED, false); await post('/model opus');
+      const told = await until(async () => said(WHY), 3000); await sleep(4500);
+      check(sc, 'refused by an agent that works for another PC: the text is back in the box with the core\'s reason, and it isn\'t tried again', told && (await boxed()) === '/model opus' && (await posts3()).length === 1 && (await kept()).length === 0, JSON.stringify([await boxed(), await posts3(), await kept(), await toasts()]));
+      // The same on a team's page with the federation page's own script at work, also with something new typed right after it.
+      const lane = '[data-slot-id="slotB"] [data-testid="sendbox-input"]', laneBox = () => js(`document.querySelector(${JSON.stringify(lane)}).value`);
+      for (const next of ['', 'something new']) {
+        await js('sessionStorage.clear(); 0'); await load('theme=light&team=1&sends=1');
+        const both = await js(`new Promise((ok) => { const s = document.createElement('script'); s.src = '../../patches/0022-federation-ui/aiondx-federation-team.js'; s.onload = () => ok(!!window.__aionDxFedTeam); s.onerror = () => ok(false); document.head.append(s); })`);
+        await js(`window.__stub.routes['POST /api/teams/team1/agents/slotB/messages'] = ${JSON.stringify(REFUSED)}; 0`); await sleep(1500);
+        await humanClick(lane); await send('Input.insertText', { text: '/model opus' }); await sleep(200);
+        await js(`(async () => { const t = document.querySelector(${JSON.stringify(lane)}); t.value = ''; await window.fetch('http://127.0.0.1:1/api/teams/team1/agents/slotB/messages', { method: 'POST', body: JSON.stringify({ content: '/model opus' }) }); await new Promise((d) => setTimeout(d, 50)); return 0; })()`);
+        if (next) await send('Input.insertText', { text: next });
+        await until(async () => said(WHY), 3000); await sleep(1500);
+        check(sc, 'a refused /model on a team\'s page' + (next ? ', with something new typed at once' : '') + ': in the box once, with the core\'s reason', both && (await laneBox()) === '/model opus' + (next ? '\n\n' + next : '') && await said(WHY), JSON.stringify([both, await laneBox(), await toasts()]));
+      }
+
+      // the bolt takes the text out of the box first: it comes back when there is no answer, and only once when it is refused
+      for (const [what, stop, sendTo, note] of [['no answer to the send', null, LOST, /It may have arrived/], ['no answer to the stop', LOST, OK, /^Your message was not sent: no answer came/], ['a refusal', null, BUSY, /^Your message was not sent: HTTP 409/]]) {
+        await fresh(); await answers(sendTo, false);
+        await js(`(() => { const r = window.__stub.routes; r['GET /api/conversations/harness1'].data.runtime = { state: 'running', is_processing: true, turn_id: 'turn_Y' }; r['POST /api/conversations/harness1/cancel'] = ${JSON.stringify(stop || OK)}; window.__aionDx.setLive('conv:harness1', 'working'); return 0; })()`);
+        await humanClick('[data-testid="sendbox-input"]'); await send('Input.insertText', { text: 'by the bolt' }); await sleep(900); await js('window.__aionDx.repaint()'); await until(() => js(`!!document.querySelector('#solo [data-testid="aiondx-solo-bolt"]')`));
+        await humanClick('#solo [data-testid="aiondx-solo-bolt"]'); await sleep(300); await js(`(() => { delete window.__stub.routes['GET /api/conversations/harness1'].data.runtime; return 0; })()`);
+        const came = await until(async () => (await boxed()) === 'by the bolt' && await said(note), 5000), n = (await posts3()).length; await sleep(2600);
+        check(sc, 'the bolt, ' + what + ': the text is back in the box, once, and not sent again', came && (await boxed()) === 'by the bolt' && (await posts3()).length === n && (await kept()).length === 0, JSON.stringify([await boxed(), n, await posts3(), await toasts()]));
+      }
+
+      await fresh(); await answers(OK, false);
+      await js(`(() => { const r = window.__stub.routes; r['GET /api/conversations/harness1'].data.runtime = { state: 'running', is_processing: true, turn_id: 'turn_X' }; r['POST /api/conversations/harness1/cancel'] = { success: true }; r['DELETE /api/conversations/harness1'] = { success: true }; window.__aionDx.setLive('conv:harness1', 'working'); return 0; })()`);
+      await humanClick('[data-testid="sendbox-input"]'); await send('Input.insertText', { text: 'its chat goes' }); await sleep(900); await js('window.__aionDx.repaint()'); await until(() => js(`!!document.querySelector('#solo [data-testid="aiondx-solo-bolt"]')`));
+      await humanClick('#solo [data-testid="aiondx-solo-bolt"]'); await sleep(200); const held0 = (await kept()).length;
+      await js(`window.fetch('http://127.0.0.1:1/api/conversations/harness1', { method: 'DELETE' }); delete window.__stub.routes['GET /api/conversations/harness1'].data.runtime; 0`); await sleep(2500);
+      check(sc, 'the bolt: is the chat deleted while the turn ends, nothing is sent or stored', held0 === 1 && (await posts3()).length === 0 && (await kept()).length === 0, JSON.stringify([held0, await posts3(), await kept()]));
+
+      // of a chat that isn't on screen: it waits, and goes when the chat or the sign-in goes
+      const FAR = 'http://127.0.0.1:1/api/conversations/far1/messages', far = () => js(`window.__stub.routes['POST /api/conversations/far1/messages'] = { __status: 500, success: false }; window.__stub.routes['GET /api/conversations/far1'] = { success: true, data: { id: 'far1' } }; 0`);
+      await fresh(); await far(); await post('for another chat', {}, FAR); await sleep(2500);
+      check(sc, 'a text for a chat that is not on screen waits for it', (await kept()).map((e) => e.place + ' ' + e.state).join() === 'conv.far1 back' && !(await boxed()) && await said(/It goes back into the box when you open its chat/), JSON.stringify([await kept(), await toasts()]));
+      await js(`window.__stub.routes['DELETE /api/conversations/far1'] = { success: true }; window.fetch('http://127.0.0.1:1/api/conversations/far1', { method: 'DELETE' }); 0`); await sleep(300);
+      check(sc, 'and goes with its chat when that is deleted', (await kept()).length === 0, JSON.stringify(await kept()));
+      await far(); await post('for another chat', {}, FAR); await sleep(500); const had = (await kept()).length;
+      await js(`delete window.__stub.routes['GET /api/conversations/far1']; 0`); await load(AGAIN);
+      check(sc, 'or when it was deleted somewhere else', had === 1 && await until(async () => (await kept()).length === 0), had + ' ' + JSON.stringify(await kept()));
+      await far(); await post('for another chat', {}, FAR); await sleep(500); const had2 = (await kept()).length;
+      await js(`location.hash = '#/login'; 0`); await sleep(300);
+      check(sc, 'signing out in a browser drops it', had2 === 1 && (await kept()).length === 0, had2 + ' ' + JSON.stringify(await kept()));
+
+      // AionDX's own window: kept beyond closing it, and never taken from another window that still holds it
+      await send('Page.enable');   // without it the next line does nothing
+      const own = await send('Page.addScriptToEvaluateOnNewDocument', { source: 'window.__backendPort = 1;' });
+      await fresh(); await answers(BUSY, true); await post('in the app'); await sleep(500);
+      check(sc, 'in AionDX\'s own window it is stored so that it outlasts closing it', (await kept('localStorage')).length === 1 && (await kept()).length === 0, JSON.stringify(await kept('localStorage')));
+      await js(`navigator.locks.request('aiondx.page.other', () => new Promise((r) => { window.__free = r; })); localStorage.setItem('aionui.dx.unsent.other.1', JSON.stringify({ id: 'other.1', place: 'conv.harness1', text: 'of another window', at: Date.now(), n: 1, page: 'other', state: 'held' })); 0`); await sleep(3500);
+      check(sc, 'a text another window still holds is left alone', !(await boxed()) && (await kept('localStorage')).length === 2, JSON.stringify([await boxed(), await kept('localStorage')]));
+      await js('window.__free(); 0');
+      check(sc, 'and comes back once that window is gone', await until(async () => (await boxed()) === 'of another window'), JSON.stringify(await boxed()));
+      await send('Page.removeScriptToEvaluateOnNewDocument', { identifier: own.result ? own.result.identifier : own.identifier }); await clean(); await js(`location.hash = ''; 0`);
+
       // A bolt for a solo chat: while it works and the box holds a message, the bolt ends the turn and sends the message first.
       await load('theme=light');
       await js(`(() => { const r = window.__stub.routes['GET /api/conversations/harness1']; r.data.runtime = { state: 'running', is_processing: true, turn_id: 'turn_Z' };
@@ -7731,7 +8077,7 @@ async function pageTarget() {
           date: c ? (c.querySelector('.aiondx-clog-date') || {}).textContent : '', hidAgents: getComputedStyle(document.getElementById('aionui-agents')).display }; })()`);
       check(sc, 'Settings > About > Changelog: the group renamed About, Changelog after About and marked, every release newest first with all its items, each asking for its picture',
         cl.group === 'About' && cl.next && cl.on && cl.page && JSON.stringify(cl.rels) === JSON.stringify(cl.want) && cl.items === cl.wantItems && cl.items >= 30 &&
-        cl.firstName === 'Safer copies of your skills' && /^\.\/aiondx-changelog\/v0-28-23-safer-copies-of-your-skills-(light|dark)\.png$/.test(cl.pic) && /^(January|February|March|April|May|June|July|August|September|October|November|December) \d+(st|nd|rd|th), 20\d\d$/.test(cl.date), JSON.stringify(cl));
+        cl.firstName === 'Office previews ask first' && /^\.\/aiondx-changelog\/v0-28-25-office-previews-ask-first-(light|dark)\.png$/.test(cl.pic) && /^(January|February|March|April|May|June|July|August|September|October|November|December) \d+(st|nd|rd|th), 20\d\d$/.test(cl.date), JSON.stringify(cl));
       await shot('changelog-light');
       await clogShot("0.28.4", "The Changelog", '[data-testid="aiondx-setnav-changelog"]');
       await page('agents');
@@ -8912,6 +9258,11 @@ async function pageTarget() {
       check(sc, 'one set to repeat goes off and stays for the next window', (await sends()) === 1 && JSON.stringify(await rulesNow()) === JSON.stringify(rep), JSON.stringify([await sends(), await rulesNow()]));
       await js(`(() => { const S = window.__stub.store; ['aiondx.usage.acct.k1', 'aiondx.usage.conv.harness1', 'aiondx.usagealert.conv.harness1', 'aiondx.usagefired.conv.harness1'].forEach((k) => delete S[k]); return 0; })()`);
     } catch (e) { broke('alerts', e); }
+    // ---- patch 0022: refusing mail that waits, on the team page (its checks live with the patch) ----
+    try {
+      const sc = 'federation-refuse';
+      await require(path.join(__dirname, '..', '..', 'patches', '0022-federation-ui', 'click-fed-refuse.js'))({ sc, js, send, load, sleep, humanClick, shot, check });
+    } catch (e) { broke('federation-refuse', e); }
     // ---- patch 0022: Settings > Federation and People (its checks live with the patch) ----
     try {
       const sc = 'federation';

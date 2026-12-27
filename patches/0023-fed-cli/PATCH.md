@@ -43,6 +43,7 @@ The rules it keeps:
   `/api/federation/admin/*`.
 - **Pending approvals.** A send answered `awaiting_approval` prints "Waiting for the user's approval (#askFirstId):
   message ... goes nowhere until the user approves it in AionDX. Do not send it again." The helper never calls the ask-first route.
+  `aiondx fed handoff status` shows `awaiting_approval` and the card's id for a handoff that waits the same way.
 - **Replies.** The core resolves the original sender in this chat's inbox. The CLI makes one send request and rejects `reply --to`.
 - **Send results.** For both send and reply, the CLI requires a boolean `success: true` and a `data` object.
   It rejects duplicate fields before deserialization. The receipt must have a canonical message ULID and the state `queued` or

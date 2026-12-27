@@ -3,62 +3,65 @@
  * test-account-switch.js - the account router's per-chat choice and transcript carry-over, run
  * from a scratch copy so the installed router is never touched.
  *
- * Copies claude-account-router.js from this folder and the live router config into a temp folder
- * and runs it with `--version` (claude prints its version and exits; no API call, no usage).
- * Uses the real AionUi database read-only, and sets and then removes settings-store keys
- * (aiondx.account.conv.<chat>, aiondx.agent.conv.<chat>) for a chat that is not a Claude chat, so no
- * real launch reads them. The generic half (2026-09-26) runs a second scratch copy whose config has no
- * accounts at all, as on a machine that is not the owner's, with "claude" pinned to node printing the
- * environment it was given.
+ * Everything is made up in a temp folder: the user's folders, the chats database, the accounts with their config folders, and a claude.exe
+ * that answers with a version. No real Claude Code, account, chat or running AionDX is used; a start that would leave the temp folder is refused.
  *
  *   node patches\0002-claude-model-currency\test-account-switch.js
  *
- * Needs AionUi running and an agent shell's AIONDX_* variables. 120 s deadline.
+ * 120 s deadline.
  */
 'use strict';
+require('../../tools/test-user.js');   // a made-up user: nothing real is found
 const { spawnSync } = require('child_process');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 
 const deadline = setTimeout(() => { console.log('DEADLINE'); process.exit(2); }, 120000);
-const NPM = path.join(process.env.APPDATA, 'npm');
-const scratch = path.join(process.env.TEMP, 'aiondx-router-test-' + Date.now().toString(36));
-fs.mkdirSync(scratch, { recursive: true });
+const { DatabaseSync } = require('node:sqlite');
+const scratch = fs.realpathSync(fs.mkdtempSync(path.join(require('os').tmpdir(), 'aiondx-router-test-')));
+const inScratch = (p) => { if (!path.resolve(p).toLowerCase().startsWith(scratch.toLowerCase() + path.sep)) throw new Error('not a stand-in: ' + p); return p; };
+const profile = path.join(scratch, 'profile'), appdata = path.join(profile, 'AppData', 'Roaming'), DB = path.join(appdata, 'AionDX', 'aionui', 'aiondx-backend.db');
+fs.mkdirSync(path.dirname(DB), { recursive: true });
 fs.copyFileSync(path.join(__dirname, 'claude-account-router.js'), path.join(scratch, 'claude-account-router.js'));
-const cfg = JSON.parse(fs.readFileSync(path.join(NPM, 'claude-account-router.config.json'), 'utf8'));
-// The scratch config gets the plain names the installer adds, whether or not it has run.
-for (const [key, a] of Object.entries(Object.assign({}, cfg.accounts))) {
-  const name = String(a.label || '').toLowerCase().split(/[^a-z]/)[0];
-  if (name && !cfg.accounts[name]) cfg.accounts[name] = Object.assign({}, a);
+// the stand-in Claude Code: a version for every start, and Claude's own answer to a subcommand that gets an option it doesn't know
+const SYS = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32'), CLAUDE = path.join(scratch, 'stand-in', 'claude.exe');
+fs.mkdirSync(path.dirname(CLAUDE));
+fs.writeFileSync(path.join(scratch, 'stand-in.cs'), 'using System; static class P { static int Main(string[] a) { if (Array.IndexOf(a, "plugin") >= 0 && Array.IndexOf(a, "--add-dir") >= 0) { Console.Error.WriteLine("error: unknown option \'--add-dir\'"); return 1; } Console.WriteLine("2.1.400 (Claude Code)"); return 0; } }');
+const csc = spawnSync(path.join(SYS, '..', 'Microsoft.NET', 'Framework64', 'v4.0.30319', 'csc.exe'), ['/nologo', '/target:exe', '/out:' + CLAUDE, path.join(scratch, 'stand-in.cs')], { encoding: 'utf8', windowsHide: true, timeout: 60000 });
+if (csc.status !== 0) { console.log('the stand-in was not built: ' + csc.stdout + csc.stderr); process.exit(2); }
+const ACC_A = 'personal', ACC_B = 'work', accounts = {};
+for (const n of [ACC_A, ACC_B]) {
+  const configDir = path.join(profile, '.claude-' + n), tokenFile = path.join(scratch, n + '.tok');
+  fs.mkdirSync(configDir, { recursive: true }); fs.writeFileSync(tokenFile, 'tok-' + n);
+  accounts[n] = { label: n, configDir, tokenFile };
 }
-cfg.modelCatalog = false;   // these halves launch against real config folders: no catalog refresh from them
+const cfg = { claudeExe: CLAUDE, streamProxy: false, modelCatalog: false, usageMeter: false, database: DB, defaultAccount: ACC_A, accounts };
 fs.writeFileSync(path.join(scratch, 'claude-account-router.config.json'), JSON.stringify(cfg, null, 2));
-// Two accounts of the config to move chats between: its first two plain names.
-const [ACC_A, ACC_B] = Object.keys(cfg.accounts).filter((k) => /^[a-z]+$/.test(k));
-const LOG = path.join(scratch, 'claude-account-router.log');
-// A chat that is not a Claude chat, so no real launch reads the keys the test sets: ROUTER_TEST_CHAT, or the first Antigravity
-// chat in the database (read-only).
-function pickChat() {
-  if (process.env.ROUTER_TEST_CHAT) return process.env.ROUTER_TEST_CHAT;
-  try {
-    const { DatabaseSync } = require('node:sqlite');
-    const db = new DatabaseSync(cfg.database, { readOnly: true });
-    try { const r = db.prepare("SELECT id FROM conversations WHERE json_extract(extra,'$.backend') = 'antigravity' LIMIT 1").get(); return r && r.id; } finally { db.close(); }
-  } catch (e) { return null; }
+const LOG = path.join(scratch, 'claude-account-router.log'), CHAT = 'switchtest1';
+const AGENTS = ['one', 'two'].map((n) => ({ id: 'agent-' + n, env: [{ name: 'CLAUDE_CONFIG_DIR', value: path.join(profile, '.claude-' + n) }, { name: 'HOME', value: path.join(profile, 'home-' + n) }] }));
+const withDb = (fn) => { const d = new DatabaseSync(DB); try { return fn(d); } finally { d.close(); } };
+withDb((d) => {
+  d.exec('CREATE TABLE conversations (id TEXT PRIMARY KEY, extra TEXT, user_id TEXT); CREATE TABLE agent_metadata (agent_id TEXT, env TEXT, env_override TEXT, user_id TEXT, backend TEXT); CREATE TABLE client_preferences (key TEXT, value TEXT, user_id TEXT); CREATE TABLE teams (id TEXT PRIMARY KEY, name TEXT)');
+  d.prepare('INSERT INTO conversations VALUES (?,?,?)').run(CHAT, JSON.stringify({ backend: 'claude', agent_id: 'ownagent' }), 'u1');
+  for (const x of AGENTS) d.prepare('INSERT INTO agent_metadata VALUES (?,?,?,?,?)').run(x.id, JSON.stringify(x.env), null, 'u1', 'claude');
+});
+/** a setting as the window saves it; null takes it out */
+const put = async (body) => withDb((d) => { for (const [k, v] of Object.entries(body)) { d.prepare('DELETE FROM client_preferences WHERE key = ?').run(k); if (v !== null) d.prepare('INSERT INTO client_preferences VALUES (?,?,?)').run(k, JSON.stringify(v), 'u1'); } });
+/** the environment of every start here: Windows' own variables, and the made-up user */
+function envOfTest(more) {
+  const env = {};
+  for (const k of Object.keys(process.env)) if (!/^(path|home|aiondx_.*|aionui_.*|claude.*|anthropic_.*|codex_.*|node_options|appdata|localappdata|userprofile|homepath|homedrive|programfiles.*|programw6432)$/i.test(k)) env[k] = process.env[k];
+  Object.assign(env, { Path: SYS, APPDATA: appdata, LOCALAPPDATA: path.join(profile, 'AppData', 'Local'), USERPROFILE: profile, HOME: profile }, more);
+  for (const k of Object.keys(env)) if (env[k] === null) delete env[k];
+  for (const k of ['APPDATA', 'LOCALAPPDATA', 'USERPROFILE']) inScratch(env[k]);
+  return env;
 }
-const CHAT = pickChat();
-if (!CHAT) { console.log('needs a chat that is not a Claude chat: set ROUTER_TEST_CHAT to one (an Antigravity chat in AionUi will do)'); process.exit(2); }
-const base = (process.env.AIONDX_BASE_URL || '').replace(/\/+$/, '');
-const hdr = { 'Content-Type': 'application/json', 'x-aiondx-runtime-token': process.env.AIONDX_RUNTIME_TOKEN || '',
-  'x-aiondx-user-id': process.env.AIONDX_USER_ID || '', 'x-aiondx-conversation-id': process.env.AIONDX_CONVERSATION_ID || '' };
-const put = (body) => fetch(base + '/api/settings/client', { method: 'PUT', headers: hdr, body: JSON.stringify(body) }).then((r) => r.ok);
 
 let pass = 0, fail = 0;
 const check = (name, ok, detail) => { if (ok) pass++; else fail++; console.log(`${ok ? 'PASS' : 'FAIL'}  ${name}${ok || !detail ? '' : '   [' + detail + ']'}`); };
 function router(args, env, cwd) {
-  const e = Object.assign({}, process.env, env);
-  for (const k of Object.keys(env)) if (env[k] === null) delete e[k];
+  const e = envOfTest(env);
   return spawnSync(process.execPath, [path.join(scratch, 'claude-account-router.js')].concat(args),
     { cwd: cwd || scratch, env: e, encoding: 'utf8', windowsHide: true, timeout: 60000 });
 }
@@ -89,12 +92,12 @@ const lastLog = () => { try { return fs.readFileSync(LOG, 'utf8').trim().split('
 
     await put({ [key]: { account: ACC_A, at: Date.now() } });
     // The session's newest transcript is on the second account; this launch resumes it on the first.
-    const cwd = fs.mkdtempSync(path.join(process.env.TEMP, 'aiondx-router-cwd-'));
+    const cwd = fs.mkdtempSync(path.join(scratch, 'cwd-'));
     cleanups.push(() => fs.rmSync(cwd, { recursive: true, force: true }));
     const id = crypto.randomUUID();
     const slug = fs.realpathSync(cwd).replace(/[^a-zA-Z0-9]/g, '-');
     const work = cfg.accounts[ACC_B].configDir, personal = cfg.accounts[ACC_A].configDir;
-    const src = path.join(work, 'projects', slug);
+    const src = inScratch(path.join(work, 'projects', slug));
     fs.mkdirSync(path.join(src, id, 'subagents'), { recursive: true });
     fs.writeFileSync(path.join(src, id + '.jsonl'), '{"type":"user","test":true}\n');
     fs.writeFileSync(path.join(src, id, 'subagents', 'a.jsonl'), '{}\n');
@@ -117,20 +120,15 @@ const lastLog = () => { try { return fs.readFileSync(LOG, 'utf8').trim().split('
     const generic = path.join(scratch, 'generic');
     fs.mkdirSync(generic, { recursive: true });
     fs.copyFileSync(path.join(__dirname, 'claude-account-router.js'), path.join(generic, 'claude-account-router.js'));
-    fs.writeFileSync(path.join(generic, 'claude-account-router.config.json'), JSON.stringify({ claudeExe: process.execPath, streamProxy: false, modelCatalog: false }));
+    fs.writeFileSync(path.join(generic, 'claude-account-router.config.json'), JSON.stringify({ claudeExe: process.execPath, database: DB, usageMeter: false, streamProxy: false, modelCatalog: false }));
     const envOf = (res) => { try { return JSON.parse(res.stdout.trim().split(/\r?\n/).pop()); } catch { return null; } };
     const probe = ['-e', 'console.log(JSON.stringify({ dir: process.env.CLAUDE_CONFIG_DIR || null, home: process.env.HOME || null, extra: process.env.AIONDX_TEST_EXTRA || null }))'];
     const genericRun = (extraEnv) => spawnSync(process.execPath, [path.join(generic, 'claude-account-router.js')].concat(probe),
-      { cwd: generic, env: Object.assign({}, process.env, { AIONDX_CONVERSATION_ID: CHAT }, extraEnv || {}), encoding: 'utf8', windowsHide: true, timeout: 60000 });
+      { cwd: generic, env: envOfTest(Object.assign({ AIONDX_CONVERSATION_ID: CHAT }, extraEnv || {})), encoding: 'utf8', windowsHide: true, timeout: 60000 });
     await put({ [key]: null });
     const akey = 'aiondx.agent.conv.' + CHAT;
     cleanups.push(() => put({ [akey]: null }));
-    // What the database says each Claude agent's environment is.
-    const { DatabaseSync } = require('node:sqlite');
-    const db = new DatabaseSync([path.join(process.env.APPDATA, 'AionDX', 'aionui', 'aiondx-backend.db'), path.join(process.env.APPDATA, 'AionUi', 'aionui', 'aionui-backend.db')].find((p) => fs.existsSync(p)), { readOnly: true });
-    const envRows = db.prepare("SELECT agent_id, env FROM agent_metadata WHERE backend = 'claude' AND env LIKE '%CLAUDE_CONFIG_DIR%'").all();
-    db.close();
-    const pick = envRows.map((r) => ({ id: r.agent_id, env: JSON.parse(r.env) }));
+    const pick = AGENTS;
     const want = (e, name) => { const x = e.find((v) => v.name === name); return x ? x.value : null; };
     if (pick.length < 2) { check('two Claude agents with their own CLAUDE_CONFIG_DIR exist to test with', false, pick.length); }
     else {
@@ -162,9 +160,9 @@ const lastLog = () => { try { return fs.readFileSync(LOG, 'utf8').trim().split('
       fs.writeFileSync(path.join(cat, 'claude-model-catalog.js'), "require('fs').appendFileSync(" + JSON.stringify(marker) + ", JSON.stringify(process.argv.slice(2)) + '\\n');");
       const dir = path.join(cat, 'acct-config');
       fs.mkdirSync(dir, { recursive: true });
-      const writeCfg = (extra) => fs.writeFileSync(path.join(cat, 'claude-account-router.config.json'), JSON.stringify(Object.assign({ claudeExe: process.execPath, streamProxy: false }, extra || {})));
+      const writeCfg = (extra) => fs.writeFileSync(path.join(cat, 'claude-account-router.config.json'), JSON.stringify(Object.assign({ claudeExe: process.execPath, database: DB, usageMeter: false, streamProxy: false }, extra || {})));
       const run = () => spawnSync(process.execPath, [path.join(cat, 'claude-account-router.js'), '-e', '0'],
-        { cwd: cat, env: Object.assign({}, process.env, { AIONDX_CONVERSATION_ID: CHAT, CLAUDE_CONFIG_DIR: dir }), encoding: 'utf8', windowsHide: true, timeout: 60000 });
+        { cwd: cat, env: envOfTest({ AIONDX_CONVERSATION_ID: CHAT, CLAUDE_CONFIG_DIR: dir }), encoding: 'utf8', windowsHide: true, timeout: 60000 });
       const started = async () => { for (let i = 0; i < 40; i++) { if (fs.existsSync(marker)) { await new Promise((r) => setTimeout(r, 300)); return fs.readFileSync(marker, 'utf8').trim().split('\n').filter(Boolean).length; } await new Promise((r) => setTimeout(r, 150)); } return 0; };
       writeCfg();
       run();
@@ -193,13 +191,13 @@ const lastLog = () => { try { return fs.readFileSync(LOG, 'utf8').trim().split('
       // ANTHROPIC_AUTH_TOKEN, which it passes through, is not set, and an inherited one is removed.
       const tokFile = path.join(cat, 'tok.txt');
       fs.writeFileSync(tokFile, 'tok-test-123');
-      fs.writeFileSync(path.join(cat, 'claude-account-router.config.json'), JSON.stringify({ claudeExe: process.execPath, streamProxy: false, modelCatalog: false, defaultAccount: 'only',
+      fs.writeFileSync(path.join(cat, 'claude-account-router.config.json'), JSON.stringify({ claudeExe: process.execPath, database: DB, usageMeter: false, streamProxy: false, modelCatalog: false, defaultAccount: 'only',
         accounts: { only: { label: 'only', configDir: dir, tokenFile: tokFile } } }));
       await put({ [akey]: null });
       await put({ ['aiondx.account.conv.' + CHAT]: { account: 'only', at: Date.now(), by: 'test' } });
       cleanups.push(() => put({ ['aiondx.account.conv.' + CHAT]: null }));
       const tr = spawnSync(process.execPath, [path.join(cat, 'claude-account-router.js'), '-e', 'console.log(JSON.stringify({ o: process.env.CLAUDE_CODE_OAUTH_TOKEN || null, a: process.env.ANTHROPIC_AUTH_TOKEN || null }))'],
-        { cwd: cat, env: Object.assign({}, process.env, { AIONDX_CONVERSATION_ID: CHAT, ANTHROPIC_AUTH_TOKEN: 'inherited' }), encoding: 'utf8', windowsHide: true, timeout: 60000 });
+        { cwd: cat, env: envOfTest({ AIONDX_CONVERSATION_ID: CHAT, ANTHROPIC_AUTH_TOKEN: 'inherited' }), encoding: 'utf8', windowsHide: true, timeout: 60000 });
       const te = envOf(tr);
       check("the account's token goes in CLAUDE_CODE_OAUTH_TOKEN only; ANTHROPIC_AUTH_TOKEN (visible to tools) is not set", te && te.o === 'tok-test-123' && te.a === null, tr.stdout + tr.stderr);
       // R-106 (2026-11-12): one sign-in per account. A folder holding a full Claude Code sign-in (access token and renewal key) runs the chat
@@ -209,16 +207,16 @@ const lastLog = () => { try { return fs.readFileSync(LOG, 'utf8').trim().split('
       fs.writeFileSync(credFile, JSON.stringify({ claudeAiOauth: { accessToken: 'acc-test', refreshToken: 'ref-test', expiresAt: Date.now() + 3600000, scopes: ['user:inference', 'user:profile'], subscriptionType: 'max' } }));
       cleanups.push(() => { if (hadCred) fs.writeFileSync(credFile, hadCred); else fs.rmSync(credFile, { force: true }); });
       const envRun = () => envOf(spawnSync(process.execPath, [path.join(cat, 'claude-account-router.js'), '-e', 'console.log(JSON.stringify({ o: process.env.CLAUDE_CODE_OAUTH_TOKEN || null, a: process.env.ANTHROPIC_AUTH_TOKEN || null, c: process.env.CLAUDE_CONFIG_DIR || null }))'],
-        { cwd: cat, env: Object.assign({}, process.env, { AIONDX_CONVERSATION_ID: CHAT, ANTHROPIC_AUTH_TOKEN: 'inherited', CLAUDE_CODE_OAUTH_TOKEN: 'inherited2' }), encoding: 'utf8', windowsHide: true, timeout: 60000 }));
+        { cwd: cat, env: envOfTest({ AIONDX_CONVERSATION_ID: CHAT, ANTHROPIC_AUTH_TOKEN: 'inherited', CLAUDE_CODE_OAUTH_TOKEN: 'inherited2' }), encoding: 'utf8', windowsHide: true, timeout: 60000 }));
       const fe = envRun();
       check('an account folder with a full sign-in runs the chat on it: no token in either variable, inherited ones removed, its folder set',
         fe && fe.o === null && fe.a === null && fe.c === dir, JSON.stringify(fe));
-      fs.writeFileSync(path.join(cat, 'claude-account-router.config.json'), JSON.stringify({ claudeExe: process.execPath, streamProxy: false, modelCatalog: false, defaultAccount: 'only',
+      fs.writeFileSync(path.join(cat, 'claude-account-router.config.json'), JSON.stringify({ claudeExe: process.execPath, database: DB, usageMeter: false, streamProxy: false, modelCatalog: false, defaultAccount: 'only',
         accounts: { only: { label: 'only', configDir: dir, tokenFile: tokFile, signIn: 'token' } } }));
       const ke = envRun();
       check('"signIn": "token" keeps the account on its token', ke && ke.o === 'tok-test-123' && ke.a === null, JSON.stringify(ke));
       fs.writeFileSync(credFile, JSON.stringify({ claudeAiOauth: { accessToken: 'acc-test', refreshToken: '', expiresAt: 0 } }));
-      fs.writeFileSync(path.join(cat, 'claude-account-router.config.json'), JSON.stringify({ claudeExe: process.execPath, streamProxy: false, modelCatalog: false, defaultAccount: 'only',
+      fs.writeFileSync(path.join(cat, 'claude-account-router.config.json'), JSON.stringify({ claudeExe: process.execPath, database: DB, usageMeter: false, streamProxy: false, modelCatalog: false, defaultAccount: 'only',
         accounts: { only: { label: 'only', configDir: dir, tokenFile: tokFile } } }));
       const oe = envRun();
       check('a sign-in with no renewal key (the old kind) is not used: the token is', oe && oe.o === 'tok-test-123', JSON.stringify(oe));

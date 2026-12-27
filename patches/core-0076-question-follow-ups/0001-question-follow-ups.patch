@@ -1,0 +1,1736 @@
+diff --git a/crates/aionui-ai-agent/src/manager/acp/permission_router.rs b/crates/aionui-ai-agent/src/manager/acp/permission_router.rs
+index f4e2373d683156db2f0a600771a44731d3826dc1..dabe375cf50eee2ea5e79efd0cbf686c652209bc 100644
+--- a/crates/aionui-ai-agent/src/manager/acp/permission_router.rs
++++ b/crates/aionui-ai-agent/src/manager/acp/permission_router.rs
+@@ -28,9 +28,9 @@ struct PendingPermission {
+ /// AionDX core-0062: how our own option values begin.
+ const OURS: &str = "aiondx-answer:";
+ 
+-/// AionDX core-0062: a yes counts only for the question on its own card, also when a call id is used again. So from the second question on,
+-/// what allows something has a value that no earlier card had. An agent's id that looks like one of ours is replaced as well. A refusal
+-/// keeps its id: it's a no to any of them.
++/// AionDX core-0062: a yes counts only for the question on its own card, also when a call id is used again. So what allows something has a
++/// value that no earlier card had, unless this is number 1. An agent's id that looks like one of ours is always replaced. A refusal keeps
++/// its id: it's a no to any of them.
+ fn name_the_answers(asked: &mut AcpPermissionEventData, question: u32) -> HashMap<String, String> {
+     let mut own_ids = HashMap::new();
+     let AcpPermissionEventData::Request(asked) = asked else {
+@@ -482,9 +482,11 @@ mod tests {
+         assert_eq!(confirmations[0].id, "tool-1");
+         assert_eq!(confirmations[0].call_id, "tool-1");
+         assert_eq!(confirmations[0].command_type.as_deref(), Some("edit"));
++        let allow = confirmations[0].options[0].value.as_str().unwrap().to_owned();
++        assert!(allow.starts_with(OURS), "a value of this card alone: {allow}");
+ 
+         router
+-            .confirm("tool-1", "allow_once".to_owned(), "conv-1")
++            .confirm("tool-1", allow.clone(), "conv-1")
+             .expect("confirm should resolve routed request");
+ 
+         assert!(router.get_confirmations().is_empty());
+@@ -587,7 +589,16 @@ mod tests {
+             heard.push(response_rx);
+             cards.push(shown);
+         }
+-        assert_eq!(cards[0][0], "yes@2", "the first question has the agent's own ids");
++        for (nth, card) in cards.iter().enumerate() {
++            let others = cards.iter().enumerate().filter(|(other, _)| *other != nth);
++            let of_others: Vec<_> = others.flat_map(|(_, card)| &card[..2]).collect();
++            assert!(
++                card[..2]
++                    .iter()
++                    .all(|yes| yes.starts_with(OURS) && !of_others.contains(&yes)),
++                "{card:?}"
++            );
++        }
+         for old in cards[..2].iter().flat_map(|card| &card[..2]) {
+             let refused = router.confirm("tool-1", old.clone(), "conv-1");
+             assert!(matches!(refused, Err(AgentError::Conflict(_))), "{old}");
+diff --git a/crates/aionui-ai-agent/src/session_agent.rs b/crates/aionui-ai-agent/src/session_agent.rs
+index bac091271dc9ef4a6ba7a6d8258659645f5daf79..37e20ebbf50473eceeb78b49772f042b18065da2 100644
+--- a/crates/aionui-ai-agent/src/session_agent.rs
++++ b/crates/aionui-ai-agent/src/session_agent.rs
+@@ -926,6 +926,14 @@ impl SessionAgentTask {
+                 })
+                 .collect::<Vec<_>>()
+         });
++        // AionDX: a question that is open no more takes no answer, and whoever gives one hears so. Closing its card is still fine.
++        let is_open = || {
++            let open = self.backend.pending_permission_requests();
++            open.iter().any(|open| open.request_id == request_id)
++        };
++        if answers.is_some() && self.backend.lists_every_question() && !is_open() {
++            return Err(AgentError::conflict(aionui_session::BackendError::ApprovalOutOfDate.to_string()));
++        }
+         let backend = self.backend.clone();
+         let request_id = request_id.to_string();
+         let conv_id = self.conversation_id.clone();
+@@ -1014,7 +1022,9 @@ impl SessionAgentTask {
+             _ => return Err(refused()),
+         };
+         let offers = |open: &aionui_session::PendingPermissionView| open.yes.has(&decision) && open.version == seen;
+-        if decision != PermissionDecision::Denied && open.is_some_and(|open| !offers(open)) {
++        // AionDX: a question that ended with its process is open no more, and whoever says yes to it hears so.
++        let counts = open.map_or(!self.backend.lists_every_question(), offers);
++        if decision != PermissionDecision::Denied && !counts {
+             return Err(refused());
+         }
+         let deny_message = deny_message.filter(|_| decision == PermissionDecision::Denied);
+@@ -10289,6 +10299,35 @@ mod pump_tests {
+         fn pending_permission_requests(&self) -> Vec<aionui_session::PendingPermissionView> {
+             vec![self.0.clone()]
+         }
++        fn lists_every_question(&self) -> bool {
++            true
++        }
++    }
++
++    /// AionDX: whoever answers a question that is over hears so, and its card can still be closed.
++    #[tokio::test]
++    async fn an_answer_to_a_question_that_is_over_is_refused() {
++        let backend: Arc<dyn SessionBackend> = Arc::new(PendingPermBackend(aionui_session::PendingPermissionView {
++            request_id: "open".into(),
++            warning: None,
++            tool_name: "AskUserQuestion".into(),
++            questions: Some(serde_json::json!([{ "question": "Which?", "options": [{ "label": "A" }] }])),
++            input: None,
++            version: 1,
++            yes: Default::default(),
++        }));
++        let (chat, user, folder) = ("conv-1".into(), "user-1".into(), "/w".into());
++        let task = SessionAgentTask::new(AgentType::Acp, chat, user, folder, backend, None);
++        let answers = || {
++            Some(vec![aionui_api_types::AskQuestionAnswer {
++                question: "Which?".into(),
++                labels: vec!["A".into()],
++            }])
++        };
++        let refused = task.answer_ask("over", answers()).unwrap_err();
++        assert!(matches!(refused, AgentError::Conflict(_)), "{refused:?}");
++        task.answer_ask("over", None).unwrap();
++        task.answer_ask("open", answers()).unwrap();
+     }
+ 
+     // get_confirmations must recover a pending AskUserQuestion as a question card
+@@ -10449,6 +10488,27 @@ mod pump_tests {
+         }
+     }
+ 
++    /// AionDX: a yes to a question that is open no more is refused, a no is passed on.
++    #[tokio::test]
++    async fn a_yes_to_a_question_that_ended_is_refused() {
++        let backend: Arc<dyn SessionBackend> = Arc::new(PendingPermBackend(aionui_session::PendingPermissionView {
++            request_id: "open".into(),
++            tool_name: "Bash".into(),
++            questions: None,
++            input: None,
++            warning: None,
++            version: 1,
++            yes: Default::default(),
++        }));
++        let task = SessionAgentTask::new(AgentType::Acp, "c".into(), "u".into(), "/w".into(), backend, None);
++        for yes in ["allow", "allow_always"] {
++            let ended = task.confirm("m", "ended", serde_json::json!(yes), false);
++            assert!(matches!(ended, Err(AgentError::Conflict(_))), "{yes}");
++        }
++        task.confirm("m", "open", serde_json::json!("allow"), false).unwrap();
++        task.confirm("m", "ended", serde_json::json!("reject"), false).unwrap();
++    }
++
+     /// "allow" isn't on a question's card, so it isn't an answer to it.
+     #[tokio::test]
+     async fn a_question_card_takes_only_its_own_labels() {
+diff --git a/crates/aionui-conversation/tests/codex_approval_content.rs b/crates/aionui-conversation/tests/codex_approval_content.rs
+index 1389ca6f1a9b739ab857d570caa779df0dc784b3..b7372f62ea2f89e01debb0f14c1035957e443934 100644
+--- a/crates/aionui-conversation/tests/codex_approval_content.rs
++++ b/crates/aionui-conversation/tests/codex_approval_content.rs
+@@ -263,18 +263,38 @@ async fn a_question_under_a_used_number_has_its_own_answers() {
+         }
+     };
+     let (first, old) = process("conv-again", "ls").await;
+-    assert_eq!(options(&old, "option_id"), ["allow", "allow_always", "reject"]);
++    let number = |card: &Value| -> u32 {
++        let shown = options(card, "option_id");
++        let number = shown[0].strip_prefix("allow@").expect("a numbered yes").to_owned();
++        assert_eq!(
++            shown,
++            [
++                format!("allow@{number}"),
++                format!("allow_always@{number}"),
++                "reject".to_owned()
++            ]
++        );
++        number.parse().unwrap()
++    };
++    let used = number(&old);
+     drop(first);
+     let (task, new) = process("conv-again", "rm -rf .").await;
+     assert_eq!(new["tool_call"]["tool_call_id"], old["tool_call"]["tool_call_id"]);
+-    assert_eq!(options(&new, "option_id"), ["allow@2", "allow_always@2", "reject"]);
++    assert_eq!(number(&new), used + 1);
+     let listed = serde_json::to_value(task.get_confirmations()).unwrap();
+     assert_eq!(options(&listed[0], "value"), options(&new, "option_id"));
+-    for yes in ["allow", "allow_always"] {
++    let old_yes = [
++        format!("allow@{used}"),
++        format!("allow_always@{used}"),
++        "allow".into(),
++        "allow_always".into(),
++    ];
++    for yes in old_yes {
+         let refused = task.confirm("m", "0", json!(yes), false);
+         assert!(matches!(refused, Err(AgentError::Conflict(_))), "{yes}: {refused:?}");
+     }
+-    task.confirm("m", "0", json!("allow@2"), false).unwrap();
++    task.confirm("m", "0", json!(format!("allow@{}", used + 1)), false)
++        .unwrap();
+     let (_other, card) = process("conv-other", "ls").await;
+-    assert_eq!(options(&card, "option_id"), ["allow", "allow_always", "reject"]);
++    assert_eq!(number(&card), used, "another chat counts for itself");
+ }
+diff --git a/crates/aionui-mobile/src/approvals.rs b/crates/aionui-mobile/src/approvals.rs
+index dd3f860f935cbb994f121f1bb96aef73a1481aae..630a608d560eaf0da29be59b4f17a4d94d34e5c7 100644
+--- a/crates/aionui-mobile/src/approvals.rs
++++ b/crates/aionui-mobile/src/approvals.rs
+@@ -159,7 +159,7 @@ impl TrackedApproval {
+     /// Which version of the call this is, as the values of its options say. 0 for a call that didn't change.
+     fn change_number(&self) -> u64 {
+         let number = |value: &str| match self.origin.backend {
+-            BackendKind::CodexSession => numbered(value).map(|(_, number)| number),
++            BackendKind::ClaudeSession | BackendKind::CodexSession => numbered(value).map(|(_, number)| number),
+             BackendKind::Acp => question_number(value),
+             _ => None,
+         };
+@@ -315,8 +315,8 @@ fn covers_label(option: &Value) -> Option<&'static str> {
+     })
+ }
+ 
+-/// Codex can change a call while its question is open. The core then asks again for the same call, and its Allow options carry the number of
+-/// the change: `allow@2`. Returns the option without it, and the number.
++/// An agent can use a call's id again, and Codex can change a call while its question is open. The Allow options carry the number of the question under
++/// that id: `allow@2`. Number 1 has the plain values. Returns the option without it, and the number.
+ fn numbered(value: &str) -> Option<(&str, u64)> {
+     let (base, number) = value.split_once('@')?;
+     let is_number = !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit());
+@@ -324,9 +324,8 @@ fn numbered(value: &str) -> Option<(&str, u64)> {
+     matches!(base, "allow" | "allow_always").then_some((base, number))
+ }
+ 
+-/// When an ACP agent asks again about the same call, the core gives the allowing options values of its own, with the number of the question
+-/// and of the option: `aiondx-answer:2:0`. Any option whose own id looks like that gets one too, from the first question on. Returns the
+-/// question's number.
++/// The core gives an ACP agent's allowing options values of its own, with the number of the question under this call's id and of the option:
++/// `aiondx-answer:2:0`. Only number 1 keeps the agent's own ids, except one that looks like that. Returns the question's number.
+ fn question_number(value: &str) -> Option<u64> {
+     let (question, option) = value.strip_prefix("aiondx-answer:")?.split_once(':')?;
+     let is_number = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
+@@ -340,7 +339,7 @@ fn question_number(value: &str) -> Option<u64> {
+ fn kind_from_value(backend: BackendKind, value: &Value) -> OptionKind {
+     let value = value.as_str();
+     let without_number = value
+-        .filter(|_| backend == BackendKind::CodexSession)
++        .filter(|_| matches!(backend, BackendKind::ClaudeSession | BackendKind::CodexSession))
+         .and_then(numbered);
+     match without_number.map(|(base, _)| base).or(value) {
+         Some("allow" | "proceed_once") => OptionKind::AllowOnce,
+@@ -2114,6 +2113,29 @@ mod tests {
+         d
+     }
+ 
++    /// Claude's questions carry numbers of the core's as well, and the phone gives back the one it was shown.
++    #[test]
++    fn a_question_of_claudes_goes_back_with_its_number() {
++        let t = ApprovalTracker::new();
++        let send = |d: Value| t.on_frame(frame(BackendKind::ClaudeSession, "acp_permission", d, 100));
++        let first = send(codex_change(1_790_000_001, None)).0.unwrap().approval_id;
++        let (second, replaced) = send(codex_change(1_790_000_002, None));
++        assert_eq!(replaced, Some(first));
++        let second = t.get(&second.unwrap().approval_id).unwrap();
++        for (option, kind) in [
++            ("allow@1790000002", OptionKind::AllowOnce),
++            ("allow_always@1790000002", OptionKind::AllowAlways),
++        ] {
++            assert_eq!(data_of(&map_answer(&second, opt(option)).unwrap()).0, &json!(option));
++            assert_eq!(kind_from_value(BackendKind::ClaudeSession, &json!(option)), kind);
++        }
++        assert_eq!(
++            data_of(&map_answer(&second, opt("reject")).unwrap()).0,
++            &json!("reject")
++        );
++        assert!(map_answer(&second, opt("allow@1790000001")).is_err());
++    }
++
+     #[test]
+     fn a_file_change_that_codex_replaces_is_a_new_question_with_its_own_allow() {
+         let t = ApprovalTracker::new();
+@@ -2307,25 +2329,24 @@ mod tests {
+     }
+ 
+     #[test]
+-    fn only_codex_s_numbered_allows_are_read_as_such() {
++    fn only_claude_s_and_codex_s_numbered_allows_are_read_as_such() {
+         let kind = |backend, value: &str| kind_from_value(backend, &json!(value));
+-        assert_eq!(kind(BackendKind::CodexSession, "allow@12"), OptionKind::AllowOnce);
+-        assert_eq!(
+-            kind(BackendKind::CodexSession, "allow_always@2"),
+-            OptionKind::AllowAlways
+-        );
+-        for other in [
+-            "allow@",
+-            "allow@x",
+-            "allow@+2",
+-            "allow@2@3",
+-            "reject@2",
+-            "yes@2",
+-            "allow@99999999999999999999",
+-        ] {
+-            assert_eq!(kind(BackendKind::CodexSession, other), OptionKind::Other, "{other}");
++        for backend in [BackendKind::ClaudeSession, BackendKind::CodexSession] {
++            assert_eq!(kind(backend, "allow@12"), OptionKind::AllowOnce);
++            assert_eq!(kind(backend, "allow_always@2"), OptionKind::AllowAlways);
++            for other in [
++                "allow@",
++                "allow@x",
++                "allow@+2",
++                "allow@2@3",
++                "reject@2",
++                "yes@2",
++                "allow@99999999999999999999",
++            ] {
++                assert_eq!(kind(backend, other), OptionKind::Other, "{other}");
++            }
+         }
+-        for backend in [BackendKind::ClaudeSession, BackendKind::Acp, BackendKind::Aionrs] {
++        for backend in [BackendKind::Acp, BackendKind::Aionrs] {
+             assert_eq!(kind(backend, "allow@2"), OptionKind::Other);
+         }
+     }
+diff --git a/crates/aionui-session/src/backend/antigravity/conn.rs b/crates/aionui-session/src/backend/antigravity/conn.rs
+index ae724f728f3b8e770eac9bb9d9359926f6178e87..bebee52c73a402088f8ce962ee680a5b6537d32b 100644
+--- a/crates/aionui-session/src/backend/antigravity/conn.rs
++++ b/crates/aionui-session/src/backend/antigravity/conn.rs
+@@ -34,6 +34,7 @@ use super::translate::Translator;
+ use super::unasked::{self, HOOK_TURN_ENV, HookCalls, LastStep, Then, ToolSteps, Unasked};
+ use super::wire::{AgyEvent, parse_line};
+ use crate::backend::cli_version::session_drift_notice;
++use crate::backend::question_numbers::QuestionNumbers;
+ use crate::backend::types::{
+     Admission, BackendError, CancelTarget, Command, CommandReceipt, ContentBlock, PendingPermissionView,
+     PermissionDecision, SessionEnvelope, SessionSpec,
+@@ -278,6 +279,7 @@ impl BackendConnection for AntigravityConnection {
+         let slash_commands = skill_commands_from_dirs(&config.init.skill_dirs);
+ 
+         let (event_tx, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
++        let questions = QuestionNumbers::of_chat(&session_id);
+         let backend = Arc::new(AntigravitySessionBackend {
+             session_id,
+             slash_commands,
+@@ -289,8 +291,8 @@ impl BackendConnection for AntigravityConnection {
+             turn_gen: AtomicU64::new(0),
+             anchor: Arc::new(Mutex::new(anchor)),
+             current: Arc::new(Mutex::new(None)),
+-            pending: Arc::new(Mutex::new(HashMap::new())),
+-            permission_seq: AtomicU64::new(0),
++            pending: Arc::default(),
++            questions,
+             weak_self: std::sync::OnceLock::new(),
+             in_flight: Arc::new(AtomicBool::new(false)),
+             terminated: AtomicBool::new(false),
+@@ -346,9 +348,10 @@ pub struct AntigravitySessionBackend {
+     /// until the user answers in the UI. Everything that ends a turn must drain
+     /// this as `Denied` — a hook left waiting blocks agy until its
+     /// `--print-timeout`, which looks like a hang with no explanation.
+-    pending: Arc<Mutex<HashMap<String, PendingPermission>>>,
++    pending: Arc<std::sync::Mutex<HashMap<String, PendingPermission>>>,
+     /// Monotonic counter behind each permission's `request_id`.
+-    permission_seq: AtomicU64,
++    /// AionDX: the number in a question's id. It counts on for the chat, so an answer to an earlier card is none to a new question.
++    questions: QuestionNumbers,
+     /// True while a turn's process is alive. agy has no way to accept input
+     /// mid-turn, so a Send arriving now has to wait for the next process.
+     in_flight: Arc<AtomicBool>,
+@@ -394,6 +397,8 @@ pub struct AntigravitySessionBackend {
+ type QueuedText = (Vec<ContentBlock>, Option<SendPermit>);
+ 
+ struct PendingPermission {
++    /// AionDX: the turn whose agy asked.
++    turn_gen: u64,
+     tool_name: String,
+     input: ToolInput,
+     answer: oneshot::Sender<PermissionDecision>,
+@@ -584,6 +589,10 @@ impl AntigravitySessionBackend {
+         });
+     }
+ 
++    fn open(&self) -> std::sync::MutexGuard<'_, HashMap<String, PendingPermission>> {
++        self.pending.lock().unwrap_or_else(|e| e.into_inner())
++    }
++
+     /// Answer every parked permission with `Denied`.
+     ///
+     /// Called whenever the turn stops being able to consume an answer (turn
+@@ -591,8 +600,13 @@ impl AntigravitySessionBackend {
+     /// holding one of agy's tool calls open; abandoning it would block agy
+     /// until `--print-timeout` (5m by default) with nothing to explain the
+     /// stall. Denying is also the safe reading of "the user never answered".
+-    async fn deny_all_pending(&self) {
+-        let drained: Vec<_> = self.pending.lock().await.drain().collect();
++    fn deny_all_pending(&self) {
++        self.deny_pending(|_| true);
++    }
++
++    /// AionDX: the questions of one turn. A question can have come from the next one already.
++    fn deny_pending(&self, of: impl Fn(&PendingPermission) -> bool) {
++        let drained: Vec<_> = self.open().extract_if(|_, entry| of(entry)).collect();
+         for (request_id, entry) in drained {
+             let _ = entry.answer.send(PermissionDecision::Denied);
+             self.emit(
+@@ -856,7 +870,7 @@ impl AntigravitySessionBackend {
+             let _ = proc.kill(std::time::Duration::from_secs(2)).await;
+         }
+         // The process that would have consumed these answers is gone.
+-        self.deny_all_pending().await;
++        self.deny_all_pending();
+     }
+ 
+     /// Drain the process's stdout, translating each NDJSON line, and close the
+@@ -954,7 +968,7 @@ impl AntigravitySessionBackend {
+                             tracing::error!(session_id = %session_id, error = %error, "antigravity: agy, which doesn't ask, couldn't be stopped");
+                             (then, still_runs) = (Then::StillRuns, true);
+                         }
+-                        backend.deny_all_pending().await;
++                        backend.deny_all_pending();
+                         let known = Unasked { tool, then };
+                         unasked::remember(&session_id, known.clone());
+                         unasked = Some(known);
+@@ -978,6 +992,10 @@ impl AntigravitySessionBackend {
+             }
+ 
+             *last_step.lock().unwrap_or_else(|e| e.into_inner()) = steps.last();
++            // AionDX: this agy is gone, and nobody waits for the answers to its questions
++            if let Some(backend) = backend.as_ref().and_then(|w| w.upgrade()) {
++                backend.deny_pending(|question| question.turn_gen <= turn_gen);
++            }
+             if let Some(unasked) = unasked {
+                 saw_terminal = true;
+                 let reason = BackendError::PermissionHookMissing(PermissionHookError::NotAsked(unasked));
+@@ -1087,10 +1105,11 @@ impl SessionBackend for AntigravitySessionBackend {
+             Command::AnswerPermission {
+                 request_id, decision, ..
+             } => {
+-                let entry = self.pending.lock().await.remove(&request_id);
++                let entry = self.open().remove(&request_id);
+                 match entry {
+                     Some(p) => {
+-                        let _ = p.answer.send(decision);
++                        let yes = decision != PermissionDecision::Denied;
++                        let unheard = p.answer.send(decision).is_err();
+                         self.emit(
+                             self.turn_gen.load(Ordering::SeqCst),
+                             SessionEvent::PermissionResolved {
+@@ -1098,9 +1117,14 @@ impl SessionBackend for AntigravitySessionBackend {
+                                 kind: PermissionKind::Tool,
+                             },
+                         );
++                        if yes && unheard {
++                            return Err(BackendError::ApprovalOutOfDate);
++                        }
+                     }
++                    // AionDX: nobody waits for this yes any more, and whoever gave it has to hear so
++                    None if decision != PermissionDecision::Denied => return Err(BackendError::ApprovalOutOfDate),
+                     // Already resolved (double click, or the turn ended and
+-                    // drained it). Accept it so the caller does not surface an
++                    // drained it). Accept a no, so the caller does not surface an
+                     // error for a harmless race.
+                     None => tracing::debug!(request_id = %request_id, "antigravity: permission already resolved"),
+                 }
+@@ -1231,11 +1255,10 @@ impl SessionBackend for AntigravitySessionBackend {
+         // Lets the REST `/confirmations` recovery path rebuild permission cards
+         // after a page reload; without it a card raised before the client
+         // subscribed is lost and the hook waits until agy's timeout.
+-        let Ok(pending) = self.pending.try_lock() else {
+-            return Vec::new();
+-        };
+-        pending
++        self.open()
+             .iter()
++            // AionDX: agy hung up on this one, so nobody waits for its answer any more
++            .filter(|(_, entry)| !entry.answer.is_closed())
+             .map(|(request_id, entry)| PendingPermissionView {
+                 request_id: request_id.clone(),
+                 tool_name: entry.tool_name.clone(),
+@@ -1250,6 +1273,10 @@ impl SessionBackend for AntigravitySessionBackend {
+             .collect()
+     }
+ 
++    fn lists_every_question(&self) -> bool {
++        true
++    }
++
+     async fn terminate(&self) {
+         self.terminated.store(true, Ordering::SeqCst);
+         self.queued.lock().await.clear();
+@@ -1272,11 +1299,12 @@ impl SessionBackend for AntigravitySessionBackend {
+             );
+             return PermissionDecision::Approved;
+         }
+-        let request_id = format!("agy-perm-{}", self.permission_seq.fetch_add(1, Ordering::SeqCst) + 1);
++        let request_id = format!("agy-perm-{}", self.questions.next("agy-perm"));
+         let (tx, rx) = oneshot::channel();
+-        self.pending.lock().await.insert(
++        self.open().insert(
+             request_id.clone(),
+             PendingPermission {
++                turn_gen: self.turn_gen.load(Ordering::SeqCst),
+                 tool_name: tool_name.clone(),
+                 input: ToolInput(input.clone()),
+                 answer: tx,
+@@ -1313,7 +1341,7 @@ impl SessionBackend for AntigravitySessionBackend {
+                 // Retract the card too. Leaving it up would invite an answer
+                 // that no longer reaches agy, which reads as "my click did
+                 // nothing" — worse than the prompt disappearing.
+-                self.pending.lock().await.remove(&request_id);
++                self.open().remove(&request_id);
+                 self.emit(
+                     self.turn_gen.load(Ordering::SeqCst),
+                     SessionEvent::PermissionResolved {
+@@ -1474,8 +1502,8 @@ mod tests {
+             turn_gen: AtomicU64::new(1),
+             anchor: Arc::new(Mutex::new(None)),
+             current: Arc::new(Mutex::new(None)),
+-            pending: Arc::new(Mutex::new(HashMap::new())),
+-            permission_seq: AtomicU64::new(0),
++            pending: Arc::default(),
++            questions: QuestionNumbers::default(),
+             weak_self: std::sync::OnceLock::new(),
+             in_flight: Arc::new(AtomicBool::new(false)),
+             terminated: AtomicBool::new(false),
+@@ -1564,7 +1592,7 @@ mod tests {
+         let b = backend_for_permissions().await;
+         let _ = b.request_external_permission("run_command".into(), json!({})).await;
+         assert!(
+-            b.pending.lock().await.is_empty(),
++            b.open().is_empty(),
+             "the pending entry must be dropped when the deadline passes"
+         );
+         assert!(
+@@ -1622,8 +1650,8 @@ mod tests {
+             turn_gen: AtomicU64::new(0),
+             anchor: Arc::new(Mutex::new(None)),
+             current: Arc::new(Mutex::new(None)),
+-            pending: Arc::new(Mutex::new(HashMap::new())),
+-            permission_seq: AtomicU64::new(0),
++            pending: Arc::default(),
++            questions: QuestionNumbers::default(),
+             weak_self: std::sync::OnceLock::new(),
+             in_flight: Arc::new(AtomicBool::new(false)),
+             terminated: AtomicBool::new(false),
+@@ -1912,8 +1940,8 @@ mod tests {
+             turn_gen: AtomicU64::new(0),
+             anchor: Arc::new(Mutex::new(None)),
+             current: Arc::new(Mutex::new(None)),
+-            pending: Arc::new(Mutex::new(HashMap::new())),
+-            permission_seq: AtomicU64::new(0),
++            pending: Arc::default(),
++            questions: QuestionNumbers::default(),
+             weak_self: std::sync::OnceLock::new(),
+             in_flight: Arc::new(AtomicBool::new(false)),
+             terminated: AtomicBool::new(false),
+@@ -1929,18 +1957,24 @@ mod tests {
+     }
+ 
+     #[tokio::test]
+-    async fn answering_an_unknown_request_is_not_an_error() {
++    async fn a_no_to_an_unknown_request_is_not_an_error_and_a_yes_is() {
+         // Double-click, or an answer racing the turn's own drain.
+         let b = backend_for_permissions().await;
+-        b.dispatch(Command::AnswerPermission {
++        let answer = |decision| Command::AnswerPermission {
+             request_id: "agy-perm-does-not-exist".into(),
+-            decision: PermissionDecision::Approved,
++            decision,
+             selected: None,
+             answers: Vec::new(),
+             deny_message: None,
+-        })
+-        .await
+-        .expect("a resolved-twice answer must not surface an error");
++        };
++        b.dispatch(answer(PermissionDecision::Denied))
++            .await
++            .expect("agy got a no anyway");
++        for yes in [PermissionDecision::Approved, PermissionDecision::AllowAlways] {
++            // AionDX: whoever says yes has to hear that it came too late
++            let refused = b.dispatch(answer(yes)).await;
++            assert!(matches!(refused, Err(BackendError::ApprovalOutOfDate)), "{refused:?}");
++        }
+     }
+ 
+     #[tokio::test]
+@@ -1991,8 +2025,8 @@ mod tests {
+             turn_gen: AtomicU64::new(0),
+             anchor: Arc::new(Mutex::new(None)),
+             current: Arc::new(Mutex::new(None)),
+-            pending: Arc::new(Mutex::new(HashMap::new())),
+-            permission_seq: AtomicU64::new(0),
++            pending: Arc::default(),
++            questions: QuestionNumbers::default(),
+             weak_self: std::sync::OnceLock::new(),
+             in_flight: Arc::new(AtomicBool::new(false)),
+             terminated: AtomicBool::new(false),
+@@ -2136,8 +2170,8 @@ mod tests {
+             turn_gen: AtomicU64::new(0),
+             anchor: Arc::new(Mutex::new(None)),
+             current: Arc::new(Mutex::new(None)),
+-            pending: Arc::new(Mutex::new(HashMap::new())),
+-            permission_seq: AtomicU64::new(0),
++            pending: Arc::default(),
++            questions: QuestionNumbers::default(),
+             weak_self: std::sync::OnceLock::new(),
+             in_flight: Arc::new(AtomicBool::new(false)),
+             terminated: AtomicBool::new(false),
+diff --git a/crates/aionui-session/src/backend/antigravity/conn_gate_test.rs b/crates/aionui-session/src/backend/antigravity/conn_gate_test.rs
+index 923fa721d39db77346746c114ebb3142a4c1cad6..602395d32d04441cad931e234d6c81e66932a8dc 100644
+--- a/crates/aionui-session/src/backend/antigravity/conn_gate_test.rs
++++ b/crates/aionui-session/src/backend/antigravity/conn_gate_test.rs
+@@ -110,7 +110,7 @@ fn chat_named(name: &str, folder: Option<&Path>, mode: &str, body: Option<&str>)
+         anchor: Arc::default(),
+         current: Arc::default(),
+         pending: Arc::default(),
+-        permission_seq: AtomicU64::new(0),
++        questions: QuestionNumbers::default(),
+         weak_self: std::sync::OnceLock::new(),
+         in_flight: Arc::default(),
+         terminated: AtomicBool::new(false),
+@@ -167,7 +167,7 @@ impl Chat {
+         };
+         let card = tokio::time::timeout(Duration::from_secs(10), card).await.unwrap();
+         if card.is_some() {
+-            self.backend.deny_all_pending().await;
++            self.backend.deny_all_pending();
+         }
+         let expected = match card {
+             Some(_) => PermissionDecision::Denied,
+@@ -525,3 +525,149 @@ async fn a_waiting_text_with_leave_is_reported_as_not_handed_over() {
+     assert_eq!((told.0.load(Ordering::SeqCst), told.1.load(Ordering::SeqCst)), (0, 1));
+     assert_eq!(chat.programs.count(), 0);
+ }
++
++/// AionDX: the chat's next session doesn't use an id again that an earlier card had.
++#[tokio::test]
++async fn a_new_session_of_the_chat_asks_under_new_ids() {
++    let folder = tempfile::tempdir().unwrap();
++    let mut seen = Vec::new();
++    for _ in 0..2 {
++        let spec = SessionSpec::Fresh {
++            session_id: "ids-of-one-chat".into(),
++        };
++        let config = SessionConfig {
++            cwd: Some(folder.path().to_string_lossy().into_owned()),
++            mode: Some("default".into()),
++            permission_hook_body: Some(BODY.into()),
++            ..Default::default()
++        };
++        let connection = AntigravityConnection::new(Arc::new(crate::testing::FakeSpawner::new()));
++        let backend = connection.open_session(spec, config).await.unwrap();
++        let asking = Arc::clone(&backend);
++        let call = tokio::spawn(async move {
++            asking
++                .request_external_permission("run_command".into(), json!({}))
++                .await
++        });
++        let card = async {
++            loop {
++                if let Some(card) = backend.pending_permission_requests().pop() {
++                    return card.request_id;
++                }
++                tokio::time::sleep(Duration::from_millis(5)).await;
++            }
++        };
++        let request_id = tokio::time::timeout(Duration::from_secs(10), card).await.unwrap();
++        seen.push(request_id.clone());
++        let no = Command::AnswerPermission {
++            request_id,
++            decision: PermissionDecision::Denied,
++            selected: None,
++            answers: Vec::new(),
++            deny_message: None,
++        };
++        backend.dispatch(no).await.unwrap();
++        assert_eq!(call.await.unwrap(), PermissionDecision::Denied);
++    }
++    assert_ne!(seen[0], seen[1]);
++}
++
++fn answered(request_id: &str, decision: PermissionDecision) -> Command {
++    Command::AnswerPermission {
++        request_id: request_id.into(),
++        decision,
++        selected: None,
++        answers: Vec::new(),
++        deny_message: None,
++    }
++}
++
++impl Chat {
++    /// Asks once. Returns the card's id and what agy will hear.
++    async fn question(&self) -> (String, tokio::task::JoinHandle<PermissionDecision>) {
++        let ids = || {
++            self.backend
++                .pending_permission_requests()
++                .into_iter()
++                .map(|open| open.request_id)
++        };
++        let before: Vec<_> = ids().collect();
++        let backend = self.backend.clone();
++        let call = async move {
++            backend
++                .request_external_permission("run_command".into(), json!({}))
++                .await
++        };
++        let call = tokio::spawn(call);
++        let card = async {
++            loop {
++                if let Some(id) = ids().find(|id| !before.contains(id)) {
++                    return id;
++                }
++                tokio::time::sleep(Duration::from_millis(5)).await;
++            }
++        };
++        (tokio::time::timeout(Duration::from_secs(10), card).await.unwrap(), call)
++    }
++}
++
++/// AionDX: nobody waits for that yes any more, and whoever gave it hears so. A no is what agy got anyway.
++#[tokio::test]
++async fn a_yes_to_a_question_that_is_over_is_refused() {
++    let folder = tempfile::tempdir().unwrap();
++    let chat = chat(Some(folder.path()), "default", Some(BODY));
++    assert!(chat.backend.lists_every_question());
++    let (id, call) = chat.question().await;
++    chat.backend
++        .dispatch(answered(&id, PermissionDecision::Denied))
++        .await
++        .unwrap();
++    assert_eq!(call.await.unwrap(), PermissionDecision::Denied);
++    for yes in [PermissionDecision::Approved, PermissionDecision::AllowAlways] {
++        let refused = chat.backend.dispatch(answered(&id, yes)).await;
++        assert!(matches!(refused, Err(BackendError::ApprovalOutOfDate)), "{refused:?}");
++    }
++    chat.backend
++        .dispatch(answered(&id, PermissionDecision::Denied))
++        .await
++        .unwrap();
++
++    // agy hung up while its card was on the screen
++    let (id, call) = chat.question().await;
++    call.abort();
++    assert!(call.await.unwrap_err().is_cancelled());
++    assert!(
++        chat.backend.pending_permission_requests().is_empty(),
++        "nobody waits for it"
++    );
++    let refused = chat.backend.dispatch(answered(&id, PermissionDecision::Approved)).await;
++    assert!(matches!(refused, Err(BackendError::ApprovalOutOfDate)), "{refused:?}");
++    assert!(chat.backend.pending_permission_requests().is_empty());
++}
++
++/// AionDX: when a turn's agy is gone, its questions are over, and a later turn's aren't.
++#[tokio::test]
++async fn the_end_of_an_agy_ends_the_questions_of_its_turn_alone() {
++    let folder = tempfile::tempdir().unwrap();
++    let chat = chat(Some(folder.path()), "default", Some(BODY));
++    chat.send("runs").await.unwrap();
++    let (_, call) = chat.question().await;
++    let turn = chat.backend.turn_gen.fetch_add(1, Ordering::SeqCst);
++    let (later, waits) = chat.question().await;
++    assert_eq!(turn, 1);
++    let running = chat.backend.current.lock().await.clone().unwrap();
++    running.kill(Duration::from_secs(2)).await.unwrap();
++    let no = tokio::time::timeout(Duration::from_secs(10), call).await;
++    assert_eq!(
++        no.expect("long before agy's deadline").unwrap(),
++        PermissionDecision::Denied
++    );
++    let open = chat.backend.pending_permission_requests();
++    assert_eq!(open.len(), 1);
++    assert_eq!(open[0].request_id, later);
++    chat.backend
++        .dispatch(answered(&later, PermissionDecision::Approved))
++        .await
++        .unwrap();
++    assert_eq!(waits.await.unwrap(), PermissionDecision::Approved);
++}
+diff --git a/crates/aionui-session/src/backend/claude_conn.rs b/crates/aionui-session/src/backend/claude_conn.rs
+index 00ccb261c5d901a5120464157700873adc121a4c..7059b3fee25731bffebe18d847ed9527eb0c5edb 100644
+--- a/crates/aionui-session/src/backend/claude_conn.rs
++++ b/crates/aionui-session/src/backend/claude_conn.rs
+@@ -24,6 +24,8 @@ use tokio::sync::{Mutex, broadcast};
+ use super::claude_hosted::{self, HostedGate};
+ use super::claude_mode::{ConfirmedMode, launch_mode};
+ use super::claude_timers::{ClaudeTimers, PendingTimers};
++use super::codex_approvals::picked_version;
++use super::question_numbers::QuestionNumbers;
+ use super::suspend::{ProcHandle, SuspendController, spawn_idle_timer};
+ use super::types::{
+     Admission, BackendError, CancelTarget, Command, CommandReceipt, PendingPermissionView, SessionEnvelope, SessionSpec,
+@@ -366,6 +368,7 @@ impl BackendConnection for ClaudeConnection {
+         // mode AND the same provider env (#103).
+         let wake = ClaudeWakeRecipe {
+             spawner: self.spawner.clone(),
++            question_numbers: QuestionNumbers::of_chat(&logical_id),
+             claude_session_id: Arc::new(std::sync::Mutex::new(claude_session_id)),
+             cwd: config.cwd.clone(),
+             extra_args: spawn_args,
+@@ -730,6 +733,9 @@ struct PendingPerm {
+     tool_name: String,
+     /// The original tool input (for AskUserQuestion: `{questions:[…]}`).
+     input: serde_json::Value,
++    /// AionDX: the number its card has, so a yes counts only for this question, also if claude uses an id again. A question card has none
++    /// (1): it's answered with its own labels.
++    version: u32,
+ }
+ 
+ /// Everything `ClaudeSessionBackend::wake_handle` needs to re-spawn (`--resume`)
+@@ -742,6 +748,8 @@ struct PendingPerm {
+ /// enabled, so it is never consulted.
+ struct ClaudeWakeRecipe {
+     spawner: Arc<dyn Spawner>,
++    /// AionDX: the chat's own, so its next process counts on from this one.
++    question_numbers: QuestionNumbers,
+     /// SHARED MUTABLE resume anchor. Open seeds it (Fresh/Resume: the id we
+     /// spawned with; Fork: the PARENT id), and `sniff_init` overwrites it with
+     /// whatever sid claude actually reports — claude can rotate the on-disk id
+@@ -808,6 +816,8 @@ struct ClaudeReaderState {
+     turn_gen: Arc<std::sync::atomic::AtomicU64>,
+     event_tx: broadcast::Sender<SessionEnvelope>,
+     pending_perms: Arc<std::sync::Mutex<std::collections::HashMap<String, PendingPerm>>>,
++    /// AionDX: see `PendingPerm::version`.
++    question_numbers: QuestionNumbers,
+     discovered_model: Arc<std::sync::Mutex<Option<String>>>,
+     /// #98/#101: shared catalog the reader fills from the initialize control_response.
+     discovered_caps: Arc<std::sync::Mutex<DiscoveredCaps>>,
+@@ -884,6 +894,7 @@ fn start_claude_reader(
+             state.turn_gen,
+             state.event_tx,
+             state.pending_perms,
++            state.question_numbers,
+             state.discovered_model,
+             state.discovered_caps,
+             state.want_init_model,
+@@ -925,6 +936,7 @@ impl ClaudeSessionBackend {
+         let io: Arc<dyn AgentIo> = Arc::from(io);
+         let turn_gen = Arc::new(std::sync::atomic::AtomicU64::new(0));
+         let pending_perms = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
++        let question_numbers = wake.question_numbers.clone();
+         let discovered_model = Arc::new(std::sync::Mutex::new(None));
+         let discovered_caps = Arc::new(std::sync::Mutex::new(DiscoveredCaps::default()));
+         let turn_in_flight = Arc::new(std::sync::atomic::AtomicBool::new(false));
+@@ -995,6 +1007,7 @@ impl ClaudeSessionBackend {
+             turn_gen: turn_gen.clone(),
+             event_tx: event_tx.clone(),
+             pending_perms: pending_perms.clone(),
++            question_numbers,
+             discovered_model: discovered_model.clone(),
+             discovered_caps: discovered_caps.clone(),
+             want_init_model,
+@@ -1143,19 +1156,24 @@ impl ClaudeSessionBackend {
+         answers: &[super::types::QuestionAnswer],
+         deny_message: Option<&str>,
+     ) -> Result<CommandReceipt, BackendError> {
++        use super::types::PermissionDecision::{AllowAlways, Approved};
+         use std::sync::atomic::Ordering;
+-        let pending = self
+-            .pending_perms
+-            .lock()
+-            .unwrap_or_else(|e| e.into_inner())
+-            .remove(request_id);
++        let allowed = matches!(decision, Approved | AllowAlways);
++        let pending = {
++            let mut waiting = self.pending_perms.lock().unwrap_or_else(|e| e.into_inner());
++            // AionDX: a yes is for the question on its own card, and the one that is open now stays. A question card has labels instead.
++            let seen = selected.map_or(1, |picked| picked_version(picked).1);
++            let other = |open: &PendingPerm| open.tool_name != "AskUserQuestion" && open.version != seen;
++            if allowed && waiting.get(request_id).is_some_and(other) {
++                return Err(BackendError::ApprovalOutOfDate);
++            }
++            waiting.remove(request_id)
++        };
+         let Some(pending) = pending else {
+             return Err(BackendError::Transport(format!(
+                 "no pending permission for request_id {request_id}"
+             )));
+         };
+-        use super::types::PermissionDecision::{AllowAlways, Approved};
+-        let allowed = matches!(decision, Approved | AllowAlways);
+         let mut response = build_control_response(request_id, &pending, decision, selected, answers);
+         with_deny_message(&mut response, deny_message);
+         if allowed {
+@@ -1751,6 +1769,7 @@ async fn reader_task(
+     turn_gen: Arc<std::sync::atomic::AtomicU64>,
+     event_tx: broadcast::Sender<SessionEnvelope>,
+     pending_perms: Arc<std::sync::Mutex<std::collections::HashMap<String, PendingPerm>>>,
++    question_numbers: QuestionNumbers,
+     discovered_model: Arc<std::sync::Mutex<Option<String>>>,
+     discovered_caps: Arc<std::sync::Mutex<DiscoveredCaps>>,
+     want_init_model: bool,
+@@ -1812,6 +1831,7 @@ async fn reader_task(
+     let mut process_batch = |batch: Vec<(Option<serde_json::Value>, Vec<SessionEvent>)>| {
+         let cur_gen = turn_gen.load(Ordering::SeqCst);
+         for (raw, events) in batch {
++            let mut asked = None;
+             if let Some(v) = &raw {
+                 // Lock the open-turn epoch at the authoritative turn-open boundary
+                 // (system/init). Every subsequent result of THIS turn is stamped with
+@@ -1821,7 +1841,7 @@ async fn reader_task(
+                 {
+                     turn_open_epoch = cur_gen;
+                 }
+-                register_or_clear_pending(v, &pending_perms);
++                asked = register_or_clear_pending(v, &pending_perms, &question_numbers);
+                 hosted.observe(v, &session_id, &title_gen.stdin, &title_gen.adapter);
+                 // B-CLAUDE-INIT: sniff the system/init frame for the current
+                 // model + MCP server statuses (the init broadcast the legacy
+@@ -1922,6 +1942,9 @@ async fn reader_task(
+                 sniff_replay_prompt_ack(v, &event_tx, &session_id, cur_gen);
+             }
+             for mut ev in events {
++                if let (Some(version), SessionEvent::Permission { metadata, .. }) = (asked, &mut ev) {
++                    *metadata = Some(serde_json::json!({ "version": version }));
++                }
+                 // Cost ledger: claude's `total_cost_usd` is PROCESS-cumulative, so a
+                 // costed report is rewritten to the SESSION-cumulative `base + raw`
+                 // (see CostLedger). `last_raw` is recorded on EVERY costed frame —
+@@ -2225,6 +2248,8 @@ async fn reader_task(
+     } else {
+         io.wait_for_exit().await
+     };
++    end_open_questions(&pending_perms, &event_tx, &session_id, turn_gen.load(Ordering::SeqCst));
++
+     // G2: redact the stderr tail at the backend boundary so a crash carries a
+     // user-facing reason (allowlisted, ≤240 chars) without leaking raw stderr.
+     let redacted_summary = crate::adapter::redact_exit_stderr(io.as_ref()).await;
+@@ -2236,28 +2261,53 @@ async fn reader_task(
+     });
+ }
+ 
++/// AionDX: claude's process is gone, so its questions can't be answered any more. They leave the list, and a yes to one is refused instead
++/// of lost.
++fn end_open_questions(
++    pending: &std::sync::Mutex<std::collections::HashMap<String, PendingPerm>>,
++    event_tx: &broadcast::Sender<SessionEnvelope>,
++    session_id: &str,
++    turn_gen: u64,
++) {
++    let unanswered: Vec<_> = pending.lock().unwrap_or_else(|e| e.into_inner()).drain().collect();
++    for (request_id, asked) in unanswered {
++        let event = if asked.tool_name == "AskUserQuestion" {
++            SessionEvent::AskResolved { request_id }
++        } else {
++            SessionEvent::PermissionResolved {
++                request_id,
++                kind: crate::event::PermissionKind::Tool,
++            }
++        };
++        let _ = event_tx.send(SessionEnvelope {
++            session_id: session_id.to_owned(),
++            turn_gen,
++            event,
++        });
++    }
++}
++
+ /// Sniff a raw claude frame: register a `can_use_tool` control_request into the
+ /// pending-permission map (so `AnswerPermission` can build the keyed response),
+ /// and clear it on a `control_cancel_request` (claude retracted it). Mirrors F1's
+-/// `ControlChannel::register`/`cancel`. No-op for any other frame.
++/// `ControlChannel::register`/`cancel`. No-op for any other frame. AionDX: returns the number of a question about a tool.
+ fn register_or_clear_pending(
+     frame: &serde_json::Value,
+     pending: &Arc<std::sync::Mutex<std::collections::HashMap<String, PendingPerm>>>,
+-) {
++    numbers: &QuestionNumbers,
++) -> Option<u32> {
+     use serde_json::Value;
+     match frame.get("type").and_then(Value::as_str) {
+         Some("control_request") => {
+             let request = frame.get("request");
+             if request.and_then(|r| r.get("subtype")).and_then(Value::as_str) != Some("can_use_tool") {
+-                return;
++                return None;
+             }
+-            let Some(request_id) = frame.get("request_id").and_then(Value::as_str) else {
+-                return;
+-            };
++            let request_id = frame.get("request_id").and_then(Value::as_str)?;
+             let request = request.unwrap();
+             let tool_use_id = request.get("tool_use_id").and_then(Value::as_str).unwrap_or("");
+             if tool_use_id.is_empty() {
+-                return; // can't echo toolUseID → can't answer; parse degrades it to opaque too
++                return None; // can't echo toolUseID → can't answer; parse degrades it to opaque too
+             }
+             let tool_name = request
+                 .get("tool_name")
+@@ -2270,14 +2320,17 @@ fn register_or_clear_pending(
+                 tool_name = %tool_name,
+                 "claude can_use_tool registered as pending permission"
+             );
++            let number = (tool_name != "AskUserQuestion").then(|| numbers.next(request_id));
+             pending.lock().unwrap_or_else(|e| e.into_inner()).insert(
+                 request_id.to_string(),
+                 PendingPerm {
+                     tool_use_id: tool_use_id.to_string(),
+                     tool_name,
+                     input: request.get("input").cloned().unwrap_or(Value::Null),
++                    version: number.unwrap_or(1),
+                 },
+             );
++            return number;
+         }
+         Some("control_cancel_request") => {
+             // claude retracted the request → drop the pending (it can no longer be
+@@ -2288,6 +2341,7 @@ fn register_or_clear_pending(
+         }
+         _ => {}
+     }
++    None
+ }
+ 
+ /// Report the model this process run is ACTUALLY on, and check it against the in-band
+@@ -3191,6 +3245,9 @@ impl SessionBackend for ClaudeSessionBackend {
+     async fn terminate(&self) {
+         self.hosted.stopped();
+         self.suspend.terminate().await;
++        // AionDX: the reader was stopped first, so it can't do this
++        let turn_gen = self.turn_gen.load(std::sync::atomic::Ordering::SeqCst);
++        end_open_questions(&self.pending_perms, &self.event_tx, &self.session_id, turn_gen);
+     }
+ 
+     async fn dispatch(&self, command: Command) -> Result<CommandReceipt, BackendError> {
+@@ -3712,12 +3769,16 @@ impl SessionBackend for ClaudeSessionBackend {
+                     input: questions.is_none().then(|| ToolInput(perm.input.clone())),
+                     warning: wont_ask.then_some(TEAMMATE_WONT_ASK),
+                     questions,
+-                    version: 1,
++                    version: perm.version,
+                     yes: Default::default(),
+                 }
+             })
+             .collect()
+     }
++
++    fn lists_every_question(&self) -> bool {
++        true
++    }
+ }
+ 
+ // Re-export the session_id accessor for tests / orchestration.
+@@ -3749,6 +3810,7 @@ impl ClaudeSessionBackend {
+         // recipe is never consulted — but `spawn` needs one. Use a FakeSpawner.
+         let wake = ClaudeWakeRecipe {
+             spawner: Arc::new(crate::testing::FakeSpawner::new()),
++            question_numbers: QuestionNumbers::default(),
+             claude_session_id: Arc::new(std::sync::Mutex::new(session_id.clone())),
+             cwd: None,
+             extra_args: Vec::new(),
+@@ -3774,6 +3836,7 @@ impl ClaudeSessionBackend {
+         let session_id = session_id.into();
+         let wake = ClaudeWakeRecipe {
+             spawner: Arc::new(crate::testing::FakeSpawner::new()),
++            question_numbers: QuestionNumbers::default(),
+             claude_session_id: Arc::new(std::sync::Mutex::new(session_id.clone())),
+             cwd: None,
+             extra_args: Vec::new(),
+@@ -3802,6 +3865,7 @@ impl ClaudeSessionBackend {
+         let session_id = session_id.into();
+         let wake = ClaudeWakeRecipe {
+             spawner: Arc::new(crate::testing::FakeSpawner::new()),
++            question_numbers: QuestionNumbers::default(),
+             claude_session_id: Arc::new(std::sync::Mutex::new(session_id.clone())),
+             cwd: None,
+             extra_args: Vec::new(),
+@@ -3829,6 +3893,7 @@ impl ClaudeSessionBackend {
+         // `--resume <session_id>`), so it is NOT routed through claude_session_id_for.
+         let wake = ClaudeWakeRecipe {
+             spawner,
++            question_numbers: QuestionNumbers::default(),
+             claude_session_id: Arc::new(std::sync::Mutex::new(session_id.clone())),
+             cwd: None,
+             extra_args: Vec::new(),
+@@ -3843,6 +3908,10 @@ impl ClaudeSessionBackend {
+     }
+ }
+ 
++#[cfg(test)]
++#[path = "claude_questions_test.rs"]
++mod question_tests;
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+@@ -5275,6 +5344,49 @@ mod tests {
+         assert!(saw_resolved, "AnswerPermission broadcasts PermissionResolved{{req-7}}");
+     }
+ 
++    /// AionDX: a permission and a question whose process has ended leave the list, each by its own event, and a yes is refused.
++    #[tokio::test]
++    async fn the_end_of_claude_ends_its_open_questions() {
++        let asked = |id: &str, tool: &str| {
++            let request =
++                format!(r#"{{"subtype":"can_use_tool","tool_name":"{tool}","tool_use_id":"{id}","input":{{}}}}"#);
++            format!(r#"{{"type":"control_request","request_id":"{id}","request":{request}}}"#)
++        };
++        let said = format!("{}\n{}\n", asked("run", "Bash"), asked("which", "AskUserQuestion"));
++        let exit = crate::event::ExitStatusLite {
++            code: Some(1),
++            signal: None,
++        };
++        let fake = FakeAgentIo::new(said.into_bytes(), Some(exit));
++        fake.release_exit();
++        let backend = ClaudeSessionBackend::build_with_io("ended", Box::new(fake)).await;
++        let mut events = backend.events();
++        let (mut allowed, mut answered) = (Vec::new(), Vec::new());
++        let gone = async {
++            while let Some(one) = events.next().await {
++                match one.event {
++                    SessionEvent::PermissionResolved { request_id, .. } => allowed.push(request_id),
++                    SessionEvent::AskResolved { request_id } => answered.push(request_id),
++                    SessionEvent::Detached { .. } => return,
++                    _ => {}
++                }
++            }
++        };
++        tokio::time::timeout(std::time::Duration::from_secs(5), gone)
++            .await
++            .unwrap();
++        assert_eq!((allowed, answered), (vec!["run".to_owned()], vec!["which".to_owned()]));
++        assert!(backend.pending_permission_requests().is_empty());
++        let yes = Command::AnswerPermission {
++            request_id: "run".into(),
++            decision: super::super::types::PermissionDecision::Approved,
++            selected: None,
++            answers: Vec::new(),
++            deny_message: None,
++        };
++        assert!(backend.dispatch(yes).await.is_err());
++    }
++
+     /// REST-recovery source: `pending_permission_requests()` lists the OUTSTANDING
+     /// permission (request_id + tool_name) after a `can_use_tool` arrives, and is
+     /// EMPTY after `AnswerPermission` consumes it. This is the data
+@@ -6321,6 +6433,7 @@ mod tests {
+     fn build_control_response_uses_selected_label_over_first_option() {
+         use super::super::types::PermissionDecision;
+         let pending = PendingPerm {
++            version: 1,
+             tool_use_id: "toolu-1".into(),
+             tool_name: "AskUserQuestion".into(),
+             input: serde_json::json!({
+@@ -6366,6 +6479,7 @@ mod tests {
+         // Two questions: a single-select + a multiSelect — the exact shape claude
+         // emits (see the array fixture's control_request input).
+         let pending = PendingPerm {
++            version: 1,
+             tool_use_id: "toolu-9".into(),
+             tool_name: "AskUserQuestion".into(),
+             input: serde_json::json!({
+@@ -6427,6 +6541,7 @@ mod tests {
+     fn deny_message_replaces_the_fixed_refusal_text_only_on_a_deny() {
+         use super::super::types::PermissionDecision;
+         let pending = PendingPerm {
++            version: 1,
+             tool_use_id: "toolu-d".into(),
+             tool_name: "Bash".into(),
+             input: serde_json::json!({ "command": "rm -rf build" }),
+@@ -6449,6 +6564,7 @@ mod tests {
+     fn build_control_response_plain_tool_allow_carries_updated_input() {
+         use super::super::types::PermissionDecision;
+         let pending = PendingPerm {
++            version: 1,
+             tool_use_id: "toolu-bash".into(),
+             tool_name: "Bash".into(),
+             input: serde_json::json!({ "command": "ls" }),
+@@ -6475,6 +6591,7 @@ mod tests {
+     fn build_control_response_plain_tool_allow_non_object_input_falls_back_to_empty_record() {
+         use super::super::types::PermissionDecision;
+         let pending = PendingPerm {
++            version: 1,
+             tool_use_id: "toolu-x".into(),
+             tool_name: "Weird".into(),
+             input: serde_json::json!("not-an-object"),
+@@ -8387,6 +8504,7 @@ mod tests {
+         let backend = ClaudeSessionBackend::build_with_io_fresh("s", Box::new(fake)).await;
+         for (id, tool_name) in [("call", "Bash"), ("question", "AskUserQuestion")] {
+             let pending = PendingPerm {
++                version: 1,
+                 tool_use_id: format!("toolu-{id}"),
+                 tool_name: tool_name.into(),
+                 input: serde_json::json!({"questions": []}),
+diff --git a/crates/aionui-session/src/backend/claude_questions_test.rs b/crates/aionui-session/src/backend/claude_questions_test.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..374bbe78e230e44a0eebc0d96c4cccab814452cd
+--- /dev/null
++++ b/crates/aionui-session/src/backend/claude_questions_test.rs
+@@ -0,0 +1,180 @@
++//! AionDX: which of Claude's questions a yes is for, and what becomes of the open ones when its process goes.
++
++use std::time::Duration;
++
++use futures_util::StreamExt as _;
++
++use super::*;
++use crate::backend::types::PermissionDecision;
++use crate::testing::FakeAgentIo;
++
++fn asks(id: &str, tool: &str) -> String {
++    let request = format!(r#"{{"subtype":"can_use_tool","tool_name":"{tool}","tool_use_id":"{id}","input":{{}}}}"#);
++    format!(r#"{{"type":"control_request","request_id":"{id}","request":{request}}}"#)
++}
++
++fn answer(id: &str, decision: PermissionDecision, selected: Option<&str>) -> Command {
++    Command::AnswerPermission {
++        request_id: id.into(),
++        decision,
++        selected: selected.map(str::to_owned),
++        answers: Vec::new(),
++        deny_message: None,
++    }
++}
++
++/// The numbers on the next `count` cards about tools.
++async fn numbers(events: &mut BoxStream<'static, SessionEnvelope>, count: usize) -> Vec<u64> {
++    let mut seen = Vec::new();
++    let cards = async {
++        while seen.len() < count {
++            if let SessionEvent::Permission { metadata, .. } = events.next().await.unwrap().event {
++                seen.push(metadata.unwrap()["version"].as_u64().unwrap());
++            }
++        }
++    };
++    tokio::time::timeout(Duration::from_secs(10), cards).await.unwrap();
++    seen
++}
++
++#[tokio::test]
++async fn a_yes_counts_only_for_the_question_on_its_own_card() {
++    let taken_back = r#"{"type":"control_cancel_request","request_id":"same"}"#;
++    let said = [&asks("same", "Bash"), taken_back, &asks("same", "Write"), ""].join("\n");
++    let fake = FakeAgentIo::never_exits(said.into_bytes());
++    let captured = fake.captured_stdin();
++    let backend = ClaudeSessionBackend::build_with_io("s", Box::new(fake)).await;
++    assert_eq!(numbers(&mut backend.events(), 2).await, [1, 2]);
++    let open = || backend.pending_permission_requests();
++    assert_eq!((open()[0].tool_name.as_str(), open()[0].version), ("Write", 2));
++
++    for (yes, old) in [
++        (PermissionDecision::Approved, None),
++        (PermissionDecision::Approved, Some("allow@1")),
++        (PermissionDecision::AllowAlways, Some("allow_always@3")),
++    ] {
++        let refused = backend.dispatch(answer("same", yes, old)).await;
++        assert!(matches!(refused, Err(BackendError::ApprovalOutOfDate)), "{refused:?}");
++        assert_eq!(open().len(), 1, "the one that is open stays");
++    }
++    let yes = answer("same", PermissionDecision::Approved, Some("allow@2"));
++    backend.dispatch(yes).await.unwrap();
++    assert!(open().is_empty());
++    // the refused ones would stand before it
++    let heard = async {
++        loop {
++            let heard = String::from_utf8(captured.lock().await.clone()).unwrap();
++            if heard.ends_with('\n') {
++                return heard;
++            }
++            tokio::time::sleep(Duration::from_millis(5)).await;
++        }
++    };
++    let heard = tokio::time::timeout(Duration::from_secs(10), heard).await.unwrap();
++    assert_eq!(heard.lines().count(), 1, "{heard}");
++    assert!(heard.contains(r#""behavior":"allow""#), "{heard}");
++}
++
++#[tokio::test]
++async fn a_no_is_for_whatever_is_open_under_the_id() {
++    let said = [&asks("same", "Bash"), &asks("same", "Write"), ""].join("\n");
++    let fake = FakeAgentIo::never_exits(said.into_bytes());
++    let backend = ClaudeSessionBackend::build_with_io("s", Box::new(fake)).await;
++    numbers(&mut backend.events(), 2).await;
++    let no = answer("same", PermissionDecision::Denied, None);
++    backend.dispatch(no).await.unwrap();
++    assert!(backend.pending_permission_requests().is_empty());
++}
++
++#[tokio::test]
++async fn ending_the_chat_ends_its_open_questions() {
++    let said = [
++        &asks("run", "Bash"),
++        &asks("which", "AskUserQuestion"),
++        &asks("last", "Bash"),
++        "",
++    ]
++    .join("\n");
++    let fake = FakeAgentIo::never_exits(said.into_bytes());
++    let backend = ClaudeSessionBackend::build_with_io("s", Box::new(fake)).await;
++    let mut events = backend.events();
++    numbers(&mut events, 2).await;
++    assert_eq!(backend.pending_permission_requests().len(), 3);
++    backend.terminate().await;
++    assert!(backend.pending_permission_requests().is_empty());
++    let mut ended = Vec::new();
++    let all = async {
++        while ended.len() < 3 {
++            match events.next().await.unwrap().event {
++                SessionEvent::PermissionResolved { request_id, .. } => ended.push(request_id),
++                SessionEvent::AskResolved { request_id } => ended.push(format!("{request_id}, a question")),
++                _ => {}
++            }
++        }
++    };
++    tokio::time::timeout(Duration::from_secs(10), all).await.unwrap();
++    ended.sort();
++    assert_eq!(ended, ["last", "run", "which, a question"]);
++    assert!(
++        backend
++            .dispatch(answer("run", PermissionDecision::Approved, None))
++            .await
++            .is_err()
++    );
++}
++
++/// A program that asks once, in place of claude.
++struct AsksOnce(tempfile::TempDir);
++
++#[async_trait::async_trait]
++impl Spawner for AsksOnce {
++    async fn spawn(
++        &self,
++        _: aionui_common::CommandSpec,
++        env: &[(String, String)],
++        _: &str,
++    ) -> Result<Arc<aionui_process::ManagedProcess>, aionui_process::ProcessError> {
++        let (command, args) = if cfg!(windows) {
++            ("cmd", ["/d", "/c", "type asks.ndjson & ping -n 120 127.0.0.1 >nul"])
++        } else {
++            ("sh", ["-e", "-c", "cat asks.ndjson; sleep 120"])
++        };
++        let spec = aionui_common::CommandSpec {
++            command: command.into(),
++            args: args.map(str::to_owned).to_vec(),
++            env: Vec::new(),
++            cwd: Some(self.0.path().to_string_lossy().into_owned()),
++        };
++        aionui_process::ManagedProcess::spawn(spec, env).await.map(Arc::new)
++    }
++}
++
++/// The chat's next process can use an id again while a card of the one before is still on a screen.
++#[tokio::test]
++async fn the_next_process_of_a_chat_counts_on() {
++    let folder = tempfile::tempdir().unwrap();
++    std::fs::write(folder.path().join("asks.ndjson"), asks("same", "Bash") + "\n").unwrap();
++    let connection = ClaudeConnection::new(Arc::new(AsksOnce(folder)));
++    let mut seen = Vec::new();
++    for _ in 0..2 {
++        let spec = SessionSpec::Fresh {
++            session_id: "claude-counts-on".into(),
++        };
++        let backend = connection.open_session(spec, SessionConfig::default()).await.unwrap();
++        let card = async {
++            loop {
++                if let Some(card) = backend.pending_permission_requests().pop() {
++                    return card.version;
++                }
++                tokio::time::sleep(Duration::from_millis(5)).await;
++            }
++        };
++        seen.push(tokio::time::timeout(Duration::from_secs(20), card).await.unwrap());
++        backend.terminate().await;
++    }
++    assert_eq!(seen[1], seen[0] + 1);
++    assert!(
++        seen[0] > 1_000_000_000,
++        "and after a restart of the core it begins at the time, not at 1"
++    );
++}
+diff --git a/crates/aionui-session/src/backend/codex_approvals.rs b/crates/aionui-session/src/backend/codex_approvals.rs
+index a55309de0211f48056cad5e02ca4a6f57c131a27..ac360939f5e0684fa6ede607f78576bc43464989 100644
+--- a/crates/aionui-session/src/backend/codex_approvals.rs
++++ b/crates/aionui-session/src/backend/codex_approvals.rs
+@@ -52,7 +52,7 @@ const ALWAYS_FILES: &str =
+ 
+ const ALLOWS: [&str; 2] = ["allow_always", "allow"];
+ 
+-/// The value of a card's option that allows something, for this version of what it's about. The first one's are the plain ones.
++/// The value of a card's option that allows something, for this version of what it's about. Number 1's are the plain ones.
+ pub fn card_option(allow: &str, version: u32) -> String {
+     match version {
+         1 => allow.to_owned(),
+@@ -545,6 +545,7 @@ impl PendingApprovals {
+     }
+ 
+     /// Ends the question for this answer. A yes counts only for what is open now, and only if the card has it; otherwise the question stays.
++    /// To a question that isn't open, only a no is passed on: Codex may by now use the number for one that wasn't read yet.
+     pub(super) fn answer(
+         &self,
+         request_id: &str,
+@@ -552,16 +553,22 @@ impl PendingApprovals {
+         picked: Option<&str>,
+     ) -> Result<(), BackendError> {
+         let mut open = self.lock();
+-        if let Some(approval) = open.get(request_id) {
++        if *decision != PermissionDecision::Denied {
+             let seen = picked.map_or(1, |picked| picked_version(picked).1);
+-            if *decision != PermissionDecision::Denied && (!approval.yes.has(decision) || approval.version != seen) {
++            let counts = |approval: &Approval| approval.yes.has(decision) && approval.version == seen;
++            if !open.get(request_id).is_some_and(counts) {
+                 return Err(BackendError::ApprovalOutOfDate);
+             }
+-            open.remove(request_id);
+         }
++        open.remove(request_id);
+         Ok(())
+     }
+ 
++    /// Codex's process is gone: nobody waits for these answers any more. What it returns are the ids of the questions that were open.
++    pub(super) fn end_all(&self) -> Vec<String> {
++        self.lock().drain().map(|(request_id, _)| request_id).collect()
++    }
++
+     pub(super) fn views(&self) -> Vec<PendingPermissionView> {
+         let open = self.lock();
+         let view = |(request_id, approval): (&String, &Approval)| PendingPermissionView {
+diff --git a/crates/aionui-session/src/backend/codex_approvals_test.rs b/crates/aionui-session/src/backend/codex_approvals_test.rs
+index dfdd3148cf703e9bee14324d85724f11f6f3b582..e9726426c1578c9c6dfd6efee99bcd7710e27bdb 100644
+--- a/crates/aionui-session/src/backend/codex_approvals_test.rs
++++ b/crates/aionui-session/src/backend/codex_approvals_test.rs
+@@ -767,6 +767,9 @@ async fn over_the_wire_an_old_yes_never_reaches_codex() {
+         ("7", PermissionDecision::AllowAlways, None),
+         ("8", PermissionDecision::Approved, None),
+         ("8", PermissionDecision::AllowAlways, Some("allow_always@2")),
++        // never asked, as far as the core has read
++        ("9", PermissionDecision::Approved, Some("allow")),
++        ("9", PermissionDecision::AllowAlways, Some("allow_always")),
+     ] {
+         let refused = answer(id, decision, picked).await;
+         assert!(
+@@ -777,6 +780,14 @@ async fn over_the_wire_an_old_yes_never_reaches_codex() {
+     answer("7", PermissionDecision::Approved, Some("allow@2"))
+         .await
+         .unwrap();
++    // answered already
++    for (decision, picked) in [
++        (PermissionDecision::Approved, "allow@2"),
++        (PermissionDecision::AllowAlways, "allow_always@2"),
++    ] {
++        let refused = answer("7", decision, Some(picked)).await;
++        assert!(matches!(refused, Err(BackendError::ApprovalOutOfDate)), "{picked}");
++    }
+     answer("8", PermissionDecision::Denied, None).await.unwrap();
+     assert!(backend.pending_permission_requests().is_empty());
+     let mut all = written().await;
+diff --git a/crates/aionui-session/src/backend/codex_conn.rs b/crates/aionui-session/src/backend/codex_conn.rs
+index cd44fc6a103f19efed0cc53e9576ee5e470a5103..a36651642972cf8af5c0f0e668411b37a0ec6de5 100644
+--- a/crates/aionui-session/src/backend/codex_conn.rs
++++ b/crates/aionui-session/src/backend/codex_conn.rs
+@@ -2334,6 +2334,13 @@ async fn reader_task(
+     }
+ 
+     let exit = io.wait_for_exit().await;
++    end_open_questions(
++        &pending_tool_approvals,
++        &event_tx,
++        &session_id,
++        turn_gen.load(Ordering::SeqCst),
++    );
++
+     // G2: redact the stderr tail at the backend boundary so a crash carries a
+     // user-facing reason (allowlisted, ≤240 chars) without leaking raw stderr.
+     let redacted_summary = crate::adapter::redact_exit_stderr(io.as_ref()).await;
+@@ -2345,6 +2352,25 @@ async fn reader_task(
+     );
+ }
+ 
++/// AionDX: codex's process is gone, so its questions can't be answered any more. They leave the list, and a yes to one is refused instead of
++/// lost.
++fn end_open_questions(
++    pending: &PendingApprovals,
++    event_tx: &broadcast::Sender<SessionEnvelope>,
++    session_id: &str,
++    turn_gen: u64,
++) {
++    for request_id in pending.end_all() {
++        let kind = crate::event::PermissionKind::Tool;
++        emit(
++            event_tx,
++            session_id,
++            turn_gen,
++            SessionEvent::PermissionResolved { request_id, kind },
++        );
++    }
++}
++
+ fn emit(tx: &broadcast::Sender<SessionEnvelope>, session_id: &str, turn_gen: u64, event: SessionEvent) {
+     let _ = tx.send(SessionEnvelope {
+         session_id: session_id.to_string(),
+@@ -4028,6 +4054,9 @@ impl SessionBackend for CodexSessionBackend {
+     /// holds an `Arc` to this backend.
+     async fn terminate(&self) {
+         self.suspend.terminate().await;
++        // AionDX: the reader was stopped first, so it can't do this
++        let turn_gen = self.turn_gen.load(Ordering::SeqCst);
++        end_open_questions(&self.pending_tool_approvals, &self.event_tx, &self.session_id, turn_gen);
+     }
+ 
+     async fn dispatch(&self, command: Command) -> Result<CommandReceipt, BackendError> {
+@@ -4735,6 +4764,10 @@ impl SessionBackend for CodexSessionBackend {
+     fn pending_permission_requests(&self) -> Vec<PendingPermissionView> {
+         self.pending_tool_approvals.views()
+     }
++
++    fn lists_every_question(&self) -> bool {
++        true
++    }
+ }
+ 
+ /// Map our multimodal `ContentBlock`s → codex `turn/start.input` items. codex
+@@ -5095,6 +5128,81 @@ mod tests {
+         out
+     }
+ 
++    /// AionDX: a question whose process has ended leaves the list, and a yes to it is refused.
++    #[tokio::test]
++    async fn the_end_of_codex_ends_its_open_questions() {
++        let asked = |id: u8| {
++            let call =
++                format!(r#""method":"item/commandExecution/requestApproval","params":{{"command":"echo {id}"}}"#);
++            format!(r#"{{"jsonrpc":"2.0","id":{id},{call}}}"#)
++        };
++        let exit = crate::event::ExitStatusLite {
++            code: Some(1),
++            signal: None,
++        };
++        let fake = FakeAgentIo::new(format!("{}\n{}\n", asked(7), asked(8)).into_bytes(), Some(exit));
++        fake.release_exit();
++        let backend = CodexSessionBackend::build_with_io("ended", Box::new(fake)).await;
++        let mut events = backend.events();
++        let (mut open, mut ended) = (Vec::new(), Vec::new());
++        let gone = async {
++            while let Some(one) = events.next().await {
++                match one.event {
++                    SessionEvent::Permission { request_id, .. } => open.push(request_id),
++                    SessionEvent::PermissionResolved { request_id, .. } => ended.push(request_id),
++                    SessionEvent::Detached { .. } => return,
++                    _ => {}
++                }
++            }
++        };
++        tokio::time::timeout(std::time::Duration::from_secs(5), gone)
++            .await
++            .unwrap();
++        open.sort();
++        ended.sort();
++        assert_eq!(
++            (open, ended),
++            (
++                vec!["7".to_owned(), "8".to_owned()],
++                vec!["7".to_owned(), "8".to_owned()]
++            )
++        );
++        assert!(backend.pending_permission_requests().is_empty());
++        let yes = Command::AnswerPermission {
++            request_id: "7".into(),
++            decision: super::super::types::PermissionDecision::Approved,
++            selected: None,
++            answers: Vec::new(),
++            deny_message: None,
++        };
++        let answered = backend.dispatch(yes).await;
++        assert!(matches!(answered, Err(BackendError::ApprovalOutOfDate)), "{answered:?}");
++    }
++
++    /// AionDX: so does ending the chat, where nothing is read from codex any more.
++    #[tokio::test]
++    async fn ending_the_chat_ends_its_open_questions() {
++        let call = r#""method":"item/commandExecution/requestApproval","params":{"command":"echo 7"}"#;
++        let said = format!("{{\"jsonrpc\":\"2.0\",\"id\":7,{call}}}\n");
++        let fake = FakeAgentIo::never_exits(said.into_bytes());
++        let backend = CodexSessionBackend::build_with_io("ended", Box::new(fake)).await;
++        let mut events = backend.events();
++        let until = async |events: &mut BoxStream<'static, SessionEnvelope>, over: bool| loop {
++            match events.next().await.unwrap().event {
++                SessionEvent::Permission { request_id, .. } if !over => return request_id,
++                SessionEvent::PermissionResolved { request_id, .. } if over => return request_id,
++                _ => {}
++            }
++        };
++        let limit = std::time::Duration::from_secs(5);
++        tokio::time::timeout(limit, until(&mut events, false)).await.unwrap();
++        assert_eq!(backend.pending_permission_requests().len(), 1);
++        backend.terminate().await;
++        assert!(backend.pending_permission_requests().is_empty());
++        let ended = tokio::time::timeout(limit, until(&mut events, true)).await.unwrap();
++        assert_eq!(ended, "7");
++    }
++
+     // ===== build_input multimodal lowering =====
+ 
+     #[test]
+@@ -5783,6 +5891,8 @@ mod tests {
+             let fake = fake_with_binding("th-1", None);
+             let captured = fake.captured_stdin();
+             let backend = CodexSessionBackend::build_with_io("codex-1", Box::new(fake)).await;
++            let asked = Approval::command(Some(json!({ "command": "ls", "cwd": "/w" })));
++            backend.pending_tool_approvals.insert("11".into(), asked);
+             backend
+                 .dispatch(Command::AnswerPermission {
+                     request_id: "11".into(),
+@@ -6611,6 +6721,10 @@ mod tests {
+         let fake = fake_with_binding("th-1", None);
+         let captured = fake.captured_stdin();
+         let backend = CodexSessionBackend::build_with_io("codex-1", Box::new(fake)).await;
++        let asked = Approval::command(Some(json!({ "command": "ls", "cwd": "/w" })));
++        backend
++            .pending_tool_approvals
++            .insert(format!("{ELICIT_PREFIX}5"), asked);
+         backend
+             .dispatch(Command::AnswerPermission {
+                 request_id: format!("{ELICIT_PREFIX}5"),
+diff --git a/crates/aionui-session/src/backend/mod.rs b/crates/aionui-session/src/backend/mod.rs
+index f217c96d7fab89762e93a2ecb9a4be875db8cacb..dfdfccff0405f1a3ae97749d039dee498f09be4f 100644
+--- a/crates/aionui-session/src/backend/mod.rs
++++ b/crates/aionui-session/src/backend/mod.rs
+@@ -30,11 +30,11 @@ pub use acp_conn::{AcpConnection, AcpSessionBackend, acp_capabilities};
+ // Shared plan-status normalizer: the claude adapter's TodoWrite translation
+ // reuses it rather than adding a third copy of the same match.
+ pub(crate) use acp_conn::map_plan_status;
++pub use antigravity::{AGY_HOOK_TIMEOUT, HOOK_TURN_ENV, PERMISSION_ANSWER_DEADLINE};
+ pub use antigravity::{
+     AntigravityConnection, AntigravitySessionBackend, PermissionHookError, antigravity_capabilities,
+     ensure_permission_hook, hooks_in_home, refusal_for_agents,
+ };
+-pub use antigravity::{AGY_HOOK_TIMEOUT, HOOK_TURN_ENV, PERMISSION_ANSWER_DEADLINE};
+ pub use claude_conn::{ClaudeConnection, ClaudeSessionBackend};
+ pub use claude_hosted::{HostedMember, start_env as claude_start_env};
+ pub use claude_timers::PendingTimers;
+@@ -142,6 +142,12 @@ pub trait SessionBackend: Send + Sync {
+         Vec::new()
+     }
+ 
++    /// AionDX: whether that list always has every open question about a tool. Then a yes to one that isn't in it counts for
++    /// nothing, and whoever answers can be told at once. A sign-in question isn't in it: a yes on a card can't answer that one either.
++    fn lists_every_question(&self) -> bool {
++        false
++    }
++
+     /// Force-terminate this session's process tree NOW (the `UserCancelTimeout`
+     /// force-kill path), WITHOUT waiting for the last `Arc<dyn SessionBackend>`
+     /// to drop. The Drop-driven reap needs the last handle released to fire
+diff --git a/crates/aionui-session/src/backend/question_numbers.rs b/crates/aionui-session/src/backend/question_numbers.rs
+index 9b041acd976a6652b01c3ea0ca1f006579fcbbfb..6b0ff7129869f240da9cb587e7804a7f12c3196e 100644
+--- a/crates/aionui-session/src/backend/question_numbers.rs
++++ b/crates/aionui-session/src/backend/question_numbers.rs
+@@ -1,29 +1,46 @@
+ //! AionDX core-0062: how often an agent used the same id for a question in one chat.
+ //!
+ //! A chat gets a new agent process after a stop, a crash or a rest, and the ids of its questions can begin anew. A card of the old process can
+-//! still be on a screen then. So the count belongs to the chat, not to the process, and lasts as long as the core runs.
++//! still be on a screen then. So the count belongs to the chat, not to the process. It isn't stored: a card can outlast the core as well, so
++//! each run of the core begins its counts at the time it started, in seconds. That is above every number of an earlier run, unless a chat had
++//! more questions under one id than the core ran seconds.
+ 
+ use std::collections::HashMap;
+ use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
++use std::time::{SystemTime, UNIX_EPOCH};
+ 
+ fn lock<T>(of: &Mutex<T>) -> MutexGuard<'_, T> {
+     of.lock().unwrap_or_else(PoisonError::into_inner)
+ }
+ 
+ #[derive(Clone, Debug, Default)]
+-pub struct QuestionNumbers(Arc<Mutex<HashMap<String, u32>>>);
++pub struct QuestionNumbers {
++    used: Arc<Mutex<HashMap<String, u32>>>,
++    /// The number before the first one.
++    before: u32,
++}
+ 
+ impl QuestionNumbers {
+     /// The numbers of this chat. Everyone who asks for them gets the same ones.
+     pub fn of_chat(chat: &str) -> Self {
+         static CHATS: LazyLock<Mutex<HashMap<String, QuestionNumbers>>> = LazyLock::new(Mutex::default);
+-        lock(&CHATS).entry(chat.to_owned()).or_default().clone()
++        static STARTED: LazyLock<u32> = LazyLock::new(|| {
++            let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
++            u32::try_from(now.as_secs()).unwrap_or_default()
++        });
++        let new = || Self::after(*STARTED);
++        lock(&CHATS).entry(chat.to_owned()).or_insert_with(new).clone()
++    }
++
++    fn after(before: u32) -> Self {
++        let used = Arc::default();
++        Self { used, before }
+     }
+ 
+-    /// The next number under this id. The first is 1, and none comes twice.
++    /// The next number under this id. None comes twice.
+     pub fn next(&self, id: &str) -> u32 {
+-        let mut numbers = lock(&self.0);
+-        let number = numbers.entry(id.to_owned()).or_default();
++        let mut numbers = lock(&self.used);
++        let number = numbers.entry(id.to_owned()).or_insert(self.before);
+         *number += 1;
+         *number
+     }
+@@ -36,9 +53,23 @@ mod tests {
+     #[test]
+     fn a_chat_has_one_count_for_each_id_and_shares_it_with_no_other_chat() {
+         let first = QuestionNumbers::of_chat("numbers-a");
+-        assert_eq!((first.next("0"), first.next("0"), first.next("1")), (1, 2, 1));
++        let one = first.next("0");
++        assert_eq!((first.next("0"), first.next("1")), (one + 1, one));
+         drop(first);
+-        assert_eq!(QuestionNumbers::of_chat("numbers-a").next("0"), 3);
+-        assert_eq!(QuestionNumbers::of_chat("numbers-b").next("0"), 1);
++        assert_eq!(QuestionNumbers::of_chat("numbers-a").next("0"), one + 2);
++        assert_eq!(QuestionNumbers::of_chat("numbers-b").next("0"), one);
++    }
++
++    #[test]
++    fn after_a_restart_no_number_of_the_run_before_comes_again() {
++        let now = || SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
++        let first = u64::from(QuestionNumbers::of_chat("numbers-c").next("0"));
++        assert!(
++            first > now() - 3600 && first <= now() + 1,
++            "begins at the time the core started, not at 1: {first}"
++        );
++        let (before, later) = (QuestionNumbers::after(1000), QuestionNumbers::after(1060));
++        let old: Vec<u32> = (0..60).map(|_| before.next("0")).collect();
++        assert!(!old.contains(&later.next("0")));
+     }
+ }
+diff --git a/crates/aionui-session/tests/live_claude_hosted.rs b/crates/aionui-session/tests/live_claude_hosted.rs
+index 75527242ead6a09cfbc5d29661be1c2613d007e8..09888754f823a0c86d2949b74f9a5d033d3113c8 100644
+--- a/crates/aionui-session/tests/live_claude_hosted.rs
++++ b/crates/aionui-session/tests/live_claude_hosted.rs
+@@ -62,13 +62,18 @@ async fn asked(folder: &Path, plugin: &Path, hosted: Option<HostedMember>) -> Ve
+         while let Some(envelope) = events.next().await {
+             match envelope.event {
+                 SessionEvent::Permission {
+-                    request_id, tool_name, ..
++                    request_id,
++                    tool_name,
++                    metadata,
++                    ..
+                 } => {
++                    let number = metadata.as_ref().and_then(|of| of["version"].as_u64());
++                    let number = u32::try_from(number.expect("each card has a number")).unwrap();
+                     asked.push(tool_name.unwrap_or_default());
+                     let answer = Command::AnswerPermission {
+                         request_id,
+                         decision: PermissionDecision::Approved,
+-                        selected: None,
++                        selected: Some(aionui_session::card_option("allow", number)),
+                         answers: vec![],
+                         deny_message: None,
+                     };

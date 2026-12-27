@@ -58,9 +58,9 @@ function create(opts) {
   const o = opts || {};
   const home = o.home || os.homedir();
   const findClaude = o.findClaude || (() => {
-    const dirs = String(process.env.PATH || process.env.Path || '').split(path.delimiter).filter(Boolean);
+    const dirs = String(process.env.PATH || process.env.Path || '').split(path.delimiter).map((d) => d.trim().replace(/^"|"$/g, '')).filter((d) => /^(?:[a-z]:[\\/]|\\\\)/i.test(d));   // only folders given in full
     for (const d of dirs) {
-      const f = path.join(d.replace(/^"|"$/g, ''), 'claude.exe');
+      const f = path.join(d, 'claude.exe');
       try { if (fs.statSync(f).isFile()) return f; } catch { /* next */ }
     }
     const native = path.join(home, '.local', 'bin', 'claude.exe');

@@ -93,6 +93,9 @@ static class CodexLauncher
             }
             exe = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "cmd.exe");
             cmd = Quote(exe) + " /d /c " + Quote(cmdFile);
+            // the Node.js that codex.cmd starts comes from the PATH, from a folder given in full
+            Environment.SetEnvironmentVariable("PATH", FullPath(Environment.GetEnvironmentVariable("PATH")));
+            Environment.SetEnvironmentVariable("NoDefaultCurrentDirectoryInExePath", "1");
         }
         else cmd = Quote(exe);
         if (tail.Length > 0) cmd += " " + tail;
@@ -158,6 +161,18 @@ static class CodexLauncher
         catch (Exception) { return null; }
     }
 
+    /** A PATH folder counts only when it is given in full: an empty entry, "." or "tools" would mean the folder this was started in. */
+    static bool InFull(string dir)
+    {
+        return dir.StartsWith(@"\\") || (dir.Length > 2 && char.IsLetter(dir[0]) && dir[1] == ':' && (dir[2] == '\\' || dir[2] == '/'));
+    }
+    /** A PATH with only the folders given in full. */
+    static string FullPath(string path)
+    {
+        var full = new System.Collections.Generic.List<string>();
+        foreach (string d in (path ?? "").Split(';')) if (InFull(d.Trim().Trim('"'))) full.Add(d.Trim().Trim('"'));
+        return string.Join(";", full.ToArray());
+    }
     static string FindOnPath(string name, string skipDir)
     {
         foreach (string d in (Environment.GetEnvironmentVariable("PATH") ?? "").Split(';'))
@@ -165,7 +180,7 @@ static class CodexLauncher
             try
             {
                 string t = d.Trim().Trim('"');
-                if (t.Length == 0) continue;
+                if (!InFull(t)) continue;
                 if (string.Equals(Path.GetFullPath(t).TrimEnd('\\'), Path.GetFullPath(skipDir).TrimEnd('\\'), StringComparison.OrdinalIgnoreCase)) continue;
                 if (File.Exists(Path.Combine(t, "aiondx.exe"))) continue;   // an AionDX bin folder, where this launcher is codex.exe
                 string p = Path.Combine(t, name);

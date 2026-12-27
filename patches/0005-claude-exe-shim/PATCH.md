@@ -102,3 +102,9 @@ stand-in node.exe builds of 20.18, 24.9 and 24.11. Windows resets ProgramFiles w
 starts, so those cases run a copy of the shim built to read `SHIM_TEST_PROGRAMFILES` in that one place.
 Installed as `%APPDATA%\npm\claude.exe` at 12:26; the September 24th build is kept as
 `claude.exe.bak-20260926`.
+
+## December 24th, 2026: full PATH folders, and the version of Claude itself
+
+Node.js and Claude Code are looked for in PATH folders given in full (`InFull`: a drive or a network folder); empty and relative entries are passed over.
+Without the router, claude.exe reads Claude Code's version from the file. In a chat, one older than 2.1.299, or one whose version can't be read, starts
+with `CLAUDE_CODE_DISABLE_ATTACHMENTS=1`, as the router does it. Test: `node tools\test-planted-programs.js`.

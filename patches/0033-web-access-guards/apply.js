@@ -7,6 +7,7 @@
  * out/main/chunks/static-server-*.js:
  *  - Which address gets a file and which gets the app's page is decided here, by looking for the file. No address patterns are used.
  *  - A pairing request has a size limit and a time limit. /login and /logout take only POST.
+ *  - The core gets requests and live connections only from the server's own page, or from a program (no Origin header).
  *  - Every request that is passed on to the core has a connection of its own, and ends with the browser's, unless it's a change that has
  *    arrived completely: the core finishes that.
  *  - An answer of the core that breaks off ends the browser's too, and the pairing's own question.
@@ -127,6 +128,79 @@ class DxVisits {
     }
   }
 }
+/** Whether a request is from the server's own page: its Origin names the host and port the browser asked for. One without an
+ * Origin is no other page's: browsers send it with every request that changes something, and with every live connection. */
+function dxOwnOrigin(headers) {
+  if (headers.origin === void 0) {
+    return true;
+  }
+  let from;
+  try {
+    from = new URL(headers.origin);
+  } catch {
+    return false;
+  }
+  if (from.protocol !== "http:" && from.protocol !== "https:") {
+    return false;
+  }
+  const hosts = [headers.host ?? "", ...String(headers["x-forwarded-host"] ?? "").split(",")].map((host) => host.trim());
+  return hosts.some((host) => {
+    if (!/^[^\\s/\\\\@?#]+$/.test(host)) {
+      return false;
+    }
+    try {
+      return new URL(from.protocol + "//" + host).host === from.host;
+    } catch {
+      return false;
+    }
+  });
+}
+/** The start of a live connection without its Origin line. */
+function dxWithoutOrigin(bytes) {
+  const end = bytes.indexOf("\\r\\n\\r\\n");
+  const lines = bytes.subarray(0, end).toString("latin1").split("\\r\\n").filter((line) => !/^origin\\s*:/i.test(line));
+  return Buffer.concat([Buffer.from(lines.join("\\r\\n"), "latin1"), bytes.subarray(end)]);
+}
+/** Joins a live connection with the core. What the visitor sends after the head goes on once the core has answered 101. Any other answer
+ * is passed on, and both sides end. */
+function dxJoinLive(client, port, bytes) {
+  const end = bytes.indexOf("\\r\\n\\r\\n") + 4;
+  client.pause();
+  const upstream = net.connect({ host: "127.0.0.1", port });
+  for (const socket of [client, upstream]) {
+    socket.setNoDelay(true);
+    socket.setKeepAlive(true);
+    socket.setTimeout(0);
+  }
+  const tearDown = () => {
+    client.destroy();
+    upstream.destroy();
+  };
+  for (const socket of [client, upstream]) {
+    socket.on("error", tearDown);
+    socket.on("close", tearDown);
+  }
+  let answer = Buffer.alloc(0);
+  const onAnswer = (chunk) => {
+    answer = Buffer.concat([answer, chunk]);
+    if (answer.length < 13) {
+      return;
+    }
+    upstream.off("data", onAnswer);
+    client.write(answer);
+    if (answer.toString("latin1", 0, 13) === "HTTP/1.1 101 ") {
+      upstream.write(bytes.subarray(end));
+      upstream.pipe(client);
+      client.pipe(upstream);
+      return;
+    }
+    upstream.pipe(client);
+    upstream.setTimeout(500, () => client.end(tearDown));
+  };
+  upstream.on("data", onAnswer);
+  upstream.write(bytes.subarray(0, end));
+}
+const DX_OTHER_ORIGIN = "AionDX was opened under another address than the one that reached it. If there is a proxy in between, let it pass on the Host header or send X-Forwarded-Host.";
 `;
 
 const EDITS = [
@@ -183,6 +257,55 @@ const EDITS = [
       }
       if (req.url.startsWith("/api/") || req.url.startsWith("/api?") || req.url === "/login" || req.url === "/logout") {
 `,
+  },
+  {
+    name: 'requests from the server\'s own page',
+    from: '      if (req.url === "/auth/status" && req.method === "GET") {\n',
+    to: `      if (/^\\/(?:api|auth|login|logout)(?:[/?]|$)/.test(req.url)) {
+        if (!dxOwnOrigin(req.headers)) {
+          respondJson(res, 403, { error: "OTHER_ORIGIN", message: DX_OTHER_ORIGIN });
+          return;
+        }
+        delete req.headers.origin;
+      }
+      if (req.url === "/auth/status" && req.method === "GET") {
+`,
+  },
+  {
+    name: 'what a live connection is',
+    from: 'requestHead && requestHead.method === "GET" && ',
+    to: 'requestHead && requestHead.method === "GET" && /^websocket$/i.test(requestHead.headers.upgrade ?? "") && ',
+  },
+  {
+    name: 'live connections from the server\'s own page',
+    from: '      if (isWsRoute && isDesktopPairingAuth(opts.auth)) {\n',
+    to: `      if (isWsRoute) {
+        const head = peeked.subarray(0, peeked.indexOf("\\r\\n\\r\\n")).toString("latin1");
+        if (/[\\r\\n]/.test(head.replaceAll("\\r\\n", ""))) {
+          client.end("HTTP/1.1 400 Bad Request\\r\\nContent-Length: 0\\r\\nConnection: close\\r\\n\\r\\n");
+          return;
+        }
+        if (!dxOwnOrigin(requestHead.headers)) {
+          client.write(
+            "HTTP/1.1 403 Forbidden\\r\\nContent-Type: text/plain; charset=utf-8\\r\\nContent-Length: 9\\r\\nConnection: close\\r\\n\\r\\nForbidden"
+          );
+          client.end();
+          return;
+        }
+        peeked = dxWithoutOrigin(peeked);
+      }
+      if (isWsRoute && isDesktopPairingAuth(opts.auth)) {
+`,
+  },
+  {
+    name: 'a live connection starts with the core\'s 101',
+    from: '      spliceToTcpEndpoint(client, target, peeked);\n',
+    to: '      (isWsRoute ? dxJoinLive : spliceToTcpEndpoint)(client, target, peeked);\n',
+  },
+  {
+    name: 'a header that comes twice',
+    from: '    headers[key] = value;\n',
+    to: '    headers[key] = key === "origin" && key in headers ? headers[key] + ", " + value : value;\n',
   },
   {
     name: 'the page',
@@ -272,6 +395,35 @@ const EDITS = [
   },
 ];
 
+/** The pairing page shows why it was refused. */
+const PAGE = [
+  {
+    name: 'the reason of a refused pairing',
+    from: 'return M.ok&&E.status==="approved"?(await m(),{success:!0}):{success:!1,code:',
+    to: 'return M.ok&&E.status==="approved"?(await m(),{success:!0}):{success:!1,message:M.status===403?E.message:void 0,code:',
+  },
+  {
+    name: 'and the page that shows it',
+    from: ':t("login.errors.invalidPairingCode");m({type:"error",text:k})',
+    to: ':t("login.errors.invalidPairingCode");m({type:"error",text:g.message||k})',
+  },
+];
+
+/** The page's two files with their new text; an empty list if that's done already. */
+function patchPage(root) {
+  const dir = path.join(root, 'out', 'renderer', 'assets');
+  const files = fs.readdirSync(dir).filter((n) => /^index-.*\.js$/.test(n)).map((n) => [path.join(dir, n), fs.readFileSync(path.join(dir, n), 'utf8')]);
+  const changed = [];
+  for (const e of PAGE) {
+    const count = (text) => files.reduce((n, [, s]) => n + s.split(text).length - 1, 0);
+    if (count(e.from) === 0 && count(e.to) === 1) continue;
+    if (count(e.from) !== 1) throw new Error(e.name + ': expected 1 match, found ' + count(e.from));
+    const [file, s] = files.find(([, text]) => text.includes(e.from));
+    changed.push([file, s.replace(e.from, () => e.to)]);
+  }
+  return changed;
+}
+
 function patch(source) {
   if (source.includes(MARK)) return source;
   const crlf = source.includes('\r\n');
@@ -298,8 +450,10 @@ function main(argv) {
     const file = find(root);
     const before = fs.readFileSync(file, 'utf8');
     const after = patch(before);
-    if (after !== before && !argv.includes('--check')) fs.writeFileSync(file, after);
-    console.log('0033: ' + (after === before ? 'already done' : argv.includes('--check') ? 'fits' : 'patched'));
+    const changed = patchPage(root);
+    if (after !== before) changed.push([file, after]);
+    if (!argv.includes('--check')) for (const [name, text] of changed) fs.writeFileSync(name, text);
+    console.log('0033: ' + (changed.length === 0 ? 'already done' : argv.includes('--check') ? 'fits' : 'patched'));
     return 0;
   } catch (e) {
     console.error('0033: NOT APPLIED, nothing written: ' + e.message);
@@ -307,5 +461,5 @@ function main(argv) {
   }
 }
 
-module.exports = { patch, find };
+module.exports = { patch, patchPage, find };
 if (require.main === module) process.exit(main(process.argv.slice(2)));

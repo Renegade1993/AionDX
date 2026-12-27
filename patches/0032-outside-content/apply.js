@@ -38,6 +38,8 @@ const patchPage = (source) => pagePart() + all(source, [
 
 // chats and everything else drawn from Markdown: both picture components
 const patchMarkdown = (source) => '/*' + mark + '*/' + all(source, [
+  // a diagram stands in a code block, but Mermaid measures its words in the page's own font: they are shown in that one too
+  ['  code span{\n', '  [data-testid="mermaid-diagram"]{\n    font-family: var(--app-font-family, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, "Noto Sans", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif);\n    font-weight: var(--app-font-weight, normal);\n  }\n  code span:where(:not(svg span)){\n'],
   // an address that names another machine isn't a path for the core
   ['const b=decodeURIComponent(s.src||"");return a.createElement(q,', 'const b=decodeURIComponent(s.src||""),dxw=__dxOutside.text(b);if(dxw)return a.createElement(__dxOutside.Pic(a),{...s,src:dxw,alt:s.alt||""});return a.createElement(q,'],
   ['return a.createElement("img",{...s,alt:s.alt||""})', 'return a.createElement(__dxOutside.Pic(a),{...s,alt:s.alt||""})'],
@@ -55,6 +57,9 @@ function apply(root, check) {
     const name = path.join(root, 'out', 'renderer', 'assets', file), source = fs.readFileSync(name, 'utf8');
     return { name, data: source.includes(mark) ? null : patch(source) };
   });
+  // the window that draws a doc for an agent has the page's part as a file of its own
+  const own = path.join(root, 'out', 'renderer', 'aiondx-outside-page.js');
+  edits.push({ name: own, data: fs.existsSync(own) && fs.readFileSync(own, 'utf8') === pagePart() ? null : pagePart() });
   if (!check) for (const e of edits) if (e.data !== null) fs.writeFileSync(e.name, e.data);
   console.log('0032 outside content: ' + edits.filter((e) => e.data !== null).length + (check ? ' files ready' : ' files patched'));
 }
@@ -62,4 +67,4 @@ if (require.main === module) {
   if (!process.argv[2]) { console.error('usage: node apply.js <extracted asar root> [--check]'); process.exit(2); }
   apply(process.argv[2], process.argv.includes('--check'));
 }
-module.exports = { patchPage, patchMarkdown, patchList, FILES };
+module.exports = { pagePart, patchPage, patchMarkdown, patchList, FILES };

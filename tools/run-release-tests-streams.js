@@ -21,7 +21,7 @@ fs.mkdirSync(roots, { recursive: true });
 const live = (n) => 'tools/test-live-' + n + '.js';
 const STREAMS = [
   // the default debugging port or the default test profile
-  ['tools/check-renderer-names.js', 'patches/0027-fast-streams/test.js', 'patches/0028-upstream-fixes/test.js', 'patches/0009-identity/test-wake.js', live('anchors'), live('nobrowser'),
+  ['tools/check-renderer-names.js', 'patches/0027-fast-streams/test.js', 'patches/0028-upstream-fixes/test.js', 'patches/0009-identity/test-wake.js', 'tools/test-planted-programs.js', live('anchors'), live('nobrowser'),
     live('menu'), 'tools/smoke-standalone.js', live('oct9'), live('files-panel'), live('shortlist'), live('look'), live('undo'), live('biglinks'), live('theme')],
   // the second drive and its list of chats
   ['patches/0016-data-move/test-place-move.js', 'patches/0016-data-move/test-place-move-second-pc.js', 'patches/0016-data-move/test-place-projects.js', 'patches/0009-identity/test-places-main.js',

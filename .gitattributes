@@ -1,2 +1,3 @@
 # Patch files carry the line endings of the files they patch, so they are stored byte for byte.
 *.patch -text
+patches/0039-diagrams/aiondx-mermaid.min.js -text

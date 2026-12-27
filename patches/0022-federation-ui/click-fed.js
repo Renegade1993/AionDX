@@ -34,6 +34,9 @@ module.exports = async function clickFed({ sc, js, send, load, sleep, humanClick
   const there = (sel) => waitFor(`!!document.querySelector(${JSON.stringify(sel)})`);
   const calls = async (re) => (await js(`window.__fedMock.calls.filter((c) => new RegExp(${JSON.stringify(re)}).test(c.method + ' ' + c.path))`)) || [];
   const pairing = (test, state) => waitFor(`(() => { const d = document.querySelector('[data-testid="${test}"]'); return !!d && d.getAttribute('data-state') === '${state}'; })()`);
+  /** waits until the control has stayed in one place for 400 ms (10 s at most) */
+  const stands = (sel) => js(`new Promise((done) => { let y = null, since = performance.now(); const end = since + 10000, go = () => { const e = document.querySelector(${JSON.stringify(sel)}), n = performance.now(), t = e && e.getBoundingClientRect().top;
+    if (t !== y) { y = t; since = n; } if (e && n - since >= 400) done(true); else if (n > end) done(false); else setTimeout(go, 20); }; go(); })`);
   const unreachable = [];
   // what is under the pointer once the control has been scrolled to: itself, or something inside it
   const press = async (sel) => {
@@ -43,6 +46,7 @@ module.exports = async function clickFed({ sc, js, send, load, sleep, humanClick
       if (r.width && r.height && top && (e === top || e.contains(top))) return '';
       return top ? (top.getAttribute('data-testid') || top.className || top.tagName) + '' : 'off screen'; })()`);
     if (hit !== '') unreachable.push(sel + ' is under ' + hit);
+    if (/fed-(handoff-cancel|remote-remove)-yes"\]$/.test(sel)) await sleep(800);   // the answer to a question isn't taken for a moment after the question is there
     await humanClick(sel);
   };
   const pressAccept = async () => { await js(`(() => { const t = document.querySelector('[data-testid="aiondx-fed-seat-read"]'); if (t && !t.checked) t.click(); return 0; })()`); await press('[data-testid="aiondx-fed-seat-confirm"]'); };
@@ -1052,6 +1056,57 @@ module.exports = async function clickFed({ sc, js, send, load, sleep, humanClick
   await press('[data-testid="aiondx-fed-revoke-confirm"]');
   check(sc, 'a revoked PC stays listed by name, as revoked', await waitFor(`(() => { const r = document.querySelector('[data-testid="aiondx-fed-peer"][data-instance-id="iold"]'); return !!r && r.getAttribute('data-status') === 'revoked' && /Old laptop/.test(r.textContent) && /Revoked by its owner/.test(r.textContent); })()`));
 
+  // a PC of one's own that is unpaired, but not revoked: a core that keeps it in the list says `unpaired`
+  const older = '[data-testid="aiondx-fed-peer"][data-instance-id="iold2"]', olderText = () => text(older), olderHas = async () => js(`JSON.stringify([!!document.querySelector('[data-testid="aiondx-fed-open-grants"]'), !!document.querySelector('[data-testid="aiondx-fed-open-limits"]')].concat(['unpair', 'revoke'].map((b) => !!document.querySelector('${older} [data-testid="aiondx-fed-' + b + '"]'))))`);
+  await js(`(() => { const M = window.__fedMock; window.__peersWere = M.peers; M.peers = []; M.keepsUnpaired = true; M.addPeer({ instanceId: 'iold2', personId: M.status.instance.personId, label: 'Older laptop', samePerson: true }); window.__aionDxFed.refresh(); return 0; })()`);
+  await there(older);
+  const pairedHas = await olderHas();
+  await press(older + ' [data-testid="aiondx-fed-unpair"]');
+  await there('[data-testid="aiondx-fed-unpair-norevoke"]');
+  const staysText = await text('[data-testid="aiondx-fed-unpair-norevoke"]');
+  await press('[data-testid="aiondx-fed-unpair-confirm"]');
+  const listed2 = await waitFor(`(document.querySelector('${older}') || { getAttribute: () => '' }).getAttribute('data-status') === 'unpaired'`);
+  check(sc, 'unpairing a PC of your own says that it stays listed and can still be revoked', /It stays in this list as unpaired, and you can still revoke it there\.$/.test(staysText), staysText);
+  check(sc, 'then it is listed as unpaired, not revoked, with Revoke and nothing else', listed2 && pairedHas === '[true,true,true,true]' && await olderHas() === '[false,false,false,true]' && /^Older laptopUnpaired, not revoked/.test(await olderText()) && /still has its certificate\./.test(await olderText()) && !/Offline|Online/.test(await olderText()), pairedHas + ' ' + await olderHas() + ' ' + await olderText());
+  await press('[data-testid="aiondx-fed-enter-code"]');
+  await there('[data-testid="aiondx-fed-code-own-hint"]');
+  const ownHint = await text('[data-testid="aiondx-fed-code-own-hint"]'), ownShut = await js(`document.querySelector('[data-testid="aiondx-fed-code-own"]').disabled`);
+  await escape();
+  check(sc, 'where a code is entered it says what an unpaired PC in the list means for "This is my own PC"', /^Nothing to tick to pair again with your own PC\./.test(ownHint) && ownShut === true, ownHint);
+  await press(older + ' [data-testid="aiondx-fed-revoke"]');
+  await press('[data-testid="aiondx-fed-reason-lost"]');
+  await press('[data-testid="aiondx-fed-revoke-confirm"]');
+  check(sc, 'and Revoke works on it', await waitFor(`(document.querySelector('${older}') || { getAttribute: () => '' }).getAttribute('data-status') === 'revoked'`), await olderText());
+  const codeHint = async () => { await press('[data-testid="aiondx-fed-enter-code"]'); await there('[data-testid="aiondx-fed-code-own-hint"]'); const t = await text('[data-testid="aiondx-fed-code-own-hint"]'); await escape(); return t; };
+  const revokedHint = await codeHint();
+  check(sc, 'with that PC revoked but still listed, the line where a code is entered still says how to take it out of the list', /^Nothing to tick to pair again/.test(revokedHint) && /then unpair it\.$/.test(revokedHint), revokedHint);
+  // the core can list one without a name: the question and the note must say which one it is
+  const bare = '[data-testid="aiondx-fed-peer"][data-instance-id="inoname7k2m9qx4"]';
+  await js(`(() => { const M = window.__fedMock; M.addPeer({ instanceId: 'inoname7k2m9qx4', personId: M.status.instance.personId, label: '', samePerson: true, status: 'unpaired', presence: 'offline' }).label = ''; window.__aionDxFed.refresh(); return 0; })()`);
+  await there(bare);
+  const bareRow = await text(bare), bothHint = await codeHint();
+  check(sc, 'and so it does with one revoked and one unpaired PC', /^Nothing to tick to pair again/.test(bothHint) && /revoke one that is listed as unpaired, then unpair it\.$/.test(bothHint), bothHint);
+  await press(bare + ' [data-testid="aiondx-fed-revoke"]');
+  await there('[data-testid="aiondx-fed-revoke-dialog"]');
+  const bareAsk = await text('[data-testid="aiondx-fed-revoke-dialog"]');
+  await press('[data-testid="aiondx-fed-reason-lost"]');
+  await press('[data-testid="aiondx-fed-revoke-confirm"]');
+  await waitFor(`(document.querySelector('${bare}') || { getAttribute: () => '' }).getAttribute('data-status') === 'revoked'`);
+  const bareNote = await text('[data-testid="aiondx-fed-note"]');
+  check(sc, 'a PC without a name is revoked by its short id, the same one in its row, in the question and in the note', /inonam…9qx4/.test(bareRow) && /The PC without a name \(inonam…9qx4\) will be refused/.test(bareAsk) && !/This PC" will/.test(bareAsk) && /Revoked: The PC without a name \(inonam…9qx4\)\./.test(bareNote), bareRow + ' | ' + bareAsk + ' | ' + bareNote);
+  // a PC that doesn't hold the person key can't revoke: its core leaves the unpaired one out, and the dialog names the PC that can
+  await js(`(() => { const M = window.__fedMock; M.peers = []; M.status.instance.isPersonKeyHolder = false; M.addPeer({ instanceId: 'iold3', personId: M.status.instance.personId, label: 'Third laptop', samePerson: true }); window.__aionDxFed.refresh(); return 0; })()`);
+  const third = '[data-testid="aiondx-fed-peer"][data-instance-id="iold3"]';
+  await there(third);
+  const thirdRevoke = await js(`!!document.querySelector('${third} [data-testid="aiondx-fed-revoke"]')`);
+  await press(third + ' [data-testid="aiondx-fed-unpair"]');
+  await there('[data-testid="aiondx-fed-unpair-norevoke"]');
+  const thirdText = await text('[data-testid="aiondx-fed-unpair-norevoke"]');
+  await press('[data-testid="aiondx-fed-unpair-confirm"]');
+  check(sc, 'on a PC without the person key there is no Revoke, the dialog names the PC that has it, and the unpaired one leaves the list', thirdRevoke === false && /revoke it from the PC that holds your person key\.$/.test(thirdText) && !/stays in this list/.test(thirdText) && await waitFor(`!document.querySelector('${third}')`), thirdRevoke + ' ' + thirdText);
+  await js(`(() => { const M = window.__fedMock; M.status.instance.isPersonKeyHolder = true; M.peers = window.__peersWere; M.keepsUnpaired = false; window.__aionDxFed.refresh(); return 0; })()`);
+  await there('[data-testid="aiondx-fed-peer"][data-instance-id="iold"]');
+
   await press('[data-testid="aiondx-fed-rotate"]');
   await there('[data-testid="aiondx-fed-rotate-confirm"]');
   check(sc, 'Cancel right after Replace it, which can\'t be undone either, keeps this PC\'s key', await calledOff('[data-testid="aiondx-fed-rotate-confirm"]', '^POST /keys/rotate$'), await text('[data-testid="aiondx-fed-note"]'));
@@ -1192,9 +1247,13 @@ module.exports = async function clickFed({ sc, js, send, load, sleep, humanClick
   check(sc, 'the page exposes no peer or request data', (await js(`typeof window.__aionDxFed.state`)) === 'undefined');
 
   // a PC with a key of its own and nobody paired may join as your own PC, after a second tick
-  await js(`(() => { const M = window.__fedMock; M.peers = []; M.blocked = {}; M.status.instance.isPersonKeyHolder = true; M.status.instance.personId = 'pme';
+  await js(`(() => { const M = window.__fedMock; M.peers = []; M.blocked = {}; M.status.instance.isPersonKeyHolder = true; M.status.instance.personId = 'pme'; M.status.instance.label = 'Own key PC';
     M.acceptCodes['kown'] = { instanceId: 'imain', personId: 'pmain', personLabel: 'Me', label: 'Main PC', samePerson: true }; window.__aionDxFed.refresh(); return 0; })()`);
   await waitFor(`!document.querySelector('[data-testid="aiondx-fed-peer"]')`);
+  // When the page reads another identity it closes what is open, and empties and fills its lists, which moves the button for a moment: the form
+  // is opened only after both. On a busy PC that answer comes after the list's.
+  await waitFor(`/Own key PC/.test(document.querySelector('[data-testid="aiondx-fed-status"]').textContent)`);
+  await stands('[data-testid="aiondx-fed-enter-code"]');
   await press('[data-testid="aiondx-fed-enter-code"]');
   await type('[data-testid="aiondx-fed-code-input"]', 'aiondx-fed://pair?i=imain&a=192.168.1.33:47840&k=kown');
   await press('[data-testid="aiondx-fed-code-own"]');
@@ -1359,6 +1418,9 @@ module.exports = async function clickFed({ sc, js, send, load, sleep, humanClick
   check(sc, 'team: the strip opens on the handoff, its title as text', await there('[data-testid="fed-handoff-h1"]') && /Build the <i>installer<\/i>/.test(await text('[data-testid="fed-handoff-h1"]')), await text('[data-testid="fed-handoff-h1"]'));
   await press('[data-testid="fed-handoff-h1"] [data-testid="fed-handoff-cancel"]');
   const asksFirst = (await calls('^POST /handoffs/')).length === 0 && /Cancel this handoff\?/.test(await text('[data-testid="fed-handoff-h1"]'));
+  await js(`document.querySelector('[data-testid="fed-handoff-h1"] [data-testid="fed-handoff-cancel-no"]').click(); 0`); await there('[data-testid="fed-handoff-h1"] [data-testid="fed-handoff-cancel"]');
+  await js(`document.querySelector('[data-testid="fed-handoff-h1"] [data-testid="fed-handoff-cancel"]').click(); document.querySelector('[data-testid="fed-handoff-h1"] [data-testid="fed-handoff-cancel-yes"]').click(); 0`); await sleep(400);
+  check(sc, 'team: the answer pressed the moment the question is there cancels no handoff', (await calls('^POST /handoffs/')).length === 0);
   await press('[data-testid="fed-handoff-h1"] [data-testid="fed-handoff-cancel-yes"]');
   check(sc, 'team: cancelling a handoff takes a second press, then posts', asksFirst && await waitFor(`window.__fedMock.calls.some((c) => c.method === 'POST' && c.path === '/handoffs/h1/cancel')`));
   await size(1100, 640);
@@ -1393,8 +1455,15 @@ module.exports = async function clickFed({ sc, js, send, load, sleep, humanClick
   const asRequested = await waitFor(`/Requested/.test((document.querySelector('${row(seatA)}') || {}).textContent || '')`);
   // the same for the team page: asking, taking back and removing
   const teamWrites = () => js(`window.__fedMock.calls.filter((c) => c.method !== 'GET' && /remote-members|\\/agents\\//.test(c.path)).length`);
-  const offPress = async (sel) => { const n0 = await teamWrites(); await js(`window.__fedMock.status.sharedTeams = undefined; document.querySelector(${JSON.stringify(sel)}).click(); 0`); await sleep(1500);
-    const none = (await teamWrites()) === n0 && !(await js(addShown)); await js(`window.__fedMock.status.sharedTeams = true; window.__aionDxFedTeam.refresh(); 0`); return (await waitFor(addShown, 80)) && none; };
+  // written down with each press: how long the button took to go (null: not within the 1.5 seconds), the page's longest pause meanwhile, and what the strip's note said; how many writes went
+  // out (never one), and how long the button took to come back
+  const took = [];
+  const offPress = async (sel) => { await sleep(800); const n0 = await teamWrites(); await js(`(() => { const t0 = performance.now(), w = window.__gone = { gone: null, pause: 0, notes: [] }; let last = t0;
+      const look = setInterval(() => { const t = performance.now(); w.pause = Math.max(w.pause, Math.round(t - last)); last = t; const s = (document.querySelector('.aiondx-fedt-note') || {}).textContent || ''; if (s !== w.notes[w.notes.length - 1]) w.notes.push(s); if (w.gone === null && !(${addShown})) w.gone = Math.round(t - t0); if (t - t0 > 5000) clearInterval(look); }, 20);
+      window.__fedMock.status.sharedTeams = undefined; document.querySelector(${JSON.stringify(sel)}).click(); return 0; })()`); await sleep(1500);
+    const wrote = (await teamWrites()) - n0, seen = await js(addShown), look = await js('window.__gone');
+    const none = wrote === 0 && !seen, t1 = Date.now(); await js(`window.__fedMock.status.sharedTeams = true; window.__aionDxFedTeam.refresh(); 0`); const back = await waitFor(addShown, 80);
+    took.push(JSON.stringify(Object.assign({ wrote: wrote, back: back ? Date.now() - t1 : null }, look))); return back && none; };
   await press(row(seatA, 'fed-remote-remove'));
   await there(row(seatA, 'fed-remote-remove-yes'));
   const keptA = await offPress(row(seatA, 'fed-remote-remove-yes'));
@@ -1404,7 +1473,10 @@ module.exports = async function clickFed({ sc, js, send, load, sleep, humanClick
   await type('[data-testid="fed-add-name"]', 'Nobody');
   const keptAdd = await offPress('[data-testid="fed-add-send"]');
   await there(row(seatA, 'fed-remote-remove'));
-  await press(row(seatA, 'fed-remote-remove')); await press(row(seatA, 'fed-remote-remove-yes'));
+  const w0 = await teamWrites();
+  await js(`document.querySelector('${row(seatA, 'fed-remote-remove')}').click(); document.querySelector('${row(seatA, 'fed-remote-remove-yes')}').click(); 0`); await sleep(400);
+  check(sc, 'team: nor does it take back a request for a member', (await teamWrites()) === w0);
+  await press(row(seatA, 'fed-remote-remove-yes'));
   check(sc, 'team: a request that waits is taken back by its seat', asRequested && await waitFor(`!document.querySelector('${row(seatA)}')`) && (await calls('^DELETE ')).slice(-1)[0].path === '/teams/team1/remote-members/' + seatA, JSON.stringify((await calls('^DELETE ')).slice(-2)));
   await js(`(() => { const M = window.__fedMock; M.remoteMembers.team1.push({ seatId: 'seatB', name: 'Tester', peer: { instanceId: 'ibob', personId: 'pbob', personLabel: '<b>Bob</b>', label: 'Bob laptop', samePerson: false }, state: 'requested', createdAt: Date.now() }); M.setRemoteState('team1', 'seatB', 'live'); window.__aionDxFedTeam.refresh(); return 0; })()`);
   const liveRow = await waitFor(`/<b>Bob<\\/b>\u2019s Bob laptop.*Live/.test((document.querySelector('${row('seatB')}') || {}).textContent || '') && !!document.querySelector('${row('seatB', 'fed-remote-remove')}')`, 60);
@@ -1412,7 +1484,8 @@ module.exports = async function clickFed({ sc, js, send, load, sleep, humanClick
   await press(row('seatB', 'fed-remote-remove'));
   await there(row('seatB', 'fed-remote-remove-yes'));
   const keptB = await offPress(row('seatB', 'fed-remote-remove-yes'));
-  check(sc, 'team: nobody is asked for, taken back or removed once the core has no shared teams', keptA && keptAdd && keptB, [keptA, keptAdd, keptB].join());
+  check(sc, 'team: nobody is asked for, taken back or removed once the core has no shared teams', keptA && keptAdd && keptB, [keptA, keptAdd, keptB].join() + ' ' + took.join(' '));
+  if (process.env.FED_TIMES) require('fs').appendFileSync(process.env.FED_TIMES, took.join(' ') + '\n');
   await there(row('seatB', 'fed-remote-remove'));
   await press(row('seatB', 'fed-remote-remove')); await press(row('seatB', 'fed-remote-remove-yes'));
   check(sc, 'team: a member that is in the team is removed from the team, by its slot', liveRow && await waitFor(`!document.querySelector('${row('seatB')}')`) && (await calls('^DELETE ')).slice(-1)[0].path === '/api/teams/team1/agents/' + slotB, JSON.stringify((await calls('^DELETE ')).slice(-2)));
@@ -1562,13 +1635,15 @@ module.exports = async function clickFed({ sc, js, send, load, sleep, humanClick
   await js(`(() => { const s = window.__fedMock.status; s.enabled = ${JSON.stringify(was.on)}; s.instance.personId = ${JSON.stringify(was.id)}; location.hash = ${JSON.stringify(was.at)}; window.__aionDxFedTeam.refresh(); return 0; })()`);
   await sleep(1500);
   check(sc, 'on a PC without a federation the note about a team\'s switch stays on screen too, until the team is left', strips === 0 && /^Ann keeps the mode/.test(noted[0]) && noted[1] === 'Somebody is starting. Try again in a moment.' && leaves, JSON.stringify([strips, noted, leaves]));
-  // a refused /model goes back into the box AionUi has emptied; not over something typed since, and nothing else comes back
+  // a refused /model goes back into the box through 0001 alone (click-test.js, section unsent): this page writes nothing into it
   const sendAs = (typed, since, how) => js(`(async () => { const t = document.querySelector('[data-testid="sendbox-input"]'); t.focus(); t.value = ${JSON.stringify(how === 'by itself' ? 'mine' : typed)}; t.dispatchEvent(new Event('input', { bubbles: true })); t.value = ''; window.__inputs = 0; t.oninput = () => { window.__inputs++; };
     const r = fetch('/api/conversations/convH/messages', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ content: ${JSON.stringify(typed)} }) }); t.value = ${JSON.stringify(since || '')}; const at = location.hash; if (${how === 'elsewhere'}) location.hash = '#/conversation/convI';
     const st = (await r).status; await new Promise((d) => setTimeout(d, 200)); const v = t.value; t.value = ''; location.hash = at; return [st, v, window.__inputs]; })()`);
   const sentBack = [await sendAs('/model opus'), await sendAs('/model opus', 'next'), await sendAs('hello'), await sendAs('/model opus', '', 'elsewhere'), await sendAs('/model opus', '', 'by itself')];
-  check(sc, 'a refused /model goes back into the message box, unless something is in it by then, another chat is open, or nobody typed it', JSON.stringify(sentBack) === '[[409,"/model opus",1],[409,"next",0],[200,"",0],[409,"",0],[409,"",0]]', JSON.stringify(sentBack));
+  check(sc, 'a refused /model is left to AionDX\'s own put-back: the federation page writes nothing into the message box', JSON.stringify(sentBack) === '[[409,"",0],[409,"next",0],[200,"",0],[409,"",0],[409,"",0]]', JSON.stringify(sentBack));
 
   check(sc, 'every control pressed was on screen and not covered', unreachable.length === 0, unreachable.join('; '));
   await send('Emulation.clearDeviceMetricsOverride');
 };
+
+module.exports.PAGE = PAGE;   // click-fed-net.js draws the same page

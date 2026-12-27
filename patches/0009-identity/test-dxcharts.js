@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // test-dxcharts.js: the DX Docs chart block (R-125). node patches\0009-identity\test-dxcharts.js
 'use strict';
+require('../../tools/test-user.js');   // a made-up user: nothing real is found
 const path = require('path');
 const C = require(path.join(__dirname, 'dxcharts.js'));
 let pass = 0, fail = 0;

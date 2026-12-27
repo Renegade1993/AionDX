@@ -12,6 +12,7 @@
  * one; Claude's exit code comes back; closing input closes Claude. 90 s deadline.
  */
 'use strict';
+require('../../tools/test-user.js');   // a made-up user: nothing real is found
 const fs = require('fs');
 const path = require('path');
 const http = require('http');

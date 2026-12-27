@@ -55,7 +55,16 @@
   var INBOUND = {
     list: function (teamId) { return BASE + '/inbound?team=' + enc(teamId); },
     WAITING: { bypass: 'team runs without asking', paused: 'paused', held: 'held', stopped: 'team is stopped', budget: 'over their limit', askfirst: 'needs your OK', quiet: 'the lead is on quiet', mode_not_confirmed: 'its agent hasn\'t confirmed its mode',
-      member_unguarded: 'a member on another PC works without asking' }
+      member_unguarded: 'a member on another PC works without asking' },
+    // refusing one where it waits. The core says of each whether it can be (`refusable`), and does nothing if that has changed since.
+    refuse: BASE + '/inbound/refuse',
+    WHY: { limit: 'usage limit', sign_in: 'not signed in', not_started: 'couldn\'t start', other: 'other error' },
+    KINDS: {
+      message: { label: 'Refuse', ask: 'Refuse this message? No agent here gets it, and its sender is told.', yes: 'Refuse it', failed: 'Not refused: ',
+        refused: 'The message was refused.', gone: 'Not refused: it no longer waits, or an agent here already has it.', busy: 'Not refused: an agent here is just getting it.' },
+      order: { label: 'Drop this order', ask: 'Drop this order? It isn\'t tried again, and the other team is told.', yes: 'Drop it', failed: 'Not dropped: ',
+        refused: 'The order was dropped.', gone: 'It was no longer waiting, so nothing was dropped.', busy: 'Not dropped: an agent has it right now, or is just getting it. If it\'s working on it, Stop in its chat ends that.' }
+    }
   };
   var HANDOFF = {
     list: function (teamId) { return BASE + '/handoffs?team=' + enc(teamId); },
@@ -90,8 +99,8 @@
     if (path.indexOf(BASE) === 0) opts.redirect = 'error';   // an admin request goes to this PC's core and nowhere else
     if (path === BASE + '/status') opts.signal = AbortSignal.timeout(STATUS_WAIT_MS);   // no answer in time counts as no answer
     if (body !== undefined) { opts.headers['Content-Type'] = 'application/json'; opts.body = JSON.stringify(body); }
-    return fetch(apiUrl(path), opts).catch(function (e) { if (g === S.gen && path !== BASE + '/status') lost(); throw e; }).then(function (r) {   // no answer at all: see startOver
-      return r.text().then(function (t) {
+    return fetch(apiUrl(path), opts).catch(function (e) { if (g === S.gen && path !== BASE + '/status') lost(); e.unanswered = true; throw e; }).then(function (r) {   // no answer at all: see startOver
+      return r.text().catch(function (e) { e.unanswered = true; throw e; }).then(function (t) {
         var j = null;
         if (method === 'GET' && g !== S.gen) { var late = new Error('this was read before the core or the identity changed'); late.old = true; throw late; }
         if (r.status === 401) lost();
@@ -627,40 +636,11 @@
     showWhy(pressedPicker(), (names.length ? names.join(', ') + ' and ' + last + ' keep the modes' : last + ' keeps the mode') + ' you picked for ' + (names.length ? 'them' : 'it')
       + '. Nothing more is allowed there without asking than in the team\u2019s new mode.');
   }
-  // A message that begins with /model, /config or /settings is refused in such a chat too. AionUi empties the message box when it sends and
-  // shows the reason in the chat; what was typed goes back into the box, unless something else is in it by then. Only what was typed there, and
-  // only while that box still belongs to the same chat: AionDX also sends by itself, and AionUi may keep a box for the next chat.
-  var SENDS = /\/api\/(?:teams\/[^/?#]+\/(?:agents\/[^/?#]+\/)?|conversations\/[^/?#]+\/)messages(?:[?#]|$)/;
-  var BOX = 'textarea[data-testid="sendbox-input"], .sendbox textarea, .sendbox-panel textarea';
-  var typed = null;   // { box, text }: the last thing typed into a message box
-  document.addEventListener('input', function (ev) { if (ev.target && ev.target.matches && ev.target.matches(BOX)) typed = { box: ev.target, text: ev.target.value }; }, true);
-  function chatOf(box) { var col = box.closest('[data-slot-id]'); return location.href + ' ' + (col ? col.getAttribute('data-slot-id') : ''); }
-  /** where a message that is being sent was typed, or null if it wasn't */
-  function typedWhere(body) {
-    var text = null;
-    try { var b = JSON.parse(body); text = typeof b.content === 'string' ? b.content : typeof b.input === 'string' ? b.input : null; } catch (e) { return null; }
-    return text && typed && typed.box.isConnected && typed.text.trim() === text.trim() ? { box: typed.box, text: text, chat: chatOf(typed.box) } : null;
-  }
-  function typedAgain(from) {
-    setTimeout(function () {   // after AionUi has dealt with the refusal
-      var box = from.box, text = from.text;
-      if (!box.isConnected || box.value || chatOf(box) !== from.chat) return;
-      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(box, text);
-      box.dispatchEvent(new Event('input', { bubbles: true }));
-    }, 0);
-  }
   var fetchBefore = window.fetch;
   window.fetch = function (input, init) {
     var sent = fetchBefore.apply(this, arguments);
     var method = String((init && init.method) || (input && input.method) || 'GET').toUpperCase();
     var url = String(input && input.url ? input.url : input);
-    if (method === 'POST' && SENDS.test(url)) {
-      var from = typedWhere(init && init.body);
-      return !from ? sent : sent.then(function (r) {
-        if (r.status !== 409) return r;
-        return r.clone().json().then(function (j) { if (j && j.code === 'HOSTED_MODE') typedAgain(from); return r; }).catch(function () { return r; });
-      });
-    }
     if (method === 'GET' || !SETS_MODE.test(url)) return sent;
     var team = method === 'POST' && TEAM_MODE.test(url) && !(init && init.aiondxSaysItself);
     return sent.then(function (r) {
@@ -713,6 +693,7 @@
       s.appendChild(head);
       s.appendChild(el('div', 'aiondx-fedt-note'));
       s.appendChild(el('div', 'aiondx-fedt-body'));
+      new ResizeObserver(settleQuestions).observe(s);   // a note that comes or goes moves the rows
     }
     if (s.parentNode !== a.parent || s.nextSibling !== a.before) a.parent.insertBefore(s, a.before);
     return s;
@@ -734,8 +715,8 @@
     if (S.lost) return;
     var open = S.handoffs.filter(function (h) { return HANDOFF.OPEN[h.state]; }).length;
     var rm = S.shared ? S.seats : [];
-    var waiting = (S.inbound || []).filter(function (x) { return x && x.waiting; });
-    var sig = JSON.stringify([S.open, S.note, S.confirm, Object.keys(S.busy), S.handoffsErr, S.handoffs, waiting, S.shared, rm, Object.keys(S.fixed), remoteMembers(), Math.floor(Date.now() / 60000)]);
+    var waiting = (S.inbound || []).filter(function (x) { return x && (x.waiting || x.failing); });
+    var sig = JSON.stringify([S.open, S.note, S.confirm, Object.keys(S.busy), S.handoffsErr, S.handoffs, waiting.map(steady), S.shared, rm, Object.keys(S.fixed), remoteMembers(), Math.floor(Date.now() / 60000)]);
     if (sig === S.sig) return;
     S.sig = sig;
     var tog = s.querySelector('.aiondx-fedt-toggle');
@@ -750,7 +731,7 @@
     var body = s.querySelector('.aiondx-fedt-body');
     body.hidden = !S.open;
     body.textContent = '';
-    if (!S.open) return;
+    if (!S.open) { settleQuestions(); return; }
     if (waiting.length) {
       body.appendChild(el('div', 'aiondx-fedt-title', 'Waiting mail'));
       waiting.forEach(function (x) { body.appendChild(inboundRow(x)); });
@@ -759,21 +740,43 @@
     if (S.handoffsErr) body.appendChild(el('div', 'aiondx-fedt-err', 'Handoffs could not be read: ' + clean(S.handoffsErr, 160)));
     else if (!S.handoffs.length) body.appendChild(el('div', 'aiondx-fedt-empty', 'No handoffs for this team.'));
     S.handoffs.forEach(function (h) { body.appendChild(handoffRow(h)); });
-    if (!S.shared) return;
+    if (!S.shared) { settleQuestions(); return; }
     body.appendChild(el('div', 'aiondx-fedt-title', 'Members on other PCs'));
     if (!rm.length) body.appendChild(el('div', 'aiondx-fedt-empty', 'None. "Add a member from another PC" asks a paired PC to run one for this team.'));
     rm.forEach(function (m) { body.appendChild(remoteRow(m)); });
+    settleQuestions();
   }
+  /** A row for the comparison that decides about drawing: without the time when the core looks again, which isn't shown and moves every few seconds. */
+  function steady(x) { return x.failing ? Object.assign({}, x, { failing: [x.failing.why, x.failing.endsAt] }) : x; }
   function inboundRow(x) {
     var r = tid(el('div', 'aiondx-fedt-row'), 'fed-inbound-' + clean(x.msgId, 64));
-    r.appendChild(el('span', 'aiondx-fedt-dir', '\u2199 From ' + whose(x.peer)));
+    r.appendChild(el('span', 'aiondx-fedt-dir', '\u2199 ' + (x.kind === 'order' ? 'An order from ' : 'From ') + whose(x.peer)));
     if (when(x.receivedAt) != null) r.appendChild(el('span', 'aiondx-fedt-meta', 'received ' + rel(x.receivedAt)));
-    r.appendChild(chip(waitingText(x.msgId) || 'waiting', 'wait'));
+    var failing = x.failing && typeof x.failing === 'object' ? x.failing : null;
+    // by the row itself: two PCs can use the same message id
+    var holds = x.waiting ? own(INBOUND.WAITING, String(x.waiting)) : '';
+    if (x.waiting || !failing) r.appendChild(chip('waiting' + (holds ? ': ' + holds : ''), 'wait'));
+    if (failing) {
+      var why = own(INBOUND.WHY, String(failing.why)), ends = when(failing.endsAt), now = Date.now();
+      // one that can't be dropped may be with an agent again, or the core can't tell just now: what failed is a try before
+      var again = x.refusable === false;
+      r.appendChild(chip((again ? 'failed before' : 'failed') + (why ? ': ' + why : ''), again ? 'wait' : 'bad'));
+      // no time for the next try: `nextTryAt` is when the core looks again, and one that is queued starts as soon as its agent is free
+      var plan = again ? 'It can\'t be dropped right now.' : ends > now ? 'Given up ' + rel(ends) + ' if it hasn\'t worked by then.' : '';
+      if (plan) r.appendChild(el('span', 'aiondx-fedt-meta', plan));
+    }
     // an agent hosted here keeps its accepted mode: no switch and no permission lets this mail through
     if (x.waiting === 'member_unguarded') r.appendChild(el('span', 'aiondx-fedt-meta', 'It waits while that member is in the team. If nobody takes it up in time, it is dropped. For a message that is after 24 hours, and its sender is told.'));
     if (x.waiting === 'bypass') r.appendChild(el('span', 'aiondx-fedt-meta', Object.keys(S.fixed).length ? 'It waits. The agent here stays in the mode you accepted it in, so there is nothing to switch.' : 'Switch this team to a mode that asks first, or allow it under Settings \u203a Federation \u203a their permissions.'));
     if (x.waiting === 'mode_not_confirmed') r.appendChild(el('span', 'aiondx-fedt-meta', 'It waits, and is passed on once the agent confirms that it runs in the mode you accepted.'));
     if (x.waiting === 'quiet') r.appendChild(el('span', 'aiondx-fedt-meta', 'It is passed on when quiet is turned off for the lead.'));
+    var k = own(INBOUND.KINDS, String(x.kind)), from = x.peer && peerKey(x.peer.personId, x.peer.instanceId);
+    if (k && from && x.refusable === true) {
+      // the sender chose the id, so it names one message only together with who sent it
+      r.appendChild(confirmable('i:' + from + '\n' + x.msgId, k.label, k.ask, k.yes, 'Keep it', 'fed-inbound-refuse', function () {
+        return api('POST', INBOUND.refuse, { teamId: x.teamId, personId: x.peer.personId, instanceId: x.peer.instanceId, msgId: x.msgId });
+      }, function (a) { return (a && /^(refused|busy|gone)$/.test(a.state) && own(k, a.state)) || UNSURE; }, k.failed, refreshInbound));
+    }
     return r;
   }
   function handoffRow(h) {
@@ -795,8 +798,16 @@
     }
     return r;
   }
+  /** for a request that got no answer, or none this page knows: the core may have done it */
+  var UNSURE = 'No clear answer came, so it may or may not have been done. The list is read again.';
   /** A button that asks once more before it does anything. What is being asked, and what is on its way, live in S, so a poll that
-   *  redraws the row keeps them. */
+   *  redraws the row keeps them. `done` is what the note says then, or makes it from the answer. The answer can come to lie where the first
+   *  button was, so it isn't taken for a moment after the question is there or has moved, and neither is the second click of a double-click. */
+  var questionPlaces = null;
+  function questions() {
+    return questionPlaces || (questionPlaces = window.__aionDx.placesOf(function () { return document.querySelectorAll('.aiondx-fedt-act[data-asks]'); }, 'data-asks'));
+  }
+  function settleQuestions() { if (questionPlaces || S.confirm) questions().settle(); }
   function confirmable(key, label, question, yes, no, testid, run, done, failed, after) {
     var box = el('span', 'aiondx-fedt-act');
     function redraw() { S.sig = ''; paint(); }
@@ -804,21 +815,24 @@
       box.appendChild(tid(button(label, null, function () { S.confirm = key; redraw(); }), testid));
       return box;
     }
+    box.setAttribute('data-asks', key);
     box.appendChild(el('span', 'aiondx-fedt-ask', question));
-    var go = tid(button(yes, 'danger', function () {
+    var go = tid(button(yes, 'danger', function (ev) {
+      if ((ev && ev.detail > 1) || questions().early(key)) return;
       var team = S.teamId;
       S.busy[key] = true; redraw();
       // an answer that comes after another team was opened says nothing there
-      run().then(function () {
+      run().then(function (answer) {
         delete S.busy[key];
         if (S.teamId !== team) return;
         if (S.confirm === key) S.confirm = null;
-        S.note = done; redraw(); after(true);
+        S.note = typeof done === 'function' ? done(answer) : done; redraw(); after(true);
       }, function (e) {
         delete S.busy[key];
         if (S.teamId !== team) return;
         if (S.confirm === key) S.confirm = null;
-        S.note = failed + clean(e.message, 160); redraw();
+        S.note = e.unanswered ? UNSURE : failed + clean(e.message, 160); redraw();
+        if (!S.lost) after(true);   // while the core is away the tick reads everything again, once it's back
       });
     }), testid + '-yes');
     go.disabled = !!own(S.busy, key);

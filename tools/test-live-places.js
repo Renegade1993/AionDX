@@ -26,8 +26,9 @@ const deadline = setTimeout(() => { console.log('DEADLINE'); process.exit(2); },
   const roaming = path.join(home, 'AppData', 'Roaming'), local = path.join(home, 'AppData', 'Local');
   fs.mkdirSync(roaming, { recursive: true }); fs.mkdirSync(local, { recursive: true });
   const testDir = path.join(DRIVE, 'AionDX-placestest-' + process.pid);
-  const index = path.join(DRIVE, 'AionDX-chats.json');
-  const hadIndex = fs.existsSync(index) ? fs.readFileSync(index) : null;
+  const index = path.join(path.parse(path.resolve(DRIVE)).root, 'AionDX-chats.json');   // at the drive's root, also when a folder on it was given
+  const ownDrive = path.parse(path.resolve(DRIVE)).root.toLowerCase() === path.parse(os.homedir()).root.toLowerCase();
+  const hadIndex = !ownDrive && fs.existsSync(index) ? fs.readFileSync(index) : null;
   const env = { AIONDX_E2E_USER_DATA_DIR: '', APPDATA: roaming, LOCALAPPDATA: local, USERPROFILE: home, HOME: home };
   let app = null;
   try {
@@ -86,7 +87,9 @@ const deadline = setTimeout(() => { console.log('DEADLINE'); process.exit(2); },
     const shown = wsEntry ? path.resolve(String(wsEntry.display_path || '')).toLowerCase() : '';
     check('after the move, AionCore binds the chat to a project of its new folder', !!p0 && !!p1 && p1 !== p0 && det && det.status === 200 && shown === path.resolve(own).toLowerCase(),
       JSON.stringify([p0, p1, det && det.status, shown, own]));
-    check('the drive lists it', (() => { try { return JSON.parse(fs.readFileSync(index, 'utf8')).packages.some((p) => p.id === conv.id); } catch (e) { return false; } })());
+    // the mover keeps no list on the drive the home folder is on: with a folder there as the "drive", there must be none
+    if (ownDrive) console.log('NOTE  a folder on the PC\'s own drive: no list is kept there, so nothing to check here (patches/0016-data-move/test-place-move.js does)');
+    else check('the drive lists it', (() => { try { return JSON.parse(fs.readFileSync(index, 'utf8')).packages.some((p) => p.id === conv.id); } catch (e) { return false; } })());
     const ens2 = await app.js(`window.__t.call('POST', '/api/conversations/${conv.id}/runtime/ensure', {})`);
     check('released, it is not refused for its folder (not held, not missing)', ens2 && !/being moved|WorkspacePath|workspace path/i.test(JSON.stringify(ens2.j)), JSON.stringify(ens2));
     // Bring back
@@ -104,7 +107,7 @@ const deadline = setTimeout(() => { console.log('DEADLINE'); process.exit(2); },
     try { if (app) await app.close(); } catch (e) { /* closed */ }
     await sleep(1500);
     try { fs.rmSync(testDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 500 }); } catch (e) { console.log('could not remove ' + testDir + ': ' + e.message); }
-    try { if (hadIndex) fs.writeFileSync(index, hadIndex); else fs.rmSync(index, { force: true }); } catch (e) { /* best effort */ }
+    if (!ownDrive) try { if (hadIndex) fs.writeFileSync(index, hadIndex); else fs.rmSync(index, { force: true }); } catch (e) { /* best effort */ }
     try { fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 500 }); } catch (e) { /* temp */ }
     clearTimeout(deadline);
     console.log(`\n${pass}/${pass + fail} passed`);

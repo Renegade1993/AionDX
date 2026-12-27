@@ -56,6 +56,8 @@ const APPROVED = 'This person can make the agent act on this PC. You won\'t be a
 // function ha(e,t){return Array.isArray(t.questions)&&t.questions.length>0?{...type:"ask"   a question of the list as a row
 const ROW = /(function \w+\(\w+,(\w+)\)\{return Array\.isArray\(\2\.questions\)&&\2\.questions\.length>0)(?=\?)/g;
 // label:f?.name||`...`,intent:bs(f?.kind||"")   an option of the first card
+// index: which agent a chat has. AionUi asks the assistant as it is set today first; what the chat was started with stands in its own record
+const CHAT = /(function \w+\((\w+),(\w+)\)\{)(?=const \w+=\3\?\.trim\(\);if\(\w+\)return \w+;if\(!\2\)return;const \w+=\2\.assistant\?\.backend\?\.trim\(\);)/g;
 const NAME = /label:((\w+)\?\.name\|\|`[^`]*`),(?=intent:\w+\(\2\?\.kind\|\|""\))/g;
 const STYLE_DONE = '/* AionDX 0028 */';
 const DONE = /window\.__aionDxAbout=/, CLOCK_DONE = '/*AIONDX-0028*/';
@@ -114,6 +116,14 @@ function always(label, option) {
   return what ? 'Always allow ' + what + ', until this agent restarts' : 'Always allow (this agent decides what it covers)';
 }
 
+/** Claude takes "Allow Always" for this one call and asks again the next time, so its button says so. Not on the card for leaving plan
+ *  mode: Claude picks the mode that follows, and it may be one that doesn't ask. `message` is the card's. Runs in the page. */
+function again(label, value, message) {
+  const c = message.content || {};
+  if ([c.title, c.tool_call?.title].includes('ExitPlanMode')) return label;
+  return (window.__aionDxAgents || {})[message.conversation_id] === 'claude' && /^allow_always(@|$)/.test(value) && /^(allow always|always allow)$/i.test(String(label).trim()) ? 'Allow (this agent will ask again)' : label;
+}
+
 /** An option's name is the agent's to choose, its kind says what it does. Unless the name says the same in words this knows, the kind is told. Runs in the page. */
 function does(label, kind) {
   const no = /\b(no|not|reject|deny|refuse|decline|cancel|never|stop|block|abort|dismiss)\b/i.test(label), yes = /\b(yes|allow|approve|accept)\b/i.test(label);
@@ -135,19 +145,25 @@ function addQuestion(rows, e) {
 }
 
 function patchCard(text) {
-  if (DONE.test(text)) return text;
+  if (DONE.test(text)) {
+    // written over an older 0028, only half of it would be new
+    if (!text.includes('__aionDxAgain')) throw new Error('this window has an older version of this patch: start from the stock window');
+    return text;
+  }
   const found = Object.entries({ PARTS, CARD, LIVE, NAME, OPTION, PROPS, DETAIL, LABEL, ROW_KEY, INDEX, ADD }).map(([name, re]) => [name, [...text.matchAll(re)]]);
   const wrong = found.filter(([name, all]) => all.length !== (name === 'LABEL' ? 3 : 1)).map(([name, all]) => name + ' ' + all.length);
   const m = Object.fromEntries(found.map(([name, all]) => [name, all[0]]));
   if (wrong.length || m.CARD[2] !== m.PARTS[1] || m.CARD[3] !== m.PARTS[2] || m.DETAIL[5] !== m.PROPS[3]) throw new Error('the permission card: unexpected matches: ' + (wrong.join(', ') || 'other names'));
   const question = m.PARTS[3], index = m.INDEX[1];
+  // the message whose card this is: the one the component around it was given
+  const chat = (at) => { const all = [...text.slice(0, at).matchAll(/\(\{message:(\w+)\}\)=>/g)]; if (!all.length) throw new Error('the permission card: no message around an option'); return all.at(-1)[1]; };
   // imports come first in a module, but a statement after them may stand anywhere: at the end it runs before anything is drawn
   return text
     .replace(CARD, (all, head, action, was) => head + action + '||' + was + '),...window.__aionDxAbout({input:' + question + '.raw_input,title:' + question + '.title,shown:[' + question + '.title,' + question + '.description],content:' + question + '.content,locations:'
       + question + '.locations,before:!' + action + '&&/^(read|edit|execute)$/.test(' + was + ')?void 0:' + was + '}),')
     .replace(LIVE, (all, head, title, rest, description, call) => head + 'typeof ' + description + '=="string"&&' + rest + '...window.__aionDxAbout({input:' + call + '.raw_input,title:' + call + '.title,shown:[' + title + ',' + description + '],content:' + call + '.content,locations:' + call + '.locations,output:' + call + '.raw_output}),')
-    .replace(OPTION, (all, label, option) => 'label:window.__aionDxAlways(window.__aionDxDoes(' + label + ',' + option + '?.params?.kind),' + option + '),')
-    .replace(NAME, (all, label, option) => 'label:window.__aionDxDoes(' + label + ',' + option + '?.kind),')
+    .replace(OPTION, (all, label, option) => 'label:window.__aionDxAlways(window.__aionDxDoes(window.__aionDxAgain(' + label + ',String(' + option + '?.value),' + chat(m.OPTION.index) + '),' + option + '?.params?.kind),' + option + '),')
+    .replace(NAME, (all, label, option) => 'label:window.__aionDxDoes(window.__aionDxAgain(' + label + ',String(' + option + '?.option_id),' + chat(m.NAME.index) + '),' + option + '?.kind),')
     .replace(DETAIL, (all, react, css, label, t) => all + '(dxMore||[]).map(([dxL,dxT],dxI)=>' + react + '.createElement("div",{key:dxI,className:' + css + '.detailBlock},' + react + '.createElement(' + label + ',{className:' + css + '.detailLabel},dxL.startsWith("messages.")?'
       + t + '(dxL):window.__aionDxPlain(dxL)),' + react + '.createElement("code",{className:' + css + '.detail,dir:"auto"},window.__aionDxPlain(dxT)))),')
     .replace(PROPS, (all) => all + 'dxMore,')
@@ -155,8 +171,16 @@ function patchCard(text) {
     .replace(LABEL, (all, head, label) => head + 'window.__aionDxPlain(' + label + '))')
     .replace(ADD, (all, e, rows, at) => all + 'if(' + e + '.type==="acp_permission"||' + e + '.type==="ask"){const dxR=window.__aionDxAdd(' + rows + ',' + e + ');Object.assign(' + at + ',' + index + '(dxR));return dxR}')
     .replace(ROW_KEY, (all, e) => all + 'if(' + e + '.type==="acp_permission"||' + e + '.type==="ask"||' + e + '.type==="permission")return;')
-    + '\n;window.__aionDxAbout=' + about.toString() + ';\nwindow.__aionDxPlain=' + plain.toString() + ';\nwindow.__aionDxAlways=' + always.toString() + ';\nwindow.__aionDxDoes=' + does.toString() + ';\nwindow.__aionDxAdd=' + addQuestion.toString()
+    + '\n;window.__aionDxAbout=' + about.toString() + ';\nwindow.__aionDxPlain=' + plain.toString() + ';\nwindow.__aionDxAlways=' + always.toString() + ';\nwindow.__aionDxDoes=' + does.toString() + ';\nwindow.__aionDxAgain=' + again.toString() + ';\nwindow.__aionDxAdd=' + addQuestion.toString()
     + ';\n(' + moreLines.toString() + ')(' + JSON.stringify(boxNames(text)) + ');\n(' + standStill.toString() + ')();\n';
+}
+
+/** Notes which agent a chat was started with, from its own record, before its cards are drawn. One whose record names none isn't noted. */
+function patchChat(text) {
+  if (text.includes('__aionDxAgents')) return text;
+  const chats = [...text.matchAll(CHAT)];
+  if (chats.length !== 1) throw new Error('the chat of an agent: ' + chats.length + ' matches');
+  return text.replace(CHAT, (all, head, chat) => head + '{const a=String(' + chat + '?.assistant?.backend||' + chat + '?.type==="acp"&&' + chat + '.extra?.backend||"").trim();if(a&&' + chat + '.id)(window.__aionDxAgents=window.__aionDxAgents||{})[' + chat + '.id]=a}');
 }
 
 /** An answered question goes away in every window, and one that is on screen isn't added again from the list of open ones. */
@@ -184,10 +208,33 @@ function boxNames(text) {
  * has, so that the beginning of each and the buttons are in view together. Where that can't be, a line at the buttons says so. Runs in the page.
  */
 function moreLines(names) {
-  const boxes = names.map((n) => document.getElementsByClassName(n)), known = new WeakMap(), NOTE = 'data-aiondx-more', UP = 'data-aiondx-up';
+  const boxes = names.map((n) => document.getElementsByClassName(n)), known = new WeakMap(), NOTE = 'data-aiondx-more', UP = 'data-aiondx-up', ROW = 'data-aiondx-row';
   const STRIP = 17, LINE = 22, UNDER = 48, LEAST = 64, hash = names[0].split('_')[2];   // pixels: the note, the line at the buttons, the free place under a card, the smallest box
   let asked = false;
   const below = (e) => e.scrollHeight - e.scrollTop - e.clientHeight;
+  /**
+   * In a low chat the answers stand side by side, if all of them fit into one row uncut; the order stays. Low is a chat in which the card with its
+   * answers one below the other doesn't fit, whichever way they stand right now, so this doesn't go to and fro.
+   */
+  const row = ({ card, list, field, parts }) => {
+    const group = field.querySelector('[role="group"]'), answers = group ? [...group.children] : [];
+    if (answers.length < 2) return;
+    let k = known.get(group);
+    const text = answers.map((b) => b.textContent).join('\n'), wide = group.clientWidth;
+    if (!k || k.text !== text || k.wide !== wide) {
+      group.removeAttribute(ROW);
+      k = { text, wide, high: group.offsetHeight, fits: false };
+      if (!answers.some((b) => b.className.includes('loading'))) {
+        group.setAttribute(ROW, '');
+        k.fits = group.scrollWidth <= group.clientWidth && answers.every((b) => { const l = b.lastElementChild; return b.scrollWidth <= b.clientWidth && (!l || (l.scrollWidth <= l.clientWidth && l.scrollHeight <= l.clientHeight + 1)); });
+        known.set(group, k);
+      }
+    }
+    const most = Math.max(LEAST, Math.min(innerHeight * 0.3, 320)), rest = parts.slice(1);
+    const other = card.offsetHeight - (field.hasAttribute(UP) ? LINE : 0) - group.offsetHeight + k.high - rest.reduce((n, e) => n + e.offsetHeight, 0);
+    const needs = rest.reduce((n, e) => n + Math.max(LEAST, Math.min(e.scrollHeight - (e.hasAttribute(NOTE) ? STRIP : 0), most)), 0);
+    group.toggleAttribute(ROW, k.fits && other + needs + UNDER > list.clientHeight);
+  };
   /** Each box gets what it needs or an equal part of what is there, the short ones first. */
   const share = ({ card, list, field, parts }) => {
     const most = Math.max(LEAST, Math.min(innerHeight * 0.3, 320)), rest = parts.slice(1);
@@ -212,6 +259,7 @@ function moreLines(names) {
     }
     // a chat that shows its end goes on showing it when something grows here
     const stay = () => { for (const { list, end } of cards) if (end && below(list) > 2) list.scrollTop = list.scrollHeight; };
+    cards.forEach(row);
     cards.forEach(share);
     for (const l of boxes) for (const e of l) look(e);
     stay();
@@ -304,6 +352,9 @@ function patchStyle(css) {
     // a detail gets as high as a description, so a small change can be seen whole; its note about what is below has 17 pixels of its own and covers no line
     + detail + '{max-height:var(--aiondx-high,min(30vh,320px))}' + detail + '[data-aiondx-more]{max-height:calc(var(--aiondx-high,min(30vh,320px)) + 17px)}'
     + '[data-aiondx-up]::before{content:"The beginning of this question is further up. Scroll up to read it.";display:block;height:22px;overflow:hidden;font:600 12px/16px var(--font-sans,system-ui,sans-serif);color:var(--color-text-1)}'
+    // answers side by side: each as wide as its words at least, on one line
+    + '[data-aiondx-row]{flex-direction:row!important}[data-aiondx-row]>.arco-btn.arco-btn.arco-btn{width:auto;flex:1 1 auto;min-width:max-content;border-top:0}[data-aiondx-row]>.arco-btn.arco-btn.arco-btn+.arco-btn{border-top:0;border-inline-start:1px solid var(--color-border-2)}'
+    + '[data-aiondx-row]>.arco-btn ' + option + '{white-space:nowrap;text-align:center}'
     // three times the name: stronger than the app's own rule for a hovered box in the dark theme
     + all.map((n) => n + n + n + '::-webkit-scrollbar-thumb').join() + '{background:rgba(127,127,127,.6)}'
     + all.map((n) => n + '[data-aiondx-more]::after').join() + '{content:attr(data-aiondx-more);display:block;position:sticky;bottom:0;padding-top:1px;font:600 11px/16px var(--font-sans,system-ui,sans-serif);'
@@ -312,7 +363,7 @@ function patchStyle(css) {
 
 function main(argv) {
   const root = argv[0];
-  if (!root) { console.error('usage: node apply.js <extracted-asar-root>'); return 2; }
+  if (!root || argv.length > 1) { console.error((root ? '0028: nothing was changed, this is unknown: ' + argv.slice(1).join(' ') + '\n' : '') + 'usage: node apply.js <extracted-asar-root>'); return 2; }
   const dir = path.join(root, 'out', 'renderer', 'assets');
   try {
     const files = fs.readdirSync(dir).filter((n) => n.endsWith('.js')).map((n) => path.join(dir, n));
@@ -324,15 +375,19 @@ function main(argv) {
     if (clocks.length !== 1) throw new Error('expected the list of open questions in 1 file, found ' + clocks.length);
     const pages = files.filter((f) => /^ChannelModalContent-/.test(path.basename(f)));
     if (pages.length !== 1) throw new Error('expected the page for chat channels in 1 file, found ' + pages.length);
+    const chats = files.filter((f) => /^index-/.test(path.basename(f)) && /\.assistant\?\.backend\?\.trim\(\)/.test(fs.readFileSync(f, 'utf8')));
+    if (chats.length !== 1) throw new Error('expected the name of a chat\'s agent in 1 file, found ' + chats.length);
+    const chat = fs.readFileSync(chats[0], 'utf8'), named = patchChat(chat);
     const page = fs.readFileSync(pages[0], 'utf8'), noted = patchChannels(page);
     const before = fs.readFileSync(hits[0], 'utf8'), after = patchCard(before);
     const clock = fs.readFileSync(clocks[0], 'utf8'), counted = patchClock(clock);
     const css = fs.readFileSync(sheets[0], 'utf8'), styled = patchStyle(css);
-    if (after === before && styled === css && counted === clock && noted === page) { console.log('0028: already done'); return 0; }
+    if (after === before && styled === css && counted === clock && noted === page && named === chat) { console.log('0028: already done'); return 0; }
     fs.writeFileSync(hits[0], after);
     fs.writeFileSync(sheets[0], styled);
     fs.writeFileSync(clocks[0], counted);
     fs.writeFileSync(pages[0], noted);
+    fs.writeFileSync(chats[0], named);
     console.log('0028: a restored permission card shows what it is about, in ' + path.basename(hits[0]));
     return 0;
   } catch (e) {
@@ -342,4 +397,4 @@ function main(argv) {
 }
 
 if (require.main === module) process.exit(main(process.argv.slice(2)));
-module.exports = { patchCard, patchStyle, patchClock, patchChannels, about, plain, always, does, addQuestion };
+module.exports = { patchCard, patchStyle, patchClock, patchChannels, patchChat, about, plain, always, does, again, addQuestion };

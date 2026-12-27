@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // test-dxdocs-word.js: a DX Doc as Word (dxdocs-word.js). node patches\0009-identity\test-dxdocs-word.js
 'use strict';
+require('../../tools/test-user.js');   // a made-up user: nothing real is found
 const fs = require('fs');
 const os = require('os');
 const path = require('path');

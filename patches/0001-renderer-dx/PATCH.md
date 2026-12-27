@@ -151,6 +151,13 @@ Also:
 - **A solo chat whose last turn failed waits on the same schedule** instead of re-sending every
   minute into a limit. Retries after an error do not count toward the 3-sends-with-no-reply
   switch-off, since each failed retry adds a new error message.
+- **The same refusal again after the Loop's own try ends the Loop** (December 24th, 2026), for a chat and for a team's member, also when it is
+  on until you stop it. A refusal is an error that AionCore marks as a request that can't work: code `USER_AGENT_INVALID_REQUEST`, `retryable`
+  false, wherever the core stores it: on the left for an error of the turn, in the middle when the agent couldn't be started. One has to be
+  older than the Loop's last try and one newer, with the same reason and no reply, tool or other error in between; mail from a teammate or
+  another PC is no reply. Several refusals of one message count once: a team hands a message over up to three times. All of them have to be
+  newer than the moment the Loop was switched on, in whichever window. The menu and the notice give the reason in the agent's own words.
+  Outages, usage limits and sign-in errors are waited out as before.
 - Errors are read from `type: "tips"` messages with an error payload; both shapes the app stores
   are handled (`content.error.detail`, and the top-level `content.details` added by newer builds).
 
@@ -317,6 +324,8 @@ test in a way the real app never would; fixed in the stub, not by loosening the 
 | `team-gap` | two idle members armed at once: one send, the other 2 min later |
 | `stated-reset` | the real error shape from 09:20, "reset in 45 seconds": waits 75 s, not 20 min, then resumes |
 | `solo-error` | a failed solo turn: waits, retries after the wait, counts a retry and not a stall, stays on |
+| `skill-card` | the title of AionUi's card "Turn this task into a skill" has the theme's text colour, light and dark |
+| `loop-refused` | the same refusal before and after the Loop's own try switches it off with the reason, several of one message don't; an older one, another reason, a reply or a tool in between, an outage or a limit does not |
 | `look-light`, `look-dark` | one round 28 x 28 icon button per column, no text, first in the action row; off grey, on primary, holding back amber (computed colours checked against the theme tokens); the hover explainer carries the status; same button in a solo chat |
 | `explainer` | no native title tooltip; nothing under 350 ms of hover, open after it; team wording and all five rules; the colour legend; how to change it; above the button and inside the window; AionUi's tooltip colours; closes on mouse-out and on click (menu opens); solo wording without team rules; off shows no repeated status, and after switching itself off it says why |
 | `working` | nothing sent while a member is running, queued, starting, or idle with work queued |
@@ -1278,3 +1287,31 @@ Limit: if a Stop couldn't be stored and someone releases the chat in another win
 again or you send the chat a message from it.
 
 The click test's `deadstop` section forces each of these; with any one of the rules switched off, a check there fails.
+
+**One helper for buttons that act at once.** `window.__aionDx.placesOf(nodes, attribute, same)` keeps where such buttons are and since when;
+`early(id)` says whether one appeared or moved less than 0.7 seconds ago. The Federation pages (patch 0022) use it.
+
+**A refused message from AionUi's own list of waiting messages stays with that list.** AionUi puts it back there and sends it again itself, so AionDX
+neither holds it nor puts it into the message box. It looks 0.3 seconds after the refusal whether this chat's list has a new entry with exactly this
+text. If AionUi takes longer than that, both keep it, as before. A message to a team's member goes another way and isn't looked for. The click test's
+section `unsent` imitates the list, as the test page has none.
+
+**A typed message that couldn't go in is kept until it did.** It is stored the moment it is refused, or when no answer comes. In AionDX's own window it
+outlasts a reload and closing AionDX (`localStorage`); in a browser it belongs to the tab (`sessionStorage`); a browser that
+reopens a closed tab usually brings it back.
+
+- After a reload, a try without an answer or 15 minutes, it goes back into its chat's box, in front of what is there and behind older ones. A note says
+  so. If the chat isn't on screen, it waits until it is. It is never sent from there by itself.
+- When no answer came, the note says that it may have arrived. That also goes for an ordinary send. AionUi gets its error as before.
+- An agent that works for a team on another PC refuses /model, /config and /settings (`HOSTED_MODE`). Such a text goes back at once, isn't tried
+  again, and the note gives AionCore's own reason.
+- It is dropped once it went in or is back in the box, when its chat or team is deleted, after 30 days, and in a browser on signing out.
+- Files and chat references don't come back; the note says so. A team message with @@ has its references in the text itself, so they are stored and
+  come back with it.
+- A text that another open window still holds is left alone: each page has a lock (`navigator.locks`) for as long as it is there. Where there are
+  no locks, AionDX's own window takes a text over after 16 minutes; a browser takes over its own tab's at once.
+- The bolts ("Answer this now") keep their text the same way: it is stored before the box is emptied or the message is taken back.
+- In a browser without locks (web access over plain http) a duplicated tab can give back a text that the first one still holds. Held texts go
+  when signing out is asked for, not once it is confirmed, and whenever the sign-in page appears: also when the sign-in has expired, or when AionCore
+  can't be reached while the page loads.
+- Messages AionDX sends by itself aren't stored if they start with `[AionDX`, as the Loop's do. Several held texts of one chat still go in each with a timer of its own, as before.

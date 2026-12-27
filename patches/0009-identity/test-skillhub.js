@@ -1,4 +1,5 @@
 'use strict';
+const { program } = require('../../tools/test-user.js');   // a made-up user: nothing real is found
 // test-skillhub.js - DX Skills' engine (aiondx-skillhub.js, R-128 step 5) on made-up folders: every layer listed, imports from a folder, a
 // ZIP and a GitHub link (a stand-in for GitHub) land in the project's pending folder with a review, load only once approved; a global
 // library skill linked into a project; a link removed without touching its target; export as ZIP; the catalogs (a stand-in for GitHub);
@@ -30,7 +31,8 @@ const TAR = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'tar.
     skill(builtin, 'aiondx-loop');
     fs.mkdirSync(userData, { recursive: true });
     fs.writeFileSync(path.join(userData, 'aiondx-projects.json'), JSON.stringify({ skillRoots: [res], projects: { atlas: { root: proj } }, bindings: {} }));
-    const ctx = { userData, home, builtinDir: builtin };
+    // a stand-in for Python: it says what the made-up tool above would
+    const ctx = { userData, home, builtinDir: builtin, py: program('py', 'string t = string.Join(" ", a, 2, a.Length - 2); Console.WriteLine("update tool ran: " + t); if (a[2] == "fetch") Console.WriteLine("cloned into C:\\\\Temp\\\\skills-clone-1"); return a[0] == "-B" && System.IO.File.Exists(a[1]) ? 0 : 1;') };
     let h = H.hub(ctx);
     const kinds = h.layers.map((l) => l.kind + ':' + l.skills.length);
     check('hub: the global library (with its source and commit), its method skills, yours, the shared root, the project, AionUi\'s store, AionDX\'s own',

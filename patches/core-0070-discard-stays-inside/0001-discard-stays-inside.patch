@@ -1,0 +1,1639 @@
+diff --git a/crates/aionui-api-types/src/file.rs b/crates/aionui-api-types/src/file.rs
+index f6586e07984bf7590d85a5769758ac119d49e908..bfc0c673b63e392aae54070c41c31f0b28ed6d17 100644
+--- a/crates/aionui-api-types/src/file.rs
++++ b/crates/aionui-api-types/src/file.rs
+@@ -272,14 +272,6 @@ pub struct SnapshotStageRequest {
+     pub file_path: String,
+ }
+ 
+-/// Request body for snapshot discardFile / resetFile.
+-#[derive(Debug, Deserialize)]
+-pub struct SnapshotDiscardRequest {
+-    pub workspace: String,
+-    pub file_path: String,
+-    pub operation: FileChangeOperation,
+-}
+-
+ // ---------------------------------------------------------------------------
+ // B. Workspace snapshot — Response DTOs
+ // ---------------------------------------------------------------------------
+@@ -364,19 +356,6 @@ mod tests {
+         assert!(req.source_root.is_none());
+     }
+ 
+-    #[test]
+-    fn snapshot_discard_request_deserialization() {
+-        let raw = json!({
+-            "workspace": "/ws",
+-            "file_path": "src/main.rs",
+-            "operation": "modify"
+-        });
+-        let req: SnapshotDiscardRequest = serde_json::from_value(raw).unwrap();
+-        assert_eq!(req.workspace, "/ws");
+-        assert_eq!(req.file_path, "src/main.rs");
+-        assert_eq!(req.operation, FileChangeOperation::Modify);
+-    }
+-
+     // -- Response serialization tests --
+ 
+     #[test]
+diff --git a/crates/aionui-api-types/src/lib.rs b/crates/aionui-api-types/src/lib.rs
+index a9dec5933cafac29d1451c553e1655eccffb3f9d..505be880d82798f4d388bdc0c4ccfb28a625d637 100644
+--- a/crates/aionui-api-types/src/lib.rs
++++ b/crates/aionui-api-types/src/lib.rs
+@@ -133,9 +133,9 @@ pub use file::{
+     ContentEncoding, ContentMetadataRequest, CopyFailure, CopyFilesRequest, CopyFilesResponse, CopyTarget,
+     DirOrFileResponse, FetchRemoteImageRequest, FileChangeInfoResponse, FileMetadataResponse, GetFileMetadataRequest,
+     GetFilesByDirRequest, GetImageBase64Request, ListWorkspaceFilesRequest, OpenSystemFileRequest, ReadContentRequest,
+-    ReadFileRequest, RevealItemRequest, SnapshotBaselineRequest, SnapshotCompareResponse, SnapshotDiscardRequest,
+-    SnapshotInfoResponse, SnapshotMode, SnapshotStageRequest, SnapshotWorkspaceRequest, StreamQuery,
+-    WorkspaceFlatFileResponse, WriteContentRequest, WriteFileRequest,
++    ReadFileRequest, RevealItemRequest, SnapshotBaselineRequest, SnapshotCompareResponse, SnapshotInfoResponse,
++    SnapshotMode, SnapshotStageRequest, SnapshotWorkspaceRequest, StreamQuery, WorkspaceFlatFileResponse,
++    WriteContentRequest, WriteFileRequest,
+ };
+ pub use lifecycle::{GitHubReleaseAsset, SystemInfoResponse, UpdateCheckRequest, UpdateCheckResult, UpdateReleaseInfo};
+ pub use mcp::{
+diff --git a/crates/aionui-app/tests/file_e2e.rs b/crates/aionui-app/tests/file_e2e.rs
+index 3e04f6ebad4f4fd996e29f9cd5d153cfbd917f7f..1ec425121c9cbc3cc701cf74b5a0fbda918f403c 100644
+--- a/crates/aionui-app/tests/file_e2e.rs
++++ b/crates/aionui-app/tests/file_e2e.rs
+@@ -36,8 +36,6 @@ async fn fs_endpoints_require_auth() {
+         "/api/fs/snapshot/stage-all",
+         "/api/fs/snapshot/unstage",
+         "/api/fs/snapshot/unstage-all",
+-        "/api/fs/snapshot/discard",
+-        "/api/fs/snapshot/reset",
+         "/api/fs/snapshot/branches",
+         "/api/fs/snapshot/dispose",
+     ];
+@@ -58,6 +56,43 @@ async fn fs_endpoints_require_auth() {
+     }
+ }
+ 
++/// The file view discards through the change list; the older routes are gone and answer
++/// like any unknown address.
++#[tokio::test]
++async fn the_old_discard_routes_are_unknown_addresses() {
++    let (mut app, services) = build_app().await;
++    let (token, csrf) = setup_and_login(&mut app, &services, "admin", "StrongP@ss1").await;
++    let dir = tempfile::tempdir().unwrap();
++    std::fs::write(dir.path().join("a.txt"), "mine").unwrap();
++    let ws = dir.path().to_str().unwrap();
++    let init = json_with_token(
++        "POST",
++        "/api/fs/snapshot/init",
++        json!({ "workspace": ws }),
++        &token,
++        &csrf,
++    );
++    assert_eq!(app.clone().oneshot(init).await.unwrap().status(), StatusCode::OK);
++
++    let mut answers = Vec::new();
++    for uri in [
++        "/api/fs/snapshot/no-such-address",
++        "/api/fs/snapshot/discard",
++        "/api/fs/snapshot/reset",
++    ] {
++        let body = json!({ "workspace": ws, "file_path": "a.txt", "operation": "create" });
++        let req = json_with_token("POST", uri, body, &token, &csrf);
++        let resp = app.clone().oneshot(req).await.unwrap();
++        let status = resp.status();
++        let body = axum::body::to_bytes(resp.into_body(), 65536).await.unwrap();
++        answers.push((status, body));
++    }
++    assert_eq!(answers[0].0, StatusCode::NOT_FOUND);
++    assert_eq!(answers[1], answers[0]);
++    assert_eq!(answers[2], answers[0]);
++    assert_eq!(std::fs::read_to_string(dir.path().join("a.txt")).unwrap(), "mine");
++}
++
+ // ===========================================================================
+ // Directory browsing
+ // ===========================================================================
+diff --git a/crates/aionui-file/src/routes.rs b/crates/aionui-file/src/routes.rs
+index d072b2e8f13cd3aa878edf00f73221af1156cde4..9f0efb0bb2bac21e111dc455c9b9eedf717b35f3 100644
+--- a/crates/aionui-file/src/routes.rs
++++ b/crates/aionui-file/src/routes.rs
+@@ -15,9 +15,9 @@ use aionui_api_types::{
+     ApiResponse, ContentMetadataRequest, CopyFilesRequest, CopyFilesResponse, DirOrFileResponse,
+     FetchRemoteImageRequest, FileChangeInfoResponse, FileMetadataResponse, GetFileMetadataRequest,
+     GetFilesByDirRequest, GetImageBase64Request, ListWorkspaceFilesRequest, OpenSystemFileRequest, ReadContentRequest,
+-    ReadFileRequest, RevealItemRequest, SnapshotBaselineRequest, SnapshotCompareResponse, SnapshotDiscardRequest,
+-    SnapshotInfoResponse, SnapshotStageRequest, SnapshotWorkspaceRequest, StreamQuery, WorkspaceFlatFileResponse,
+-    WriteContentRequest, WriteFileRequest,
++    ReadFileRequest, RevealItemRequest, SnapshotBaselineRequest, SnapshotCompareResponse, SnapshotInfoResponse,
++    SnapshotStageRequest, SnapshotWorkspaceRequest, StreamQuery, WorkspaceFlatFileResponse, WriteContentRequest,
++    WriteFileRequest,
+ };
+ use aionui_auth::CurrentUser;
+ use aionui_common::ApiError;
+@@ -150,8 +150,6 @@ pub fn file_routes(state: FileRouterState) -> Router {
+         .route("/api/fs/snapshot/stage-all", post(snapshot_stage_all))
+         .route("/api/fs/snapshot/unstage", post(snapshot_unstage_file))
+         .route("/api/fs/snapshot/unstage-all", post(snapshot_unstage_all))
+-        .route("/api/fs/snapshot/discard", post(snapshot_discard))
+-        .route("/api/fs/snapshot/reset", post(snapshot_reset))
+         .route("/api/fs/snapshot/branches", post(snapshot_branches))
+         .route("/api/fs/snapshot/dispose", post(snapshot_dispose))
+         .with_state(state)
+@@ -775,30 +773,6 @@ async fn snapshot_unstage_all(
+     Ok(Json(ApiResponse::success()))
+ }
+ 
+-async fn snapshot_discard(
+-    State(state): State<FileRouterState>,
+-    body: Result<Json<SnapshotDiscardRequest>, JsonRejection>,
+-) -> Result<Json<ApiResponse<()>>, ApiError> {
+-    let Json(req) = body.map_err(ApiError::from)?;
+-    state
+-        .snapshot_service
+-        .discard_file(&req.workspace, &req.file_path, req.operation)
+-        .await?;
+-    Ok(Json(ApiResponse::success()))
+-}
+-
+-async fn snapshot_reset(
+-    State(state): State<FileRouterState>,
+-    body: Result<Json<SnapshotDiscardRequest>, JsonRejection>,
+-) -> Result<Json<ApiResponse<()>>, ApiError> {
+-    let Json(req) = body.map_err(ApiError::from)?;
+-    state
+-        .snapshot_service
+-        .reset_file(&req.workspace, &req.file_path, req.operation)
+-        .await?;
+-    Ok(Json(ApiResponse::success()))
+-}
+-
+ async fn snapshot_branches(
+     State(state): State<FileRouterState>,
+     body: Result<Json<SnapshotWorkspaceRequest>, JsonRejection>,
+diff --git a/crates/aionui-file/src/snapshot_service/helpers.rs b/crates/aionui-file/src/snapshot_service/helpers.rs
+index 9f76c9f6afcf24b3fc0199d5cc908f1149f167c2..43ddd025782f60226a92695efd83e0d6dbdac37a 100644
+--- a/crates/aionui-file/src/snapshot_service/helpers.rs
++++ b/crates/aionui-file/src/snapshot_service/helpers.rs
+@@ -381,62 +381,6 @@ pub(super) fn unstage_all_files(repo: &Repository) -> Result<(), FileError> {
+     Ok(())
+ }
+ 
+-/// Discard working-tree changes for a single file.
+-///
+-/// - `Create`: delete the new file from disk.
+-/// - `Modify`: restore file content from HEAD.
+-/// - `Delete`: restore the deleted file from HEAD.
+-pub(super) fn discard_single_file(
+-    repo: &Repository,
+-    workspace: &Path,
+-    rel_path: &str,
+-    operation: FileChangeOperation,
+-) -> Result<(), FileError> {
+-    match operation {
+-        FileChangeOperation::Create => {
+-            // New/untracked file: just delete it
+-            let abs_path = workspace.join(rel_path);
+-            if abs_path.exists() {
+-                std::fs::remove_file(&abs_path)
+-                    .map_err(|e| FileError::Internal(format!("Failed to delete file {}: {}", abs_path.display(), e)))?;
+-            }
+-            Ok(())
+-        }
+-        FileChangeOperation::Modify | FileChangeOperation::Delete => {
+-            // Restore file from HEAD using checkout
+-            checkout_path_from_head(repo, rel_path)
+-        }
+-    }
+-}
+-
+-/// Reset a file completely: unstage (if staged) and restore working tree.
+-///
+-/// - `Create`: unstage + delete file.
+-/// - `Modify`: unstage + restore from HEAD.
+-/// - `Delete`: unstage + restore from HEAD.
+-pub(super) fn reset_single_file(
+-    repo: &Repository,
+-    workspace: &Path,
+-    rel_path: &str,
+-    operation: FileChangeOperation,
+-) -> Result<(), FileError> {
+-    // Step 1: unstage (ignore errors for files not in index)
+-    let _ = unstage_single_file(repo, rel_path);
+-
+-    // Step 2: restore working tree
+-    discard_single_file(repo, workspace, rel_path, operation)
+-}
+-
+-/// Checkout a single file from HEAD, restoring it in the working tree.
+-fn checkout_path_from_head(repo: &Repository, rel_path: &str) -> Result<(), FileError> {
+-    let mut cb = git2::build::CheckoutBuilder::new();
+-    cb.force().path(rel_path);
+-
+-    repo.checkout_head(Some(&mut cb))
+-        .map_err(|e| FileError::Internal(format!("Failed to checkout {} from HEAD: {}", rel_path, e)))?;
+-    Ok(())
+-}
+-
+ /// List all branch names in the repository.
+ pub(super) fn list_branches(repo: &Repository) -> Result<Vec<String>, FileError> {
+     let branches = repo
+@@ -857,73 +801,6 @@ mod tests {
+         assert!(result.unstaged.is_empty());
+     }
+ 
+-    // -- discard_single_file --
+-
+-    #[test]
+-    fn discard_created_file_deletes_it() {
+-        let tmp = tempfile::tempdir().unwrap();
+-        let repo = Repository::init(tmp.path()).unwrap();
+-
+-        let mut index = repo.index().unwrap();
+-        let tree_oid = index.write_tree().unwrap();
+-        let tree = repo.find_tree(tree_oid).unwrap();
+-        let sig = Signature::now("test", "test@test.com").unwrap();
+-        repo.commit(Some("HEAD"), &sig, &sig, "init", &tree, &[]).unwrap();
+-
+-        std::fs::write(tmp.path().join("new.txt"), "new").unwrap();
+-        assert!(tmp.path().join("new.txt").exists());
+-
+-        discard_single_file(&repo, tmp.path(), "new.txt", FileChangeOperation::Create).unwrap();
+-
+-        assert!(!tmp.path().join("new.txt").exists());
+-    }
+-
+-    #[test]
+-    fn discard_modified_file_restores_baseline() {
+-        let tmp = tempfile::tempdir().unwrap();
+-        let repo = Repository::init(tmp.path()).unwrap();
+-
+-        std::fs::write(tmp.path().join("a.txt"), "original").unwrap();
+-        let mut index = repo.index().unwrap();
+-        index.add_path(Path::new("a.txt")).unwrap();
+-        index.write().unwrap();
+-        let tree_oid = index.write_tree().unwrap();
+-        let tree = repo.find_tree(tree_oid).unwrap();
+-        let sig = Signature::now("test", "test@test.com").unwrap();
+-        repo.commit(Some("HEAD"), &sig, &sig, "init", &tree, &[]).unwrap();
+-
+-        std::fs::write(tmp.path().join("a.txt"), "modified").unwrap();
+-
+-        discard_single_file(&repo, tmp.path(), "a.txt", FileChangeOperation::Modify).unwrap();
+-
+-        let content = std::fs::read_to_string(tmp.path().join("a.txt")).unwrap();
+-        assert_eq!(content, "original");
+-    }
+-
+-    #[test]
+-    fn discard_deleted_file_restores_it() {
+-        let tmp = tempfile::tempdir().unwrap();
+-        let repo = Repository::init(tmp.path()).unwrap();
+-
+-        std::fs::write(tmp.path().join("a.txt"), "content").unwrap();
+-        let mut index = repo.index().unwrap();
+-        index.add_path(Path::new("a.txt")).unwrap();
+-        index.write().unwrap();
+-        let tree_oid = index.write_tree().unwrap();
+-        let tree = repo.find_tree(tree_oid).unwrap();
+-        let sig = Signature::now("test", "test@test.com").unwrap();
+-        repo.commit(Some("HEAD"), &sig, &sig, "init", &tree, &[]).unwrap();
+-
+-        std::fs::remove_file(tmp.path().join("a.txt")).unwrap();
+-        assert!(!tmp.path().join("a.txt").exists());
+-
+-        discard_single_file(&repo, tmp.path(), "a.txt", FileChangeOperation::Delete).unwrap();
+-
+-        assert!(tmp.path().join("a.txt").exists());
+-        let content = std::fs::read_to_string(tmp.path().join("a.txt")).unwrap();
+-        assert_eq!(content, "content");
+-    }
+-
+     // -- list_branches --
+ 
+     #[test]
+diff --git a/crates/aionui-file/src/snapshot_service/mod.rs b/crates/aionui-file/src/snapshot_service/mod.rs
+index 792374f36b67ee1a0b450c925dad1d80b2709d92..a7c02f7c5937b3138993c731b5082a25fde6cc9e 100644
+--- a/crates/aionui-file/src/snapshot_service/mod.rs
++++ b/crates/aionui-file/src/snapshot_service/mod.rs
+@@ -7,8 +7,6 @@
+ 
+ mod helpers;
+ 
+-use aionui_common::FileChangeOperation;
+-
+ use crate::error::FileError;
+ use dashmap::DashMap;
+ use git2::Repository;
+@@ -16,9 +14,9 @@ use git2::Repository;
+ use crate::types::{CompareResult, SnapshotInfo, SnapshotMode};
+ 
+ use helpers::{
+-    SNAPSHOT_DIR_PREFIX, WorkspaceState, build_info, discard_single_file, init_snapshot_repo, list_branches, open_repo,
+-    parse_statuses, read_baseline, reset_single_file, resolve_workspace, stage_all_with_deletions, stage_single_file,
+-    temp_repo_path, unstage_all_files, unstage_single_file,
++    SNAPSHOT_DIR_PREFIX, WorkspaceState, build_info, init_snapshot_repo, list_branches, open_repo, parse_statuses,
++    read_baseline, resolve_workspace, stage_all_with_deletions, stage_single_file, temp_repo_path, unstage_all_files,
++    unstage_single_file,
+ };
+ 
+ // ---------------------------------------------------------------------------
+@@ -226,40 +224,6 @@ impl crate::traits::ISnapshotService for SnapshotService {
+         .map_err(|e| FileError::Internal(format!("Blocking task failed: {}", e)))?
+     }
+ 
+-    async fn discard_file(
+-        &self,
+-        workspace: &str,
+-        file_path: &str,
+-        operation: FileChangeOperation,
+-    ) -> Result<(), FileError> {
+-        let state = get_state(&self.workspaces, workspace)?;
+-        let fp = file_path.to_owned();
+-
+-        tokio::task::spawn_blocking(move || {
+-            let repo = open_repo(&state)?;
+-            discard_single_file(&repo, &state.workspace_path, &fp, operation)
+-        })
+-        .await
+-        .map_err(|e| FileError::Internal(format!("Blocking task failed: {}", e)))?
+-    }
+-
+-    async fn reset_file(
+-        &self,
+-        workspace: &str,
+-        file_path: &str,
+-        operation: FileChangeOperation,
+-    ) -> Result<(), FileError> {
+-        let state = get_state(&self.workspaces, workspace)?;
+-        let fp = file_path.to_owned();
+-
+-        tokio::task::spawn_blocking(move || {
+-            let repo = open_repo(&state)?;
+-            reset_single_file(&repo, &state.workspace_path, &fp, operation)
+-        })
+-        .await
+-        .map_err(|e| FileError::Internal(format!("Blocking task failed: {}", e)))?
+-    }
+-
+     async fn get_branches(&self, workspace: &str) -> Result<Vec<String>, FileError> {
+         let state = get_state(&self.workspaces, workspace)?;
+ 
+diff --git a/crates/aionui-file/src/traits.rs b/crates/aionui-file/src/traits.rs
+index 6e5c62b0336e841f8a200a66403740f517781e49..14e0451d98713f7f44d8f18ba5631a8f30b7f7f1 100644
+--- a/crates/aionui-file/src/traits.rs
++++ b/crates/aionui-file/src/traits.rs
+@@ -1,8 +1,6 @@
+ use std::path::Path;
+ use std::sync::Arc;
+ 
+-use aionui_common::FileChangeOperation;
+-
+ use crate::error::FileError;
+ 
+ use aionui_api_types::ContentEncoding;
+@@ -153,22 +151,6 @@ pub trait ISnapshotService: Send + Sync {
+     /// Unstage all staged changes.
+     async fn unstage_all(&self, workspace: &str) -> Result<(), FileError>;
+ 
+-    /// Discard changes to a file (restore to baseline).
+-    async fn discard_file(
+-        &self,
+-        workspace: &str,
+-        file_path: &str,
+-        operation: FileChangeOperation,
+-    ) -> Result<(), FileError>;
+-
+-    /// Reset a file to its baseline state.
+-    async fn reset_file(
+-        &self,
+-        workspace: &str,
+-        file_path: &str,
+-        operation: FileChangeOperation,
+-    ) -> Result<(), FileError>;
+-
+     /// List git branches (git-repo mode only).
+     async fn get_branches(&self, workspace: &str) -> Result<Vec<String>, FileError>;
+ 
+diff --git a/crates/aionui-file/tests/snapshot.rs b/crates/aionui-file/tests/snapshot.rs
+index 4a88fada7f83b9550f3081747693ada8b315aee5..9f08d1f068aef82b17ccb5159d0dad76960b33f9 100644
+--- a/crates/aionui-file/tests/snapshot.rs
++++ b/crates/aionui-file/tests/snapshot.rs
+@@ -598,161 +598,6 @@ async fn git_repo_unstage_all() {
+     assert_eq!(result.unstaged.len(), 2);
+ }
+ 
+-// =======================================================================
+-// Discard tests (git-repo mode)
+-// =======================================================================
+-
+-#[tokio::test]
+-async fn git_repo_discard_modified_file() {
+-    let tmp = tempfile::tempdir().unwrap();
+-    init_repo_with_file(tmp.path(), "a.txt", "original");
+-
+-    let svc = SnapshotService::new();
+-    let ws = tmp.path().to_str().unwrap();
+-    svc.init(ws).await.unwrap();
+-
+-    std::fs::write(tmp.path().join("a.txt"), "modified").unwrap();
+-
+-    svc.discard_file(ws, "a.txt", FileChangeOperation::Modify)
+-        .await
+-        .unwrap();
+-
+-    // File restored to baseline
+-    let content = std::fs::read_to_string(tmp.path().join("a.txt")).unwrap();
+-    assert_eq!(content, "original");
+-
+-    // Workspace is clean
+-    let result = svc.compare(ws).await.unwrap();
+-    assert!(result.staged.is_empty());
+-    assert!(result.unstaged.is_empty());
+-}
+-
+-#[tokio::test]
+-async fn git_repo_discard_created_file() {
+-    let tmp = tempfile::tempdir().unwrap();
+-    init_repo_with_file(tmp.path(), "a.txt", "a");
+-
+-    let svc = SnapshotService::new();
+-    let ws = tmp.path().to_str().unwrap();
+-    svc.init(ws).await.unwrap();
+-
+-    std::fs::write(tmp.path().join("new.txt"), "new content").unwrap();
+-
+-    svc.discard_file(ws, "new.txt", FileChangeOperation::Create)
+-        .await
+-        .unwrap();
+-
+-    // File deleted
+-    assert!(!tmp.path().join("new.txt").exists());
+-
+-    let result = svc.compare(ws).await.unwrap();
+-    assert!(result.staged.is_empty());
+-    assert!(result.unstaged.is_empty());
+-}
+-
+-#[tokio::test]
+-async fn git_repo_discard_deleted_file() {
+-    let tmp = tempfile::tempdir().unwrap();
+-    init_repo_with_file(tmp.path(), "a.txt", "content");
+-
+-    let svc = SnapshotService::new();
+-    let ws = tmp.path().to_str().unwrap();
+-    svc.init(ws).await.unwrap();
+-
+-    std::fs::remove_file(tmp.path().join("a.txt")).unwrap();
+-
+-    svc.discard_file(ws, "a.txt", FileChangeOperation::Delete)
+-        .await
+-        .unwrap();
+-
+-    // File restored
+-    assert!(tmp.path().join("a.txt").exists());
+-    let content = std::fs::read_to_string(tmp.path().join("a.txt")).unwrap();
+-    assert_eq!(content, "content");
+-
+-    let result = svc.compare(ws).await.unwrap();
+-    assert!(result.staged.is_empty());
+-    assert!(result.unstaged.is_empty());
+-}
+-
+-// =======================================================================
+-// Reset tests (git-repo mode)
+-// =======================================================================
+-
+-#[tokio::test]
+-async fn git_repo_reset_staged_modified_file() {
+-    let tmp = tempfile::tempdir().unwrap();
+-    init_repo_with_file(tmp.path(), "a.txt", "original");
+-
+-    let svc = SnapshotService::new();
+-    let ws = tmp.path().to_str().unwrap();
+-    svc.init(ws).await.unwrap();
+-
+-    // Modify and stage
+-    std::fs::write(tmp.path().join("a.txt"), "modified").unwrap();
+-    svc.stage_file(ws, "a.txt").await.unwrap();
+-
+-    // Reset: should unstage AND restore
+-    svc.reset_file(ws, "a.txt", FileChangeOperation::Modify).await.unwrap();
+-
+-    let content = std::fs::read_to_string(tmp.path().join("a.txt")).unwrap();
+-    assert_eq!(content, "original");
+-
+-    let result = svc.compare(ws).await.unwrap();
+-    assert!(result.staged.is_empty());
+-    assert!(result.unstaged.is_empty());
+-}
+-
+-#[tokio::test]
+-async fn git_repo_reset_staged_created_file() {
+-    let tmp = tempfile::tempdir().unwrap();
+-    init_empty_repo(tmp.path());
+-
+-    let svc = SnapshotService::new();
+-    let ws = tmp.path().to_str().unwrap();
+-    svc.init(ws).await.unwrap();
+-
+-    // Create and stage
+-    std::fs::write(tmp.path().join("new.txt"), "new").unwrap();
+-    svc.stage_file(ws, "new.txt").await.unwrap();
+-
+-    // Reset: should unstage AND delete
+-    svc.reset_file(ws, "new.txt", FileChangeOperation::Create)
+-        .await
+-        .unwrap();
+-
+-    assert!(!tmp.path().join("new.txt").exists());
+-
+-    let result = svc.compare(ws).await.unwrap();
+-    assert!(result.staged.is_empty());
+-    assert!(result.unstaged.is_empty());
+-}
+-
+-#[tokio::test]
+-async fn git_repo_reset_staged_deleted_file() {
+-    let tmp = tempfile::tempdir().unwrap();
+-    init_repo_with_file(tmp.path(), "a.txt", "content");
+-
+-    let svc = SnapshotService::new();
+-    let ws = tmp.path().to_str().unwrap();
+-    svc.init(ws).await.unwrap();
+-
+-    // Delete and stage
+-    std::fs::remove_file(tmp.path().join("a.txt")).unwrap();
+-    svc.stage_file(ws, "a.txt").await.unwrap();
+-
+-    // Reset: should unstage AND restore
+-    svc.reset_file(ws, "a.txt", FileChangeOperation::Delete).await.unwrap();
+-
+-    assert!(tmp.path().join("a.txt").exists());
+-    let content = std::fs::read_to_string(tmp.path().join("a.txt")).unwrap();
+-    assert_eq!(content, "content");
+-
+-    let result = svc.compare(ws).await.unwrap();
+-    assert!(result.staged.is_empty());
+-    assert!(result.unstaged.is_empty());
+-}
+-
+ // =======================================================================
+ // Branches tests
+ // =======================================================================
+@@ -857,11 +702,11 @@ async fn dispose_without_init_is_ok() {
+ }
+ 
+ // =======================================================================
+-// Full stage -> compare -> unstage -> discard flow
++// Full stage -> compare -> unstage flow
+ // =======================================================================
+ 
+ #[tokio::test]
+-async fn git_repo_full_stage_unstage_discard_flow() {
++async fn git_repo_full_stage_unstage_flow() {
+     let tmp = tempfile::tempdir().unwrap();
+     init_repo_with_file(tmp.path(), "a.txt", "original");
+ 
+@@ -885,25 +730,14 @@ async fn git_repo_full_stage_unstage_discard_flow() {
+     let result = svc.compare(ws).await.unwrap();
+     assert!(result.staged.is_empty());
+     assert_eq!(result.unstaged.len(), 1);
+-
+-    // 4. Discard it
+-    svc.discard_file(ws, "a.txt", FileChangeOperation::Modify)
+-        .await
+-        .unwrap();
+-    let result = svc.compare(ws).await.unwrap();
+-    assert!(result.staged.is_empty());
+-    assert!(result.unstaged.is_empty());
+-
+-    let content = std::fs::read_to_string(tmp.path().join("a.txt")).unwrap();
+-    assert_eq!(content, "original");
+ }
+ 
+ // =======================================================================
+-// Snapshot mode: stage/discard/dispose
++// Snapshot mode: stage/dispose
+ // =======================================================================
+ 
+ #[tokio::test]
+-async fn snapshot_stage_and_discard_flow() {
++async fn snapshot_stage_and_unstage_flow() {
+     let tmp = tempfile::tempdir().unwrap();
+     std::fs::write(tmp.path().join("doc.txt"), "initial").unwrap();
+ 
+@@ -927,11 +761,4 @@ async fn snapshot_stage_and_discard_flow() {
+     let result = svc.compare(ws).await.unwrap();
+     assert!(result.staged.is_empty());
+     assert_eq!(result.unstaged.len(), 1);
+-
+-    // Discard modification
+-    svc.discard_file(ws, "doc.txt", FileChangeOperation::Modify)
+-        .await
+-        .unwrap();
+-    let content = std::fs::read_to_string(tmp.path().join("doc.txt")).unwrap();
+-    assert_eq!(content, "initial");
+ }
+diff --git a/crates/aionui-project/src/scm/git_provider.rs b/crates/aionui-project/src/scm/git_provider.rs
+index 2f9c4941a1b33409ca3423266f71288dbee4ea6d..950f8d2ca3bb04e101241b7631b1e77bdf1efb0c 100644
+--- a/crates/aionui-project/src/scm/git_provider.rs
++++ b/crates/aionui-project/src/scm/git_provider.rs
+@@ -712,6 +712,10 @@ fn revert_paths(repo: &Repository, rels: &[String], trash: &dyn TrashSink) -> Re
+     let mut to_trash: Vec<(usize, PathBuf)> = Vec::new();
+     // Renames: (request index, path it came from, absolute path it moved to).
+     let mut renamed: Vec<(usize, String, PathBuf)> = Vec::new();
++    // Failures are collected, not returned early: the files in one request are
++    // independent, and stopping midway would leave earlier ones already changed
++    // while telling the caller only "failed".
++    let mut failed: Vec<(usize, String)> = Vec::new();
+ 
+     for (index, rel) in rels.iter().enumerate() {
+         let status = repo
+@@ -724,6 +728,17 @@ fn revert_paths(repo: &Repository, rels: &[String], trash: &dyn TrashSink) -> Re
+             return Err(ScmError::OpaqueResource { path: rel.clone() });
+         }
+ 
++        // A folder on the way that is a link now: restoring would put a normal folder
++        // in the link's place, and what lies behind it belongs to another place.
++        let source = rename_sources.get(rel.as_str()).unwrap_or(rel);
++        if let Some(link) = link_on_the_way(&workdir, rel).or_else(|| link_on_the_way(&workdir, source)) {
++            failed.push((
++                index,
++                format!("the folder {link} is a link now; nothing was discarded there"),
++            ));
++            continue;
++        }
++
+         // A rename is reported to clients as **one** resource, so discarding it has
+         // to undo the whole move: bring back the path the file came from, and send
+         // the path it moved to through the trash. Treating the new path as a plain
+@@ -742,11 +757,6 @@ fn revert_paths(repo: &Repository, rels: &[String], trash: &dyn TrashSink) -> Re
+         }
+     }
+ 
+-    // Failures are collected, not returned early: the files in one request are
+-    // independent, and stopping midway would leave earlier ones already changed
+-    // while telling the caller only "failed".
+-    let mut failed: Vec<(usize, String)> = Vec::new();
+-
+     if !tracked.is_empty() {
+         // Restored from the **index**, not from the last commit.
+         //
+@@ -767,7 +777,9 @@ fn revert_paths(repo: &Repository, rels: &[String], trash: &dyn TrashSink) -> Re
+         for (index, rel) in &tracked {
+             let mut builder = git2::build::CheckoutBuilder::new();
+             builder.force().remove_untracked(false).update_index(false);
+-            builder.path(rel.as_str());
++            // The name as it is: `[id].tsx` is a file here, not a pattern that also
++            // matches `i.tsx` and `d.tsx`.
++            builder.disable_pathspec_match(true).path(rel.as_str());
+             // `None` = the repository's own index.
+             if let Err(err) = repo.checkout_index(None, Some(&mut builder)) {
+                 failed.push((*index, err.message().to_owned()));
+@@ -775,30 +787,59 @@ fn revert_paths(repo: &Repository, rels: &[String], trash: &dyn TrashSink) -> Re
+         }
+     }
+ 
++    // Paths whose file was written again, for `compare_content_again`.
++    let mut restored_paths: Vec<String> = tracked.into_iter().map(|(_, rel)| rel.clone()).collect();
++
+     // Undo each rename as the pair it is: restore the source, then remove the
+     // destination. Source first, so a failure to restore leaves the file present at
+     // its new path rather than at neither.
+-    for (index, from, to) in renamed {
++    //
++    // The other way round when there is a file at the old path already: either both
++    // paths are one file (`New.txt` renamed to `new.txt`, where the file system
++    // ignores case), or the user made a new file there. Restoring first would write
++    // over work that exists nowhere else, so what is there goes to the trash first.
++    let is_file = |p: &Path| p.symlink_metadata().is_ok_and(|m| !m.is_dir());
++    'renames: for (index, from, to) in renamed {
++        let source = workdir.join(&from);
++        // Asked before the restore, which can make both paths exist.
++        let moved_file_exists = to.symlink_metadata().is_ok();
++        let trash_first = is_file(&source);
++        if trash_first {
++            for path in [&to, &source] {
++                if is_file(path)
++                    && let Err(message) = trash.trash(path)
++                {
++                    failed.push((index, format!("move to trash failed: {message}")));
++                    continue 'renames;
++                }
++            }
++        }
+         let mut builder = git2::build::CheckoutBuilder::new();
+         builder.force().remove_untracked(false).update_index(false);
+-        builder.path(from.as_str());
+-        // From HEAD, not the index: a staged rename has removed the source from the
+-        // index, so the index has nothing to restore it from.
+-        let restored = match repo.head().and_then(|h| h.peel(git2::ObjectType::Commit)) {
+-            Ok(obj) => repo
+-                .checkout_tree(&obj, Some(&mut builder))
+-                .map_err(|err| err.message().to_owned()),
+-            Err(err) => Err(err.message().to_owned()),
+-        };
++        builder.disable_pathspec_match(true).path(from.as_str());
++        // From the index, like every other discard: it still has the old path, with
++        // what was staged there.
++        let restored = repo
++            .checkout_index(None, Some(&mut builder))
++            .map_err(|err| err.message().to_owned());
+         if let Err(message) = restored {
+             failed.push((index, format!("restoring {from} failed: {message}")));
+             continue;
+         }
++        restored_paths.push(from);
++        if trash_first || !moved_file_exists {
++            continue;
++        }
+         if let Err(message) = trash.trash(&to) {
+             failed.push((index, format!("move to trash failed: {message}")));
+         }
+     }
+ 
++    if let Err(err) = compare_content_again(repo, &restored_paths) {
++        // The files are back; at worst one still shows as changed.
++        tracing::warn!(error = %err, "could not refresh the index after a discard");
++    }
++
+     for (index, path) in to_trash {
+         // Never swallowed and never followed by a delete: a failed trash move must
+         // leave the file in place.
+@@ -810,7 +851,107 @@ fn revert_paths(repo: &Repository, rels: &[String], trash: &dyn TrashSink) -> Re
+     Ok(failed)
+ }
+ 
+-/// Every rename in the repository, as `destination -> source`.
++/// The folder between the work tree and this file that is a link (or a junction).
++fn link_on_the_way(workdir: &Path, rel: &str) -> Option<String> {
++    Path::new(rel)
++        .ancestors()
++        .skip(1)
++        .filter(|folder| !folder.as_os_str().is_empty())
++        .find(|folder| workdir.join(folder).symlink_metadata().is_ok_and(|m| m.is_symlink()))
++        .map(|folder| folder.to_string_lossy().into_owned())
++}
++
++/// Make the next status read these files instead of trusting the size in the index.
++///
++/// Where line endings are converted (`core.autocrlf`), a restored file can have another
++/// size than the one it was staged with, and the engine takes another size for a change.
++/// A size of 0 is git's own mark for "compare the content". What is staged stays. The
++/// index is written only when a size differs.
++fn compare_content_again(repo: &Repository, rels: &[String]) -> Result<(), git2::Error> {
++    let Some(workdir) = repo.workdir() else { return Ok(()) };
++    let mut index = repo.index()?;
++    // What another program staged in the meantime must not be written over.
++    index.read(true)?;
++    let mut marked = false;
++    for rel in rels {
++        let Some(mut entry) = index.get_path(Path::new(rel), 0) else {
++            continue;
++        };
++        // The index keeps the lower 32 bits of a size.
++        let same_size = |m: std::fs::Metadata| m.len() as u32 == entry.file_size;
++        if entry.file_size == 0 || workdir.join(rel).symlink_metadata().is_ok_and(same_size) {
++            continue;
++        }
++        entry.file_size = 0;
++        index.add(&entry)?;
++        marked = true;
++    }
++    if marked { index.write() } else { Ok(()) }
++}
++
++/// Whether a name that is a file here and a folder there is in conflict. `ambiguous` is
++/// the engine's own answer and comes back when neither the index nor the last commit
++/// has a file of that name.
++fn status_of_name(repo: &Repository, rel: &str, ambiguous: git2::Error) -> Result<Status, git2::Error> {
++    let path = Path::new(rel);
++    let index = repo.index()?;
++    if (1..=3).any(|stage| index.get_path(path, stage).is_some()) {
++        return Ok(Status::CONFLICTED);
++    }
++    let committed = repo
++        .head()
++        .and_then(|h| h.peel_to_tree())
++        .and_then(|tree| tree.get_path(path))
++        .is_ok_and(|entry| entry.kind() != Some(git2::ObjectType::Tree));
++    if committed || index.get_path(path, 0).is_some() {
++        Ok(Status::CURRENT)
++    } else {
++        Err(ambiguous)
++    }
++}
++
++/// Put one index entry back to what the commit has, by its exact name; a file the
++/// commit does not have leaves the index.
++fn unstage_entry(tree: &git2::Tree<'_>, index: &mut git2::Index, rel: &str) -> Result<(), git2::Error> {
++    let path = Path::new(rel);
++    let staged = index.get_path(path, 0);
++    let committed = match tree.get_path(path) {
++        // A folder of that name in the commit is not this file.
++        Ok(entry) if entry.kind() == Some(git2::ObjectType::Tree) => None,
++        Ok(entry) => Some((entry.id(), entry.filemode() as u32)),
++        Err(err) if err.code() == ErrorCode::NotFound => None,
++        Err(err) => return Err(err),
++    };
++    match (committed, staged) {
++        (Some((id, mode)), Some(entry)) if entry.id == id && entry.mode == mode => Ok(()),
++        (Some((id, mode)), _) => {
++            // A folder staged in the file's place cannot stay beside it.
++            index.remove_dir(path, 0)?;
++            index.add(&git2::IndexEntry {
++                ctime: git2::IndexTime::new(0, 0),
++                mtime: git2::IndexTime::new(0, 0),
++                dev: 0,
++                ino: 0,
++                mode,
++                uid: 0,
++                gid: 0,
++                file_size: 0,
++                id,
++                flags: 0,
++                flags_extended: 0,
++                path: rel.as_bytes().to_vec(),
++            })
++        }
++        (None, Some(_)) => index.remove(path, 0),
++        (None, None) => Ok(()),
++    }
++}
++
++/// Every rename that is not staged, as `destination -> source`.
++///
++/// A staged rename does not count: a discard drops only what is not staged, so a
++/// file that was renamed, staged and then edited keeps its new name and goes back
++/// to its staged text.
+ ///
+ /// Built in **one** pass and consulted from memory afterwards. Two reasons, and
+ /// both matter:
+@@ -826,7 +967,6 @@ fn rename_sources(repo: &Repository) -> HashMap<String, String> {
+     opts.show(StatusShow::IndexAndWorkdir)
+         .include_untracked(true)
+         .recurse_untracked_dirs(true)
+-        .renames_head_to_index(true)
+         .renames_index_to_workdir(true);
+     let Ok(statuses) = repo.statuses(Some(&mut opts)) else {
+         return HashMap::new();
+@@ -834,12 +974,8 @@ fn rename_sources(repo: &Repository) -> HashMap<String, String> {
+ 
+     let mut sources = HashMap::new();
+     for entry in statuses.iter() {
+-        // Each side is checked independently, and anything that is not a rename is
+-        // skipped rather than ending the scan.
+-        let pair = entry
+-            .head_to_index()
+-            .filter(|d| d.status() == Delta::Renamed)
+-            .or_else(|| entry.index_to_workdir().filter(|d| d.status() == Delta::Renamed));
++        // Anything that is not a rename is skipped rather than ending the scan.
++        let pair = entry.index_to_workdir().filter(|d| d.status() == Delta::Renamed);
+         let Some(pair) = pair else { continue };
+         let (Some(from), Some(to)) = (pair.old_file().path(), pair.new_file().path()) else {
+             continue;
+@@ -1169,9 +1305,12 @@ impl IScmStaging for GitScmProvider {
+             // refused before the index is touched, so all three actions offer the
+             // identical all-or-nothing guarantee for blocked resources.
+             for rel in &rels {
+-                let status = r
+-                    .status_file(Path::new(rel.as_str()))
+-                    .map_err(|e| engine_error("unstage", &e))?;
++                let status = match r.status_file(Path::new(rel.as_str())) {
++                    // A folder is now where the file was, or the other way round.
++                    Err(e) if e.code() == ErrorCode::Ambiguous => status_of_name(r, rel, e),
++                    other => other,
++                }
++                .map_err(|e| engine_error("unstage", &e))?;
+                 if classify(status).first().is_some_and(|(state, _)| state.is_opaque()) {
+                     return Err(ScmError::OpaqueResource { path: rel.clone() });
+                 }
+@@ -1179,21 +1318,18 @@ impl IScmStaging for GitScmProvider {
+ 
+             match r.head().and_then(|h| h.peel(git2::ObjectType::Commit)) {
+                 Ok(obj) => {
+-                    // Fast path first: resetting the whole selection in one call is
+-                    // dramatically cheaper than one call per file — measured at
+-                    // roughly 15× for a hundred files and 35× for a few thousand,
+-                    // which is the difference between instant and a visible stall.
+-                    // Only when it fails is the batch retried file by file, to find
+-                    // out *which* entries are at fault; correctness of the per-file
+-                    // report is preserved without paying for it on every request.
++                    // Entry by entry, not with the engine's own reset: that one takes
++                    // patterns, so `[id].tsx` would take `i.tsx` out of the stage too.
++                    // The index is read and written once, whatever the selection's size.
++                    let tree = obj.peel_to_tree().map_err(|e| engine_error("unstage", &e))?;
++                    let mut index = r.index().map_err(|e| engine_error("unstage", &e))?;
+                     let mut failed: Vec<(usize, String)> = Vec::new();
+-                    if r.reset_default(Some(&obj), rels.iter().map(String::as_str)).is_err() {
+-                        for (index, rel) in rels.iter().enumerate() {
+-                            if let Err(err) = r.reset_default(Some(&obj), [rel.as_str()].iter()) {
+-                                failed.push((index, err.message().to_owned()));
+-                            }
++                    for (index_of, rel) in rels.iter().enumerate() {
++                        if let Err(err) = unstage_entry(&tree, &mut index, rel) {
++                            failed.push((index_of, err.message().to_owned()));
+                         }
+                     }
++                    index.write().map_err(|e| engine_error("unstage", &e))?;
+                     Ok(failed)
+                 }
+                 // Unborn head: there is no committed version to reset to, so
+diff --git a/crates/aionui-project/src/scm/git_provider_test.rs b/crates/aionui-project/src/scm/git_provider_test.rs
+index eef9898083f5b05d60058ebe8ede777e2219e450..0876182ecb3017924fb29c0d068fb65771cbf26c 100644
+--- a/crates/aionui-project/src/scm/git_provider_test.rs
++++ b/crates/aionui-project/src/scm/git_provider_test.rs
+@@ -11,12 +11,14 @@ use super::super::trash_sink::TrashSink;
+ use super::*;
+ 
+ /// Committer identity for test commits: repo-local config, so a machine without
+-/// a global git identity still runs the suite.
++/// a global git identity still runs the suite. Line endings stay as written, whatever
++/// this machine's git is set to; a test about them sets `core.autocrlf` itself.
+ fn init_repo(dir: &Path) -> Repository {
+     let repo = Repository::init(dir).expect("init repo");
+     let mut cfg = repo.config().expect("config");
+     cfg.set_str("user.name", "scm test").expect("set name");
+     cfg.set_str("user.email", "scm@test.local").expect("set email");
++    cfg.set_bool("core.autocrlf", false).expect("set autocrlf");
+     repo
+ }
+ 
+@@ -2155,41 +2157,20 @@ async fn discarding_a_worktree_rename_restores_the_old_path_and_trashes_the_new_
+     );
+ }
+ 
+-/// The same for a staged rename. Its source is no longer in the index, so the
+-/// restore has to come from the last commit — restoring "from the index" would find
+-/// nothing and silently do nothing while reporting success.
++/// A staged rename is not undone by a discard: that drops only what is not staged.
+ #[tokio::test]
+-async fn discarding_a_staged_rename_also_undoes_the_whole_move() {
+-    let tmp = TempDir::new().expect("tempdir");
+-    let repo = init_repo(tmp.path());
+-    write(tmp.path(), "old.txt", &renameable_body("subject"));
+-    commit_all(&repo, "base");
+-    std::fs::rename(tmp.path().join("old.txt"), tmp.path().join("new.txt")).expect("rename");
+-    let mut index = repo.index().expect("index");
+-    index.remove_path(Path::new("old.txt")).expect("remove source");
+-    index.add_path(Path::new("new.txt")).expect("add destination");
+-    index.write().expect("write index");
++async fn discarding_a_staged_rename_changes_nothing() {
++    let tmp = TempDir::new().unwrap();
++    repo_with_staged_rename(&tmp, "old.txt", "new.txt");
++    let (files, index) = (contents(tmp.path()), staged(tmp.path()));
+ 
+-    let recorder = Arc::new(RecordingTrash::default());
+-    let (provider, repo_ref) = discovered_with_trash(tmp.path(), Arc::clone(&recorder) as Arc<dyn TrashSink>).await;
+-    let outcome = provider
+-        .revert(
+-            &repo_ref,
+-            &[FileRef {
+-                pe_id: "pe1".to_owned(),
+-                relative_path: "new.txt".to_owned(),
+-            }],
+-        )
+-        .await
+-        .expect("discard ok");
+-
+-    assert!(outcome.is_complete(), "reported no failures: {:?}", outcome.failed);
+-    assert!(
+-        tmp.path().join("old.txt").exists(),
+-        "the source is restored from the commit"
+-    );
+-    assert!(!tmp.path().join("new.txt").exists(), "the destination is gone");
+-    assert_eq!(recorder.seen.lock().expect("sink").len(), 1, "through the trash");
++    let trash = Arc::new(KeepingTrash::default());
++    let (provider, r) = discovered_with_trash(tmp.path(), trash.clone()).await;
++    let out = provider.revert(&r, &[named("new.txt")]).await.unwrap();
++    assert!(out.is_complete(), "{:?}", out.failed);
++    assert_eq!(contents(tmp.path()), files);
++    assert_eq!(staged(tmp.path()), index);
++    assert!(trash.kept.lock().unwrap().is_empty());
+ }
+ 
+ /// If the trash cannot take the destination, the file must be reported as failed —
+@@ -2665,3 +2646,625 @@ fn repo_id_folds_relative_path_for_child_repositories() {
+         "the same child always yields the same repo id"
+     );
+ }
++
++/// Every file below `dir` with its bytes, the repository's own folder left out.
++fn contents(dir: &Path) -> std::collections::BTreeMap<String, Vec<u8>> {
++    fn walk(root: &Path, dir: &Path, out: &mut std::collections::BTreeMap<String, Vec<u8>>) {
++        for entry in std::fs::read_dir(dir).expect("read dir") {
++            let path = entry.expect("entry").path();
++            if path.is_dir() {
++                if path.file_name().is_some_and(|n| n != ".git") {
++                    walk(root, &path, out);
++                }
++            } else {
++                let rel = path.strip_prefix(root).expect("below root");
++                out.insert(
++                    rel.to_string_lossy().replace('\\', "/"),
++                    std::fs::read(&path).expect("read"),
++                );
++            }
++        }
++    }
++    let mut out = std::collections::BTreeMap::new();
++    walk(dir, dir, &mut out);
++    out
++}
++
++/// What is staged, by name.
++fn staged(dir: &Path) -> std::collections::BTreeMap<String, git2::Oid> {
++    let index = Repository::open(dir).expect("open").index().expect("index");
++    index
++        .iter()
++        .map(|e| (String::from_utf8(e.path).expect("utf-8"), e.id))
++        .collect()
++}
++
++fn named(rel: &str) -> FileRef {
++    FileRef {
++        pe_id: "pe1".to_owned(),
++        relative_path: rel.to_owned(),
++    }
++}
++
++/// Names git's patterns read differently, each beside files such a pattern matches.
++const PATTERN_NAMES: &[&str] = &[
++    "[id].txt",
++    "i.txt",
++    "d.txt",
++    "[slug]/page.txt",
++    "s/page.txt",
++    "l/page.txt",
++    // A pattern that is only ! names nothing.
++    "!",
++    "!dir/!c",
++    "!x.txt",
++    "x.txt",
++    // To git's patterns a # at the start is a comment: neighbours with the same beginning went along.
++    "#h",
++    "#h.txt",
++    "#h.txt.bak",
++    "#dir/a",
++    "#dir/ab",
++    "sub/#k",
++    "sub/#k.txt",
++    "plain",
++    "plain.txt",
++    // Windows has no file names with a colon.
++    #[cfg(not(windows))]
++    ":x.txt",
++];
++
++/// A repository with all of [`PATTERN_NAMES`] committed.
++fn repo_with_pattern_names(tmp: &TempDir) -> Repository {
++    let repo = init_repo(tmp.path());
++    for n in PATTERN_NAMES {
++        write(tmp.path(), n, &format!("base of {n}"));
++    }
++    commit_all(&repo, "base");
++    repo
++}
++
++/// `[id].txt` is a file name, not a pattern that also matches `i.txt` and `d.txt`.
++#[tokio::test]
++async fn discard_and_unstage_take_a_name_as_it_is() {
++    for target in PATTERN_NAMES {
++        let tmp = TempDir::new().unwrap();
++        let _repo = repo_with_pattern_names(&tmp);
++        let committed = staged(tmp.path());
++        for n in PATTERN_NAMES {
++            write(tmp.path(), n, &format!("changed {n}"));
++        }
++        let changed = contents(tmp.path());
++        let (provider, r) = discovered(tmp.path()).await;
++
++        assert!(provider.revert(&r, &[named(target)]).await.unwrap().failed.is_empty());
++        let mut want = changed.clone();
++        want.insert((*target).to_owned(), format!("base of {target}").into_bytes());
++        assert_eq!(contents(tmp.path()), want, "after discarding {target}");
++
++        write(tmp.path(), target, &format!("changed {target}"));
++        let all: Vec<_> = PATTERN_NAMES.iter().map(|n| named(n)).collect();
++        assert!(provider.stage(&r, &all).await.unwrap().failed.is_empty());
++        let mut want = staged(tmp.path());
++        assert!(provider.unstage(&r, &[named(target)]).await.unwrap().failed.is_empty());
++        want.insert((*target).to_owned(), committed[*target]);
++        assert_eq!(staged(tmp.path()), want, "after unstaging {target}");
++        assert_eq!(contents(tmp.path()), changed, "unstaging changes no file");
++    }
++}
++
++/// A deleted `[id].txt` comes back alone.
++#[tokio::test]
++async fn discarding_a_deletion_brings_back_only_that_name() {
++    let tmp = TempDir::new().unwrap();
++    let _repo = repo_with_pattern_names(&tmp);
++    for n in PATTERN_NAMES {
++        write(tmp.path(), n, &format!("changed {n}"));
++    }
++    std::fs::remove_file(tmp.path().join("d.txt")).unwrap();
++    std::fs::remove_file(tmp.path().join("[id].txt")).unwrap();
++    let mut want = contents(tmp.path());
++
++    let (provider, r) = discovered(tmp.path()).await;
++    assert!(
++        provider
++            .revert(&r, &[named("[id].txt")])
++            .await
++            .unwrap()
++            .failed
++            .is_empty()
++    );
++    want.insert("[id].txt".to_owned(), b"base of [id].txt".to_vec());
++    assert_eq!(contents(tmp.path()), want);
++}
++
++/// A new file git does not know goes to the recycle bin, and nothing else does.
++#[tokio::test]
++async fn discarding_a_new_file_with_brackets_trashes_only_that_file() {
++    let tmp = TempDir::new().unwrap();
++    let _repo = repo_with_pattern_names(&tmp);
++    write(tmp.path(), "[new].txt", "new");
++    write(tmp.path(), "n.txt", "also new");
++    write(tmp.path(), "i.txt", "changed");
++    let mut want = contents(tmp.path());
++
++    let trash = Arc::new(RecordingTrash::default());
++    let (provider, r) = discovered_with_trash(tmp.path(), trash.clone()).await;
++    assert!(
++        provider
++            .revert(&r, &[named("[new].txt")])
++            .await
++            .unwrap()
++            .failed
++            .is_empty()
++    );
++    want.remove("[new].txt");
++    assert_eq!(contents(tmp.path()), want);
++    let seen = trash.seen.lock().unwrap();
++    assert_eq!(seen.len(), 1, "{seen:?}");
++    assert!(seen[0].ends_with("[new].txt"), "{seen:?}");
++}
++
++/// Git's own pattern words are not understood either: no such file, nothing changes.
++#[tokio::test]
++async fn a_pattern_instead_of_a_name_changes_nothing() {
++    let tmp = TempDir::new().unwrap();
++    let _repo = repo_with_pattern_names(&tmp);
++    for n in PATTERN_NAMES {
++        write(tmp.path(), n, &format!("changed {n}"));
++    }
++    let (provider, r) = discovered(tmp.path()).await;
++    let all: Vec<_> = PATTERN_NAMES.iter().map(|n| named(n)).collect();
++    provider.stage(&r, &all).await.unwrap();
++    let (files, index) = (contents(tmp.path()), staged(tmp.path()));
++    for pattern in [":(glob)*.txt", ":y.txt", "*.txt", "[hi].txt", "s"] {
++        let discarded = provider.revert(&r, &[named(pattern)]).await;
++        let unstaged = provider.unstage(&r, &[named(pattern)]).await;
++        assert!(discarded.is_err(), "discard {pattern}: {discarded:?}");
++        assert!(unstaged.is_err(), "unstage {pattern}: {unstaged:?}");
++        assert_eq!(contents(tmp.path()), files, "after {pattern}");
++        assert_eq!(staged(tmp.path()), index, "after {pattern}");
++    }
++}
++
++/// The `[id].txt` a renamed file came from comes back, and only that one; the new name
++/// goes to the recycle bin.
++#[tokio::test]
++async fn discarding_a_rename_restores_only_the_name_it_came_from() {
++    let tmp = TempDir::new().unwrap();
++    let repo = repo_with_pattern_names(&tmp);
++    let text = "a line that git recognises again\n".repeat(20);
++    write(tmp.path(), "[id].txt", &text);
++    commit_all(&repo, "long");
++    write(tmp.path(), "i.txt", "changed");
++    write(tmp.path(), "d.txt", "changed");
++    std::fs::rename(tmp.path().join("[id].txt"), tmp.path().join("new.txt")).unwrap();
++    let mut want = contents(tmp.path());
++
++    let trash = Arc::new(RecordingTrash::default());
++    let (provider, r) = discovered_with_trash(tmp.path(), trash.clone()).await;
++    assert!(
++        provider
++            .revert(&r, &[named("new.txt")])
++            .await
++            .unwrap()
++            .failed
++            .is_empty()
++    );
++    want.remove("new.txt");
++    want.insert("[id].txt".to_owned(), text.into_bytes());
++    assert_eq!(contents(tmp.path()), want);
++    assert_eq!(trash.seen.lock().unwrap().len(), 1);
++}
++
++/// Unstaging puts back what the commit has: a changed, a new, a deleted file, and a
++/// file that took the place of a folder.
++#[tokio::test]
++async fn unstage_puts_back_each_kind_of_staged_change() {
++    let tmp = TempDir::new().unwrap();
++    let repo = init_repo(tmp.path());
++    for n in ["changed.txt", "deleted.txt", "dir/in.txt"] {
++        write(tmp.path(), n, "base");
++    }
++    commit_all(&repo, "base");
++    let before = repo.head().unwrap().peel_to_tree().unwrap().id();
++
++    write(tmp.path(), "changed.txt", "changed");
++    write(tmp.path(), "new.txt", "new");
++    std::fs::remove_file(tmp.path().join("deleted.txt")).unwrap();
++    std::fs::remove_dir_all(tmp.path().join("dir")).unwrap();
++    write(tmp.path(), "dir", "a file now");
++    let mut index = repo.index().unwrap();
++    for n in ["deleted.txt", "dir/in.txt"] {
++        index.remove_path(Path::new(n)).unwrap();
++    }
++    for n in ["changed.txt", "new.txt", "dir"] {
++        index.add_path(Path::new(n)).unwrap();
++    }
++    index.write().unwrap();
++
++    let (provider, r) = discovered(tmp.path()).await;
++    let files: Vec<_> = ["changed.txt", "new.txt", "deleted.txt", "dir", "dir/in.txt"]
++        .iter()
++        .map(|n| FileRef {
++            pe_id: "pe1".to_owned(),
++            relative_path: (*n).to_owned(),
++        })
++        .collect();
++    let out = provider.unstage(&r, &files).await.unwrap();
++    assert!(out.failed.is_empty(), "{out:?}");
++    let after = Repository::open(tmp.path())
++        .unwrap()
++        .index()
++        .unwrap()
++        .write_tree()
++        .unwrap();
++    assert_eq!(after, before, "the index holds the commit's files again");
++    assert_eq!(
++        std::fs::read_to_string(tmp.path().join("changed.txt")).unwrap(),
++        "changed"
++    );
++}
++
++/// Keeps what it is given, as the recycle bin does.
++#[derive(Default)]
++struct KeepingTrash {
++    kept: std::sync::Mutex<Vec<String>>,
++}
++
++impl TrashSink for KeepingTrash {
++    fn trash(&self, path: &Path) -> Result<(), String> {
++        let text = std::fs::read_to_string(path).map_err(|err| err.to_string())?;
++        std::fs::remove_file(path).map_err(|err| err.to_string())?;
++        self.kept.lock().unwrap().push(text);
++        Ok(())
++    }
++}
++
++/// Commit `from`, rename it to `to` in the folder and in the stage.
++fn repo_with_staged_rename(tmp: &TempDir, from: &str, to: &str) -> String {
++    let repo = init_repo(tmp.path());
++    let text = renameable_body("subject");
++    write(tmp.path(), from, &text);
++    commit_all(&repo, "base");
++    std::fs::rename(tmp.path().join(from), tmp.path().join(to)).unwrap();
++    let mut index = repo.index().unwrap();
++    index.remove_path(Path::new(from)).unwrap();
++    index.add_path(Path::new(to)).unwrap();
++    index.write().unwrap();
++    text
++}
++
++/// Renamed, staged, edited again: only the edit goes. The file keeps its new name and
++/// its staged text, a new file at the old name stays, and nothing is trashed.
++#[tokio::test]
++async fn discarding_an_edit_keeps_the_staged_rename() {
++    for (from, to, other) in [
++        ("old.txt", "moved.txt", None),
++        ("old.txt", "moved.txt", Some("old.txt")),
++        ("New.txt", "new.txt", None),
++    ] {
++        let tmp = TempDir::new().unwrap();
++        let base = repo_with_staged_rename(&tmp, from, to);
++        if let Some(name) = other {
++            write(tmp.path(), name, "another file");
++        }
++        let (want, index) = (contents(tmp.path()), staged(tmp.path()));
++        assert_eq!(want.get(to), Some(&base.clone().into_bytes()));
++
++        write(tmp.path(), to, &format!("{base}later work\n"));
++        let trash = Arc::new(KeepingTrash::default());
++        let (provider, r) = discovered_with_trash(tmp.path(), trash.clone()).await;
++        let out = provider.revert(&r, &[named(to)]).await.unwrap();
++        assert!(out.is_complete(), "{from} to {to}: {:?}", out.failed);
++        assert_eq!(contents(tmp.path()), want, "{from} to {to}");
++        assert_eq!(staged(tmp.path()), index, "{from} to {to}");
++        assert!(trash.kept.lock().unwrap().is_empty(), "{from} to {to}");
++
++        std::fs::remove_file(tmp.path().join(to)).unwrap();
++        let out = provider.revert(&r, &[named(to)]).await.unwrap();
++        assert!(out.is_complete(), "{from} to {to}, deleted: {:?}", out.failed);
++        assert_eq!(contents(tmp.path()), want, "{from} to {to}, deleted");
++    }
++}
++
++/// Edited, staged, renamed: the old name comes back with what was staged there.
++#[tokio::test]
++async fn discarding_a_rename_brings_back_the_staged_text() {
++    let tmp = TempDir::new().unwrap();
++    let repo = init_repo(tmp.path());
++    write(tmp.path(), "old.txt", &renameable_body("subject"));
++    commit_all(&repo, "base");
++    let edited = format!("{}staged line\n", renameable_body("subject"));
++    write(tmp.path(), "old.txt", &edited);
++    let mut index = repo.index().unwrap();
++    index.add_path(Path::new("old.txt")).unwrap();
++    index.write().unwrap();
++    std::fs::rename(tmp.path().join("old.txt"), tmp.path().join("new.txt")).unwrap();
++
++    let trash = Arc::new(KeepingTrash::default());
++    let (provider, r) = discovered_with_trash(tmp.path(), trash.clone()).await;
++    let out = provider.revert(&r, &[named("new.txt")]).await.unwrap();
++    assert!(out.is_complete(), "{:?}", out.failed);
++    let files = contents(tmp.path());
++    assert_eq!(files.len(), 1, "{:?}", files.keys());
++    assert_eq!(files.get("old.txt"), Some(&edited.clone().into_bytes()));
++    assert_eq!(*trash.kept.lock().unwrap(), [edited]);
++}
++
++/// Renamed and staged, then renamed again: the first new name comes back, which the
++/// commit does not have.
++#[tokio::test]
++async fn discarding_a_second_rename_brings_back_the_staged_name() {
++    let tmp = TempDir::new().unwrap();
++    let base = repo_with_staged_rename(&tmp, "a.txt", "b.txt");
++    let (want, index) = (contents(tmp.path()), staged(tmp.path()));
++    std::fs::rename(tmp.path().join("b.txt"), tmp.path().join("c.txt")).unwrap();
++
++    let trash = Arc::new(KeepingTrash::default());
++    let (provider, r) = discovered_with_trash(tmp.path(), trash.clone()).await;
++    let out = provider.revert(&r, &[named("c.txt")]).await.unwrap();
++    assert!(out.is_complete(), "{:?}", out.failed);
++    assert_eq!(contents(tmp.path()), want);
++    assert_eq!(staged(tmp.path()), index);
++    assert_eq!(*trash.kept.lock().unwrap(), [base]);
++}
++
++/// `New.txt` renamed to `new.txt`, not staged, with `core.ignorecase` off and new
++/// work in the file.
++fn repo_with_case_rename(tmp: &TempDir) -> (String, String) {
++    let repo = init_repo(tmp.path());
++    let mut config = repo.config().unwrap();
++    config.set_bool("core.ignorecase", false).unwrap();
++    let base = renameable_body("subject");
++    write(tmp.path(), "New.txt", &base);
++    commit_all(&repo, "base");
++    std::fs::rename(tmp.path().join("New.txt"), tmp.path().join("new.txt")).unwrap();
++    let work = format!("{base}new work\n");
++    write(tmp.path(), "new.txt", &work);
++    (base, work)
++}
++
++/// On Windows both names are one file: the old one comes back, and the new work is
++/// in the recycle bin.
++#[tokio::test]
++async fn discarding_a_rename_of_only_the_case_loses_nothing() {
++    let tmp = TempDir::new().unwrap();
++    let (base, work) = repo_with_case_rename(&tmp);
++    let trash = Arc::new(KeepingTrash::default());
++    let (provider, r) = discovered_with_trash(tmp.path(), trash.clone()).await;
++    let status = provider.status(&r).await.unwrap();
++    let renamed = find(&status, "new.txt", Some(false)).expect("the renamed file");
++    assert_eq!(renamed.rename_from.as_deref(), Some("New.txt"));
++
++    let out = provider.revert(&r, &[named("new.txt")]).await.unwrap();
++    assert!(out.is_complete(), "{:?}", out.failed);
++    let files = contents(tmp.path());
++    assert_eq!(files.len(), 1, "{:?}", files.keys());
++    assert_eq!(files.get("New.txt"), Some(&base.into_bytes()), "{:?}", files.keys());
++    assert_eq!(*trash.kept.lock().unwrap(), [work]);
++}
++
++/// The recycle bin refuses: the file stays as it is.
++#[cfg(windows)]
++#[tokio::test]
++async fn a_rename_of_only_the_case_stays_when_the_trash_refuses() {
++    struct Refusing;
++    impl TrashSink for Refusing {
++        fn trash(&self, _: &Path) -> Result<(), String> {
++            Err("refused".to_owned())
++        }
++    }
++    let tmp = TempDir::new().unwrap();
++    repo_with_case_rename(&tmp);
++    let before = contents(tmp.path());
++    let (provider, r) = discovered_with_trash(tmp.path(), Arc::new(Refusing)).await;
++    let out = provider.revert(&r, &[named("new.txt")]).await.unwrap();
++    assert_eq!(out.failed.len(), 1, "{:?}", out.failed);
++    assert_eq!(contents(tmp.path()), before);
++}
++
++/// `f` was a file, `f/x` is staged in its place: unstaging `f` alone takes the
++/// folder out, as git's reset does.
++#[tokio::test]
++async fn unstaging_a_file_takes_out_the_folder_in_its_place() {
++    let tmp = TempDir::new().unwrap();
++    let repo = init_repo(tmp.path());
++    write(tmp.path(), "f", "base");
++    write(tmp.path(), "f.txt", "neighbour");
++    commit_all(&repo, "base");
++    let before = staged(tmp.path());
++    std::fs::remove_file(tmp.path().join("f")).unwrap();
++    write(tmp.path(), "f/x", "new");
++    let mut index = repo.index().unwrap();
++    index.remove_path(Path::new("f")).unwrap();
++    index.add_path(Path::new("f/x")).unwrap();
++    index.write().unwrap();
++
++    let (provider, r) = discovered(tmp.path()).await;
++    let out = provider.unstage(&r, &[named("f")]).await.unwrap();
++    assert!(out.failed.is_empty(), "{out:?}");
++    assert_eq!(staged(tmp.path()), before);
++}
++
++/// The same place in conflict: refused, as for any other file, and nothing changes.
++#[tokio::test]
++async fn unstaging_a_conflicted_file_with_a_folder_in_its_place_is_refused() {
++    let tmp = TempDir::new().unwrap();
++    let repo = init_repo(tmp.path());
++    write(tmp.path(), "f", "base");
++    commit_all(&repo, "base");
++    std::fs::remove_file(tmp.path().join("f")).unwrap();
++    write(tmp.path(), "f/x", "new");
++    let mut index = repo.index().unwrap();
++    let mut entry = index.get_path(Path::new("f"), 0).unwrap();
++    index.remove_path(Path::new("f")).unwrap();
++    for stage in 1..=3 {
++        entry.flags = stage << 12;
++        index.add(&entry).unwrap();
++    }
++    index.write().unwrap();
++    let entries = |dir: &Path| Repository::open(dir).unwrap().index().unwrap().len();
++    assert_eq!(entries(tmp.path()), 3);
++
++    let (provider, r) = discovered(tmp.path()).await;
++    let out = provider.unstage(&r, &[named("f")]).await;
++    assert!(matches!(out, Err(ScmError::OpaqueResource { .. })), "{out:?}");
++    assert_eq!(entries(tmp.path()), 3);
++}
++
++/// With `core.autocrlf` on, as Git for Windows sets it, a discarded file comes back with
++/// other line endings than it was staged with. It must not show as changed afterwards,
++/// nor may a file nobody touched.
++#[tokio::test]
++async fn a_discarded_file_is_unchanged_with_autocrlf_on() {
++    let tmp = TempDir::new().unwrap();
++    let repo = init_repo(tmp.path());
++    repo.config().unwrap().set_bool("core.autocrlf", true).unwrap();
++    for n in ["edited.txt", "deleted.txt", "old.txt", "staged.txt", "untouched.txt"] {
++        write(tmp.path(), n, &renameable_body(n));
++    }
++    write(tmp.path(), "crlf.txt", "one\r\ntwo\r\n");
++    commit_all(&repo, "base");
++    write(
++        tmp.path(),
++        "staged.txt",
++        &format!("{}staged\n", renameable_body("staged.txt")),
++    );
++    let mut stage = repo.index().unwrap();
++    stage.add_path(Path::new("staged.txt")).unwrap();
++    stage.write().unwrap();
++    let index = staged(tmp.path());
++    write(tmp.path(), "staged.txt", "edited again\n");
++    write(tmp.path(), "edited.txt", "edited\n");
++    write(tmp.path(), "crlf.txt", "edited\r\n");
++    std::fs::remove_file(tmp.path().join("deleted.txt")).unwrap();
++    std::fs::rename(tmp.path().join("old.txt"), tmp.path().join("new.txt")).unwrap();
++
++    let (provider, r) = discovered_with_trash(tmp.path(), Arc::new(KeepingTrash::default())).await;
++    let files = ["edited.txt", "crlf.txt", "deleted.txt", "new.txt", "staged.txt"].map(named);
++    let out = provider.revert(&r, &files).await.unwrap();
++    assert!(out.is_complete(), "{:?}", out.failed);
++    // Each entry's id is the hash of the staged content.
++    assert_eq!(staged(tmp.path()), index, "what is staged stays, byte for byte");
++    let git = std::process::Command::new("git")
++        .args(["--no-optional-locks", "status", "--porcelain"])
++        .current_dir(tmp.path())
++        .output()
++        .expect("git runs");
++    assert!(git.status.success(), "{git:?}");
++    assert_eq!(String::from_utf8_lossy(&git.stdout), "M  staged.txt\n");
++    let status = provider.status(&r).await.unwrap();
++    let seen: Vec<_> = status
++        .resources
++        .iter()
++        .map(|r| (r.repo_relative_path.as_str(), r.staged))
++        .collect();
++    assert_eq!(seen, [("staged.txt", Some(true))]);
++    assert_eq!(
++        contents(tmp.path())["untouched.txt"],
++        renameable_body("untouched.txt").into_bytes()
++    );
++}
++
++/// Without other line endings a discard does not write the index at all.
++#[tokio::test]
++async fn a_discard_leaves_the_index_file_alone() {
++    let tmp = TempDir::new().unwrap();
++    let repo = init_repo(tmp.path());
++    write(tmp.path(), "edited.txt", "base\n");
++    write(tmp.path(), "old.txt", &renameable_body("subject"));
++    commit_all(&repo, "base");
++    write(tmp.path(), "edited.txt", "edited again\n");
++    std::fs::rename(tmp.path().join("old.txt"), tmp.path().join("new.txt")).unwrap();
++    let index = || std::fs::read(tmp.path().join(".git/index")).unwrap();
++
++    let (provider, r) = discovered_with_trash(tmp.path(), Arc::new(KeepingTrash::default())).await;
++    let before = index();
++    let out = provider
++        .revert(&r, &["edited.txt", "new.txt"].map(named))
++        .await
++        .unwrap();
++    assert!(out.is_complete(), "{:?}", out.failed);
++    assert!(index() == before, "the index file is the same");
++    assert_eq!(contents(tmp.path())["edited.txt"], b"base\n");
++    assert!(tmp.path().join("old.txt").exists());
++}
++
++/// A link (on Windows a junction, which needs no rights) at `link` to the folder `to`.
++fn link_folder(link: &Path, to: &Path) {
++    #[cfg(windows)]
++    {
++        let made = std::process::Command::new("cmd")
++            .args(["/c", "mklink", "/J"])
++            // mklink takes a / for the start of a switch.
++            .args([link, to].map(|p| p.to_string_lossy().replace('/', "\\")))
++            .output()
++            .expect("mklink runs");
++        assert!(made.status.success(), "{made:?}");
++    }
++    #[cfg(unix)]
++    std::os::unix::fs::symlink(to, link).unwrap();
++}
++
++/// A tracked folder is a link to another place now. Its files are not discarded, nor is
++/// a file that was moved out of it: the link stays, nothing behind it is touched, and
++/// nothing goes to the recycle bin. Other files of the same request are discarded.
++#[tokio::test]
++async fn a_discard_stops_at_a_folder_that_is_a_link_now() {
++    let tmp = TempDir::new().unwrap();
++    let outside = TempDir::new().unwrap();
++    let repo = init_repo(tmp.path());
++    let base = renameable_body("subject");
++    write(tmp.path(), "dir/a.txt", &base);
++    write(tmp.path(), "dir/sub/c.txt", "c\n");
++    write(tmp.path(), "plain.txt", "base\n");
++    commit_all(&repo, "base");
++    std::fs::rename(tmp.path().join("dir/a.txt"), tmp.path().join("b.txt")).unwrap();
++    std::fs::remove_dir_all(tmp.path().join("dir")).unwrap();
++    write(outside.path(), "a.txt", "outside a");
++    write(outside.path(), "sub/c.txt", "outside c");
++    write(tmp.path(), "plain.txt", "edited\n");
++    let link = tmp.path().join("dir");
++    link_folder(&link, outside.path());
++
++    let trash = Arc::new(KeepingTrash::default());
++    let (provider, r) = discovered_with_trash(tmp.path(), trash.clone()).await;
++    let files = ["b.txt", "dir/sub/c.txt", "plain.txt"].map(named);
++    let out = provider.revert(&r, &files).await.unwrap();
++    assert_eq!(out.failed.len(), 2, "{:?}", out.failed);
++    assert!(link.symlink_metadata().unwrap().is_symlink(), "the link stays");
++    assert_eq!(contents(outside.path())["a.txt"], b"outside a");
++    assert_eq!(contents(outside.path())["sub/c.txt"], b"outside c");
++    assert_eq!(std::fs::read(tmp.path().join("b.txt")).unwrap(), base.into_bytes());
++    assert!(trash.kept.lock().unwrap().is_empty());
++    assert_eq!(std::fs::read(tmp.path().join("plain.txt")).unwrap(), b"base\n");
++}
++
++/// Only links inside the project count: one that is opened through a link above it, or
++/// is a link itself, works as any other.
++#[tokio::test]
++async fn a_project_reached_through_a_link_is_discarded_as_usual() {
++    for opened in ["way/project", "itself"] {
++        let tmp = TempDir::new().unwrap();
++        let project = tmp.path().join("real/project");
++        std::fs::create_dir_all(&project).unwrap();
++        let repo = init_repo(&project);
++        write(&project, "dir/edited.txt", "base\n");
++        write(&project, "dir/old.txt", &renameable_body("subject"));
++        commit_all(&repo, "base");
++        let want = contents(&project);
++        write(&project, "dir/edited.txt", "edited\n");
++        std::fs::rename(project.join("dir/old.txt"), project.join("dir/new.txt")).unwrap();
++        link_folder(&tmp.path().join("way"), &tmp.path().join("real"));
++        link_folder(&tmp.path().join("itself"), &project);
++
++        let trash = Arc::new(KeepingTrash::default());
++        let (provider, r) = discovered_with_trash(&tmp.path().join(opened), trash.clone()).await;
++        let files = ["dir/edited.txt", "dir/new.txt"].map(named);
++        let out = provider.revert(&r, &files).await.unwrap();
++        assert!(out.is_complete(), "{opened}: {:?}", out.failed);
++        assert_eq!(contents(&project), want, "{opened}");
++        assert_eq!(trash.kept.lock().unwrap().len(), 1, "{opened}");
++    }
++}

@@ -57,7 +57,7 @@ function buildTemplate(params, deps) {
   if (link) {
     if (/^https?:/i.test(link)) out.push({ label: 'Open link in browser', click: () => { try { (deps.openExternal || (deps.shell && deps.shell.openExternal))(link); } catch (e) { /* the system refused */ } } });
     const mail = /^mailto:/i.test(link);
-    out.push({ label: mail ? 'Copy email address' : 'Copy link', click: () => { try { deps.clipboard.writeText(mail ? decodeURIComponent(link.replace(/^mailto:/i, '').split('?')[0]) : link); } catch (e) { /* no clipboard */ } } });
+    out.push({ label: mail ? 'Copy email address' : 'Copy link', click: () => { try { Promise.resolve(deps.clipboard.writeText(mail ? decodeURIComponent(link.replace(/^mailto:/i, '').split('?')[0]) : link)).catch(() => { /* another program holds the clipboard */ }); } catch (e) { /* no clipboard */ } } });
     sep();
   }
 

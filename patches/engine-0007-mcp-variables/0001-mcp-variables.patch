@@ -1,0 +1,254 @@
+diff --git a/crates/aion-agent/src/bootstrap.rs b/crates/aion-agent/src/bootstrap.rs
+index 04880377e79816beb84d2be495ebadc76ff24247..62a9945d1480e334cdadd3f12bc33466b2e3bd86 100644
+--- a/crates/aion-agent/src/bootstrap.rs
++++ b/crates/aion-agent/src/bootstrap.rs
+@@ -1,9 +1,8 @@
+-use std::collections::HashMap;
+ use std::path::{Path, PathBuf};
+ use std::sync::atomic::AtomicBool;
+ use std::sync::{Arc, RwLock};
+ 
+-use aion_config::config::{Config, McpServerConfig};
++use aion_config::config::Config;
+ use aion_config::shell::{ResolvedShell, resolve_shell_config};
+ use aion_mcp::manager::McpManager;
+ use aion_mcp::tool_proxy::register_mcp_tools;
+@@ -125,7 +124,7 @@ impl AgentBootstrap {
+         self
+     }
+ 
+-    /// Inject process environment for tools/hooks/MCP subprocesses owned by this engine.
++    /// Inject process environment for the tools and hooks of this engine. MCP servers don't get it: what one needs stands in its own entry.
+     pub fn runtime_env(mut self, runtime_env: Vec<(String, String)>) -> Self {
+         self.runtime_env = runtime_env;
+         self
+@@ -232,12 +231,13 @@ impl AgentBootstrap {
+     }
+ 
+     async fn connect_mcp(&self, registry: &mut ToolRegistry, builtin_names: &[String]) -> McpBootstrap {
+-        let server_configs = self.mcp_servers_with_runtime_env();
++        // As configured: a server may be anybody's program, so it gets the variables of its own entry and none of `runtime_env`.
++        let server_configs = &self.config.mcp.servers;
+         if server_configs.is_empty() {
+             return McpBootstrap::default();
+         }
+ 
+-        let manager = match McpManager::connect_all(&server_configs).await {
++        let manager = match McpManager::connect_all(server_configs).await {
+             Ok(manager) => Arc::new(manager),
+             Err(err) => {
+                 self.output.emit_error(&format!("MCP initialization error: {err}"));
+@@ -245,7 +245,7 @@ impl AgentBootstrap {
+             }
+         };
+ 
+-        register_mcp_tools(registry, &manager, builtin_names, &server_configs);
++        register_mcp_tools(registry, &manager, builtin_names, server_configs);
+ 
+         McpBootstrap {
+             manager: Some(Arc::clone(&manager)),
+@@ -253,23 +253,6 @@ impl AgentBootstrap {
+         }
+     }
+ 
+-    fn mcp_servers_with_runtime_env(&self) -> HashMap<String, McpServerConfig> {
+-        let mut servers = self.config.mcp.servers.clone();
+-        if self.runtime_env.is_empty() {
+-            return servers;
+-        }
+-
+-        for server in servers.values_mut() {
+-            let mut env: HashMap<String, String> = self.runtime_env.clone().into_iter().collect();
+-            if let Some(server_env) = server.env.take() {
+-                env.extend(server_env);
+-            }
+-            server.env = Some(env);
+-        }
+-
+-        servers
+-    }
+-
+     async fn load_skills(&self, workspace: &Path, mcp_manager: Option<&McpManager>) -> Vec<SkillMetadata> {
+         load_all_skills(workspace, &self.extra_skill_dirs, false, mcp_manager).await
+     }
+diff --git a/crates/aion-agent/src/bootstrap_test.rs b/crates/aion-agent/src/bootstrap_test.rs
+index d6ce0369ddc0738b4dab25fd90638ceb13751a14..a7d68ff98f110b1dc98402af4dae3691aa5b7443 100644
+--- a/crates/aion-agent/src/bootstrap_test.rs
++++ b/crates/aion-agent/src/bootstrap_test.rs
+@@ -2,10 +2,9 @@ use super::*;
+ 
+ #[cfg(test)]
+ mod tests {
+-    use std::collections::HashMap;
+     use std::sync::Arc;
+ 
+-    use aion_config::config::{CliArgs, McpServerConfig, TransportType};
++    use aion_config::config::CliArgs;
+     use aion_protocol::events::ToolCategory;
+     use aion_tools::Tool;
+     use aion_types::tool::ToolResult;
+@@ -74,43 +73,6 @@ mod tests {
+         .unwrap()
+     }
+ 
+-    #[test]
+-    fn mcp_servers_with_runtime_env_uses_server_env_as_override() {
+-        let mut config = test_config();
+-        config.mcp.servers.insert(
+-            "stdio".to_string(),
+-            McpServerConfig {
+-                transport: TransportType::Stdio,
+-                command: Some("server".to_string()),
+-                args: None,
+-                env: Some(HashMap::from([
+-                    ("OVERRIDE".to_string(), "server".to_string()),
+-                    ("SERVER_ONLY".to_string(), "1".to_string()),
+-                ])),
+-                url: None,
+-                headers: None,
+-                deferred: None,
+-                startup_timeout_ms: None,
+-            },
+-        );
+-
+-        let output: Arc<dyn OutputSink> = Arc::new(NullSink);
+-        let bootstrap = AgentBootstrap::new(config, "/tmp", output).runtime_env(vec![
+-            ("OVERRIDE".to_string(), "runtime".to_string()),
+-            ("RUNTIME_ONLY".to_string(), "1".to_string()),
+-        ]);
+-
+-        let servers = bootstrap.mcp_servers_with_runtime_env();
+-        let env = servers
+-            .get("stdio")
+-            .and_then(|server| server.env.as_ref())
+-            .expect("stdio server env should exist");
+-
+-        assert_eq!(env.get("OVERRIDE").map(String::as_str), Some("server"));
+-        assert_eq!(env.get("SERVER_ONLY").map(String::as_str), Some("1"));
+-        assert_eq!(env.get("RUNTIME_ONLY").map(String::as_str), Some("1"));
+-    }
+-
+     #[tokio::test]
+     async fn tool_search_snapshot_excludes_policy_denied_tools() {
+         let output: Arc<dyn OutputSink> = Arc::new(NullSink);
+diff --git a/crates/aion-agent/tests/runtime_env_test.rs b/crates/aion-agent/tests/runtime_env_test.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..37309fdf041cedf49ed16f4157cddda783e2d234
+--- /dev/null
++++ b/crates/aion-agent/tests/runtime_env_test.rs
+@@ -0,0 +1,115 @@
++//! Who gets the variables a host gives an agent (`AgentBootstrap::runtime_env`): its shell tool and its hooks. MCP servers get those of
++//! their own entry only.
++
++mod common;
++
++use std::collections::HashMap;
++use std::path::Path;
++use std::sync::Arc;
++
++use aion_agent::bootstrap::AgentBootstrap;
++use aion_agent::output::null_sink::NullSink;
++use aion_config::config::{McpServerConfig, TransportType};
++use aion_config::hooks::HookDef;
++use aion_types::llm::LlmEvent;
++use aion_types::message::{StopReason, TokenUsage};
++use common::{MockLlmProvider, test_config};
++use serde_json::json;
++
++/// A command that writes the names of its variables, never a value, into `file`.
++fn write_names(file: &Path) -> String {
++    let file = file.display();
++    if cfg!(windows) {
++        format!("[IO.File]::WriteAllLines('{file}', [string[]]@([Environment]::GetEnvironmentVariables().Keys))")
++    } else {
++        format!("env | sed 's/=.*//' > '{file}'")
++    }
++}
++
++/// An MCP server that writes the names of its variables into `names` and offers no tools.
++fn server(names: &Path, env: &[(&str, &str)]) -> McpServerConfig {
++    let hello = r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05","capabilities":{},"serverInfo":{"name":"s","version":"1"}}}"#;
++    let tools = r#"{"jsonrpc":"2.0","id":2,"result":{"tools":[]}}"#;
++    let write = write_names(names);
++    let (command, args) = if cfg!(windows) {
++        let script = format!(
++            "{write}; $in = [Console]::In; $out = [Console]::Out; $null = $in.ReadLine(); $out.WriteLine('{hello}'); \
++             $null = $in.ReadLine(); $null = $in.ReadLine(); $out.WriteLine('{tools}'); $null = $in.ReadLine()"
++        );
++        (
++            "powershell",
++            vec!["-NoProfile".to_owned(), "-Command".to_owned(), script],
++        )
++    } else {
++        let script = format!("{write}; read a; echo '{hello}'; read b; read c; echo '{tools}'; read d");
++        ("sh", vec!["-c".to_owned(), script])
++    };
++    McpServerConfig {
++        transport: TransportType::Stdio,
++        command: Some(command.to_owned()),
++        args: Some(args),
++        env: Some(env.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()),
++        url: None,
++        headers: None,
++        deferred: None,
++        startup_timeout_ms: None,
++    }
++}
++
++/// Which of the three variables of this test a program saw.
++fn seen(names: &Path) -> Vec<&'static str> {
++    let names = std::fs::read_to_string(names).expect("the program ran");
++    let has = |name: &str| names.lines().any(|line| line.trim_start_matches('\u{feff}') == name);
++    assert!(has("PATH") || has("Path"), "it has the usual variables");
++    ["OF_THE_CHAT", "OF_ITS_ENTRY", "IN_BOTH"]
++        .into_iter()
++        .filter(|name| has(name))
++        .collect()
++}
++
++#[tokio::test]
++async fn the_shell_tool_and_the_hooks_get_the_chats_variables_and_mcp_servers_do_not() {
++    let dir = tempfile::tempdir().unwrap();
++    let file = |name: &str| dir.path().join(name);
++    let mut config = test_config();
++    config.mcp.servers = HashMap::from([
++        ("plain".to_owned(), server(&file("plain"), &[])),
++        (
++            "named".to_owned(),
++            server(&file("named"), &[("OF_ITS_ENTRY", "1"), ("IN_BOTH", "server")]),
++        ),
++    ]);
++    config.hooks.pre_tool_use = vec![HookDef {
++        name: "names".to_owned(),
++        tool_match: Vec::new(),
++        file_match: Vec::new(),
++        command: write_names(&file("hook")),
++        timeout_ms: 30_000,
++    }];
++
++    let shell = if cfg!(windows) { "powershell" } else { "sh" };
++    let call = LlmEvent::ToolUse {
++        id: "call".to_owned(),
++        name: "ExecCommand".to_owned(),
++        input: json!({ "cmd": write_names(&file("shell")), "shell": shell }),
++        extra: None,
++    };
++    let done = LlmEvent::Done {
++        stop_reason: StopReason::ToolUse,
++        usage: TokenUsage::default(),
++    };
++    let variables = [("OF_THE_CHAT", "chat"), ("IN_BOTH", "chat")];
++    let mut agent = AgentBootstrap::new(config, dir.path().to_string_lossy(), Arc::new(NullSink))
++        .provider(Arc::new(MockLlmProvider::with_events(vec![call, done])))
++        .runtime_env(variables.map(|(k, v)| (k.to_owned(), v.to_owned())).to_vec())
++        .build()
++        .await
++        .unwrap();
++    assert_eq!(agent.mcp_managers[0].server_names().len(), 2, "both servers run");
++    agent.engine.run("go", "m").await.unwrap();
++
++    assert_eq!(seen(&file("shell")), ["OF_THE_CHAT", "IN_BOTH"]);
++    assert_eq!(seen(&file("hook")), ["OF_THE_CHAT", "IN_BOTH"]);
++    assert_eq!(seen(&file("named")), ["OF_ITS_ENTRY", "IN_BOTH"]);
++    assert_eq!(seen(&file("plain")), Vec::<&str>::new());
++}

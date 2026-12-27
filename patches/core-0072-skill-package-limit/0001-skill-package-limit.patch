@@ -1,0 +1,350 @@
+diff --git a/crates/aionui-extension/src/skill_service.rs b/crates/aionui-extension/src/skill_service.rs
+index 25c251a27a5a8198f02276b7aab876d3ca9658d0..7fa4577ff0843fa246f326901c8812a94319e15f 100644
+--- a/crates/aionui-extension/src/skill_service.rs
++++ b/crates/aionui-extension/src/skill_service.rs
+@@ -29,6 +29,11 @@ static BUILTIN_SKILLS: Dir<'static> = include_dir!("$CARGO_MANIFEST_DIR/../aionu
+ pub const BUILTIN_SKILLS_ENV_VAR: &str = "AIONUI_BUILTIN_SKILLS_PATH";
+ const MAX_SKILL_IMPORT_FILE_BYTES: u64 = 50 * 1024 * 1024;
+ const MAX_SKILL_IMPORT_TOTAL_BYTES: u64 = 200 * 1024 * 1024;
++/// AionDX: what one zip may unpack to. It may hold several skills, and the limits above are per skill.
++const MAX_SKILL_ARCHIVE_UNPACKED_BYTES: u64 = 1024 * 1024 * 1024;
++/// AionDX: how many files and folders one zip may hold, and how many folders deep an import goes.
++const MAX_SKILL_ARCHIVE_ENTRIES: usize = 10_000;
++const MAX_SKILL_IMPORT_DEPTH: usize = 32;
+ const IMPORT_STAGING_PREFIX: &str = ".import-staging-";
+ const DEFAULT_USER_ID: &str = "system_default_user";
+ 
+@@ -1271,6 +1276,14 @@ async fn copy_skill_dir_for_import(
+ 
+         let dest_path = dst.join(file_name.as_ref());
+         if metadata.is_dir() {
++            let depth = entry_path
++                .strip_prefix(root)
++                .map_or(0, |path| path.components().count());
++            if depth > MAX_SKILL_IMPORT_DEPTH {
++                return Err(ExtensionError::SkillImportInvalidSource(format!(
++                    "folders more than {MAX_SKILL_IMPORT_DEPTH} levels deep"
++                )));
++            }
+             Box::pin(copy_skill_dir_for_import(&entry_path, &dest_path, root, budget)).await?;
+             continue;
+         }
+@@ -2147,6 +2160,15 @@ async fn scan_skill_dirs(dir: &Path) -> Result<Vec<ScannedSkill>, ExtensionError
+ }
+ 
+ async fn collect_skill_dirs_recursive(dir: &Path, result: &mut Vec<PathBuf>) -> Result<(), ExtensionError> {
++    collect_skill_dirs_down_to(dir, result, MAX_SKILL_IMPORT_DEPTH).await
++}
++
++/// Folders further down than `levels` are left out.
++async fn collect_skill_dirs_down_to(
++    dir: &Path,
++    result: &mut Vec<PathBuf>,
++    levels: usize,
++) -> Result<(), ExtensionError> {
+     if dir.join(SKILL_MANIFEST_FILE).exists() {
+         result.push(dir.to_path_buf());
+         return Ok(());
+@@ -2160,8 +2182,8 @@ async fn collect_skill_dirs_recursive(dir: &Path, result: &mut Vec<PathBuf>) ->
+ 
+     while let Ok(Some(entry)) = entries.next_entry().await {
+         let entry_path = entry.path();
+-        if entry_path.is_dir() {
+-            Box::pin(collect_skill_dirs_recursive(&entry_path, result)).await?;
++        if levels > 0 && entry_path.is_dir() {
++            Box::pin(collect_skill_dirs_down_to(&entry_path, result, levels - 1)).await?;
+         }
+     }
+ 
+@@ -2170,8 +2192,25 @@ async fn collect_skill_dirs_recursive(dir: &Path, result: &mut Vec<PathBuf>) ->
+ }
+ 
+ fn extract_zip_archive(archive_path: &Path, destination: &Path) -> Result<(), ExtensionError> {
++    extract_zip_archive_up_to(
++        archive_path,
++        destination,
++        MAX_SKILL_IMPORT_FILE_BYTES,
++        MAX_SKILL_ARCHIVE_UNPACKED_BYTES,
++    )
++}
++
++/// The bytes are counted as they come out: the sizes an archive states can be wrong.
++fn extract_zip_archive_up_to(
++    archive_path: &Path,
++    destination: &Path,
++    max_file_bytes: u64,
++    max_total_bytes: u64,
++) -> Result<(), ExtensionError> {
++    let mut total_bytes = 0u64;
+     let file = std::fs::File::open(archive_path)?;
+     let mut archive = zip::ZipArchive::new(file).map_err(zip_error)?;
++    check_zip_names(archive.len(), archive.file_names())?;
+ 
+     for index in 0..archive.len() {
+         let mut entry = archive.by_index(index).map_err(zip_error)?;
+@@ -2189,12 +2228,40 @@ fn extract_zip_archive(archive_path: &Path, destination: &Path) -> Result<(), Ex
+             std::fs::create_dir_all(parent)?;
+         }
+         let mut output = std::fs::File::create(&output_path)?;
+-        io::copy(&mut entry, &mut output)?;
++        // One byte more than a file may have: the import then refuses this skill for its size, and the others still come in.
++        let room = max_total_bytes - total_bytes;
++        let most = max_file_bytes.min(room).saturating_add(1);
++        let written = io::copy(&mut io::Read::take(&mut entry, most), &mut output)?;
++        if written > room {
++            return Err(ExtensionError::SkillImportTotalTooLarge {
++                total_bytes: total_bytes.saturating_add(written),
++                limit_bytes: max_total_bytes,
++            });
++        }
++        total_bytes += written;
+     }
+ 
+     Ok(())
+ }
+ 
++/// Refuses a zip with too many entries or too many folders in each other, before anything is unpacked.
++fn check_zip_names<'a>(count: usize, names: impl Iterator<Item = &'a str>) -> Result<(), ExtensionError> {
++    if count > MAX_SKILL_ARCHIVE_ENTRIES {
++        return Err(ExtensionError::SkillImportInvalidZip(format!(
++            "{count} files and folders, limit {MAX_SKILL_ARCHIVE_ENTRIES}"
++        )));
++    }
++    for name in names {
++        let parts = name.split('/').filter(|part| !matches!(*part, "" | ".")).count();
++        if parts > MAX_SKILL_IMPORT_DEPTH {
++            return Err(ExtensionError::SkillImportInvalidZip(format!(
++                "folders more than {MAX_SKILL_IMPORT_DEPTH} levels deep"
++            )));
++        }
++    }
++    Ok(())
++}
++
+ fn safe_zip_entry_path(name: &str) -> Result<PathBuf, ExtensionError> {
+     if name.is_empty() || name.contains('\\') {
+         return Err(ExtensionError::PathTraversal(name.to_string()));
+@@ -3210,6 +3277,124 @@ mod tests {
+         assert!(!tmp.path().join("escape.txt").exists());
+     }
+ 
++    #[test]
++    fn unpacking_a_zip_stops_at_its_limit() {
++        let tmp = TempDir::new().unwrap();
++        let zip_path = tmp.path().join("big.zip");
++        let zeros = "0".repeat(1000);
++        write_test_zip(&zip_path, &[("a.txt", &zeros), ("b.txt", &zeros), ("c.txt", &zeros)]);
++        let size = |dir: &Path, name: &str| std::fs::metadata(dir.join(name)).map(|m| m.len()).ok();
++
++        let all = tmp.path().join("all");
++        std::fs::create_dir_all(&all).unwrap();
++        extract_zip_archive_up_to(&zip_path, &all, 1000, 3000).unwrap();
++        assert_eq!(size(&all, "c.txt"), Some(1000), "exactly at both limits");
++
++        let total = tmp.path().join("total");
++        std::fs::create_dir_all(&total).unwrap();
++        let result = extract_zip_archive_up_to(&zip_path, &total, 1000, 1500);
++        assert!(matches!(
++            result,
++            Err(ExtensionError::SkillImportTotalTooLarge {
++                total_bytes: 1501,
++                limit_bytes: 1500
++            })
++        ));
++        assert_eq!((size(&total, "b.txt"), size(&total, "c.txt")), (Some(501), None));
++
++        let file = tmp.path().join("file");
++        std::fs::create_dir_all(&file).unwrap();
++        extract_zip_archive_up_to(&zip_path, &file, 100, 3000).unwrap();
++        assert_eq!(size(&file, "a.txt"), Some(101), "enough for the import to refuse it");
++    }
++
++    #[test]
++    fn a_zip_with_too_many_entries_or_levels_is_refused_before_it_is_unpacked() {
++        let tmp = TempDir::new().unwrap();
++        let zip_path = tmp.path().join("names.zip");
++        let out = tmp.path().join("out");
++        std::fs::create_dir_all(&out).unwrap();
++        let unpack = |names: &[String]| {
++            let entries: Vec<_> = names.iter().map(|name| (name.as_str(), "")).collect();
++            write_test_zip(&zip_path, &entries);
++            extract_zip_archive(&zip_path, &out)
++        };
++        let deep = |parts: usize| vec!["d"; parts].join("/");
++
++        let result = unpack(&["first.txt".to_owned(), deep(MAX_SKILL_IMPORT_DEPTH + 1)]);
++        assert!(
++            matches!(result, Err(ExtensionError::SkillImportInvalidZip(_))),
++            "{result:?}"
++        );
++        let many: Vec<_> = (0..=MAX_SKILL_ARCHIVE_ENTRIES).map(|i| format!("{i}.txt")).collect();
++        let result = unpack(&many);
++        assert!(
++            matches!(result, Err(ExtensionError::SkillImportInvalidZip(_))),
++            "{result:?}"
++        );
++        assert_eq!(std::fs::read_dir(&out).unwrap().count(), 0, "nothing was unpacked");
++
++        assert!(check_zip_names(MAX_SKILL_ARCHIVE_ENTRIES, std::iter::empty()).is_ok());
++        unpack(&[deep(MAX_SKILL_IMPORT_DEPTH)]).unwrap();
++        assert!(out.join(deep(MAX_SKILL_IMPORT_DEPTH)).is_file(), "exactly at the limit");
++    }
++
++    /// Up to the limit a skill is found and copied; below it one is not looked for, and a
++    /// skill with deeper folders of its own is refused.
++    #[tokio::test]
++    async fn importing_a_folder_goes_down_to_the_limit_only() {
++        let tmp = TempDir::new().unwrap();
++        let below = |dir: &Path, levels: usize| dir.join(vec!["d"; levels].join("/"));
++        let skill = |dir: &Path| {
++            std::fs::create_dir_all(dir).unwrap();
++            std::fs::write(dir.join(SKILL_MANIFEST_FILE), "---\nname: s\ndescription: d\n---\n").unwrap();
++        };
++
++        let (near, far) = (tmp.path().join("near"), tmp.path().join("far"));
++        skill(&below(&near, MAX_SKILL_IMPORT_DEPTH));
++        skill(&below(&far, MAX_SKILL_IMPORT_DEPTH + 1));
++        let mut found = Vec::new();
++        collect_skill_dirs_recursive(&near, &mut found).await.unwrap();
++        assert_eq!(found.len(), 1);
++        collect_skill_dirs_recursive(&far, &mut found).await.unwrap();
++        assert_eq!(found.len(), 1, "too far down");
++
++        let own = tmp.path().join("own");
++        skill(&own);
++        for (levels, fine) in [(MAX_SKILL_IMPORT_DEPTH, true), (MAX_SKILL_IMPORT_DEPTH + 1, false)] {
++            std::fs::create_dir_all(below(&own, levels)).unwrap();
++            let copy = tmp.path().join(format!("copy{levels}"));
++            let result = copy_skill_dir_for_import(&own, &copy, &own, &mut SkillImportBudget::default()).await;
++            assert_eq!(result.is_ok(), fine, "{levels} levels: {result:?}");
++        }
++    }
++
++    #[tokio::test]
++    async fn a_file_too_large_in_a_zip_refuses_only_its_skill() {
++        let tmp = TempDir::new().unwrap();
++        let paths = make_test_paths(tmp.path());
++        let zip_path = tmp.path().join("two.zip");
++        let zeros = "0".repeat(MAX_SKILL_IMPORT_FILE_BYTES as usize + 4096);
++        write_test_zip(
++            &zip_path,
++            &[
++                ("small/SKILL.md", "---\nname: small\ndescription: d\n---\n"),
++                ("large/SKILL.md", "---\nname: large\ndescription: d\n---\n"),
++                ("large/zeros.txt", &zeros),
++            ],
++        );
++
++        let outcome = import_skills(&paths, &zip_path).await.unwrap();
++        assert_eq!(outcome.imported, vec!["small"]);
++        assert_eq!(outcome.failed.len(), 1);
++        // One byte past the limit was unpacked, not all of it.
++        assert_eq!(
++            outcome.failed[0].actual_bytes,
++            Some(MAX_SKILL_IMPORT_FILE_BYTES as i64 + 1)
++        );
++        assert!(!paths.user_skills_dir.join(".import-tmp").exists());
++    }
++
+     #[tokio::test]
+     async fn import_skill_rejects_traversal_name() {
+         let tmp = TempDir::new().unwrap();
+@@ -3340,14 +3525,19 @@ mod tests {
+         .unwrap();
+         let used = async || {
+             let names = ["shared".to_owned()];
+-            let mut found = materialize_skills_for_agent_with_repo(&paths, &repo, "chat", &names).await.unwrap();
++            let mut found = materialize_skills_for_agent_with_repo(&paths, &repo, "chat", &names)
++                .await
++                .unwrap();
+             found.remove(0).source_path
+         };
+         assert_eq!(used().await, own);
+         delete_skill_with_repo(&paths, &repo, "shared").await.unwrap();
+         assert_eq!(used().await, builtin_dir.join("shared"));
+         let again = delete_skill_with_repo(&paths, &repo, "shared").await;
+-        assert!(matches!(again, Err(ExtensionError::BuiltinSkillDeletion(_))), "{again:?}");
++        assert!(
++            matches!(again, Err(ExtensionError::BuiltinSkillDeletion(_))),
++            "{again:?}"
++        );
+     }
+ 
+     #[tokio::test]
+@@ -3435,13 +3625,17 @@ mod tests {
+         std::fs::write(&kept, "dear").unwrap();
+         // no skill there at all
+         let nowhere = tmp.path().join("nowhere").join("Documents");
+-        let err = export_skill_with_symlink(&nowhere, &tmp.path().join("home")).await.unwrap_err();
++        let err = export_skill_with_symlink(&nowhere, &tmp.path().join("home"))
++            .await
++            .unwrap_err();
+         assert!(matches!(err, ExtensionError::InvalidSkillPath(_)), "{err}");
+         assert!(kept.is_file());
+         // a real skill whose name the user's folder has
+         std::fs::create_dir_all(&nowhere).unwrap();
+         std::fs::write(nowhere.join(SKILL_MANIFEST_FILE), "---\nname: d\ndescription: d\n---\n").unwrap();
+-        let err = export_skill_with_symlink(&nowhere, &tmp.path().join("home")).await.unwrap_err();
++        let err = export_skill_with_symlink(&nowhere, &tmp.path().join("home"))
++            .await
++            .unwrap_err();
+         assert!(matches!(err, ExtensionError::InvalidRequest(_)), "{err}");
+         assert_eq!(std::fs::read_to_string(&kept).unwrap(), "dear");
+     }
+@@ -3456,7 +3650,11 @@ mod tests {
+         let skill = |name: &str| {
+             let dir = tmp.path().join("from").join(name);
+             std::fs::create_dir_all(&dir).unwrap();
+-            std::fs::write(dir.join(SKILL_MANIFEST_FILE), format!("---\nname: {name}\ndescription: new\n---\nother")).unwrap();
++            std::fs::write(
++                dir.join(SKILL_MANIFEST_FILE),
++                format!("---\nname: {name}\ndescription: new\n---\nother"),
++            )
++            .unwrap();
+             dir
+         };
+         let row = UpsertSkillParams {
+@@ -3469,13 +3667,28 @@ mod tests {
+         repo.upsert_for_user(DEFAULT_USER_ID, row).await.unwrap();
+         // by its row, and by its name before there is a row
+         for name in ["cron-old", "cron-cron_1"] {
+-            let err = import_skill_with_repo(&paths, &repo, &skill(name)).await.map(|_| ()).unwrap_err();
++            let err = import_skill_with_repo(&paths, &repo, &skill(name))
++                .await
++                .map(|_| ())
++                .unwrap_err();
+             assert!(matches!(err, ExtensionError::InvalidRequest(_)), "{name}: {err}");
+         }
+-        let row = repo.find_by_name_for_user(DEFAULT_USER_ID, "cron-old").await.unwrap().unwrap();
++        let row = repo
++            .find_by_name_for_user(DEFAULT_USER_ID, "cron-old")
++            .await
++            .unwrap()
++            .unwrap();
+         assert_eq!((row.path.as_str(), row.source.as_str()), ("the-jobs", "cron"));
+-        assert!(repo.find_by_name_for_user(DEFAULT_USER_ID, "cron-cron_1").await.unwrap().is_none());
+-        import_skill_with_repo(&paths, &repo, &skill("cron-helper")).await.map(|_| ()).expect("the user's own name");
++        assert!(
++            repo.find_by_name_for_user(DEFAULT_USER_ID, "cron-cron_1")
++                .await
++                .unwrap()
++                .is_none()
++        );
++        import_skill_with_repo(&paths, &repo, &skill("cron-helper"))
++            .await
++            .map(|_| ())
++            .expect("the user's own name");
+     }
+ 
+     fn named_skill(base: &Path, folder: &str, name: &str, body: &str) -> PathBuf {
+@@ -3549,7 +3762,9 @@ mod tests {
+         repo.upsert_for_user(DEFAULT_USER_ID, row).await.unwrap();
+ 
+         for name in ["notes", "NOTES", "gone", "on-disk", "elsewhere"] {
+-            let err = import(name, "the agent's", SkillImporter::AskingAgent).await.unwrap_err();
++            let err = import(name, "the agent's", SkillImporter::AskingAgent)
++                .await
++                .unwrap_err();
+             assert_eq!(refusal_code(&err), "SKILL_EXISTS", "{name}");
+         }
+         for name in ["notes", "gone", "on-disk"] {
