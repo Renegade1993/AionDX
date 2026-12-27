@@ -1,0 +1,1115 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index 1c8129b61823aa6fdcb2b76494b4358a749ef3c8..b495e9ab15fb175884d42631f220d76a1305bef7 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -950,6 +950,7 @@ version = "0.2.2"
+ dependencies = [
+  "aionui-common",
+  "aionui-process",
++ "aionui-runtime",
+  "aionui-session",
+  "async-trait",
+  "base64",
+diff --git a/crates/aionui-ai-agent/src/protocol/send_error.rs b/crates/aionui-ai-agent/src/protocol/send_error.rs
+index bd4bb1815d4480f85cfcc76fc8978e59b0dec0d6..782d5cb22e562bd1069c34510fd52643d424e1ea 100644
+--- a/crates/aionui-ai-agent/src/protocol/send_error.rs
++++ b/crates/aionui-ai-agent/src/protocol/send_error.rs
+@@ -112,6 +112,11 @@ impl AgentSendError {
+         self.stream_error.message.starts_with(aionui_session::NO_APPROVAL_HOOK)
+     }
+ 
++    /// AionDX core-0089: Codex was ended because it didn't work in this chat's folder.
++    pub fn is_other_folder(&self) -> bool {
++        self.stream_error.message == aionui_session::BackendError::OtherFolder.to_string()
++    }
++
+     pub fn from_agent_error_ref(err: &AgentError) -> Self {
+         let detail = err.public_message();
+         // AionDX core-0061: a waiting text fails as the end of a turn, so as mere text. The folder's name and the system's words in it
+diff --git a/crates/aionui-ai-agent/src/session_agent.rs b/crates/aionui-ai-agent/src/session_agent.rs
+index 37e20ebbf50473eceeb78b49772f042b18065da2..743d1ffdbeaed847219f9ccc95c77843876227f9 100644
+--- a/crates/aionui-ai-agent/src/session_agent.rs
++++ b/crates/aionui-ai-agent/src/session_agent.rs
+@@ -1565,10 +1565,15 @@ impl IAgentTask for SessionAgentTask {
+             }
+             // Rebuilding the provider here could restore the earlier full-access mode. AionDX core-0061: and an agent that can't
+             // ask couldn't do so after another try either; the user has to put the folder right.
+-            Err(e @ (BackendError::PermissionModeUnconfirmed | BackendError::PermissionHookMissing(_))) => {
++            // core-0089: the same goes for one that started in another folder.
++            Err(
++                e @ (BackendError::PermissionModeUnconfirmed
++                | BackendError::PermissionHookMissing(_)
++                | BackendError::OtherFolder),
++            ) => {
+                 let error = AgentSendError::invalid_request(e.to_string());
+                 // No turn runs then, so none will report its end. Those who only listen to the agent, as Telegram does, hear it here.
+-                if error.is_missing_hook() {
++                if error.is_missing_hook() || error.is_other_folder() {
+                     self.runtime.set_status(ConversationStatus::Finished);
+                     let _ = self.runtime.tx.send(AgentStreamEvent::Error(error.stream_error().clone()));
+                 }
+@@ -7110,6 +7115,46 @@ mod persist_tests {
+         );
+     }
+ 
++    /// AionDX core-0089: the chat and those who only listen to the agent are told why, once, and nothing is sent again by itself.
++    #[tokio::test]
++    async fn a_codex_in_another_folder_is_reported_and_not_retried() {
++        let backend = Arc::new(FailedSendBackend(BackendError::OtherFolder));
++        let task = SessionAgentTask::new(
++            AgentType::Acp,
++            "conv-1".into(),
++            "user-1".into(),
++            "/w".into(),
++            backend,
++            None,
++        );
++        let mut listener = task.subscribe();
++        let data = SendMessageData {
++            content: "hi".into(),
++            msg_id: "m1".into(),
++            turn_id: None,
++            files: Vec::new(),
++            inject_skills: Vec::new(),
++            not_typed: false,
++            permit: None,
++        };
++        let error = crate::agent_task::IAgentTask::send_message(task.as_ref(), data)
++            .await
++            .unwrap_err();
++        let reason = BackendError::OtherFolder.to_string();
++        assert!(error.is_other_folder());
++        assert_eq!(error.stream_error().message, reason);
++        assert_eq!(error.stream_error().retryable, Some(false));
++        assert_eq!(
++            error.code(),
++            Some(aionui_api_types::AgentErrorCode::UserAgentInvalidRequest)
++        );
++        let mut told = 0;
++        while let Ok(event) = listener.try_recv() {
++            told += matches!(event, AgentStreamEvent::Error(data) if data.message == reason) as usize;
++        }
++        assert_eq!(told, 1);
++    }
++
+     // ELECTRON-3Q0 fix B2: a DISPATCH-time dead-session error never becomes a
+     // `TurnResult` on the event pump, so the stream-side self-heal
+     // (`is_dead_resume_anchor`) cannot clear the anchor for it. send_message must
+diff --git a/crates/aionui-conversation/src/turn_orchestrator.rs b/crates/aionui-conversation/src/turn_orchestrator.rs
+index 22c3c8d3e8e9f98126a8a4ba2f3c7559732879c2..9bb847dd5f8ef3604878d870cfeb86e8424ceb61 100644
+--- a/crates/aionui-conversation/src/turn_orchestrator.rs
++++ b/crates/aionui-conversation/src/turn_orchestrator.rs
+@@ -509,8 +509,8 @@ impl ConversationTurnOrchestrator {
+                         return;
+                     }
+                     let failure_message = send_error_display_message(&e);
+-                    // AionDX core-0061: one chat's folder says nothing about the agent in the others
+-                    if !e.is_missing_hook() {
++                    // AionDX core-0061, core-0089: one chat's folder says nothing about the agent in the others
++                    if !e.is_missing_hook() && !e.is_other_folder() {
+                         record_agent_session_failure(
+                             &feedback_service,
+                             &feedback_user_id,
+diff --git a/crates/aionui-session/Cargo.toml b/crates/aionui-session/Cargo.toml
+index 274e510d037da64d505aae4bf82b30c87fbb32a2..1a33afc1f8e29e9885fbf6f56d9d2220b84531b4 100644
+--- a/crates/aionui-session/Cargo.toml
++++ b/crates/aionui-session/Cargo.toml
+@@ -12,6 +12,7 @@ edition.workspace = true
+ [dependencies]
+ aionui-common.workspace = true
+ aionui-process.workspace = true
++aionui-runtime.workspace = true
+ async-trait.workspace = true
+ base64.workspace = true
+ futures-util = { workspace = true }
+diff --git a/crates/aionui-session/src/backend/codex_conn.rs b/crates/aionui-session/src/backend/codex_conn.rs
+index a36651642972cf8af5c0f0e668411b37a0ec6de5..bcd5e3fc9ba0a832cf8aecbd35dababb1176b395 100644
+--- a/crates/aionui-session/src/backend/codex_conn.rs
++++ b/crates/aionui-session/src/backend/codex_conn.rs
+@@ -38,6 +38,8 @@ use super::codex_title::{SpawnedTitleIo, TitleGen};
+ use super::question_numbers::QuestionNumbers;
+ #[path = "codex_permissions.rs"]
+ mod permissions;
++#[path = "codex_start.rs"]
++mod start;
+ use super::suspend::{ProcHandle, SuspendController, spawn_idle_timer};
+ use super::types::{
+     Admission, BackendError, CancelTarget, Command, CommandReceipt, ContentBlock, PendingPermissionView,
+@@ -49,6 +51,7 @@ use crate::capability::{BlockSet, Capabilities, CapabilityTier, CommandSet, Prom
+ use crate::event::{CancelReason, ProvisioningPhase, SessionEvent, StopReason, SubagentStatus, TurnOutcome};
+ use futures_util::stream::{BoxStream, StreamExt};
+ use permissions::ModeGate;
++use start::{Answer, StartFolder};
+ 
+ const CODEX_CONFIG_FLAG: &str = "-c";
+ const CODEX_ENV_POLICY_INHERIT_ALL: &str = "shell_environment_policy.inherit=all";
+@@ -126,17 +129,12 @@ impl BackendConnection for CodexConnection {
+         };
+         let args = codex_app_server_args(&config.extra_args);
+         log_codex_runtime_policy(&config.spawn_env);
+-        let cmd = aionui_common::CommandSpec {
+-            // Orchestration-resolved bundled CLI (packaged app) or bare "codex"
+-            // (dev → PATH). See SessionConfig.cli_program.
+-            command: config.cli_program.clone().unwrap_or_else(|| "codex".into()),
+-            args,
+-            // #103 (parity with claude_conn): forward the orchestration-filled
+-            // spawn env (per-agent overrides + AIONUI_* conversation runtime
+-            // context). Empty = inherit the parent env only, as before.
+-            env: config.spawn_env.clone(),
+-            cwd: config.cwd.clone(),
+-        };
++        // Orchestration-resolved bundled CLI (packaged app) or bare "codex"
++        // (dev → PATH). See SessionConfig.cli_program.
++        // #103 (parity with claude_conn): forward the orchestration-filled
++        // spawn env (per-agent overrides + AIONUI_* conversation runtime
++        // context). Empty = inherit the parent env only, as before.
++        let cmd = start::command(&config, args);
+         let title_cmd = cmd.clone();
+         let proc = self
+             .spawner
+@@ -587,6 +585,9 @@ fn in_profile(params: HandshakeParams, profile_id: Option<&str>) -> HandshakePar
+ /// probe: samples/codex-cli/0.144.6/_all_developer_instructions.jsonl; field
+ /// verified: samples/codex-cli/0.146.0/schema/codex_app_server_protocol.v2.schemas.json).
+ /// Both are omitted when empty so the pre-0c handshake is byte-identical.
++///
++/// AionDX core-0089: the folder is NOT named here, see `codex_start`. Resume and fork name it (`thread_params_in_folder`): they
++/// would otherwise go on in the folder the thread had before, and Codex never takes theirs as a word of trust.
+ fn thread_start_params(config: &SessionConfig) -> HandshakeParams {
+     // G1-A: data-drive the sandbox from SessionConfig (None ⇒ workspace-write,
+     // byte-identical to the pre-G1-A handshake). A yolo agent resolves to
+@@ -602,9 +603,6 @@ fn thread_start_params(config: &SessionConfig) -> HandshakeParams {
+         "approvalsReviewer": APPROVALS_REVIEWER,
+         "sandbox": sandbox,
+     });
+-    if let Some(cwd) = &config.cwd {
+-        params["cwd"] = json!(cwd);
+-    }
+     // NB: `config.model` is intentionally NOT written here — see the doc comment
+     // above. It is applied post-discovery by `reconcile_codex_model` (validated).
+     if !config.init.mcp_servers.is_empty() {
+@@ -616,6 +614,14 @@ fn thread_start_params(config: &SessionConfig) -> HandshakeParams {
+     HandshakeParams(params)
+ }
+ 
++fn thread_params_in_folder(config: &SessionConfig) -> Value {
++    let HandshakeParams(mut params) = thread_start_params(config);
++    if let Some(cwd) = &config.cwd {
++        params["cwd"] = json!(cwd);
++    }
++    params
++}
++
+ /// `thread/resume` params = the full `thread/start` override surface + the
+ /// threadId. LIVE-confirmed (0.144.1, `samples/codex-cli/0.144.1/_probe_resume_mcp.py`
+ /// → `_all_resume_mcp.jsonl`): a bare `thread/resume {threadId}` does NOT restore
+@@ -639,7 +645,7 @@ fn thread_start_params(config: &SessionConfig) -> HandshakeParams {
+ /// the turns of a resume reply (only `thread/rollback`'s, `rollback_to_turn`), and the model's own context is
+ /// the rollout either way.
+ fn thread_resume_params(config: &SessionConfig, thread_id: &str) -> HandshakeParams {
+-    let HandshakeParams(mut params) = thread_start_params(config);
++    let mut params = thread_params_in_folder(config);
+     params["threadId"] = json!(thread_id);
+     params["excludeTurns"] = json!(true);
+     HandshakeParams(params)
+@@ -652,7 +658,7 @@ fn thread_resume_params(config: &SessionConfig, thread_id: &str) -> HandshakePar
+ /// (app-server ThreadForkParams, exported from codex 0.145.0). Omitting
+ /// `lastTurnId` forks at HEAD.
+ fn thread_fork_params(config: &SessionConfig, parent_thread_id: &str, last_turn_id: Option<&str>) -> HandshakeParams {
+-    let HandshakeParams(mut params) = thread_start_params(config);
++    let mut params = thread_params_in_folder(config);
+     params["threadId"] = json!(parent_thread_id);
+     if let Some(turn_id) = last_turn_id {
+         params["lastTurnId"] = json!(turn_id);
+@@ -1063,6 +1069,8 @@ struct CodexReaderState {
+     pending_fork: Arc<Mutex<Option<u64>>>,
+     discovered: Arc<std::sync::Mutex<Discovered>>,
+     stdin: Arc<Mutex<Option<aionui_process::BoxedStdin>>>,
++    /// AionDX core-0089: whether a new thread works in the chat's folder.
++    start_folder: Arc<StartFolder>,
+     /// F-4 turn-active flag: set on dispatch(Send), cleared by the reader at a turn
+     /// terminal (TurnResult / Detached). The idle timer reads it so a streaming turn
+     /// is never suspended mid-flight.
+@@ -1103,6 +1111,7 @@ fn start_codex_reader(
+             state.pending_fork,
+             state.discovered,
+             state.stdin,
++            state.start_folder,
+             state.turn_in_flight,
+             state.title_gen,
+         )
+@@ -1370,6 +1379,7 @@ impl CodexSessionBackend {
+             pending_fork: pending_fork.clone(),
+             discovered: discovered.clone(),
+             stdin: stdin.clone(),
++            start_folder: Arc::default(),
+             turn_in_flight: turn_in_flight.clone(),
+             title_gen: title_gen.clone(),
+         };
+@@ -1495,6 +1505,9 @@ impl CodexSessionBackend {
+             if let Some(poison) = self.resume_poison.lock().await.clone() {
+                 return Err(BackendError::SessionNotFound(poison));
+             }
++            if self.reader_state.start_folder.is_refused().await {
++                return Err(BackendError::OtherFolder);
++            }
+             if let Some(tid) = self.thread_binding.lock().await.clone() {
+                 return Ok(tid);
+             }
+@@ -1516,6 +1529,7 @@ impl CodexSessionBackend {
+         // A handshake is a fresh chance: any prior resume rejection belonged to
+         // the previous process/attempt.
+         *self.resume_poison.lock().await = None;
++        self.reader_state.start_folder.open(None, None).await;
+         self.write_frame(initialize_params().into_frame(self.next_rpc_id(), "initialize"))
+             .await?;
+ 
+@@ -1582,6 +1596,8 @@ impl CodexSessionBackend {
+                 let params = in_profile(thread_start_params(&self.wake.config), profile.as_deref());
+                 let id = self.next_rpc_id();
+                 self.reader_state.permissions.open(id, None, &params.0);
++                let folder = self.wake.config.cwd.as_deref();
++                self.reader_state.start_folder.open(Some(id), folder).await;
+                 self.write_frame(params.into_frame(id, "thread/start")).await?;
+             }
+         }
+@@ -1622,6 +1638,10 @@ impl CodexSessionBackend {
+     /// and subscribers never notice. Only reached when idle_ttl is set AND the slot
+     /// was suspended (a test backend has no spawner → `inert()` → never enabled).
+     async fn wake_handle(&self) -> Result<ProcHandle, BackendError> {
++        // core-0089: after such an end the chat opens a new session, which also gets the chat's model and mode. A wake wouldn't.
++        if self.reader_state.start_folder.is_refused().await {
++            return Err(BackendError::OtherFolder);
++        }
+         let spawner = self
+             .wake
+             .spawner
+@@ -1629,14 +1649,9 @@ impl CodexSessionBackend {
+             .ok_or_else(|| BackendError::Transport("codex wake: no spawner (suspension not enabled)".into()))?;
+         let args = codex_app_server_args(&self.wake.config.extra_args);
+         log_codex_runtime_policy(&self.wake.config.spawn_env);
+-        let cmd = aionui_common::CommandSpec {
+-            // Same bundled-CLI resolution + spawn env as the initial spawn
+-            // (R16 continuity).
+-            command: self.wake.config.cli_program.clone().unwrap_or_else(|| "codex".into()),
+-            args,
+-            env: self.wake.config.spawn_env.clone(),
+-            cwd: self.wake.config.cwd.clone(),
+-        };
++        // Same bundled-CLI resolution + spawn env as the initial spawn
++        // (R16 continuity).
++        let cmd = start::command(&self.wake.config, args);
+         let proc = spawner
+             .spawn(cmd, &[], "aionui-session")
+             .await
+@@ -1699,6 +1714,7 @@ async fn reader_task(
+     pending_fork: Arc<Mutex<Option<u64>>>,
+     discovered: Arc<std::sync::Mutex<Discovered>>,
+     stdin: Arc<Mutex<Option<aionui_process::BoxedStdin>>>,
++    start_folder: Arc<StartFolder>,
+     turn_in_flight: Arc<std::sync::atomic::AtomicBool>,
+     title_gen: Arc<TitleGen>,
+ ) {
+@@ -1843,6 +1859,10 @@ async fn reader_task(
+                                 if binding.as_deref().is_some_and(|bound| bound != tid) {
+                                     continue;
+                                 }
++                                // core-0089: a new thread is bound by Codex's answer if this comes first
++                                if !start_folder.announced(tid).await {
++                                    continue;
++                                }
+                                 *binding = Some(tid.to_string());
+                                 drop(binding);
+                                 // Addendum 9: lower the binding downstream so the
+@@ -2021,6 +2041,34 @@ async fn reader_task(
+                                     .unwrap_or("request rejected (no error message)")
+                                     .to_string()
+                             });
++                            match start_folder.answered(rid, &frame).await {
++                                Answer::Nothing => {}
++                                Answer::Use(tid) => {
++                                    permissions.response(rid, &frame);
++                                    *thread_binding.lock().await = Some(tid.clone());
++                                    emit(
++                                        &event_tx,
++                                        &session_id,
++                                        turn_gen.load(Ordering::SeqCst),
++                                        SessionEvent::BackendBound {
++                                            backend_session_id: Some(tid),
++                                        },
++                                    );
++                                    continue;
++                                }
++                                Answer::End { folder, reported } => {
++                                    tracing::error!(
++                                        conversation_id = %session_id,
++                                        folder,
++                                        reported,
++                                        "codex works in another folder than the chat's; ending it before anything is sent"
++                                    );
++                                    // No `Detached`: this is no crash, and the text that waits is told the reason.
++                                    io.terminate().await;
++                                    start_folder.refuse().await;
++                                    return;
++                                }
++                            }
+                             // (ELECTRON-3Q0 fix A) Claim the thread/resume response.
+                             // An ERROR ("no rollout found for thread id …", verified:
+                             // samples/codex-cli/0.144.1/dead_resume.jsonl) means the
+@@ -4104,6 +4152,9 @@ impl SessionBackend for CodexSessionBackend {
+                     self.suspend
+                         .ensure_awake(aionui_common::now_ms(), || self.wake_handle())
+                         .await?;
++                    if self.reader_state.start_folder.is_refused().await {
++                        return Err(BackendError::OtherFolder);
++                    }
+                     let id = self.next_rpc_id();
+                     // NoTurn: an error response surfaces as a Notice (there is no
+                     // turn to terminate); a result drains the pending queue.
+@@ -8601,7 +8652,10 @@ mod tests {
+         })
+         .into_frame(2, "thread/start");
+         assert_eq!(frame["method"], "thread/start");
+-        assert_eq!(frame["params"]["cwd"], "/work");
++        assert!(
++            frame["params"].get("cwd").is_none(),
++            "core-0089: a named folder counts as trusted"
++        );
+         assert!(
+             frame["params"].get("model").is_none(),
+             "model must NOT be bound at thread/start even when config carries one \
+diff --git a/crates/aionui-session/src/backend/codex_permissions.rs b/crates/aionui-session/src/backend/codex_permissions.rs
+index 0e1b6b3bec4408bad69eb97a9d174e36d2b21924..da4fe275fc769023b1f165d379b27a52647c52c7 100644
+--- a/crates/aionui-session/src/backend/codex_permissions.rs
++++ b/crates/aionui-session/src/backend/codex_permissions.rs
+@@ -242,7 +242,8 @@ impl ModeGate {
+ 
+     pub(super) fn send_error(&self, error: BackendError) -> BackendError {
+         // core-0043: no answer about the mode comes from an agent that was ended
+-        if error == BackendError::Stopped {
++        // core-0089: nor from one that was ended because of its folder
++        if matches!(error, BackendError::Stopped | BackendError::OtherFolder) {
+             return error;
+         }
+         let s = self.state.borrow();
+diff --git a/crates/aionui-session/src/backend/codex_start.rs b/crates/aionui-session/src/backend/codex_start.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..2a85d5e260d114bb3cb70876abe7698e67831a31
+--- /dev/null
++++ b/crates/aionui-session/src/backend/codex_start.rs
+@@ -0,0 +1,173 @@
++//! AionDX core-0089: a new thread is started without naming the chat's folder.
++//!
++//! Codex takes a folder that `thread/start` names, together with a sandbox that may write, as the person's word that the project is
++//! trusted, and writes that into their configuration for good. Without the name it works in the folder its process was started in,
++//! which is the chat's own. That it really does is checked here, on its answer, before the thread is used for anything.
++
++use std::path::Path;
++
++use aionui_common::{CommandSpec, EnvVar};
++use serde_json::Value;
++use tokio::sync::Mutex;
++
++use super::super::SessionConfig;
++
++#[derive(Default)]
++enum State {
++    /// Nothing to compare: a resume or fork names the folder itself, and a chat without one starts anywhere.
++    #[default]
++    Unchecked,
++    /// `thread/start` is on its way. `thread` is the one Codex has announced meanwhile; nobody may use it yet.
++    Waiting {
++        request: u64,
++        folder: String,
++        thread: Option<String>,
++    },
++    /// The request failed, so there is no thread.
++    Failed,
++    /// Codex gave the thread this name.
++    Fits(String),
++    /// For good: the chat opens a new session.
++    Refused,
++}
++
++/// What an answer means for the thread.
++#[derive(Debug, PartialEq)]
++pub(super) enum Answer {
++    /// It belongs to another request, or there's nothing to do yet.
++    Nothing,
++    /// The folder is right. Codex had announced this thread before its answer.
++    Use(String),
++    /// Codex works somewhere else and has to be ended.
++    End { folder: String, reported: String },
++}
++
++#[derive(Default)]
++pub(super) struct StartFolder(Mutex<State>);
++
++impl StartFolder {
++    /// To be called before a request that opens a thread goes out. `start` is the id of a `thread/start`.
++    pub(super) async fn open(&self, start: Option<u64>, folder: Option<&str>) {
++        let folder = folder.filter(|folder| !folder.trim().is_empty());
++        *self.0.lock().await = match (start, folder) {
++            (Some(request), Some(folder)) => State::Waiting {
++                request,
++                folder: folder.to_owned(),
++                thread: None,
++            },
++            _ => State::Unchecked,
++        };
++    }
++
++    /// Codex announces a thread. Returns whether it may be used now; if not, it's kept until the answer.
++    pub(super) async fn announced(&self, id: &str) -> bool {
++        match &mut *self.0.lock().await {
++            State::Unchecked => true,
++            State::Fits(thread) => thread == id,
++            State::Waiting { thread, .. } => {
++                thread.get_or_insert_with(|| id.to_owned());
++                false
++            }
++            State::Failed | State::Refused => false,
++        }
++    }
++
++    pub(super) async fn answered(&self, id: u64, frame: &Value) -> Answer {
++        let mut state = self.0.lock().await;
++        let State::Waiting {
++            request,
++            folder,
++            thread,
++        } = &mut *state
++        else {
++            return Answer::Nothing;
++        };
++        if *request != id {
++            return Answer::Nothing;
++        }
++        if frame.get("error").is_some() {
++            *state = State::Failed;
++            return Answer::Nothing;
++        }
++        let reported = frame["result"]["cwd"].as_str().filter(|cwd| !cwd.is_empty());
++        // what's said about the folder counts for the thread the answer names
++        let named = frame["result"]["thread"]["id"].as_str();
++        if let (Some(reported), Some(named)) = (reported, named)
++            && thread.as_deref().is_none_or(|thread| thread == named)
++            && same_folder(folder, reported).await
++        {
++            let announced = thread.take();
++            *state = State::Fits(named.to_owned());
++            return announced.map_or(Answer::Nothing, Answer::Use);
++        }
++        Answer::End {
++            folder: folder.clone(),
++            reported: reported.unwrap_or("(none)").to_owned(),
++        }
++    }
++
++    /// To be called once the process has ended. Until then a waiting text goes on waiting.
++    pub(super) async fn refuse(&self) {
++        *self.0.lock().await = State::Refused;
++    }
++
++    pub(super) async fn is_refused(&self) -> bool {
++        matches!(*self.0.lock().await, State::Refused)
++    }
++}
++
++/// How Codex is started for a chat. npm's `codex.cmd` runs in `cmd.exe`, which can't work in a folder like `\\server\share` and goes to
++/// the Windows folder instead, so what the script starts is started directly there.
++pub(super) fn command(config: &SessionConfig, mut args: Vec<String>) -> CommandSpec {
++    let mut command = config.cli_program.clone().unwrap_or_else(|| "codex".into());
++    let mut env = config.spawn_env.clone();
++    let shell_cannot = cfg!(windows)
++        && config
++            .cwd
++            .as_deref()
++            .is_some_and(|cwd| cwd.replace('/', "\\").starts_with(r"\\"));
++    if shell_cannot && aionui_runtime::is_start_script(&command) {
++        let node = aionui_runtime::resolve_command_path("node");
++        match aionui_runtime::script_start(&command, node.as_deref()) {
++            Ok(start) => {
++                let text = |value: std::ffi::OsString| value.to_string_lossy().into_owned();
++                command = start.program;
++                args.splice(..0, start.args_prefix.into_iter().map(text));
++                let own = start.env.into_iter().map(|(name, value)| EnvVar {
++                    name: text(name),
++                    value: text(value),
++                });
++                env.splice(..0, own);
++            }
++            // it's started as ever, and the check of the folder refuses it
++            Err(error) => {
++                tracing::warn!(%error, "codex can't be started without the command shell, which a network folder needs")
++            }
++        }
++    }
++    CommandSpec {
++        command,
++        args,
++        env,
++        cwd: config.cwd.clone(),
++    }
++}
++
++/// Whether both name the same folder, however they spell it: another case, `\\?\`, a link or a drive letter that stands for a folder.
++async fn same_folder(asked: &str, reported: &str) -> bool {
++    if !Path::new(reported).is_absolute() {
++        return false;
++    }
++    // Some drives can't resolve paths; a folder there still fits its own name, whatever separators it's written with.
++    if Path::new(asked) == Path::new(reported) {
++        return true;
++    }
++    match tokio::join!(tokio::fs::canonicalize(asked), tokio::fs::canonicalize(reported)) {
++        (Ok(asked), Ok(reported)) => asked == reported,
++        _ => false,
++    }
++}
++
++#[cfg(test)]
++#[path = "codex_start_test.rs"]
++mod tests;
+diff --git a/crates/aionui-session/src/backend/codex_start_test.rs b/crates/aionui-session/src/backend/codex_start_test.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..9d6df1103ae0ebe44062f121f747fd316f53d446
+--- /dev/null
++++ b/crates/aionui-session/src/backend/codex_start_test.rs
+@@ -0,0 +1,518 @@
++use std::fs;
++use std::path::PathBuf;
++use std::sync::atomic::{AtomicUsize, Ordering};
++use std::sync::{Arc, Mutex};
++use std::time::Duration;
++
++use aionui_common::CommandSpec;
++use aionui_process::{BoxedStdin, BoxedStdout, ManagedProcess, ProcessError, Spawner};
++use futures_util::StreamExt;
++use serde_json::json;
++
++use super::super::super::types::{BackendError, Command, CommandMeta, ContentBlock, SessionSpec};
++use super::super::super::{BackendConnection, SessionBackend, SessionConfig};
++use super::super::{CodexConnection, CodexSessionBackend, HandshakeMode, ModeGate};
++use super::*;
++use crate::adapter::AgentIo;
++use crate::event::{ExitStatusLite, SessionEvent};
++use crate::testing::FakeAgentIo;
++
++fn text(path: &Path) -> String {
++    path.to_str().unwrap().to_owned()
++}
++
++fn send() -> Command {
++    Command::Send {
++        content: vec![ContentBlock::Text("probe".into())],
++        metadata: CommandMeta::default(),
++    }
++}
++
++/// Counts how often it's ended; everything else is the fake's.
++struct Ended(FakeAgentIo, Arc<AtomicUsize>);
++
++#[async_trait::async_trait]
++impl AgentIo for Ended {
++    async fn take_stdio(&self) -> Option<(BoxedStdin, BoxedStdout)> {
++        self.0.take_stdio().await
++    }
++    async fn wait_for_exit(&self) -> Option<ExitStatusLite> {
++        self.0.wait_for_exit().await
++    }
++    async fn terminate(&self) {
++        self.1.fetch_add(1, Ordering::SeqCst);
++    }
++}
++
++struct Seen {
++    sent: Result<(), BackendError>,
++    wire: String,
++    ended: usize,
++    bound: usize,
++    crashed: bool,
++}
++
++/// Opens a thread for a chat in `folder`, lets Codex say `frames` once a text waits, and tells what became of the text.
++async fn first_text(mode: HandshakeMode<'_>, folder: Option<&str>, frames: &[Value]) -> Seen {
++    let said = frames.iter().map(|frame| format!("{frame}\n")).collect::<String>();
++    // the second segment is never released, so Codex goes on running
++    let fake = FakeAgentIo::never_exits(Vec::new()).with_gated_segments(vec![said.into_bytes(), Vec::new()]);
++    let (wire, release) = (fake.captured_stdin(), fake.segment_releaser());
++    let ended = Arc::new(AtomicUsize::new(0));
++    let mut backend = CodexSessionBackend::build_with_io("chat", Box::new(Ended(fake, ended.clone()))).await;
++    backend.wake.config.cwd = folder.map(str::to_owned);
++    let mut events = backend.events();
++    backend.run_handshake(mode).await.unwrap();
++    let mut sending = Box::pin(backend.dispatch(send()));
++    let early = tokio::time::timeout(Duration::from_millis(60), &mut sending).await;
++    assert!(early.is_err(), "went out before Codex had answered");
++    release();
++    // well below the time a text waits for a thread
++    let sent = tokio::time::timeout(Duration::from_secs(5), sending)
++        .await
++        .expect("the text learns what happened")
++        .map(|_| ());
++    tokio::time::sleep(Duration::from_millis(50)).await;
++    let (mut bound, mut crashed) = (0, false);
++    while let Ok(Some(event)) = tokio::time::timeout(Duration::from_millis(20), events.next()).await {
++        match event.event {
++            SessionEvent::BackendBound { .. } => bound += 1,
++            SessionEvent::Detached { .. } => crashed = true,
++            _ => {}
++        }
++    }
++    let wire = String::from_utf8(wire.lock().await.clone()).unwrap();
++    Seen {
++        sent,
++        wire,
++        ended: ended.load(Ordering::SeqCst),
++        bound,
++        crashed,
++    }
++}
++
++fn started() -> Value {
++    json!({"method":"thread/started","params":{"thread":{"id":"th-1"}}})
++}
++
++/// The request that opens the thread is the second one.
++fn opened(cwd: Value) -> Value {
++    json!({"id":2,"result":{"thread":{"id":"th-1"},"cwd":cwd,"approvalPolicy":"on-request",
++        "approvalsReviewer":"user","sandbox":{"type":"workspaceWrite"}}})
++}
++
++fn opening(wire: &str) -> Value {
++    let mut frames = wire.lines().filter_map(|line| serde_json::from_str::<Value>(line).ok());
++    frames.find(|frame| frame["id"] == 2).expect("a request for a thread")
++}
++
++#[tokio::test]
++async fn a_new_thread_in_the_chats_folder_gets_the_text() {
++    let folder = tempfile::tempdir().unwrap();
++    let folder = text(folder.path());
++    let answer = opened(json!(folder));
++    for frames in [[started(), answer.clone()], [answer, started()]] {
++        let seen = first_text(HandshakeMode::Fresh, Some(&folder), &frames).await;
++        assert_eq!(seen.sent, Ok(()));
++        assert!(seen.wire.contains(r#""turn/start""#));
++        assert_eq!((seen.ended, seen.bound), (0, 1));
++        let request = opening(&seen.wire);
++        assert_eq!(request["method"], "thread/start");
++        assert!(request["params"].get("cwd").is_none(), "{request}");
++        assert_eq!(request["params"]["sandbox"], "workspace-write");
++        assert_eq!(request["params"]["approvalPolicy"], "on-request");
++    }
++}
++
++#[tokio::test]
++async fn a_new_thread_somewhere_else_is_ended_without_a_turn() {
++    let (folder, other) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
++    let inside = folder.path().join("inside");
++    fs::create_dir(&inside).unwrap();
++    let folder = text(folder.path());
++    for reported in [
++        json!(text(other.path())),
++        json!(text(&inside)),
++        json!("."),
++        json!(""),
++        Value::Null,
++    ] {
++        let answer = opened(reported.clone());
++        for frames in [[started(), answer.clone()], [answer, started()]] {
++            let seen = first_text(HandshakeMode::Fresh, Some(&folder), &frames).await;
++            assert_eq!(seen.sent, Err(BackendError::OtherFolder), "{reported}");
++            assert!(!seen.wire.contains(r#""turn/start""#), "{reported}");
++            assert_eq!((seen.ended, seen.bound, seen.crashed), (1, 0, false), "{reported}");
++        }
++    }
++}
++
++#[tokio::test]
++async fn a_chat_without_a_folder_starts_anywhere() {
++    for folder in [None, Some(""), Some(" ")] {
++        let frames = [started(), opened(json!("/anywhere"))];
++        let seen = first_text(HandshakeMode::Fresh, folder, &frames).await;
++        assert_eq!((seen.sent, seen.ended), (Ok(()), 0), "{folder:?}");
++        assert!(opening(&seen.wire)["params"].get("cwd").is_none());
++    }
++}
++
++#[tokio::test]
++async fn a_resume_and_a_fork_name_the_folder() {
++    let fork = HandshakeMode::Fork {
++        parent_thread_id: "parent",
++        last_turn_id: None,
++    };
++    for (mode, method) in [(HandshakeMode::Resume("th-1"), "thread/resume"), (fork, "thread/fork")] {
++        let frames = [started(), opened(json!("/chat"))];
++        let seen = first_text(mode, Some("/chat"), &frames).await;
++        assert_eq!((seen.sent, seen.ended), (Ok(()), 0), "{method}");
++        let request = opening(&seen.wire);
++        assert_eq!(request["method"], method);
++        assert_eq!(request["params"]["cwd"], "/chat");
++    }
++}
++
++#[tokio::test]
++async fn a_failed_start_binds_nothing() {
++    let folder = StartFolder::default();
++    folder.open(Some(2), Some("/chat")).await;
++    assert_eq!(folder.answered(1, &opened(json!("/other"))).await, Answer::Nothing);
++    assert!(!folder.announced("th-1").await);
++    let refused = json!({"id":2,"error":{"code":-32600,"message":"no"}});
++    assert_eq!(folder.answered(2, &refused).await, Answer::Nothing);
++    assert!(!folder.announced("th-1").await && !folder.is_refused().await);
++}
++
++/// The process is gone, so nothing may be written to it, and only a text starts another.
++#[tokio::test]
++async fn other_commands_are_told_the_reason_too() {
++    let folder = tempfile::tempdir().unwrap();
++    let answer = format!("{}\n", opened(json!("/elsewhere")));
++    let fake = FakeAgentIo::never_exits(Vec::new()).with_gated_tail(answer.into_bytes());
++    let release = fake.stdout_releaser();
++    let mut backend = CodexSessionBackend::build_with_io("chat", Box::new(fake)).await;
++    backend.wake.config.cwd = Some(text(folder.path()));
++    backend.run_handshake(HandshakeMode::Fresh).await.unwrap();
++    release();
++    let model = Command::SetModel { model: "m".into() };
++    assert_eq!(backend.dispatch(model).await.map(drop), Err(BackendError::OtherFolder));
++    let logout = Command::Send {
++        content: vec![ContentBlock::Text("/logout".into())],
++        metadata: CommandMeta::default(),
++    };
++    assert_eq!(backend.dispatch(logout).await.map(drop), Err(BackendError::OtherFolder));
++    assert_eq!(backend.dispatch(send()).await.map(drop), Err(BackendError::OtherFolder));
++}
++
++/// What Codex says about the folder counts for the thread its answer names, and for no other.
++#[tokio::test]
++async fn an_answer_for_another_thread_does_not_count() {
++    let folder = tempfile::tempdir().unwrap();
++    let folder = text(folder.path());
++    let good = opened(json!(folder));
++    let (mut other, mut nameless) = (good.clone(), good.clone());
++    other["result"]["thread"]["id"] = json!("th-2");
++    nameless["result"]["thread"] = json!({});
++    for answer in [other, nameless] {
++        let start = StartFolder::default();
++        start.open(Some(2), Some(&folder)).await;
++        assert!(!start.announced("th-1").await);
++        assert!(
++            matches!(start.answered(2, &answer).await, Answer::End { .. }),
++            "{answer}"
++        );
++    }
++    let start = StartFolder::default();
++    start.open(Some(2), Some(&folder)).await;
++    assert_eq!(start.answered(2, &good).await, Answer::Nothing);
++    assert!(!start.announced("th-2").await && start.announced("th-1").await);
++}
++
++/// `cmd.exe` can't work in a network folder, so npm's script isn't used there.
++#[cfg(windows)]
++#[test]
++fn a_network_folder_is_not_left_to_the_command_shell() {
++    let npm = tempfile::tempdir().unwrap();
++    let script = npm.path().join("codex.cmd");
++    fs::write(&script, "@ECHO off\r\n\"%_prog%\"  \"%dp0%\\codex.js\" %*\r\n").unwrap();
++    for file in ["codex.js", "node.exe"] {
++        fs::write(npm.path().join(file), "").unwrap();
++    }
++    let mut config = SessionConfig {
++        cli_program: Some(script.clone()),
++        ..Default::default()
++    };
++    for (folder, direct) in [
++        (r"\\server\share\project", true),
++        ("//server/share/project", true),
++        (r"\\?\C:\project", true),
++        (r"C:\project", false),
++    ] {
++        config.cwd = Some(folder.into());
++        let started = command(&config, vec!["app-server".into()]);
++        assert_eq!(started.cwd.as_deref(), Some(folder));
++        if direct {
++            assert_eq!(started.command, npm.path().join("node.exe"), "{folder}");
++            assert_eq!(started.args, [text(&npm.path().join("codex.js")), "app-server".into()]);
++        } else {
++            assert_eq!(
++                (started.command, started.args),
++                (script.clone(), vec!["app-server".to_owned()])
++            );
++        }
++    }
++    // a script that isn't npm's goes on as before, and the check of the folder decides
++    fs::write(&script, "@echo off\r\n").unwrap();
++    config.cwd = Some(r"\\server\share".into());
++    assert_eq!(command(&config, vec![]).command, script);
++}
++
++/// A chat with a mode of its own would otherwise be told to choose it again, which doesn't help here.
++#[tokio::test]
++async fn a_requested_mode_does_not_hide_the_reason() {
++    let gate = ModeGate::default();
++    gate.request(":read-only");
++    assert_eq!(gate.send_error(BackendError::OtherFolder), BackendError::OtherFolder);
++}
++
++/// Starts what it's told to, as the app does.
++#[derive(Default)]
++struct Programs(Mutex<Vec<Arc<ManagedProcess>>>);
++
++#[async_trait::async_trait]
++impl Spawner for Programs {
++    async fn spawn(
++        &self,
++        spec: CommandSpec,
++        env: &[(String, String)],
++        _: &str,
++    ) -> Result<Arc<ManagedProcess>, ProcessError> {
++        let serves = spec.args.iter().any(|arg| arg == "app-server");
++        let process = Arc::new(ManagedProcess::spawn(spec, env).await?);
++        if serves {
++            self.0.lock().unwrap().push(process.clone());
++        }
++        Ok(process)
++    }
++}
++
++/// A program that says what's in `says` once it has got two requests, and keeps everything after them.
++fn stand_in(place: &Path) -> PathBuf {
++    if cfg!(windows) {
++        let program = place.join("codex.cmd");
++        let lines = [
++            "@echo off",
++            r#"if not "%~1"=="app-server" exit /b 0"#,
++            r#"powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0codex.ps1""#,
++        ];
++        let script = [
++            "$in = [Console]::In",
++            "$null = $in.ReadLine(); $null = $in.ReadLine()",
++            r#"[Console]::Out.Write([IO.File]::ReadAllText("$PSScriptRoot\says")); [Console]::Out.Flush()"#,
++            r#"while ($null -ne ($line = $in.ReadLine())) { [IO.File]::AppendAllText("$PSScriptRoot\got", "$line`n") }"#,
++        ];
++        fs::write(place.join("codex.ps1"), script.join("\r\n")).unwrap();
++        fs::write(&program, lines.join("\r\n") + "\r\n").unwrap();
++        return program;
++    }
++    let program = place.join("codex");
++    let lines = [
++        "#!/bin/sh",
++        r#"[ "$1" = app-server ] || exit 0"#,
++        "read -r first; read -r second",
++        r#"here=$(dirname "$0"); cat "$here/says"; cat >> "$here/got""#,
++    ];
++    fs::write(&program, lines.join("\n") + "\n").unwrap();
++    #[cfg(unix)]
++    {
++        use std::os::unix::fs::PermissionsExt;
++        fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
++    }
++    program
++}
++
++/// A chat's folder, a wrong one, and what Codex says and gets.
++struct Place {
++    program: tempfile::TempDir,
++    folder: tempfile::TempDir,
++    other: tempfile::TempDir,
++    programs: Arc<Programs>,
++}
++
++impl Place {
++    fn new() -> Self {
++        let dir = || tempfile::tempdir().unwrap();
++        Self {
++            program: dir(),
++            folder: dir(),
++            other: dir(),
++            programs: Arc::default(),
++        }
++    }
++
++    fn says(&self, folder: &Path) {
++        let said = format!("{}\n{}\n", started(), opened(json!(text(folder))));
++        fs::write(self.program.path().join("says"), said).unwrap();
++    }
++
++    fn got(&self) -> String {
++        fs::read_to_string(self.program.path().join("got")).unwrap_or_default()
++    }
++
++    /// The strictest a chat can ask for is a profile of the person's own, which only the mode carries.
++    fn config(&self) -> SessionConfig {
++        SessionConfig {
++            cwd: Some(text(self.folder.path())),
++            cli_program: Some(stand_in(self.program.path())),
++            mode: Some(":strict".into()),
++            ..Default::default()
++        }
++    }
++
++    /// The process that was started last is gone, and no text got to it.
++    async fn ended(&self, started: usize) {
++        let processes = self.programs.0.lock().unwrap().clone();
++        assert_eq!(processes.len(), started);
++        let exit = tokio::time::timeout(Duration::from_secs(5), processes[started - 1].wait_for_exit());
++        exit.await.expect("the process is ended");
++        assert!(!self.got().contains("turn/start"), "{}", self.got());
++    }
++}
++
++/// The whole way with a real process. The refused session starts no other one: that wouldn't get the chat's model and mode, which are
++/// set only when a session is opened. The app opens a new one for the next text.
++#[tokio::test]
++async fn a_refused_chat_goes_on_only_in_a_new_session() {
++    let place = Place::new();
++    let connection = CodexConnection::new(place.programs.clone());
++    let spec = || SessionSpec::Fresh {
++        session_id: "chat".into(),
++    };
++    place.says(place.other.path());
++    let refused = connection.open_session(spec(), place.config()).await.unwrap();
++    for _ in 0..2 {
++        assert_eq!(refused.dispatch(send()).await.map(drop), Err(BackendError::OtherFolder));
++        place.ended(1).await;
++        place.says(place.folder.path());
++    }
++
++    let mut config = place.config();
++    config.mode = None;
++    let opened = connection.open_session(spec(), config).await.unwrap();
++    assert_eq!(opened.dispatch(send()).await.map(drop), Ok(()));
++    for _ in 0..100 {
++        if place.got().contains("turn/start") {
++            break;
++        }
++        tokio::time::sleep(Duration::from_millis(50)).await;
++    }
++    assert_eq!(place.got().matches("turn/start").count(), 1, "{}", place.got());
++    opened.terminate().await;
++}
++
++#[tokio::test]
++async fn a_wake_without_a_thread_checks_the_folder_too() {
++    let place = Place::new();
++    let asleep = Box::new(FakeAgentIo::never_exits(Vec::new()));
++    let mut backend =
++        CodexSessionBackend::build_with_io_suspending("chat", asleep, place.programs.clone(), 60_000).await;
++    backend.wake.config = place.config();
++    place.says(place.other.path());
++    let sleep = async || {
++        let later = aionui_common::now_ms() + 120_000;
++        assert!(backend.suspend.suspend_if_idle(later, false).await);
++    };
++    sleep().await;
++    assert_eq!(backend.dispatch(send()).await.map(drop), Err(BackendError::OtherFolder));
++    place.ended(1).await;
++    place.says(place.folder.path());
++    sleep().await;
++    assert_eq!(backend.dispatch(send()).await.map(drop), Err(BackendError::OtherFolder));
++    place.ended(1).await;
++}
++
++#[tokio::test]
++async fn a_folder_is_the_same_however_its_spelled() {
++    let place = tempfile::tempdir().unwrap();
++    let (folder, other) = (place.path().join("Project"), place.path().join("Other"));
++    fs::create_dir_all(folder.join("inside")).unwrap();
++    fs::create_dir(&other).unwrap();
++    let asked = text(&folder);
++    let link = place.path().join("link");
++    link_folder(&link, &folder);
++
++    let mut same = vec![
++        folder.clone(),
++        folder.join(""),
++        folder.join("inside").join(".."),
++        link.clone(),
++        fs::canonicalize(&folder).unwrap(),
++    ];
++    if cfg!(windows) {
++        same.push(asked.to_uppercase().into());
++        same.push(asked.replace('\\', "/").into());
++        same.push(format!(r"\\?\{asked}").into());
++    }
++    for reported in same {
++        assert!(same_folder(&asked, &text(&reported)).await, "{reported:?}");
++        assert!(same_folder(&text(&reported), &asked).await, "{reported:?}");
++    }
++    for reported in [
++        other,
++        folder.join("inside"),
++        place.path().join("gone"),
++        "Project".into(),
++    ] {
++        assert!(!same_folder(&asked, &text(&reported)).await, "{reported:?}");
++    }
++    // nothing there that could be resolved: the name alone counts
++    let gone = text(&place.path().join("gone"));
++    assert!(same_folder(&gone, &format!("{gone}{}", std::path::MAIN_SEPARATOR)).await);
++    #[cfg(windows)]
++    assert!(same_folder(&gone.replace('\\', "/"), &gone).await);
++}
++
++#[cfg(unix)]
++fn link_folder(link: &Path, to: &Path) {
++    std::os::unix::fs::symlink(to, link).unwrap();
++}
++
++#[cfg(windows)]
++fn link_folder(link: &Path, to: &Path) {
++    let made = std::process::Command::new("cmd")
++        .args(["/c", "mklink", "/J"])
++        .args([link, to])
++        .output()
++        .unwrap();
++    assert!(made.status.success(), "{made:?}");
++}
++
++/// A drive letter that stands for a folder. It's given back at the end, also when the test fails.
++#[cfg(windows)]
++#[tokio::test]
++async fn a_drive_letter_for_the_folder_is_the_folder() {
++    struct Letter(String);
++    impl Drop for Letter {
++        fn drop(&mut self) {
++            let _ = std::process::Command::new("subst").args([&self.0, "/d"]).status();
++        }
++    }
++    let (folder, other) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
++    let free = ('N'..='Y').rev().map(|letter| format!("{letter}:"));
++    let letter = free
++        .filter(|letter| !Path::new(&format!("{letter}\\")).exists())
++        .find(|letter| {
++            let made = std::process::Command::new("subst")
++                .arg(letter)
++                .arg(folder.path())
++                .status();
++            made.is_ok_and(|status| status.success())
++        })
++        .map(Letter)
++        .expect("a free drive letter");
++    let drive = format!("{}\\", letter.0);
++    assert!(same_folder(&drive, &text(folder.path())).await);
++    assert!(same_folder(&text(folder.path()), &drive).await);
++    assert!(!same_folder(&drive, &text(other.path())).await);
++}
+diff --git a/crates/aionui-session/src/backend/types.rs b/crates/aionui-session/src/backend/types.rs
+index bd08b94763b63c7ae47e61ecf6f3456bdc6eb5ec..828381a174e25a1f8932d4f87dbe2f442b187770 100644
+--- a/crates/aionui-session/src/backend/types.rs
++++ b/crates/aionui-session/src/backend/types.rs
+@@ -312,6 +312,14 @@ pub enum BackendError {
+     SetupRejected(String),
+     #[error("Codex has not confirmed the selected permissions. Select the mode again before sending.")]
+     PermissionModeUnconfirmed,
++    /// AionDX core-0089: Codex works in another folder than the chat's, or doesn't say in which. Its process was ended and nothing was
++    /// sent. The folders are in the log only, as other people may read this along in a messenger.
++    #[error(
++        "Codex started in a different folder than this chat's, or didn't say which one it uses. AionDX closed it and didn't send your \
++         message. Please check that the chat's folder is still there, then send the message again. If it's a network folder, it may \
++         help to open it through a drive letter."
++    )]
++    OtherFolder,
+     /// AionDX core-0061: agy wouldn't ask before it uses a tool, so a mode that asks can neither start a turn nor be switched to.
+     #[error("{start} {0}. Until that's put right, only Full Auto works here.", start = NO_APPROVAL_HOOK)]
+     PermissionHookMissing(crate::backend::PermissionHookError),

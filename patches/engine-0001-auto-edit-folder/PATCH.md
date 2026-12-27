@@ -1,7 +1,7 @@
 # Engine-0001 · Auto-edit stays in the chat's folder
 
 `0001-auto-edit-folder.patch` changes the engine of Aion CLI, aionrs v0.2.11, which AionCore has built in. The build
-(`tools\build-aioncore.ps1`) applies engine-0001 to engine-0006, in this order, to a clean copy of that version. Aion CLI on its own,
+(`tools\build-aioncore.ps1`) applies engine-0001 to engine-0007, in this order, to a clean copy of that version. Aion CLI on its own,
 outside AionDX, isn't changed.
 
 ## What changes
@@ -66,5 +66,5 @@ For engine-0001 to engine-0006 together:
 
 ## Revert
 
-Remove the folders engine-0001 to engine-0006 together with the core patch that points AionCore's `Cargo.toml` at the patched engine, and
+Remove the folders engine-0001 to engine-0007 together with the core patch that points AionCore's `Cargo.toml` at the patched engine, and
 rebuild the core. The build stops if only one of the two is gone.

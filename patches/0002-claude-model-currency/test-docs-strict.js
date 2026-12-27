@@ -1,4 +1,5 @@
 'use strict';
+require('../../tools/test-user.js');   // a made-up user: nothing real is found
 // test-docs-strict.js - with Claude Docs on for a chat, the launcher drops AionCore's --strict-mcp-config, which hides claude.ai's connectors
 // (Claude Docs among them) from every team chat; with Docs off it stays. A made-up data folder (registry, chats database with a team chat)
 // and a stand-in Claude that prints its arguments. Nothing real is read or written.

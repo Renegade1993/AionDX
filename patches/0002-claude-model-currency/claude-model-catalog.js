@@ -69,9 +69,9 @@ function dropProvider(env) {
 function findExe() {
   const native = path.join(os.homedir(), '.local', 'bin', 'claude.exe');
   if (fs.existsSync(native)) return native;
-  for (const d of String(process.env.PATH || '').split(path.delimiter)) {
-    const f = path.join(d, 'claude.exe');
-    if (d && fs.existsSync(f)) return f;
+  for (const x of String(process.env.PATH || '').split(path.delimiter)) {
+    const d = x.trim().replace(/^"|"$/g, ''), f = path.join(d, 'claude.exe');
+    if (/^(?:[a-z]:[\\/]|\\\\)/i.test(d) && fs.existsSync(f)) return f;
   }
   return null;
 }

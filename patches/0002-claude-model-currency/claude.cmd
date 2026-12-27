@@ -44,6 +44,9 @@ EXIT /B %ERRORLEVEL%
 
 REM  No blocks in brackets from here on: they would lose Claude's exit code and end at a ")" in an argument.
 :passthrough
+REM  In a chat, no attachments: Claude Code follows the core's switch for files a message names since 2.1.299, and the version isn't known here.
+IF DEFINED AIONDX_CONVERSATION_ID SET "CLAUDE_CODE_DISABLE_ATTACHMENTS=1"
+IF DEFINED AIONUI_CONVERSATION_ID SET "CLAUDE_CODE_DISABLE_ATTACHMENTS=1"
 IF NOT EXIST "%USERPROFILE%\.local\bin\claude.exe" GOTO npm
 "%USERPROFILE%\.local\bin\claude.exe" %*
 EXIT /B %ERRORLEVEL%

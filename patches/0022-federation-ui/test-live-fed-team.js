@@ -163,11 +163,13 @@ const check = (name, ok, detail) => { if (ok) pass++; else fail++; console.log((
     await click('[data-testid="fed-handoff-h3"] [data-testid="fed-handoff-cancel-no"]');
     check('"Keep it" sends nothing', (await calls('^POST /handoffs/')).length === 0 && !!(await js(`document.querySelector('[data-testid="fed-handoff-h3"] [data-testid="fed-handoff-cancel"]')`)));
     await click('[data-testid="fed-handoff-h3"] [data-testid="fed-handoff-cancel"]');
+    await sleep(800);   // the answer isn't taken just after the question is there
     await click('[data-testid="fed-handoff-h3"] [data-testid="fed-handoff-cancel-yes"]');
     check('"Cancel it" posts the cancel', await waitFor(`window.__fedMock.calls.some((c) => c.method === 'POST' && c.path === '/handoffs/h3/cancel')`, 20));
     check('the row shows Cancelled, no Cancel left, 1 open', await waitFor(`(() => { const r = document.querySelector('[data-testid="fed-handoff-h3"]'); return r && /Cancelled/.test(r.textContent) && !r.querySelector('[data-testid="fed-handoff-cancel"]') && /\\(1 open\\)/.test(document.querySelector('.aiondx-fedt-sum').textContent); })()`, 40));
     await js(`window.__fedMock.handoffs[0].state = 'done'; window.__fedMock.failNext(/^POST \\/handoffs\\/h1\\/cancel/, 409, 'already done', 'bad_state'); 0`);
     await click('[data-testid="fed-handoff-h1"] [data-testid="fed-handoff-cancel"]');
+    await sleep(800);   // the answer isn't taken just after the question is there
     await click('[data-testid="fed-handoff-h1"] [data-testid="fed-handoff-cancel-yes"]');
     check('a refused cancel says why', await waitFor(`/Not cancelled: already done/.test(document.querySelector('.aiondx-fedt-note').textContent)`, 20));
 
@@ -226,6 +228,7 @@ const check = (name, ok, detail) => { if (ok) pass++; else fail++; console.log((
     check('and asleep while the host is away', await waitFor(`/Asleep$/.test((document.querySelector('[data-testid="fed-remote-chip-${slot}"]') || {}).textContent || '')`, 40));
     await click(`[data-testid="fed-remote-${seat}"] [data-testid="fed-remote-remove"]`);
     check('Remove asks first', /Remove Reviewer from the team\?/.test(await text(`[data-testid="fed-remote-${seat}"]`)));
+    await sleep(800);   // the answer isn't taken just after the question is there
     await click(`[data-testid="fed-remote-${seat}"] [data-testid="fed-remote-remove-yes"]`);
     check('Remove sends the DELETE', await waitFor(`window.__fedMock.calls.some((c) => c.method === 'DELETE' && c.path === '/api/teams/tfed1/agents/${slot}')`, 20));
     check('and the chip and row go', await waitFor(`!document.querySelector('[data-testid="fed-remote-chip-${slot}"]') && !document.querySelector('[data-testid="fed-remote-${seat}"]')`, 40));

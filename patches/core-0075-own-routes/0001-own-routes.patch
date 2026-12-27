@@ -1,0 +1,1411 @@
+diff --git a/crates/aionui-app/src/router/antigravity_hook.rs b/crates/aionui-app/src/router/antigravity_hook.rs
+index 609f59eeee03bdff48f41fce4bc3f93865f9a816..84d05be90a87d52eaae594e95c6fae67032506b8 100644
+--- a/crates/aionui-app/src/router/antigravity_hook.rs
++++ b/crates/aionui-app/src/router/antigravity_hook.rs
+@@ -6,7 +6,7 @@
+ //!
+ //! This route is deliberately NOT behind `auth_middleware`: the hook is a local
+ //! process with no user session. It authenticates with a per-conversation token
+-//! instead, checked here. Every failure answers `deny` — an unapproved tool must
++//! instead, checked here before the body is read. Every failure answers `deny` — an unapproved tool must
+ //! never run because the bridge was unhealthy.
+ 
+ use std::sync::Arc;
+@@ -17,8 +17,10 @@ use aionui_ai_agent::task_manager::IWorkerTaskManager;
+ use aionui_api_types::{AntigravityHookConfig, AntigravityHookInput, AntigravityHookOutput};
+ use axum::Json;
+ use axum::Router;
+-use axum::extract::{Path, State};
++use axum::extract::{Path, Request, State};
+ use axum::http::HeaderMap;
++use axum::middleware::{Next, from_fn_with_state};
++use axum::response::{IntoResponse, Response};
+ use axum::routing::post;
+ 
+ #[derive(Clone)]
+@@ -28,28 +30,53 @@ pub struct AntigravityHookRouterState {
+ }
+ 
+ pub fn antigravity_hook_routes(state: AntigravityHookRouterState) -> Router {
++    let hook = post(handle_hook).route_layer(from_fn_with_state(state.clone(), token_first));
+     Router::new()
+-        .route("/internal/antigravity-hook/{conversation_id}", post(handle_hook))
++        .route("/internal/antigravity-hook/{conversation_id}", hook)
+         .with_state(state)
+ }
+ 
+-async fn handle_hook(
++/// Stands before [`handle_hook`], which takes the body.
++async fn token_first(
+     State(state): State<AntigravityHookRouterState>,
+     Path(conversation_id): Path<String>,
+-    headers: HeaderMap,
+-    Json(input): Json<AntigravityHookInput>,
+-) -> Json<AntigravityHookOutput> {
++    request: Request,
++    next: Next,
++) -> Response {
++    match refused(&state, &conversation_id, request.headers()) {
++        Some(answer) => answer.into_response(),
++        None => next.run(request).await,
++    }
++}
++
++fn refused(
++    state: &AntigravityHookRouterState,
++    conversation_id: &str,
++    headers: &HeaderMap,
++) -> Option<Json<AntigravityHookOutput>> {
+     let presented = headers
+         .get(AntigravityHookConfig::TOKEN_HEADER)
+         .and_then(|v| v.to_str().ok())
+         .unwrap_or_default();
+-    if !state.tokens.verify(&conversation_id, presented) {
+-        // Do not echo the tool or conversation: an unauthenticated caller
+-        // should learn nothing about the session.
+-        tracing::warn!("antigravity hook: rejected a callback with an invalid token");
+-        return Json(AntigravityHookOutput::deny(
+-            "aionui rejected an unauthenticated hook callback",
+-        ));
++    if state.tokens.verify(conversation_id, presented) {
++        return None;
++    }
++    // Do not echo the tool or conversation: an unauthenticated caller
++    // should learn nothing about the session.
++    tracing::warn!("antigravity hook: rejected a callback with an invalid token");
++    Some(Json(AntigravityHookOutput::deny(
++        "aionui rejected an unauthenticated hook callback",
++    )))
++}
++
++async fn handle_hook(
++    State(state): State<AntigravityHookRouterState>,
++    Path(conversation_id): Path<String>,
++    headers: HeaderMap,
++    Json(input): Json<AntigravityHookInput>,
++) -> Json<AntigravityHookOutput> {
++    if let Some(answer) = refused(&state, &conversation_id, &headers) {
++        return answer;
+     }
+ 
+     // Expanded so an MCP call names its real target instead of the generic
+diff --git a/crates/aionui-app/src/router/mod.rs b/crates/aionui-app/src/router/mod.rs
+index 051c20659102142bae23e69f9f7b0eb05c9cc70b..a963b12abaf4614c6e9c8937544490ca076b880b 100644
+--- a/crates/aionui-app/src/router/mod.rs
++++ b/crates/aionui-app/src/router/mod.rs
+@@ -8,6 +8,7 @@ mod health;
+ mod hosted_guard;
+ mod item_revealer;
+ mod mobile_backend;
++mod origins;
+ mod program_starts;
+ mod routes;
+ mod runtime_member_tools;
+diff --git a/crates/aionui-app/src/router/origins.rs b/crates/aionui-app/src/router/origins.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..ce5cf19a0d7116fe3ff4f1679a6ed9239707c010
+--- /dev/null
++++ b/crates/aionui-app/src/router/origins.rs
+@@ -0,0 +1,81 @@
++//! Which web pages this core answers. A browser names the page a request comes from in `Origin`; a page can't change or leave that out
++//! where it matters: on a socket, on anything that writes, and on a request to another address than its own.
++//!
++//! - No `Origin`: not a page of another address. The CLI, the agents' tools and the phone's bridge send none, and web access checks and
++//!   removes it before a request gets here.
++//! - The window's own page is a file: it says `file://` on a socket and on what it loads with CORS (pictures, fonts, an event stream), and
++//!   names nothing on its other requests. So `file://` may read, which a socket begins with too, and not write. Any other file opened in
++//!   the window's engine can do the same, so this rule doesn't hold it back. What does is the login: the preview has a session of its
++//!   own, which isn't signed in. Local mode has no login, so there a release doesn't answer `file://` at all.
++//! - "May read" is about requests. A socket begins with a GET, but what is sent on it afterwards can write: the live connection carries changes
++//!   to files and to source control. For a socket the login is what counts.
++//! - `null` is refused. It's what a page in a sandboxed frame says, whichever site the frame stands on.
++//! - Any other page gets a 403 before its request reaches a route, a login or a session, and without a CORS header.
++
++use aionui_api_types::ErrorResponse;
++use axum::Json;
++use axum::extract::{Request, State};
++use axum::http::{HeaderValue, Method, StatusCode, header};
++use axum::middleware::Next;
++use axum::response::{IntoResponse, Response};
++
++/// The page from the dev server, for a build that isn't a release.
++const DEV_PAGE: &str = "http://localhost:5173";
++
++/// A build that isn't a release.
++const DEV: bool = cfg!(debug_assertions);
++
++/// `local`: the core runs without a login.
++pub fn known(origin: &HeaderValue, method: &Method, local: bool) -> bool {
++    known_in(origin, method, local, DEV)
++}
++
++fn known_in(origin: &HeaderValue, method: &Method, local: bool, dev: bool) -> bool {
++    let reads = method == Method::GET || method == Method::HEAD;
++    (origin == "file://" && reads && (dev || !local)) || (dev && origin == DEV_PAGE)
++}
++
++/// Stands before every route and every other layer.
++pub async fn only_known_pages(State(local): State<bool>, request: Request, next: Next) -> Response {
++    let mut origins = request.headers().get_all(header::ORIGIN).iter();
++    if origins.all(|origin| known(origin, request.method(), local)) {
++        return next.run(request).await;
++    }
++    // the address itself is the page's choice, so it isn't logged
++    tracing::warn!(method = %request.method(), "refused a request of a web page that isn't AionDX's own");
++    let body = ErrorResponse::new("This web page can't use AionDX.", "FOREIGN_ORIGIN");
++    (StatusCode::FORBIDDEN, Json(body)).into_response()
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn a_file_may_read_only_and_the_dev_server_is_known_only_in_a_dev_build() {
++        let methods = [
++            (Method::GET, true),
++            (Method::HEAD, true),
++            (Method::POST, false),
++            (Method::PUT, false),
++            (Method::OPTIONS, false),
++        ];
++        for (n, (method, reads)) in methods.iter().cycle().take(20).enumerate() {
++            let (local, dev) = (n / 5 % 2 == 1, n / 10 == 1);
++            let known = |origin: &str| known_in(&HeaderValue::from_str(origin).unwrap(), method, local, dev);
++            let when = format!("{method}, local: {local}, dev: {dev}");
++            assert_eq!(known("file://"), *reads && (dev || !local), "{when}");
++            assert_eq!(known(DEV_PAGE), dev, "{when}");
++            for other in [
++                "",
++                "null",
++                "file://x",
++                "http://localhost:5174",
++                "http://127.0.0.1:5173",
++                "https://example.com",
++            ] {
++                assert!(!known(other), "{other}, {when}");
++            }
++        }
++    }
++}
+diff --git a/crates/aionui-app/src/router/routes.rs b/crates/aionui-app/src/router/routes.rs
+index 0df492b0ce488e6341687a33c992cf0b6eb3b5e2..11c2eec133f6bde815b42031722155fe1a306a85 100644
+--- a/crates/aionui-app/src/router/routes.rs
++++ b/crates/aionui-app/src/router/routes.rs
+@@ -50,6 +50,7 @@ use super::health::health_check;
+ use aionui_session_message::{session_message_routes, session_message_user_routes};
+ use aionui_skill_runtime::skill_runtime_routes;
+ 
++use super::origins;
+ use super::program_starts::ask_before_programs;
+ use super::runtime_member_tools::{RuntimeMemberToolsState, only_its_own_door, runtime_member_tools_routes};
+ use super::runtime_team_tools::{RuntimeTeamToolsState, runtime_team_tools_routes};
+@@ -562,7 +563,8 @@ pub fn create_router_with_all_state(services: &AppServices, states: ModuleStates
+         "startup: route tree build with states completed"
+     );
+ 
+-    if services.identity_mode.is_local() {
++    let local = services.identity_mode.is_local();
++    let router = if local {
+         let cors = CorsLayer::new()
+             .allow_origin(Any)
+             .allow_methods([
+@@ -577,13 +579,16 @@ pub fn create_router_with_all_state(services: &AppServices, states: ModuleStates
+         router.layer(cors)
+     } else {
+         // Non-local (external identity) mode: the desktop renderer is a
+-        // cross-origin browser context (localhost:5173 in dev, file:// when
+-        // packaged) authenticating with the session cookie, so responses must
+-        // opt in to credentialed CORS. Credentialed mode forbids wildcards:
+-        // reflect the request origin and enumerate headers explicitly
++        // cross-origin browser context (localhost:5173 in dev) authenticating
++        // with the session cookie, so responses must opt in to credentialed
++        // CORS. The packaged page is a file and needs them for what it loads
++        // with CORS (`origins.rs`). Credentialed mode forbids wildcards:
++        // name the page's own origin and enumerate headers explicitly
+         // (x-csrf-token is required by the CSRF double-submit middleware).
+         let cors = CorsLayer::new()
+-            .allow_origin(AllowOrigin::mirror_request())
++            .allow_origin(AllowOrigin::predicate(|origin, request| {
++                origins::known(origin, &request.method, false)
++            }))
+             .allow_credentials(true)
+             .allow_methods([
+                 Method::GET,
+@@ -599,7 +604,8 @@ pub fn create_router_with_all_state(services: &AppServices, states: ModuleStates
+                 HeaderName::from_static("x-csrf-token"),
+             ]);
+         router.layer(cors)
+-    }
++    };
++    router.layer(middleware::from_fn_with_state(local, origins::only_known_pages))
+ }
+ 
+ /// Adapter running the on-disk side of AionUi → AionPro adoption over the
+diff --git a/crates/aionui-app/src/router/runtime_member_tools.rs b/crates/aionui-app/src/router/runtime_member_tools.rs
+index 3df6ce2c689ff256e2c80f937cb5a44b85cca239..8d1d47ef776fb3e1fc541dc9c60602a52905ff12 100644
+--- a/crates/aionui-app/src/router/runtime_member_tools.rs
++++ b/crates/aionui-app/src/router/runtime_member_tools.rs
+@@ -11,9 +11,8 @@ use aionui_api_types::{
+     TeamToolErrorPayload, TeamToolRuntimeCallRequest,
+ };
+ use aionui_team::TeamSessionService;
+-use axum::extract::rejection::JsonRejection;
+-use axum::extract::{Request, State};
+-use axum::http::{HeaderMap, Method, StatusCode};
++use axum::extract::{FromRequest, Request, State};
++use axum::http::{Method, StatusCode};
+ use axum::middleware::Next;
+ use axum::response::{IntoResponse, Response};
+ use axum::routing::post;
+@@ -50,13 +49,13 @@ pub async fn only_its_own_door(request: Request, next: Next) -> Response {
+     (StatusCode::FORBIDDEN, Json(body)).into_response()
+ }
+ 
++/// The body is read only once the token is known to be a run's.
+ async fn call(
+     State(state): State<RuntimeMemberToolsState>,
+-    headers: HeaderMap,
+-    request: Result<Json<TeamToolRuntimeCallRequest>, JsonRejection>,
++    request: Request,
+ ) -> (StatusCode, Json<TeamToolCliEnvelope<Value>>) {
+     // more than one would leave open whose call it is
+-    let mut tokens = headers.get_all(MEMBER_TOOLS_TOKEN_HEADER).iter();
++    let mut tokens = request.headers().get_all(MEMBER_TOOLS_TOKEN_HEADER).iter();
+     let token = match (tokens.next(), tokens.next()) {
+         (Some(token), None) => token.to_str().ok(),
+         _ => None,
+@@ -64,7 +63,7 @@ async fn call(
+     let Some(run) = token.and_then(|token| state.runs.find(token)) else {
+         return refuse(over());
+     };
+-    let Ok(Json(request)) = request else {
++    let Ok(Json(request)) = Json::<TeamToolRuntimeCallRequest>::from_request(request, &()).await else {
+         return refuse(TeamToolErrorPayload::new(
+             TeamToolErrorCode::SchemaValidationFailed,
+             "a tool and its arguments are needed",
+diff --git a/crates/aionui-app/src/router/runtime_team_tools.rs b/crates/aionui-app/src/router/runtime_team_tools.rs
+index b3987d68743265c7d4d7c0d7c6120df550d7ce3c..12f13092a65d4407342f7365d34183cf17fe027a 100644
+--- a/crates/aionui-app/src/router/runtime_team_tools.rs
++++ b/crates/aionui-app/src/router/runtime_team_tools.rs
+@@ -5,8 +5,9 @@ use aionui_api_types::{
+     TeamToolCliEnvelope, TeamToolContextResponse, TeamToolErrorCode, TeamToolErrorPayload, TeamToolRuntimeCallRequest,
+ };
+ use aionui_team::TeamSessionService;
+-use axum::extract::State;
++use axum::extract::{FromRequest, Request, State};
+ use axum::http::{HeaderMap, StatusCode};
++use axum::response::{IntoResponse, Response};
+ use axum::routing::{get, post};
+ use axum::{Json, Router};
+ use serde_json::Value;
+@@ -60,20 +61,25 @@ async fn context(
+     }
+ }
+ 
+-async fn call(
+-    State(state): State<RuntimeTeamToolsState>,
+-    headers: HeaderMap,
+-    Json(request): Json<TeamToolRuntimeCallRequest>,
+-) -> (StatusCode, Json<TeamToolCliEnvelope<Value>>) {
+-    let Ok(runtime) = runtime_headers(&headers, RuntimeTokenScope::TeamCall, &state.runtime_token_service) else {
+-        return (
+-            StatusCode::UNAUTHORIZED,
+-            Json(TeamToolCliEnvelope::failure(
+-                TeamToolErrorPayload::new(TeamToolErrorCode::RuntimeAuthFailed, "runtime auth failed"),
+-                Some("team call".to_owned()),
+-            )),
+-        );
++/// The body is read only once the token is known to be good.
++async fn call(State(state): State<RuntimeTeamToolsState>, request: Request) -> Response {
++    let scope = RuntimeTokenScope::TeamCall;
++    let Ok(runtime) = runtime_headers(request.headers(), scope, &state.runtime_token_service) else {
++        let error = TeamToolErrorPayload::new(TeamToolErrorCode::RuntimeAuthFailed, "runtime auth failed");
++        let refused = TeamToolCliEnvelope::<Value>::failure(error, Some("team call".to_owned()));
++        return (StatusCode::UNAUTHORIZED, Json(refused)).into_response();
+     };
++    match Json::<TeamToolRuntimeCallRequest>::from_request(request, &()).await {
++        Ok(Json(request)) => call_as(&state, &runtime, request).await.into_response(),
++        Err(rejection) => rejection.into_response(),
++    }
++}
++
++async fn call_as(
++    state: &RuntimeTeamToolsState,
++    runtime: &RuntimeHeaders,
++    request: TeamToolRuntimeCallRequest,
++) -> (StatusCode, Json<TeamToolCliEnvelope<Value>>) {
+     let resolved = match state
+         .team_service
+         .resolve_team_tool_context(&runtime.user_id, &runtime.conversation_id)
+diff --git a/crates/aionui-app/src/services.rs b/crates/aionui-app/src/services.rs
+index 748d734394f7cbb7ebaaa7a457da8d8ecc35a570..cd255cc377f6ad8239f0ae5302c24a49041a2d0b 100644
+--- a/crates/aionui-app/src/services.rs
++++ b/crates/aionui-app/src/services.rs
+@@ -103,7 +103,7 @@ pub struct AppServices {
+     runtime_helper_bin: String,
+     runtime_base_url: String,
+     /// Shared with the Antigravity hook endpoint so it can authenticate callbacks.
+-    pub(crate) antigravity_hook_tokens: Arc<aionui_ai_agent::antigravity_hook::HookTokenRegistry>,
++    pub antigravity_hook_tokens: Arc<aionui_ai_agent::antigravity_hook::HookTokenRegistry>,
+ }
+ 
+ /// ELECTRON-3T0 decision: must startup be refused because a fresh signing
+diff --git a/crates/aionui-app/tests/auxiliary_e2e.rs b/crates/aionui-app/tests/auxiliary_e2e.rs
+index 02dc3e9162f4697ea7162263da4e55bd6e748840..2fdec6f25bb2272316f8a7d830288533ce5ab69d 100644
+--- a/crates/aionui-app/tests/auxiliary_e2e.rs
++++ b/crates/aionui-app/tests/auxiliary_e2e.rs
+@@ -111,6 +111,36 @@ async fn workspace_browse_no_active_task() {
+     assert_eq!(entries[0]["type"], "file");
+ }
+ 
++/// A path outside the workspace is refused before it is looked up: the answer is the same whether there is something or not.
++#[cfg(windows)]
++#[tokio::test]
++async fn workspace_browse_opens_nothing_outside() {
++    let (mut app, services) = build_app().await;
++    let (token, csrf) = setup_and_login(&mut app, &services, "user1", "pass123").await;
++    let tmp = tempfile::tempdir().unwrap();
++    let workspace = tmp.path().join("workspace");
++    std::fs::create_dir_all(workspace.join("src")).unwrap();
++    std::fs::create_dir_all(tmp.path().join("there")).unwrap();
++    let ws = workspace.to_string_lossy().into_owned();
++    let conv_id = create_conversation_with_workspace(&mut app, &token, &csrf, "Test Conv", "acp", &ws).await;
++    let browse = async |path: &str| {
++        let path = path.replace('\\', "%5C").replace(':', "%3A");
++        let req = get_with_token(&format!("/api/conversations/{conv_id}/workspace?path={path}"), &token);
++        app.clone().oneshot(req).await.unwrap().status()
++    };
++    let beside = |name: &str| tmp.path().join(name).to_string_lossy().into_owned();
++    for outside in [
++        &beside("there"),
++        &beside("not-there"),
++        "\\not-there-either",
++        "C:not-there",
++    ] {
++        assert_eq!(browse(outside).await, StatusCode::BAD_REQUEST, "{outside}");
++    }
++    assert_eq!(browse("src").await, StatusCode::OK);
++    assert_eq!(browse("not-there").await, StatusCode::NOT_FOUND);
++}
++
+ #[tokio::test]
+ async fn workspace_browse_conversation_not_found() {
+     let (mut app, services) = build_app().await;
+diff --git a/crates/aionui-app/tests/origin_e2e.rs b/crates/aionui-app/tests/origin_e2e.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..79c9404477bea2cf52d5bdc3f422372c486f3e85
+--- /dev/null
++++ b/crates/aionui-app/tests/origin_e2e.rs
+@@ -0,0 +1,198 @@
++//! Which web pages the core answers (`router/origins.rs`).
++
++mod common;
++
++use axum::body::Body;
++use axum::http::{Request, StatusCode, header};
++use tokio_tungstenite::tungstenite::Error;
++use tokio_tungstenite::tungstenite::client::IntoClientRequest;
++use tower::ServiceExt;
++
++use common::build_app;
++
++const DEV_PAGE: &str = "http://localhost:5173";
++/// `null` is a page in a sandboxed frame.
++const FOREIGN: [&str; 5] = [
++    "https://example.com",
++    "http://127.0.0.1:3000",
++    "http://localhost",
++    "null",
++    "",
++];
++
++fn request(method: &str, uri: &str, origins: &[&str]) -> Request<Body> {
++    let mut builder = Request::builder().method(method).uri(uri);
++    for origin in origins {
++        builder = builder.header(header::ORIGIN, *origin);
++    }
++    if method == "OPTIONS" {
++        builder = builder.header(header::ACCESS_CONTROL_REQUEST_METHOD, "POST");
++    }
++    builder.body(Body::empty()).unwrap()
++}
++
++/// The window's own page loads pictures, fonts and an event stream with CORS, and only then names itself on a request.
++#[tokio::test]
++async fn a_file_may_read_and_not_write() {
++    let (app, _services) = build_app().await;
++    for method in ["GET", "HEAD"] {
++        let resp = app
++            .clone()
++            .oneshot(request(method, "/health", &["file://"]))
++            .await
++            .unwrap();
++        assert_eq!(resp.status(), StatusCode::OK, "{method}");
++        assert_eq!(resp.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN], "file://");
++        assert_eq!(resp.headers()[header::ACCESS_CONTROL_ALLOW_CREDENTIALS], "true");
++    }
++    for method in ["POST", "PUT", "PATCH", "DELETE", "OPTIONS"] {
++        let resp = app
++            .clone()
++            .oneshot(request(method, "/api/conversations", &["file://"]))
++            .await
++            .unwrap();
++        assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{method}");
++        let cors = resp.headers().keys().any(|k| k.as_str().starts_with("access-control-"));
++        assert!(!cors, "{method}: also no permission for a write to follow");
++    }
++}
++
++#[tokio::test]
++async fn the_dev_servers_page_is_answered_with_credentials() {
++    let (app, _services) = build_app().await;
++    for method in ["GET", "OPTIONS"] {
++        let resp = app
++            .clone()
++            .oneshot(request(method, "/health", &[DEV_PAGE]))
++            .await
++            .unwrap();
++        assert_eq!(resp.status(), StatusCode::OK, "{method}");
++        assert_eq!(resp.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN], DEV_PAGE);
++        assert_eq!(resp.headers()[header::ACCESS_CONTROL_ALLOW_CREDENTIALS], "true");
++    }
++}
++
++/// The window's own page on a request, the CLI, the agents' tools and the phone's bridge.
++#[tokio::test]
++async fn who_names_no_page_is_answered() {
++    let (app, _services) = build_app().await;
++    let resp = app.clone().oneshot(request("GET", "/health", &[])).await.unwrap();
++    assert_eq!(resp.status(), StatusCode::OK);
++    // as far as the login, which is the route's own refusal
++    let resp = app.oneshot(request("GET", "/api/conversations", &[])).await.unwrap();
++    assert_ne!(resp.status(), StatusCode::FORBIDDEN);
++}
++
++#[tokio::test]
++async fn another_page_is_refused_on_every_route_and_without_cors_headers() {
++    let (app, _services) = build_app().await;
++    for origin in FOREIGN {
++        for (method, uri) in [
++            ("GET", "/health"),
++            ("GET", "/api/conversations"),
++            ("OPTIONS", "/api/conversations"),
++            ("POST", "/login"),
++            ("POST", "/api/runtime/team-tools/call"),
++            ("POST", "/internal/antigravity-hook/x"),
++        ] {
++            let resp = app.clone().oneshot(request(method, uri, &[origin])).await.unwrap();
++            assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{method} {uri} {origin}");
++            let cors = resp.headers().keys().any(|k| k.as_str().starts_with("access-control-"));
++            assert!(!cors, "{method} {uri} {origin}");
++        }
++    }
++    // one of two is another page's
++    let both = request("GET", "/health", &[DEV_PAGE, "https://example.com"]);
++    assert_eq!(app.oneshot(both).await.unwrap().status(), StatusCode::FORBIDDEN);
++}
++
++/// Local mode has no login, so there the refusal is all that stands before a route.
++#[tokio::test]
++async fn local_mode_refuses_another_page_too() {
++    let db = aionui_db::init_database_memory().await.unwrap();
++    let config = aionui_app::AppConfig {
++        local: true,
++        ..Default::default()
++    };
++    let services = aionui_app::AppServices::from_config(db, &config).await.unwrap();
++    let app = aionui_app::create_router(&services).await.unwrap();
++    for (method, uri) in [
++        ("GET", "/api/settings"),
++        ("OPTIONS", "/api/settings"),
++        ("GET", "/api/auth/internal/users"),
++        ("POST", "/api/webui/reset-password"),
++        ("POST", "/api/webui/change-password"),
++    ] {
++        let file = (method != "GET").then_some("file://");
++        for origin in FOREIGN.into_iter().chain(file) {
++            let resp = app.clone().oneshot(request(method, uri, &[origin])).await.unwrap();
++            assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{method} {uri} {origin}");
++            assert!(!resp.headers().contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN));
++        }
++    }
++    // a file reads there only in a build that isn't a release, as this one
++    for own in [&[][..], &[DEV_PAGE], &["file://"]] {
++        let resp = app.clone().oneshot(request("GET", "/api/settings", own)).await.unwrap();
++        assert_eq!(resp.status(), StatusCode::OK, "{own:?}");
++    }
++    let resp = app
++        .clone()
++        .oneshot(request("HEAD", "/api/settings", &["file://"]))
++        .await
++        .unwrap();
++    assert_eq!(resp.status(), StatusCode::OK);
++    let core = Core::start(app).await;
++    assert_eq!(core.open("/ws", None).await, StatusCode::SWITCHING_PROTOCOLS);
++    for other in FOREIGN {
++        assert_eq!(core.open("/ws", Some(other)).await, StatusCode::FORBIDDEN, "{other}");
++    }
++}
++
++/// A core that listens, for sockets. It ends with the test.
++struct Core(std::net::SocketAddr);
++
++impl Core {
++    async fn start(app: axum::Router) -> Self {
++        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
++        let addr = listener.local_addr().unwrap();
++        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
++        Self(addr)
++    }
++
++    async fn open(&self, path: &str, origin: Option<&str>) -> StatusCode {
++        let mut request = format!("ws://{}{path}", self.0).into_client_request().unwrap();
++        if let Some(origin) = origin {
++            request.headers_mut().insert(header::ORIGIN, origin.parse().unwrap());
++        }
++        match tokio_tungstenite::connect_async(request).await {
++            Ok(_) => StatusCode::SWITCHING_PROTOCOLS,
++            Err(Error::Http(answer)) => answer.status(),
++            Err(e) => panic!("{path} {origin:?}: {e}"),
++        }
++    }
++}
++
++/// Browsers don't hold sockets back themselves, so the refusal has to come before the upgrade.
++#[tokio::test]
++async fn a_socket_is_opened_for_the_windows_own_page_only() {
++    let (app, _services) = build_app().await;
++    let core = Core::start(app).await;
++    for own in [None, Some("file://"), Some(DEV_PAGE)] {
++        assert_eq!(core.open("/ws", own).await, StatusCode::SWITCHING_PROTOCOLS, "{own:?}");
++        // as far as the route, which wants a login first
++        assert_ne!(
++            core.open("/api/stt/stream", own).await,
++            StatusCode::FORBIDDEN,
++            "{own:?}"
++        );
++    }
++    for other in FOREIGN {
++        for path in ["/ws", "/api/stt/stream"] {
++            assert_eq!(
++                core.open(path, Some(other)).await,
++                StatusCode::FORBIDDEN,
++                "{path} {other}"
++            );
++        }
++    }
++}
+diff --git a/crates/aionui-app/tests/runtime_team_tools_e2e.rs b/crates/aionui-app/tests/runtime_team_tools_e2e.rs
+index ddaa884f909ee8dcd2f494166830624e96ab00b9..54e229a284a1a38e6d555fadb0bf8d288103891d 100644
+--- a/crates/aionui-app/tests/runtime_team_tools_e2e.rs
++++ b/crates/aionui-app/tests/runtime_team_tools_e2e.rs
+@@ -119,6 +119,76 @@ async fn runtime_team_tools_reject_wrong_scope_for_call() {
+     assert_runtime_auth_failed(&json);
+ }
+ 
++/// Without a good token the body isn't even read, on every route that checks a token of its own. With one it is.
++#[tokio::test]
++async fn runtime_tools_check_the_token_before_the_body() {
++    use std::sync::Arc;
++    use std::sync::atomic::{AtomicBool, Ordering};
++    let (app, services) = build_app().await;
++    let not_json = |uri: &str, token: Option<(&str, &str)>| {
++        let read = Arc::new(AtomicBool::new(false));
++        let seen = Arc::clone(&read);
++        let body = futures_util::stream::once(async move {
++            seen.store(true, Ordering::SeqCst);
++            Ok::<_, std::io::Error>("not json")
++        });
++        let mut builder = Request::builder()
++            .method("POST")
++            .uri(uri)
++            .header("content-type", "application/json")
++            .header("x-aionui-user-id", USER_ID)
++            .header("x-aionui-conversation-id", CONVERSATION_ID);
++        if let Some((name, token)) = token {
++            builder = builder.header(name, token);
++        }
++        (builder.body(Body::from_stream(body)).unwrap(), read)
++    };
++    let call = "/api/runtime/team-tools/call";
++    let hook = "/internal/antigravity-hook/x";
++    for uri in [
++        call,
++        aionui_api_types::MEMBER_TOOLS_CALL_PATH,
++        "/api/runtime/session-messages/send",
++        "/api/runtime/conversations/create",
++        hook,
++    ] {
++        let (request, read) = not_json(uri, None);
++        let resp = app.clone().oneshot(request).await.unwrap();
++        assert!(!read.load(Ordering::SeqCst), "{uri}");
++        if uri == hook {
++            assert_eq!(resp.status(), StatusCode::OK);
++            assert_eq!(body_json(resp).await["decision"], "deny");
++        } else {
++            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "{uri}");
++            assert_eq!(body_json(resp).await["success"], false, "{uri}");
++        }
++    }
++
++    let scopes = [RuntimeTokenScope::TeamCall, RuntimeTokenScope::ConversationHelper];
++    let issue =
++        services
++            .runtime_token_service
++            .issue(USER_ID, CONVERSATION_ID, TEAM_RUNTIME_TOKEN_SESSION_GENERATION, scopes);
++    let hook_token = services.antigravity_hook_tokens.issue("x");
++    let good = ("x-aionui-runtime-token", issue.token.as_str());
++    for (uri, token) in [
++        (call, good),
++        ("/api/runtime/conversations/create", good),
++        (
++            hook,
++            (
++                aionui_api_types::AntigravityHookConfig::TOKEN_HEADER,
++                hook_token.as_str(),
++            ),
++        ),
++    ] {
++        let (request, read) = not_json(uri, Some(token));
++        let resp = app.clone().oneshot(request).await.unwrap();
++        assert!(read.load(Ordering::SeqCst), "{uri}");
++        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{uri}");
++    }
++}
++
+ #[tokio::test]
+ async fn runtime_team_tools_accept_matching_runtime_token_before_service_lookup() {
+     let (app, services) = build_app().await;
+diff --git a/crates/aionui-common/src/remote_member.rs b/crates/aionui-common/src/remote_member.rs
+index 636993044e37fb11a18fcb70ce44ed1c06592fc2..0dd7447b0cfe797c01a2f5b870cc181e1fd48cbe 100644
+--- a/crates/aionui-common/src/remote_member.rs
++++ b/crates/aionui-common/src/remote_member.rs
+@@ -228,6 +228,9 @@ pub trait HostedMembers: Send + Sync {
+     /// over.
+     async fn hosted(&self, owner_user_id: &str) -> Result<Places<HostedSeat>, MemberError>;
+ 
++    /// What this owner's teams were made for under this seat, archived ones too: their agents may still run.
++    async fn made_for_link(&self, owner_user_id: &str, link: &SeatLink) -> Result<Vec<HostedSeat>, MemberError>;
++
+     /// Whether the agent runs in the accepted backend and mode now. Anything that can't be told is `false`, and so is an agent that isn't
+     /// running.
+     async fn runs_as_accepted(&self, owner_user_id: &str, seat: &HostedSeat) -> Result<bool, MemberError>;
+diff --git a/crates/aionui-conversation/src/runtime_routes.rs b/crates/aionui-conversation/src/runtime_routes.rs
+index 2b42627ecf068344e73355b45093e2321e4539df..0eed2c2987eec33e051ae0ed5ee2862aac5805ab 100644
+--- a/crates/aionui-conversation/src/runtime_routes.rs
++++ b/crates/aionui-conversation/src/runtime_routes.rs
+@@ -12,8 +12,7 @@ use aionui_api_types::{
+     ConversationCliEnvelope, ConversationCreateRequest, ConversationCreateResponse, ConversationToolErrorCode,
+     ConversationToolErrorPayload,
+ };
+-use axum::extract::State;
+-use axum::extract::rejection::JsonRejection;
++use axum::extract::{FromRequest, Request, State};
+ use axum::http::{HeaderMap, StatusCode};
+ use axum::routing::post;
+ use axum::{Json, Router};
+@@ -79,12 +78,8 @@ fn required_header(headers: &HeaderMap, name: &'static str) -> Option<String> {
+ 
+ type Reply = (StatusCode, Json<ConversationCliEnvelope<ConversationCreateResponse>>);
+ 
+-async fn create(
+-    State(state): State<ConversationRuntimeRouterState>,
+-    headers: HeaderMap,
+-    body: Result<Json<ConversationCreateRequest>, JsonRejection>,
+-) -> Reply {
+-    let Some(caller) = runtime_caller(&state, &headers) else {
++async fn create(State(state): State<ConversationRuntimeRouterState>, request: Request) -> Reply {
++    let Some(caller) = runtime_caller(&state, request.headers()) else {
+         // No header values are logged — the token must never reach the logs.
+         warn!(
+             outcome = "rejected",
+@@ -96,10 +91,10 @@ async fn create(
+             ConversationToolErrorPayload::new(ConversationToolErrorCode::RuntimeAuthFailed, "runtime auth failed"),
+         );
+     };
+-    // Body parsing is deliberately AFTER auth so an unauthenticated caller
++    // The body is read only AFTER auth, so an unauthenticated caller
+     // learns nothing about the schema; `deny_unknown_fields` on the request
+     // type turns stray fields into this same 400.
+-    let request = match body {
++    let request = match Json::<ConversationCreateRequest>::from_request(request, &()).await {
+         Ok(Json(request)) => request,
+         Err(rejection) => {
+             return failure(
+diff --git a/crates/aionui-conversation/src/service_ops.rs b/crates/aionui-conversation/src/service_ops.rs
+index f829adde9cabfbee37bae399416eeac1693c17b6..9c1aa3fd4a7dfc5219115170b2bacffca704f9da 100644
+--- a/crates/aionui-conversation/src/service_ops.rs
++++ b/crates/aionui-conversation/src/service_ops.rs
+@@ -957,20 +957,20 @@ impl ConversationService {
+             base.join(relative_path_obj)
+         };
+ 
+-        // Security: reject direct traversal outside the workspace root, but allow
+-        // symlinked directories mounted inside the workspace (e.g. native skill
+-        // dirs that point at the builtin skills corpus under data-dir).
+-        let canonical_base = base
+-            .canonicalize()
+-            .map_err(|e| ConversationError::internal(format!("Failed to resolve workspace path: {e}")))?;
+-        let canonical_browse = browse_path
+-            .canonicalize()
+-            .map_err(|_| ConversationError::not_found_reason("Directory not found"))?;
+-        if !browse_path.starts_with(base) && !canonical_browse.starts_with(&canonical_base) {
++        // Security: a path with a drive, share or root of its own takes the place of
++        // the workspace in `join`. It is refused by its words, before anything is
++        // opened. Symlinked directories inside the workspace are allowed (e.g. native
++        // skill dirs that point at the builtin skills corpus under data-dir).
++        if !browse_path.starts_with(base) {
+             return Err(ConversationError::BadRequest {
+                 reason: "Path traversal outside workspace is not allowed".into(),
+             });
+         }
++        base.canonicalize()
++            .map_err(|e| ConversationError::internal(format!("Failed to resolve workspace path: {e}")))?;
++        let canonical_browse = browse_path
++            .canonicalize()
++            .map_err(|_| ConversationError::not_found_reason("Directory not found"))?;
+ 
+         // Check depth limit
+         let depth = relative_path_obj.components().count();
+diff --git a/crates/aionui-federation/src/members.rs b/crates/aionui-federation/src/members.rs
+index 9068781f8eaba8a9a9afc04cc6f68f9e9613d91e..7261ab2691d0589099368d7659406dc11f574d6c 100644
+--- a/crates/aionui-federation/src/members.rs
++++ b/crates/aionui-federation/src/members.rs
+@@ -927,12 +927,17 @@ impl HostedSeats for Members {
+         // together: one that takes its time doesn't let the others go on
+         let mut stops = tokio::task::JoinSet::new();
+         for seat in seats {
+-            let Some(plan) = seat.plan() else {
+-                done = Err(record::damaged());
+-                continue;
++            let made_for = match self.made_for(&seat).await {
++                Ok(made_for) => made_for,
++                Err(e) => {
++                    done = Err(e);
++                    continue;
++                }
+             };
+-            let hosted = Arc::clone(&self.hosted);
+-            stops.spawn(async move { hosted.pause_hosted(&seat.owner, &plan.seat).await });
++            for made_for in made_for {
++                let (hosted, owner) = (Arc::clone(&self.hosted), seat.owner.clone());
++                stops.spawn(async move { hosted.pause_hosted(&owner, &made_for).await });
++            }
+         }
+         while let Some(stopped) = stops.join_next().await {
+             match stopped {
+diff --git a/crates/aionui-federation/src/members/admin.rs b/crates/aionui-federation/src/members/admin.rs
+index a1ae82d03afb3fcc53024133f2a7faeb6c9515ba..5c17bf9984cd1571c70828790a6869db844a1a95 100644
+--- a/crates/aionui-federation/src/members/admin.rs
++++ b/crates/aionui-federation/src/members/admin.rs
+@@ -802,15 +802,19 @@ impl Members {
+     pub async fn leave_seat(&self, seat_id: &str, peer: PeerId) -> Result<(), SeatError> {
+         let ex = self.ex()?;
+         let owner = ex.settle_me().await?.owner_user_id;
+-        let made_for = {
++        {
++            // nothing of the peer's is halfway through under the seat
++            let _cutoffs = ex.svc.admission.lock().await;
+             let mut tx = ex.svc.store.begin().await?;
+             let seat = record::find(&mut tx, seat_id, &peer).await?;
++            // the row alone decides: every seat the list shows can be ended, whatever else its record holds
+             let seat = seat.filter(|s| s.owner == owner && s.is(Side::Host, ACTIVE));
+-            seat.and_then(|s| s.plan()).ok_or(SeatError::NotFound)?.seat
+-        };
+-        Ok(self
+-            .removed(&owner, &made_for.link, Some(&made_for), EndReason::Left)
+-            .await?)
++            let seat = seat.ok_or(SeatError::NotFound)?;
++            self.end_here(&ex, &mut tx, &seat, ENDED, EndReason::Left).await?;
++            ex.svc.store.commit(tx).await?;
++        }
++        self.wake();
++        Ok(())
+     }
+ }
+ 
+diff --git a/crates/aionui-federation/src/members/admin_cases.rs b/crates/aionui-federation/src/members/admin_cases.rs
+index b0b846e534bb72a1ff376ebe069b278a7095168d..eedbb5ccc56804290ad47cdb70375171420204f4 100644
+--- a/crates/aionui-federation/src/members/admin_cases.rs
++++ b/crates/aionui-federation/src/members/admin_cases.rs
+@@ -761,6 +761,72 @@ async fn a_seat_that_ended_has_no_name_for_a_card() {
+     assert_eq!(b.state(&other).await, "active");
+ }
+ 
++#[tokio::test]
++async fn every_listed_member_can_be_ended() {
++    let (a, b) = two_nodes().await;
++    let other = seated(&a, &b, "t1", "Other").await;
++    for (i, damage) in ["terms = '{'", "folder = NULL", "mode = ' '", "acceptance_id = NULL"]
++        .iter()
++        .enumerate()
++    {
++        let seat = seated(&a, &b, "t1", &format!("Tester {i}")).await;
++        b.sql(&format!("UPDATE seats SET {damage} WHERE seat_id = '{seat}'"))
++            .await;
++        let listed = async || {
++            let all = b.m.hosted_members().await.unwrap();
++            all.iter().any(|h| h.seat_id == seat)
++        };
++        assert!(listed().await, "{damage}");
++        b.m.leave_seat(&seat, a.pc.id()).await.unwrap();
++        assert!(!listed().await, "{damage}");
++        go(&a, &b).await;
++        assert_eq!(
++            (a.state(&seat).await, b.state(&seat).await),
++            ("ended".into(), "ended".into()),
++            "{damage}"
++        );
++        let stops = b
++            .crew
++            .stopped
++            .lock()
++            .unwrap()
++            .iter()
++            .filter(|s| s.link.seat_id == seat)
++            .count();
++        assert_eq!(
++            stops, 2,
++            "{damage}: as a team that doesn't count, and as the ended seat's own"
++        );
++        let left: i64 = sqlx::query_scalar("SELECT outside FROM seats WHERE seat_id = ?")
++            .bind(&seat)
++            .fetch_one(&b.pc.ex.svc.store.pool)
++            .await
++            .unwrap();
++        assert_eq!(left, 0, "{damage}: nothing is left to do");
++        assert!(b.m.leave_seat(&seat, a.pc.id()).await.is_err(), "it is over");
++    }
++    assert_eq!(b.state(&other).await, "active");
++}
++
++/// A member whose record can't be read is stopped with the others when working with other PCs is switched off, and ends when its
++/// team is deleted.
++#[tokio::test]
++async fn a_member_with_a_damaged_record_follows_its_team() {
++    let (a, b) = two_nodes().await;
++    let seat = seated(&a, &b, "t1", "Tester").await;
++    b.sql(&format!("UPDATE seats SET terms = '{{' WHERE seat_id = '{seat}'"))
++        .await;
++    b.m.stop_all().await.unwrap();
++    assert_eq!(b.crew.paused.lock().unwrap().len(), 1);
++    // while the team is there the seat stays, and what is wrong is told; its agent is stopped, as nothing says what it may do
++    assert!(b.m.round(&b.pc.ex).await.is_err());
++    assert_eq!(b.state(&seat).await, "active");
++    assert!(b.was_stopped(&seat));
++    b.crew.teams.lock().unwrap().clear();
++    b.m.round(&b.pc.ex).await.unwrap();
++    assert_eq!(b.state(&seat).await, "ended");
++}
++
+ /// The same PC after AionDX was closed and opened again: the store in its file, everything else new. The teams are the app's.
+ async fn restarted(n: Node) -> Node {
+     let Node { pc, m, crew } = n;
+@@ -885,6 +951,10 @@ impl HostedMembers for Stuck {
+         self.0.hosted(owner).await
+     }
+ 
++    async fn made_for_link(&self, owner: &str, link: &SeatLink) -> Result<Vec<HostedSeat>, MemberError> {
++        self.0.made_for_link(owner, link).await
++    }
++
+     async fn runs_as_accepted(&self, owner: &str, seat: &HostedSeat) -> Result<bool, MemberError> {
+         self.0.runs_as_accepted(owner, seat).await
+     }
+diff --git a/crates/aionui-federation/src/members/drive.rs b/crates/aionui-federation/src/members/drive.rs
+index 093f5ca80f2058d3d7d8f30c42fa9b5e6e675e3f..34d0c0a7295fc658a80db19bc74b514555a26c8b 100644
+--- a/crates/aionui-federation/src/members/drive.rs
++++ b/crates/aionui-federation/src/members/drive.rs
+@@ -143,11 +143,18 @@ impl Members {
+                     Err(_) => continue,
+                 },
+                 Side::Host => match (&hosted, seat.plan()) {
+-                    (_, None) => {
+-                        note(Err(record::damaged()));
+-                        continue;
+-                    }
+                     (Ok(hosted), Some(plan)) => (is_gone(hosted, &plan.seat, seat), EndReason::Left),
++                    // what was accepted can't be read, but whether its team is still there can
++                    (Ok(hosted), None) => {
++                        let link = seat.link();
++                        let its_team = |team: &String| seat.team_id.as_ref() == Some(team);
++                        let here = hosted.seats.iter().any(|(team, m)| its_team(team) && m.link == link);
++                        if here || hosted.unread.iter().any(its_team) {
++                            note(Err(record::damaged()));
++                            continue;
++                        }
++                        (true, EndReason::Left)
++                    }
+                     (Err(_), _) => continue,
+                 },
+             };
+@@ -279,14 +286,32 @@ impl Members {
+         self.show(owner, &seat.link(), state).await
+     }
+ 
++    /// Host: what teams were made for under this seat. Where its own record can't say what was accepted, the teams' own can.
++    pub(super) async fn made_for(&self, seat: &Seat) -> Result<Vec<HostedSeat>, PortError> {
++        if let Some(plan) = seat.plan() {
++            return Ok(vec![plan.seat]);
++        }
++        let places = self.hosted.hosted(&seat.owner).await.map_err(fault)?;
++        let its_team = |team: &String| seat.team_id.as_ref().is_none_or(|own| own == team);
++        if places.unread.iter().any(its_team) {
++            return Err(record::damaged());
++        }
++        // archived ones too: the agent of one may still run
++        self.hosted
++            .made_for_link(&seat.owner, &seat.link())
++            .await
++            .map_err(fault)
++    }
++
+     async fn end_outside(&self, ex: &Exchange, owner: &str, seat: &Seat) -> Result<(), PortError> {
+         match seat.side() {
+             Side::Home => self.show(owner, &seat.link(), ProxyState::Lost).await?,
+             Side::Host => {
+-                let plan = seat.plan().ok_or_else(record::damaged)?;
+-                match self.hosted.end_hosted(owner, &plan.seat).await {
+-                    Ok(()) | Err(MemberError::NoSeat) => {}
+-                    Err(e) => return Err(fault(e)),
++                for made_for in self.made_for(seat).await? {
++                    match self.hosted.end_hosted(owner, &made_for).await {
++                        Ok(()) | Err(MemberError::NoSeat) => {}
++                        Err(e) => return Err(fault(e)),
++                    }
+                 }
+             }
+         }
+diff --git a/crates/aionui-federation/src/members/tests.rs b/crates/aionui-federation/src/members/tests.rs
+index 974f29271dc7e5ae730b7abc1e94a8568bbb44df..5c500146d5bd8a30afae8013e7c906013c2aa554 100644
+--- a/crates/aionui-federation/src/members/tests.rs
++++ b/crates/aionui-federation/src/members/tests.rs
+@@ -226,6 +226,15 @@ impl HostedMembers for Crew {
+         })
+     }
+ 
++    async fn made_for_link(&self, _: &str, link: &SeatLink) -> Result<Vec<HostedSeat>, MemberError> {
++        let teams = self.teams.lock().unwrap();
++        Ok(teams
++            .iter()
++            .map(|(_, p)| p.seat.clone())
++            .filter(|s| s.link == *link)
++            .collect())
++    }
++
+     async fn runs_as_accepted(&self, _: &str, _: &HostedSeat) -> Result<bool, MemberError> {
+         Ok(!self.other_mode.load(Ordering::SeqCst) && !self.asleep.load(Ordering::SeqCst))
+     }
+diff --git a/crates/aionui-session-message/src/routes.rs b/crates/aionui-session-message/src/routes.rs
+index c7a5ca8d3ef989935a11c4e438c3f737eea89506..77f408d2c8aec1a456b49595197355cad401b1d8 100644
+--- a/crates/aionui-session-message/src/routes.rs
++++ b/crates/aionui-session-message/src/routes.rs
+@@ -20,8 +20,9 @@ use aionui_api_types::{
+     SessionSendMessageResponse, SessionToolErrorCode, SessionToolErrorPayload,
+ };
+ use aionui_auth::{AuthChannel, CurrentUser};
+-use axum::extract::{Query, State};
++use axum::extract::{FromRequest, Query, Request, State};
+ use axum::http::{HeaderMap, StatusCode};
++use axum::response::{IntoResponse, Response};
+ use axum::routing::{get, post};
+ use axum::{Extension, Json, Router};
+ 
+@@ -139,16 +140,23 @@ fn required_header(headers: &HeaderMap, name: &'static str) -> Result<String, Se
+         })
+ }
+ 
+-async fn send(
+-    State(state): State<SessionMessageRouterState>,
+-    headers: HeaderMap,
+-    Json(request): Json<SessionSendMessageRequest>,
++/// The body is read only once the token is known to be good.
++async fn send(State(state): State<SessionMessageRouterState>, request: Request) -> Response {
++    let Ok(caller) = runtime_caller(&state, request.headers()) else {
++        return unauthorized::<SessionSendMessageResponse>(Some("session send-message".to_owned())).into_response();
++    };
++    match Json::<SessionSendMessageRequest>::from_request(request, &()).await {
++        Ok(Json(request)) => send_as(&state, &caller, request).await.into_response(),
++        Err(rejection) => rejection.into_response(),
++    }
++}
++
++async fn send_as(
++    state: &SessionMessageRouterState,
++    caller: &RuntimeCaller,
++    request: SessionSendMessageRequest,
+ ) -> (StatusCode, Json<SessionCliEnvelope<SessionSendMessageResponse>>) {
+     let command = Some("session send-message".to_owned());
+-    let caller = match runtime_caller(&state, &headers) {
+-        Ok(caller) => caller,
+-        Err(_) => return unauthorized(command),
+-    };
+     match state
+         .service
+         .send(&caller.user_id, &caller.conversation_id, &request)
+diff --git a/crates/aionui-team/src/mcp/protocol.rs b/crates/aionui-team/src/mcp/protocol.rs
+index 7b5edfae2cd124f398e89acd40673bfcf09a72c5..69a28b2f0d9d0e0d5d20b9b40df3074f8f15054d 100644
+--- a/crates/aionui-team/src/mcp/protocol.rs
++++ b/crates/aionui-team/src/mcp/protocol.rs
+@@ -6,13 +6,22 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
+ // ---------------------------------------------------------------------------
+ 
+ #[derive(Debug, Clone, Serialize, Deserialize)]
+-pub struct JsonRpcRequest {
++pub struct JsonRpcRequest<P = serde_json::Value> {
+     pub jsonrpc: String,
+     #[serde(skip_serializing_if = "Option::is_none")]
+     pub id: Option<u64>,
+     pub method: String,
+     #[serde(skip_serializing_if = "Option::is_none")]
+-    pub params: Option<serde_json::Value>,
++    pub params: Option<P>,
++}
++
++/// What `initialize` says about the caller. The rest of its parameters is passed over.
++#[derive(Debug, Clone, Deserialize)]
++pub struct Hello {
++    #[serde(alias = "authToken")]
++    pub auth_token: Option<String>,
++    #[serde(alias = "slotId")]
++    pub slot_id: Option<String>,
+ }
+ 
+ #[derive(Debug, Clone, Serialize, Deserialize)]
+@@ -83,12 +92,22 @@ impl JsonRpcResponse {
+ // TCP framing: 4-byte big-endian length prefix + JSON payload
+ // ---------------------------------------------------------------------------
+ 
++/// The largest frame.
++pub const MAX_FRAME: usize = 10 * 1024 * 1024;
++/// The largest frame of a caller whose token isn't known to be good yet: `initialize`, which holds little more than the token.
++pub const MAX_HELLO: usize = 64 * 1024;
++
+ pub async fn read_frame<R: AsyncReadExt + Unpin>(reader: &mut R) -> std::io::Result<Vec<u8>> {
++    read_frame_within(reader, MAX_FRAME).await
++}
++
++/// Ends with an error before it takes in a frame longer than `max`.
++pub async fn read_frame_within<R: AsyncReadExt + Unpin>(reader: &mut R, max: usize) -> std::io::Result<Vec<u8>> {
+     let len = reader.read_u32().await? as usize;
+-    if len > 10 * 1024 * 1024 {
++    if len > max {
+         return Err(std::io::Error::new(
+             std::io::ErrorKind::InvalidData,
+-            "frame too large (>10MB)",
++            format!("frame too large (>{max} bytes)"),
+         ));
+     }
+     let mut buf = vec![0u8; len];
+@@ -103,11 +122,6 @@ pub async fn write_frame<W: AsyncWriteExt + Unpin>(writer: &mut W, data: &[u8])
+     writer.flush().await
+ }
+ 
+-pub async fn read_request<R: AsyncReadExt + Unpin>(reader: &mut R) -> std::io::Result<JsonRpcRequest> {
+-    let frame = read_frame(reader).await?;
+-    serde_json::from_slice(&frame).map_err(std::io::Error::other)
+-}
+-
+ pub async fn write_response<W: AsyncWriteExt + Unpin>(
+     writer: &mut W,
+     response: &JsonRpcResponse,
+@@ -227,7 +241,7 @@ mod tests {
+ 
+     #[tokio::test]
+     async fn request_response_roundtrip() {
+-        let req = JsonRpcRequest {
++        let req: JsonRpcRequest = JsonRpcRequest {
+             jsonrpc: "2.0".into(),
+             id: Some(1),
+             method: "tools/list".into(),
+@@ -238,7 +252,7 @@ mod tests {
+         write_frame(&mut buf, &data).await.unwrap();
+ 
+         let mut cursor = std::io::Cursor::new(buf);
+-        let parsed = read_request(&mut cursor).await.unwrap();
++        let parsed: JsonRpcRequest = serde_json::from_slice(&read_frame(&mut cursor).await.unwrap()).unwrap();
+         assert_eq!(parsed.method, "tools/list");
+         assert_eq!(parsed.id, Some(1));
+     }
+diff --git a/crates/aionui-team/src/mcp/server.rs b/crates/aionui-team/src/mcp/server.rs
+index 0cdb6994e07884a4d8c2984a20ed7cf5aaa2de49..80cbbe199e4b427906d7ed3ab7862b0139aa34e6 100644
+--- a/crates/aionui-team/src/mcp/server.rs
++++ b/crates/aionui-team/src/mcp/server.rs
+@@ -19,8 +19,8 @@ use crate::types::{MailboxMessage, TaskStatus, TeamAgent, TeamTask, TeammateRole
+ use crate::work_source::WorkSource;
+ 
+ use super::protocol::{
+-    INVALID_PARAMS, INVALID_REQUEST, JsonRpcResponse, METHOD_NOT_FOUND, PROTOCOL_VERSION, SERVER_NAME, SERVER_VERSION,
+-    read_request, write_response,
++    Hello, INVALID_PARAMS, INVALID_REQUEST, JsonRpcRequest, JsonRpcResponse, MAX_FRAME, MAX_HELLO, METHOD_NOT_FOUND,
++    PROTOCOL_VERSION, SERVER_NAME, SERVER_VERSION, read_frame_within, write_response,
+ };
+ use super::tools::{
+     ClearAgentContextInput, InterruptAgentInput, ReadMessagesInput, RenameAgentInput, SendMessageInput,
+@@ -213,45 +213,59 @@ async fn handle_connection(
+     let mut caller_slot_id: Option<String> = None;
+ 
+     loop {
+-        let request = match read_request(&mut reader).await {
+-            Ok(req) => req,
++        let most = if authenticated { MAX_FRAME } else { MAX_HELLO };
++        let frame = match read_frame_within(&mut reader, most).await {
++            Ok(frame) => frame,
+             Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+             Err(e) => {
+                 warn!("Read error: {e}");
+                 break;
+             }
+         };
++        let not_for_members = |id, method: &str| {
++            warn!(team_id = %team_id, method = %method, "team MCP refused: the team's agent works for a team on another PC");
++            JsonRpcResponse::error(id, INVALID_REQUEST, NOT_FOR_MEMBERS)
++        };
+ 
+-        if request.id.is_none() {
+-            continue;
+-        }
+-
+-        let response = if serves_a_member(&scheduler).await {
+-            warn!(team_id = %team_id, method = %request.method, "team MCP refused: the team's agent works for a team on another PC");
+-            JsonRpcResponse::error(request.id, INVALID_REQUEST, NOT_FOR_MEMBERS)
+-        } else if !authenticated {
+-            match handle_initialize(&request, &auth_token) {
+-                InitResult::Authenticated(slot_id, resp) => {
+-                    info!(team_id = %team_id, slot_id = %slot_id, "MCP agent authenticated");
+-                    authenticated = true;
+-                    caller_slot_id = Some(slot_id);
+-                    resp
+-                }
+-                InitResult::Response(resp) => {
+-                    warn!(team_id = %team_id, method = %request.method, "MCP auth rejected");
+-                    resp
++        let response = if !authenticated {
++            let Some(request) = parsed::<Hello>(&frame) else { break };
++            if request.id.is_none() {
++                continue;
++            }
++            if serves_a_member(&scheduler).await {
++                not_for_members(request.id, &request.method)
++            } else {
++                match handle_initialize(&request, &auth_token) {
++                    InitResult::Authenticated(slot_id, resp) => {
++                        info!(team_id = %team_id, slot_id = %slot_id, "MCP agent authenticated");
++                        authenticated = true;
++                        caller_slot_id = Some(slot_id);
++                        resp
++                    }
++                    InitResult::Response(resp) => {
++                        warn!(team_id = %team_id, method = %request.method, "MCP auth rejected");
++                        resp
++                    }
+                 }
+             }
+         } else {
+-            handle_method(
+-                &request,
+-                &scheduler,
+-                &service,
+-                &team_id,
+-                caller_slot_id.as_deref().unwrap_or("unknown"),
+-                &prompt_dump,
+-            )
+-            .await
++            let Some(request) = parsed::<Value>(&frame) else { break };
++            if request.id.is_none() {
++                continue;
++            }
++            if serves_a_member(&scheduler).await {
++                not_for_members(request.id, &request.method)
++            } else {
++                handle_method(
++                    &request,
++                    &scheduler,
++                    &service,
++                    &team_id,
++                    caller_slot_id.as_deref().unwrap_or("unknown"),
++                    &prompt_dump,
++                )
++                .await
++            }
+         };
+ 
+         if write_response(&mut writer, &response).await.is_err() {
+@@ -261,6 +275,12 @@ async fn handle_connection(
+     }
+ }
+ 
++fn parsed<P: serde::de::DeserializeOwned>(frame: &[u8]) -> Option<JsonRpcRequest<P>> {
++    serde_json::from_slice(frame)
++        .inspect_err(|e| warn!("Read error: {e}"))
++        .ok()
++}
++
+ /// AionDX core-0043: the agent of such a team has a way of its own (`TeamSessionService::member_call`), which ends with its run and its
+ /// seat. So it isn't served here.
+ const NOT_FOR_MEMBERS: &str = "This team's agent works for a team on another PC and has its own tools";
+@@ -278,7 +298,7 @@ enum InitResult {
+     Response(JsonRpcResponse),
+ }
+ 
+-fn handle_initialize(request: &super::protocol::JsonRpcRequest, auth_token: &str) -> InitResult {
++fn handle_initialize(request: &JsonRpcRequest<Hello>, auth_token: &str) -> InitResult {
+     if request.method != "initialize" {
+         return InitResult::Response(JsonRpcResponse::error(
+             request.id,
+@@ -289,11 +309,7 @@ fn handle_initialize(request: &super::protocol::JsonRpcRequest, auth_token: &str
+ 
+     let params = request.params.as_ref();
+ 
+-    let token = params
+-        .and_then(|p| p.get("auth_token"))
+-        .or_else(|| params.and_then(|p| p.get("authToken")))
+-        .and_then(|v| v.as_str())
+-        .unwrap_or("");
++    let token = params.and_then(|p| p.auth_token.as_deref()).unwrap_or("");
+ 
+     if token != auth_token {
+         return InitResult::Response(JsonRpcResponse::error(
+@@ -304,9 +320,7 @@ fn handle_initialize(request: &super::protocol::JsonRpcRequest, auth_token: &str
+     }
+ 
+     let slot_id = params
+-        .and_then(|p| p.get("slot_id"))
+-        .or_else(|| params.and_then(|p| p.get("slotId")))
+-        .and_then(|v| v.as_str())
++        .and_then(|p| p.slot_id.as_deref())
+         .unwrap_or("unknown")
+         .to_owned();
+ 
+@@ -332,7 +346,7 @@ fn handle_initialize(request: &super::protocol::JsonRpcRequest, auth_token: &str
+ // ---------------------------------------------------------------------------
+ 
+ async fn handle_method(
+-    request: &super::protocol::JsonRpcRequest,
++    request: &JsonRpcRequest,
+     scheduler: &TeammateManager,
+     service: &Weak<TeamSessionService>,
+     team_id: &str,
+@@ -416,7 +430,7 @@ fn tool_descriptors_to_mcp_json(tools: &[super::tools::ToolDescriptor]) -> Vec<V
+ // ---------------------------------------------------------------------------
+ 
+ async fn handle_tools_call(
+-    request: &super::protocol::JsonRpcRequest,
++    request: &JsonRpcRequest,
+     scheduler: &TeammateManager,
+     service: &Weak<TeamSessionService>,
+     team_id: &str,
+@@ -1486,8 +1500,10 @@ async fn http_mcp_loop(
+                     };
+                     let request = String::from_utf8_lossy(&buf[..n]);
+ 
+-                    // Extract JSON body (after \r\n\r\n)
+-                    let body = request.split("\r\n\r\n").nth(1).unwrap_or("");
++                    let (head, body) = request.split_once("\r\n\r\n").unwrap_or((&*request, ""));
++                    // the body isn't parsed before the token is known to be good
++                    let auth_ok = http_bearer_token(head).is_some_and(|provided| provided == token);
++                    let body = if auth_ok { body } else { "{}" };
+                     let Ok(value): Result<Value, _> = serde_json::from_str(body) else {
+                         let resp = "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n";
+                         let _ = stream.write_all(resp.as_bytes()).await;
+@@ -1497,7 +1513,6 @@ async fn http_mcp_loop(
+                     // Handle JSON-RPC request
+                     let method = value.get("method").and_then(Value::as_str).unwrap_or("");
+                     let id = value.get("id").cloned();
+-                    let auth_ok = http_bearer_token(&request).is_some_and(|provided| provided == token);
+                     let refused = if !auth_ok {
+                         Some("Authentication failed: invalid auth_token")
+                     } else if serves_a_member(&sched).await {
+@@ -1523,7 +1538,7 @@ async fn http_mcp_loop(
+                         let _ = stream.write_all(&body_bytes).await;
+                         return;
+                     }
+-                    let caller_slot_id = request.lines()
++                    let caller_slot_id = head.lines()
+                         .find(|l| l.to_lowercase().starts_with("x-slot-id:"))
+                         .and_then(|l| l.split_once(':').map(|(_, v)| v.trim()))
+                         .unwrap_or("");
+diff --git a/crates/aionui-team/src/service/hosted.rs b/crates/aionui-team/src/service/hosted.rs
+index de3aca218bf4d307b19cf8b22153fceee961b2b5..2e6f4f88cb57444792f48c0fff540c51afef2abb 100644
+--- a/crates/aionui-team/src/service/hosted.rs
++++ b/crates/aionui-team/src/service/hosted.rs
+@@ -7,7 +7,9 @@ use std::collections::{HashMap, HashSet};
+ use std::sync::Mutex;
+ 
+ use aionui_common::member_slots::SeatChats;
+-use aionui_common::remote_member::{HostedMembers, HostedSeat, HostedTeam, MemberError, Places, ProxyState, SeatPlan};
++use aionui_common::remote_member::{
++    HostedMembers, HostedSeat, HostedTeam, MemberError, Places, ProxyState, SeatLink, SeatPlan,
++};
+ use aionui_common::seat_terms::Changed;
+ use aionui_common::{AgentKillReason, generate_id, now_ms};
+ use aionui_db::models::TeamRow;
+@@ -257,6 +259,20 @@ impl HostedMembers for TeamSessionService {
+         Ok(Places { seats, gone, unread })
+     }
+ 
++    async fn made_for_link(&self, owner_user_id: &str, link: &SeatLink) -> Result<Vec<HostedSeat>, MemberError> {
++        let unknown = |error: TeamError| {
++            warn!(seat_id = %link.seat_id, error = %error, "what a hosted member's teams were made for could not be read");
++            MemberError::Internal
++        };
++        let rows = self.repo.list_teams_naming(owner_user_id, &link.seat_id).await;
++        let mut all = Vec::new();
++        for row in rows.map_err(|e| unknown(e.into()))? {
++            let team = Team::from_row(&row).map_err(|e| unknown(e.into()))?;
++            all.extend(team.agents.into_iter().filter_map(|a| a.hosted).filter(|s| s.link == *link));
++        }
++        Ok(all)
++    }
++
+     async fn runs_as_accepted(&self, owner_user_id: &str, seat: &HostedSeat) -> Result<bool, MemberError> {
+         let failed = |error| fail("mode", seat, error);
+         let Some((_, agent)) = self.hosted_of(owner_user_id, seat).await.map_err(failed)? else {
+diff --git a/crates/aionui-team/tests/mcp_server_integration.rs b/crates/aionui-team/tests/mcp_server_integration.rs
+index 6159bd815418ec31b36000bc6c7ec827b5575a61..f7f861b69cdd1f633e59e535a15ee72c5731a579 100644
+--- a/crates/aionui-team/tests/mcp_server_integration.rs
++++ b/crates/aionui-team/tests/mcp_server_integration.rs
+@@ -1163,6 +1163,42 @@ async fn http_mcp_rejects_missing_auth_token() {
+     env.server.stop();
+ }
+ 
++/// Until the token is known to be good, the rest of what a caller sends is passed over.
++#[tokio::test]
++async fn mcp_checks_the_token_before_the_rest() {
++    use tokio::io::{AsyncReadExt, AsyncWriteExt};
++    let env = setup().await;
++
++    let mut stream = TcpStream::connect(format!("127.0.0.1:{}", env.server.http_port()))
++        .await
++        .unwrap();
++    let request = "POST /mcp HTTP/1.1\r\nHost: x\r\nContent-Length: 8\r\n\r\nnot json";
++    stream.write_all(request.as_bytes()).await.unwrap();
++    let mut answer = String::new();
++    stream.read_to_string(&mut answer).await.unwrap();
++    assert!(answer.contains("Authentication failed"), "{answer}");
++
++    // deeper than JSON is read here; it's passed over, not read
++    let deep = format!("{}{}", "[".repeat(200), "]".repeat(200));
++    let hello =
++        format!(r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"auth_token":"wrong","other":{deep}}}}}"#);
++    let mut stream = TcpStream::connect(format!("127.0.0.1:{}", env.server.port()))
++        .await
++        .unwrap();
++    stream.write_u32(hello.len() as u32).await.unwrap();
++    stream.write_all(hello.as_bytes()).await.unwrap();
++    let resp = read_response(&mut stream).await;
++    let said = resp["error"]["message"].as_str().unwrap();
++    assert!(said.contains("Authentication failed"), "{said}");
++
++    // a longer frame than that ends the connection before it's taken in
++    stream.write_u32(1024 * 1024).await.unwrap();
++    let ended = tokio::time::timeout(std::time::Duration::from_secs(10), stream.read(&mut [0; 1])).await;
++    assert!(matches!(ended.expect("it waited for the frame"), Ok(0) | Err(_)));
++
++    env.server.stop();
++}
++
+ #[tokio::test]
+ async fn http_mcp_rejects_invalid_auth_token() {
+     let env = setup().await;

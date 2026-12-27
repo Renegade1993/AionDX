@@ -29,9 +29,15 @@ function isDocUrl(u) {
 /** Sign-in pages claude.ai sends people to (and their pop-ups): kept inside the pane's own session. */
 function isSignInUrl(u) {
   try {
-    const h = new URL(u).hostname;
-    return isClaudeUrl(u) || h === 'accounts.google.com' || h.endsWith('.google.com') || h === 'appleid.apple.com' || h.endsWith('.anthropic.com');
+    const { protocol, hostname: h } = new URL(u);
+    return protocol === 'https:' && (isClaudeUrl(u) || h === 'accounts.google.com' || h.endsWith('.google.com') || h === 'appleid.apple.com' || h.endsWith('.anthropic.com'));
   } catch { return false; }
+}
+/** What a page in the pane, or in one of its sign-in windows, may use: full screen, copying on a click, and its own cookies while it signs in. No microphone,
+ *  camera, screen, place, notifications, reading of the clipboard, devices, or other programs. from is the address that asks. */
+function docsMay(permission, from) {
+  if (permission === 'fullscreen' || permission === 'clipboard-sanitized-write') return true;   // also for what a doc shows inside it
+  return (permission === 'storage-access' || permission === 'top-level-storage-access') && isSignInUrl(from);
 }
 /** claude.ai treats an embedded browser that names itself Electron as unsupported for Google sign-in; the pane reads as the Chrome it is. */
 function chromeUserAgent(ua) {
@@ -61,16 +67,12 @@ function install(electron) {
   const make = () => {
     const ses = session.fromPartition(PARTITION);
     ses.setUserAgent(chromeUserAgent(ses.getUserAgent()));
+    ses.setPermissionRequestHandler((_wc, permission, answer, details) => answer(docsMay(permission, details && details.requestingUrl)));
+    ses.setPermissionCheckHandler((_wc, permission, origin) => docsMay(permission, origin));
+    ses.setDevicePermissionHandler(() => false);
     const v = new WebContentsView({ webPreferences: { partition: PARTITION, contextIsolation: true, sandbox: true, nodeIntegration: false } });
     const wc = v.webContents;
-    wc.setWindowOpenHandler(({ url }) => {
-      if (isSignInUrl(url)) {
-        return { action: 'allow', overrideBrowserWindowOptions: { width: 520, height: 720, autoHideMenuBar: true,
-          webPreferences: { partition: PARTITION, contextIsolation: true, sandbox: true, nodeIntegration: false } } };
-      }
-      if (/^https?:\/\//i.test(url)) shell.openExternal(url).catch(() => {});
-      return { action: 'deny' };
-    });
+    windows(wc);
     wc.on('will-navigate', (ev, url) => {
       if (isSignInUrl(url)) return;
       ev.preventDefault();
@@ -79,6 +81,19 @@ function install(electron) {
     for (const e of ['did-navigate', 'did-navigate-in-page', 'page-title-updated', 'did-start-loading', 'did-stop-loading']) wc.on(e, send);
     wc.on('render-process-gone', () => { try { detach(); } catch {} view = null; send(); });
     return v;
+  };
+  /** Windows opened by the pane or by one of its sign-in windows: sign-in pages only, everything else in the system browser. Where a sign-in window goes by
+   *  itself is left open: Google may send a company's account on to that company's own sign-in page. */
+  const windows = (wc) => {
+    wc.setWindowOpenHandler(({ url }) => {
+      if (isSignInUrl(url)) {
+        return { action: 'allow', overrideBrowserWindowOptions: { width: 520, height: 720, autoHideMenuBar: true,
+          webPreferences: { partition: PARTITION, contextIsolation: true, sandbox: true, nodeIntegration: false } } };
+      }
+      if (/^https?:\/\//i.test(url)) shell.openExternal(url).catch(() => {});
+      return { action: 'deny' };
+    });
+    wc.on('did-create-window', (child) => { if (child && child.webContents) windows(child.webContents); });
   };
 
   const detach = () => {
@@ -123,4 +138,4 @@ function install(electron) {
   });
 }
 
-module.exports = { install, isClaudeUrl, isDocUrl, isSignInUrl, chromeUserAgent, cleanBounds, PARTITION };
+module.exports = { install, isClaudeUrl, isDocUrl, isSignInUrl, chromeUserAgent, cleanBounds, docsMay, PARTITION };

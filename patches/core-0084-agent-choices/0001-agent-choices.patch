@@ -1,0 +1,2598 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index a8c463a1bad93f6b7b230db82d001d8ae32fcb77..1c8129b61823aa6fdcb2b76494b4358a749ef3c8 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -591,6 +591,7 @@ dependencies = [
+  "chrono",
+  "futures-util",
+  "regex",
++ "same-file",
+  "serde",
+  "serde_json",
+  "sqlx",
+diff --git a/Cargo.toml b/Cargo.toml
+index a5b8a58e942aed8b423076127ae8e2a39f6aaf32..c786140f1774e4dd115a9a1f7185d0a7cf8d0a39 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -136,6 +136,7 @@ tokio-tungstenite = { version = "0.26", features = ["rustls-tls-native-roots"] }
+ prost = "0.13"
+ 
+ # Semver
++same-file = "1"
+ semver = "1"
+ 
+ # Directories
+diff --git a/crates/aionui-ai-agent/src/services/provider_health.rs b/crates/aionui-ai-agent/src/services/provider_health.rs
+index 683696f90a85ab2b8f09c13e0d70040db3753890..864eac405b0b8c33606e992097f96378afb9e369 100644
+--- a/crates/aionui-ai-agent/src/services/provider_health.rs
++++ b/crates/aionui-ai-agent/src/services/provider_health.rs
+@@ -8,6 +8,7 @@ use aion_agent::bootstrap::AgentBootstrap;
+ use aion_agent::engine::AgentEngine;
+ use aion_agent::output::OutputSink;
+ use aion_agent::output::null_sink::NullSink;
++use aion_agent::tool_policy::ToolPolicy;
+ use aion_config::config::CliArgs;
+ use aionui_api_types::{
+     HealthStatus, ProviderHealthCheckErrorKind, ProviderHealthCheckRequest, ProviderHealthCheckResponse,
+@@ -200,6 +201,8 @@ fn log_health_check_result(response: &ProviderHealthCheckResponse) {
+     }
+ }
+ 
++const NO_TOOLS: [&str; 0] = [];
++
+ async fn build_probe_engine(config_extra: AionrsResolvedConfig) -> Result<AgentEngine, AgentError> {
+     let workspace = config_extra
+         .session_directory
+@@ -244,6 +247,8 @@ async fn build_probe_engine(config_extra: AionrsResolvedConfig) -> Result<AgentE
+ 
+     AgentBootstrap::new(config, workspace, sink)
+         .runtime_env(config_extra.runtime_env)
++        // AionDX core-0084: it only answers one message
++        .tool_policy(ToolPolicy::allow_only(NO_TOOLS))
+         .build()
+         .await
+         .map(|result| result.engine)
+diff --git a/crates/aionui-app/src/router/state.rs b/crates/aionui-app/src/router/state.rs
+index 8f5a487d2f3910e54d11f2e8ce6f5643ec1bdb3d..430c747e8be8832b141603c1756f26576ae45377 100644
+--- a/crates/aionui-app/src/router/state.rs
++++ b/crates/aionui-app/src/router/state.rs
+@@ -13,6 +13,7 @@ use aionui_assistant::{
+ use aionui_auth::extract_token_from_ws_headers;
+ use aionui_channel::ChannelRouterState;
+ use aionui_common::AgentKillReason;
++use aionui_common::mode_level::ModeLevel;
+ use aionui_conversation::{ConversationRouterState, ConversationService};
+ use aionui_cron::{CronEventEmitter, CronRouterState, service::CronServiceDeps};
+ use aionui_db::{
+@@ -249,6 +250,7 @@ pub async fn build_module_states(
+     // AionDX core-0049: the skill routes ask through the assistant service too
+     assistant.service.with_agent_callers(Arc::new(CronAgentCallers {
+         cron: cron.cron_service.clone(),
++        servers: Arc::new(aionui_db::SqliteMcpServerRepository::new(services.database.pool().clone())),
+     }));
+ 
+     // The agent catalog already hydrated at startup (see `lib.rs`).
+@@ -728,8 +730,20 @@ pub fn build_mcp_state(services: &AppServices) -> McpRouterState {
+     ));
+     let oauth_service = aionui_mcp::McpOAuthService::new(oauth_token_repo, http_client);
+ 
++    use aionui_mcp::server_call::Reach;
+     let chats = services.conversation_service.runtime_state();
++    let conversations = services.conversation_service.clone();
+     McpRouterState {
++        reach_of: Arc::new(move |user_id: String, conversation_id: String| {
++            let conversations = conversations.clone();
++            Box::pin(async move {
++                if conversations.agent_level(&user_id, &conversation_id).await == ModeLevel::NeverAsks {
++                    return Reach::Every;
++                }
++                let of_chat = conversations.servers_of_chat(&user_id, &conversation_id).await;
++                Reach::SwitchedOn { of_chat }
++            })
++        }),
+         call_service: aionui_mcp::McpServerCallService::new(config_service.clone(), oauth_service.clone())
+             .expect("an HTTP client can be made, as the one above"),
+         config_service,
+@@ -1168,6 +1182,7 @@ pub fn build_shell_state(services: &AppServices) -> ShellRouterState {
+ /// AionDX core-0049: tells the skill and assistant routes which agents ask the user, and which jobs run with an assistant.
+ struct CronAgentCallers {
+     cron: Arc<aionui_cron::service::CronService>,
++    servers: Arc<dyn aionui_db::IMcpServerRepository>,
+ }
+ 
+ #[async_trait::async_trait]
+@@ -1186,6 +1201,20 @@ impl aionui_extension::AgentCallers for CronAgentCallers {
+             .await
+             .map_err(|error| aionui_extension::ExtensionError::Internal(error.to_string()))
+     }
++
++    async fn servers_not_on(
++        &self,
++        user_id: &str,
++        ids: &[String],
++    ) -> Result<Vec<String>, aionui_extension::ExtensionError> {
++        let rows = self
++            .servers
++            .list_by_ids_any(user_id, ids)
++            .await
++            .map_err(|error| aionui_extension::ExtensionError::Internal(error.to_string()))?;
++        let not_on = rows.into_iter().filter(|row| !row.enabled || row.deleted_at.is_some());
++        Ok(not_on.map(|row| row.name).collect())
++    }
+ }
+ 
+ /// Helper to break the circular reference between CronScheduler and CronService.
+diff --git a/crates/aionui-app/src/services.rs b/crates/aionui-app/src/services.rs
+index e2be6c4825c9c2e8e56b31396d2b3d907f74d42f..c78182e17b80a004cddba9efa5cf43ec26a60f4c 100644
+--- a/crates/aionui-app/src/services.rs
++++ b/crates/aionui-app/src/services.rs
+@@ -143,6 +143,7 @@ impl AppServices {
+         self.worker_task_manager = wtm;
+         self.conversation_service = build_conversation_service(ConversationServiceDeps {
+             database: &self.database,
++            data_dir: self.data_dir.clone(),
+             work_dir: self.work_dir.clone(),
+             event_bus: self.event_bus.clone(),
+             skill_paths: self.skill_paths.clone(),
+@@ -458,6 +459,7 @@ impl AppServices {
+         let conversation_runtime_state = Arc::new(ConversationRuntimeStateService::default());
+         let conversation_service = build_conversation_service(ConversationServiceDeps {
+             database: &database,
++            data_dir: data_dir.clone(),
+             work_dir: work_dir.clone(),
+             event_bus: event_bus.clone(),
+             skill_paths: skill_paths.clone(),
+@@ -580,6 +582,7 @@ impl aionui_mobile::BridgeEvents for MobileBridgeEvents {
+ 
+ struct ConversationServiceDeps<'a> {
+     database: &'a Database,
++    data_dir: PathBuf,
+     work_dir: PathBuf,
+     event_bus: Arc<BroadcastEventBus>,
+     skill_paths: Arc<aionui_extension::SkillPaths>,
+@@ -612,6 +615,7 @@ fn build_conversation_service(deps: ConversationServiceDeps<'_>) -> Conversation
+         Arc::new(SqliteAgentMetadataRepository::new(deps.database.pool().clone())),
+         Arc::new(SqliteAcpSessionRepository::new(deps.database.pool().clone())),
+     )
++    .with_data_dir(deps.data_dir)
+     .with_runtime_state(deps.conversation_runtime_state)
+     .with_runtime_helper_context(deps.runtime_helper_bin, deps.runtime_base_url)
+     .with_runtime_token_service(deps.runtime_token_service);
+diff --git a/crates/aionui-app/tests/agent_provider_health_e2e.rs b/crates/aionui-app/tests/agent_provider_health_e2e.rs
+index 8da5ad5c2b896b70f2861d2ae7fe17abf7e8bebc..ed5495dc9b7c80f84fdd526ec2e9a2efd7b34c7f 100644
+--- a/crates/aionui-app/tests/agent_provider_health_e2e.rs
++++ b/crates/aionui-app/tests/agent_provider_health_e2e.rs
+@@ -73,3 +73,34 @@ async fn provider_health_check_validates_required_fields() {
+         "expected provider_id validation error, got {json}"
+     );
+ }
++
++/// core-0084: the check only asks for an answer, so the model is offered no tools.
++#[tokio::test]
++async fn provider_health_check_offers_no_tools() {
++    let (mut app, services) = build_app().await;
++    let (token, csrf) = setup_and_login(&mut app, &services, "admin", "StrongP@ss1").await;
++    let (seen, mut asked) = tokio::sync::mpsc::unbounded_channel();
++    let answer = move |body: axum::body::Bytes| {
++        let _ = seen.send(serde_json::from_slice::<serde_json::Value>(&body).unwrap_or_default());
++        async { StatusCode::BAD_REQUEST }
++    };
++    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
++    let base = format!("http://{}/v1", listener.local_addr().unwrap());
++    let server = axum::Router::new().fallback(answer);
++    tokio::spawn(async move { axum::serve(listener, server).await.unwrap() });
++
++    let provider = json!({ "platform": "openai", "name": "Made up", "base_url": base, "api_key": "sk-made-up",
++        "models": ["made-up"] });
++    let req = json_with_token("POST", "/api/providers", provider, &token, &csrf);
++    let resp = app.clone().oneshot(req).await.unwrap();
++    assert_eq!(resp.status(), StatusCode::CREATED);
++    let provider = body_json(resp).await["data"]["id"].clone();
++    let check = json!({ "provider_id": provider, "model": "made-up" });
++    let req = json_with_token("POST", "/api/agents/provider-health-check", check, &token, &csrf);
++    app.oneshot(req).await.unwrap();
++
++    let request = asked.try_recv().expect("the model was asked");
++    assert!(request.to_string().contains("Reply with exactly OK."), "{request}");
++    let tools = request.get("tools").and_then(|tools| tools.as_array());
++    assert!(tools.is_none_or(Vec::is_empty), "{request}");
++}
+diff --git a/crates/aionui-app/tests/agent_token_reach_e2e.rs b/crates/aionui-app/tests/agent_token_reach_e2e.rs
+index 5344b7714c595bc4f9f91cb0ba9e3e9ece7fb653..15e279a892991216efa1d1046952f2ec2f872cae 100644
+--- a/crates/aionui-app/tests/agent_token_reach_e2e.rs
++++ b/crates/aionui-app/tests/agent_token_reach_e2e.rs
+@@ -204,7 +204,6 @@ async fn setup() -> Fixture {
+     let texts = sent.clone();
+     let hold: Arc<tokio::sync::Mutex<()>> = Arc::default();
+     let turns = hold.clone();
+-    let workspace = dir.path().to_string_lossy().into_owned();
+     let factory: Arc<
+         dyn Fn(
+                 aionui_ai_agent::types::BuildTaskOptions,
+@@ -216,8 +215,9 @@ async fn setup() -> Fixture {
+         let seen = seen.clone();
+         let sent = texts.clone();
+         let hold = turns.clone();
+-        let workspace = workspace.clone();
+         Box::pin(async move {
++            // as a real agent: the chat keeps the folder it was given
++            let workspace = opts.context.workspace.path.clone();
+             let mode = match &opts.context.kind {
+                 AgentSessionKind::Acp(acp) => acp.config.session_mode.clone(),
+                 AgentSessionKind::Aionrs(aionrs) => aionrs.config.session_mode.clone(),
+@@ -242,8 +242,9 @@ async fn setup() -> Fixture {
+     let config = aionui_app::AppConfig {
+         identity_mode: aionui_app::IdentityMode::AionPro,
+         bootstrap_secret: Some("bootstrap-secret".to_string()),
+-        data_dir: dir.path().join("data"),
+-        work_dir: dir.path().join("work"),
++        // as the app starts it
++        data_dir: dir.path().join("App").join("aionui"),
++        work_dir: dir.path().join("App").join("aionui"),
+         ..Default::default()
+     };
+     let services = aionui_app::AppServices::from_config(db, &config)
+@@ -1070,7 +1071,7 @@ async fn an_asking_agent_picks_no_server_that_is_a_program() {
+         let server = json!({ "name": name, "transport": transport });
+         let (status, body) = fx.user("POST", "/api/mcp/servers", server).await;
+         assert!(status.is_success(), "{body}");
+-        ids.push(body["data"]["id"].as_str().unwrap().to_owned());
++        ids.push(fx.toggle(name, true).await);
+     }
+     let [program, address] = &ids[..] else {
+         panic!("two servers")
+@@ -2094,6 +2095,550 @@ impl Fixture {
+         let server = json!({ "name": "telling", "transport": transport });
+         let (status, body) = self.user("POST", "/api/mcp/servers", server).await;
+         assert_eq!(status, StatusCode::CREATED, "{body}");
++        self.toggle("telling", true).await;
++    }
++
++    /// The user's press.
++    async fn toggle(&self, name: &str, on: bool) -> String {
++        let (_, list) = self.user("GET", "/api/mcp/servers", Value::Null).await;
++        let all = list["data"].as_array().unwrap();
++        let id = all.iter().find(|server| server["name"] == name).unwrap()["id"].as_str().unwrap();
++        let toggle = format!("/api/mcp/servers/{id}/toggle");
++        let (status, body) = self.user("POST", &toggle, Value::Null).await;
++        assert_eq!((status, &body["data"]["enabled"]), (StatusCode::OK, &json!(on)), "{body}");
++        id.to_owned()
++    }
++}
++
++/// core-0084: a chat that asks gets through only to servers that are switched on and that it has. What counts is the mode it is in at
++/// the call, not the one it began in.
++#[tokio::test]
++async fn an_asking_chat_reaches_only_its_switched_on_servers() {
++    let mut fx = setup().await;
++    let (url, _left) = telling_server().await;
++    let call = json!({ "server": "telling" });
++    fx.call_from_a_chat_in(BYPASS).await;
++    let before = fx.conversation_id.clone();
++    fx.save_telling_server(&url).await;
++    let reach = async |fx: &Fixture| {
++        let (status, body) = fx.agent("POST", "/api/mcp/call", call.clone()).await;
++        if status == StatusCode::OK {
++            return None;
++        }
++        assert_eq!(
++            (status, &body["code"]),
++            (StatusCode::FORBIDDEN, &json!("MCP_SERVER_NOT_FOR_THIS_CHAT")),
++            "{body}"
++        );
++        Some(body["error"].as_str().unwrap().to_owned())
++    };
++    for own in ["default", "acceptEdits", "plan", "auto", "dontAsk"] {
++        fx.call_from_a_chat_in(own).await;
++        assert_eq!(reach(&fx).await, None, "{own}: it has it, and it is switched on");
++        fx.toggle("telling", false).await;
++        let off = reach(&fx).await.expect(own);
++        assert!(off.contains("Settings > Tools") && off.contains("telling"), "{off}");
++        let (status, _) = fx.user("POST", "/api/mcp/call", call.clone()).await;
++        assert_eq!(status, StatusCode::OK, "the user isn't limited");
++
++        // the user lets it work without asking, and then has it ask again
++        let agent = fx.services.worker_task_manager.get_task(&fx.conversation_id).unwrap();
++        let path = format!("/api/conversations/{}/config-options/mode", fx.conversation_id);
++        let (status, body) = fx.user("PUT", &path, json!({ "value": BYPASS })).await;
++        assert_eq!(status, StatusCode::OK, "{body}");
++        assert_eq!(agent.known_mode().await.as_deref(), Some(BYPASS));
++        assert_eq!(reach(&fx).await, None, "{own}: as before for one that never asks");
++        let (status, body) = fx.user("PUT", &path, json!({ "value": own })).await;
++        assert_eq!(status, StatusCode::OK, "{body}");
++        assert!(reach(&fx).await.is_some(), "{own}: it asks again");
++
++        // switched on, but not this chat's: the same answer
++        fx.call_from_a_chat_in(own).await;
++        fx.toggle("telling", true).await;
++        assert_eq!(reach(&fx).await, Some(off), "{own}");
++    }
++    // a chat from before its servers were written down has all that are switched on
++    sqlx::query("UPDATE conversations SET extra = json_remove(extra, '$.mcp_server_ids') WHERE id = ?")
++        .bind(&fx.conversation_id)
++        .execute(fx.services.database.pool())
++        .await
++        .unwrap();
++    assert_eq!(reach(&fx).await, None);
++    fx.toggle("telling", false).await;
++    assert!(reach(&fx).await.is_some());
++    fx.call_from(&before);
++    assert_eq!(reach(&fx).await, None, "never asks, doesn't have it, switched off");
++}
++
++/// core-0084: in a chat that asks only the user switches a server on, whatever kind it is. Switching off stays open.
++#[tokio::test]
++async fn an_asking_agent_switches_no_server_on() {
++    let mut fx = setup().await;
++    let address = json!({ "type": "http", "url": "http://127.0.0.1:9/mcp" });
++    let program = json!({ "type": "stdio", "command": "made-up" });
++    for (name, transport) in [("an-address", &address), ("a-program", &program)] {
++        let server = json!({ "name": name, "transport": transport });
++        let (status, body) = fx.user("POST", "/api/mcp/servers", server).await;
++        assert_eq!(status, StatusCode::CREATED, "{body}");
++    }
++    let import = |name: &str| json!({ "servers": [{ "name": "first", "transport": address }, { "name": name, "transport": address, "enabled": true }] });
++    let state = async |fx: &Fixture, name: &str| {
++        let (_, list) = fx.user("GET", "/api/mcp/servers", Value::Null).await;
++        let all = list["data"].as_array().unwrap().clone();
++        all.iter().find(|server| server["name"] == name).map(|server| server["enabled"] == true)
++    };
++    for own in ["default", "acceptEdits", "plan", "auto", "dontAsk"] {
++        fx.call_from_a_chat_in(own).await;
++        for name in ["an-address", "a-program"] {
++            let id = fx.toggle(name, true).await;
++            let toggle = format!("/api/mcp/servers/{id}/toggle");
++            let (status, body) = fx.agent("POST", &toggle, Value::Null).await;
++            assert_eq!((status, &body["data"]["enabled"]), (StatusCode::OK, &json!(false)), "{own}: {body}");
++            let (status, body) = fx.agent("POST", &toggle, Value::Null).await;
++            assert_eq!(
++                (status, &body["code"]),
++                (StatusCode::FORBIDDEN, &json!("HUMAN_ONLY_ROUTE")),
++                "{own}: {body}"
++            );
++            let told = body["error"].as_str().unwrap();
++            assert!(told.contains(name) && told.contains("Settings > Tools"), "{told}");
++            assert_eq!(state(&fx, name).await, Some(false));
++        }
++        for name in ["an-address", "new"] {
++            let (status, body) = fx.agent("POST", "/api/mcp/servers/import", import(name)).await;
++            assert_eq!(status, StatusCode::FORBIDDEN, "{own} {name}: {body}");
++        }
++        assert_eq!(
++            (state(&fx, "first").await, state(&fx, "new").await, state(&fx, "an-address").await),
++            (None, None, Some(false)),
++            "{own}: nothing of it was saved"
++        );
++    }
++    fx.call_from_a_chat_in(BYPASS).await;
++    let id = fx.toggle("an-address", true).await;
++    fx.toggle("an-address", false).await;
++    let (status, body) = fx.agent("POST", &format!("/api/mcp/servers/{id}/toggle"), Value::Null).await;
++    assert_eq!((status, &body["data"]["enabled"]), (StatusCode::OK, &json!(true)), "{body}");
++}
++
++/// core-0084: an assistant or a chat uses a server it names even if it's switched off. So an agent that asks changes none that is on or
++/// named, by whatever way. Everything else stays open to it, and to one that never asks all of it.
++#[tokio::test]
++async fn an_asking_agent_changes_no_server_that_is_used() {
++    let before = json!({ "type": "http", "url": "http://127.0.0.1:9/before" });
++    let after = json!({ "type": "http", "url": "http://127.0.0.1:9/after" });
++    for own in ["default", "acceptEdits", "plan", "auto", "dontAsk", BYPASS] {
++        let mut fx = setup().await;
++        fx.user_assistant("names-it", json!({ "mode": "auto" })).await;
++        fx.call_from_a_chat_in(own).await;
++        let asks = own != BYPASS;
++        for used in ["on", "assistant", "chat", "no"] {
++            for way in ["text", "address", "add", "import", "again"] {
++                let name = format!("{used}-{way}");
++                let what = format!("{own} {name}");
++                let server = json!({ "name": name, "description": "before", "transport": before });
++                let (status, body) = fx.user("POST", "/api/mcp/servers", server).await;
++                assert_eq!(status, StatusCode::CREATED, "{what}: {body}");
++                let id = body["data"]["id"].as_str().unwrap().to_owned();
++                match used {
++                    "on" => {
++                        fx.toggle(&name, true).await;
++                    }
++                    "assistant" => {
++                        let mcps = json!({ "defaults": { "mcps": { "mode": "fixed", "value": [id] } } });
++                        let (status, body) = fx.user("PUT", "/api/assistants/names-it", mcps).await;
++                        assert_eq!(status, StatusCode::OK, "{what}: {body}");
++                    }
++                    "chat" => {
++                        let mut chat = claude_chat("default");
++                        chat["extra"]["selected_mcp_server_ids"] = json!([id]);
++                        let (status, body) = fx.user("POST", "/api/conversations", chat).await;
++                        assert_eq!(status, StatusCode::CREATED, "{what}: {body}");
++                    }
++                    _ => {}
++                }
++                let one = format!("/api/mcp/servers/{id}");
++                let changed = json!({ "name": name, "description": "after", "transport": after });
++                let (status, answer) = match way {
++                    "text" => fx.agent("PUT", &one, json!({ "description": "after" })).await,
++                    "address" => fx.agent("PUT", &one, json!({ "transport": after })).await,
++                    "add" => fx.agent("POST", "/api/mcp/servers", changed).await,
++                    "import" => {
++                        let new = json!({ "name": format!("first-{name}"), "transport": after });
++                        let servers = json!({ "servers": [new, changed] });
++                        fx.agent("POST", "/api/mcp/servers/import", servers).await
++                    }
++                    _ => {
++                        let (status, body) = fx.agent("DELETE", &one, Value::Null).await;
++                        assert_eq!(status, StatusCode::OK, "{what}: {body}");
++                        fx.agent("POST", "/api/mcp/servers", changed).await
++                    }
++                };
++                // deleted, a server isn't on any more. It comes back switched off
++                let refused = asks && used != "no" && (used, way) != ("on", "again");
++                let (_, list) = fx.user("GET", "/api/mcp/servers", Value::Null).await;
++                let find = |name: &str| list["data"].as_array().unwrap().iter().find(|server| server["name"] == name);
++                if refused {
++                    assert_eq!(
++                        (status, &answer["code"]),
++                        (StatusCode::FORBIDDEN, &json!("HUMAN_ONLY_ROUTE")),
++                        "{what}: {answer}"
++                    );
++                    let told = answer["error"].as_str().unwrap();
++                    assert!(told.contains(&name) && told.contains("Settings > Tools"), "{told}");
++                    assert!(find(&format!("first-{name}")).is_none(), "{what}: nothing of the import was saved");
++                    if let Some(server) = find(&name) {
++                        assert_eq!((&server["description"], &server["transport"]["url"]), (&json!("before"), &before["url"]), "{what}");
++                        assert_eq!(server["enabled"], used == "on", "{what}");
++                    } else {
++                        assert_eq!(way, "again", "{what}");
++                    }
++                } else {
++                    assert!(status.is_success(), "{what}: {answer}");
++                    let server = find(&name).expect(&what);
++                    assert_eq!(server["id"], json!(id), "{what}: it keeps its id, also after it was deleted");
++                    if way == "again" {
++                        assert_eq!(server["enabled"], false, "{what}");
++                    }
++                }
++                // the user changes each of them
++                let user = json!({ "name": name, "description": "the user's", "transport": after });
++                let (status, body) = fx.user("POST", "/api/mcp/servers", user).await;
++                assert_eq!(status, StatusCode::CREATED, "{what}: {body}");
++            }
++        }
++    }
++}
++
++/// core-0084: an agent that asks gives no switched-off server to an assistant or a chat. What the user gave them stays.
++#[tokio::test]
++async fn an_asking_agent_hands_out_no_server_that_is_off() {
++    let mut fx = setup().await;
++    let address = json!({ "type": "http", "url": "http://127.0.0.1:9/mcp" });
++    let mut ids = Vec::new();
++    for name in ["is-on", "is-off", "is-off-too"] {
++        let server = json!({ "name": name, "transport": address });
++        let (status, body) = fx.user("POST", "/api/mcp/servers", server).await;
++        assert_eq!(status, StatusCode::CREATED, "{body}");
++        ids.push(body["data"]["id"].as_str().unwrap().to_owned());
++    }
++    let (on, off, too) = (&ids[0], &ids[1], &ids[2]);
++    fx.toggle("is-on", true).await;
++    let gets = |all: &[&String]| json!({ "mcps": { "mode": "fixed", "value": all } });
++    for own in ["default", "auto", BYPASS] {
++        let (has, new) = (format!("has-{own}"), format!("new-{own}"));
++        fx.user_assistant(&has, json!({ "mode": "auto" })).await;
++        let path = format!("/api/assistants/{has}");
++        let (status, body) = fx.user("PUT", &path, json!({ "defaults": gets(&[off]) })).await;
++        assert_eq!(status, StatusCode::OK, "{body}");
++        let mut chat = claude_chat(own);
++        chat["extra"]["selected_mcp_server_ids"] = json!([off]);
++        let (status, body) = fx.user("POST", "/api/conversations", chat).await;
++        assert_eq!(status, StatusCode::CREATED, "the user: {body}");
++        fx.call_from(body["data"]["id"].as_str().unwrap());
++        fx.started_mode(&fx.conversation_id).await;
++        let mcp = format!("/api/conversations/{}/mcp", fx.conversation_id);
++        for (picks, refused) in [(vec![on, too], own != BYPASS), (vec![on], false)] {
++            let assistant = |id: &str| json!({ "id": id, "name": "New", "agent_id": AGENT_ID, "defaults": gets(&picks) });
++            let mut with_has = picks.clone();
++            with_has.push(off);
++            let mut chat = claude_chat("default");
++            chat["extra"]["selected_mcp_server_ids"] = json!(picks);
++            let answers = [
++                fx.agent("PUT", &path, json!({ "defaults": gets(&with_has) })).await,
++                fx.agent("POST", "/api/assistants", assistant(&format!("{new}-{}", picks.len()))).await,
++                fx.agent(
++                    "POST",
++                    "/api/assistants/import",
++                    json!({ "assistants": [assistant(&format!("{new}-imported-{}", picks.len()))] }),
++                )
++                .await,
++                fx.agent_behind_the_list("POST", "/api/conversations", chat).await,
++                fx.agent_behind_the_list("PUT", &mcp, json!({ "server_ids": with_has })).await,
++            ];
++            for (at, (status, answer)) in answers.into_iter().enumerate() {
++                if refused {
++                    assert_eq!(status, StatusCode::FORBIDDEN, "{own} {at}: {answer}");
++                    let told = answer["error"].as_str().unwrap();
++                    assert!(told.contains("is-off-too") && told.contains("Settings > Tools"), "{at}: {told}");
++                } else {
++                    assert!(status.is_success(), "{own} {at} {picks:?}: {answer}");
++                }
++            }
++        }
++    }
++}
++
++fn link(target: &Path, name: &Path) {
++    #[cfg(unix)]
++    std::os::unix::fs::symlink(target, name).unwrap();
++    // a junction: a symbolic link takes a privilege that not everybody has
++    #[cfg(windows)]
++    assert!(
++        std::process::Command::new("cmd")
++            .args(["/c", "mklink", "/J"])
++            .args([name, target].map(|path| path.to_string_lossy().replace('/', "\\")))
++            .stdout(std::process::Stdio::null())
++            .status()
++            .unwrap()
++            .success()
++    );
++}
++
++/// A link itself, not what it leads to.
++fn unlink(name: &Path) {
++    if cfg!(windows) {
++        std::fs::remove_dir(name).unwrap();
++    } else {
++        std::fs::remove_file(name).unwrap();
++    }
++}
++
++const OWN_DATA: &str = "AionDX keeps its own data";
++
++impl Fixture {
++    fn folder(&self, path: &str) -> String {
++        self.dir.path().join(path).to_string_lossy().into_owned()
++    }
++
++    async fn own_folder(&self, chat: &str) -> String {
++        let (status, body) = self.user("GET", &format!("/api/conversations/{chat}"), Value::Null).await;
++        assert_eq!(status, StatusCode::OK, "{body}");
++        body["data"]["extra"]["workspace"].as_str().unwrap().to_owned()
++    }
++
++    fn job_in(&self, folder: &str) -> Value {
++        let mut job = self.job();
++        job["execution_mode"] = json!("new_conversation");
++        job["agent_config"]["workspace"] = json!(folder);
++        job
++    }
++
++    async fn stored_job(&self, id: &str) -> (String, Value) {
++        let row = sqlx::query("SELECT created_by, agent_config FROM cron_jobs WHERE id = ?")
++            .bind(id)
++            .fetch_one(self.services.database.pool())
++            .await
++            .unwrap();
++        let config: String = row.get("agent_config");
++        (row.get("created_by"), serde_json::from_str(&config).unwrap())
++    }
++}
++
++/// core-0084: an agent makes no chat in AionDX's own data folder, by any of the routes. The folders the core made for chats are open to
++/// it, and the user chooses freely.
++#[tokio::test]
++async fn an_agent_makes_no_chat_in_aiondxs_own_folder() {
++    let mut fx = setup().await;
++    let other = fx.own_folder(&fx.conversation_id).await;
++    assert!(other.contains("conversations"), "{other}");
++    std::fs::create_dir_all(fx.folder("project")).unwrap();
++    std::fs::create_dir_all(fx.folder("App/config")).unwrap();
++    link(&fx.dir.path().join("App"), &fx.dir.path().join("project/link"));
++    for own in ["default", BYPASS] {
++        fx.call_from_a_chat_in(own).await;
++        let its_own = fx.own_folder(&fx.conversation_id).await;
++        for (folder, refused) in [
++            (fx.folder("App"), true),
++            (fx.folder("App/aionui"), true),
++            (fx.folder("App/config"), true),
++            (fx.folder("App/aionui/conversations"), true),
++            (fx.folder("project/link/config"), true),
++            (fx.folder(""), true),
++            (fx.folder("project"), false),
++            (other.clone(), false),
++            (its_own.clone(), false),
++        ] {
++            let mut chat = claude_chat("default");
++            chat["extra"]["workspace"] = json!(folder);
++            let answers = [
++                fx.agent_behind_the_list("POST", "/api/conversations", chat.clone()).await,
++                fx.agent_behind_the_list(
++                    "POST",
++                    "/api/conversations/clone",
++                    json!({ "conversation": chat.clone() }),
++                )
++                .await,
++                fx.agent(
++                    "POST",
++                    "/api/runtime/conversations/create",
++                    json!({ "name": "New", "workspace": folder }),
++                )
++                .await,
++            ];
++            for (at, (status, body)) in answers.into_iter().enumerate() {
++                let made = if at == 2 { StatusCode::OK } else { StatusCode::CREATED };
++                let wanted = if refused { StatusCode::FORBIDDEN } else { made };
++                assert_eq!(status, wanted, "{own} {at} {folder}: {body}");
++                assert_eq!(body.to_string().contains(OWN_DATA), refused, "{body}");
++            }
++            let (status, body) = fx.user("POST", "/api/conversations", chat).await;
++            assert_eq!(status, StatusCode::CREATED, "the user: {folder}: {body}");
++        }
++        // without a folder it gets the caller's
++        let (status, body) = fx
++            .agent("POST", "/api/runtime/conversations/create", json!({ "name": "New" }))
++            .await;
++        assert_eq!(status, StatusCode::OK, "{body}");
++        assert_eq!(body["data"]["workspace"], json!(its_own), "{body}");
++    }
++}
++
++/// core-0084: what the path of an agent's choice leads to can change afterwards, so a chat's start looks again. The user's choice is
++/// taken as it is.
++#[tokio::test]
++async fn a_chat_starts_only_where_its_agent_could_still_put_it() {
++    let mut fx = setup().await;
++    let project = fx.dir.path().join("project");
++    let new = json!({ "name": "New", "workspace": project.to_string_lossy() });
++    for own in ["default", BYPASS] {
++        std::fs::create_dir_all(&project).unwrap();
++        fx.call_from_a_chat_in(own).await;
++        let mut chats = Vec::new();
++        for _ in 0..2 {
++            let (status, body) = fx.agent("POST", "/api/runtime/conversations/create", new.clone()).await;
++            assert_eq!(status, StatusCode::OK, "{own}: {body}");
++            let rows = sqlx::query("SELECT id FROM conversations WHERE json_extract(extra, '$.aiondx_folder_by_agent') = 1 ORDER BY created_at DESC, rowid DESC LIMIT 1");
++            let row = rows.fetch_one(fx.services.database.pool()).await.unwrap();
++            chats.push(row.get::<String, _>("id"));
++        }
++        assert_ne!(chats[0], chats[1]);
++        let mut chat = claude_chat("default");
++        chat["extra"]["workspace"] = new["workspace"].clone();
++        let (status, body) = fx.user("POST", "/api/conversations", chat).await;
++        assert_eq!(status, StatusCode::CREATED, "{body}");
++        let users = body["data"]["id"].as_str().unwrap().to_owned();
++        let start = async |chat: &str| {
++            fx.user("POST", &format!("/api/conversations/{chat}/runtime/ensure"), Value::Null).await
++        };
++        let (status, body) = start(&chats[0]).await;
++        assert_eq!(status, StatusCode::OK, "{own}, as it was made: {body}");
++
++        std::fs::remove_dir_all(&project).unwrap();
++        link(&fx.dir.path().join("App/aionui"), &project);
++        let (status, body) = start(&chats[1]).await;
++        assert_eq!(status, StatusCode::FORBIDDEN, "{own}: {body}");
++        assert!(body["error"].as_str().unwrap().contains(OWN_DATA), "{body}");
++        let (status, body) = start(&users).await;
++        assert_eq!(status, StatusCode::OK, "the user's own: {body}");
++        // the user names the folder for it
++        let path = format!("/api/conversations/{}", chats[1]);
++        let folder = json!({ "extra": { "workspace": new["workspace"] } });
++        let (status, body) = fx.user("PATCH", &path, folder).await;
++        assert_eq!(status, StatusCode::OK, "{body}");
++        let (status, body) = start(&chats[1]).await;
++        assert_eq!(status, StatusCode::OK, "{own}, the user's choice now: {body}");
++        unlink(&project);
++    }
++}
++
++/// The user put this chat above the data folder. Its agent's new chats and jobs go on there, which widens nothing.
++#[tokio::test]
++async fn a_chats_own_folder_stays_open_to_its_agent() {
++    let mut fx = setup().await;
++    fx.make_assistant().await;
++    for own in ["default", BYPASS] {
++        let above = fx.folder("");
++        let mut chat = claude_chat(own);
++        chat["extra"]["workspace"] = json!(above);
++        let (status, body) = fx.user("POST", "/api/conversations", chat).await;
++        assert_eq!(status, StatusCode::CREATED, "{body}");
++        fx.call_from(body["data"]["id"].as_str().unwrap());
++        fx.started_mode(&fx.conversation_id).await;
++        let by_a_link = fx.dir.path().join("a-link");
++        link(fx.dir.path(), &by_a_link);
++        let linked = json!({ "name": "New", "workspace": by_a_link.to_string_lossy() });
++        let (status, body) = fx.agent("POST", "/api/runtime/conversations/create", linked).await;
++        assert_eq!(status, StatusCode::FORBIDDEN, "{own}: another path to it isn't the user's choice: {body}");
++        unlink(&by_a_link);
++        for new in [json!({ "name": "New" }), json!({ "name": "New", "workspace": above })] {
++            let (status, body) = fx.agent("POST", "/api/runtime/conversations/create", new).await;
++            assert_eq!(status, StatusCode::OK, "{own}: {body}");
++        }
++        let (status, body) = fx.agent("POST", "/api/cron/jobs", fx.job_in(&above)).await;
++        assert_eq!(status, StatusCode::CREATED, "{own}: {body}");
++        let id = body["data"]["id"].as_str().unwrap();
++        let (status, body) = fx.user("POST", &format!("/api/cron/jobs/{id}/run"), Value::Null).await;
++        assert_eq!(status, StatusCode::OK, "{own}: {body}");
++        // the core says who made it, not the request
++        let mut job = fx.job_in(&above);
++        job["created_by"] = json!("user");
++        let (status, body) = fx.agent("POST", "/api/cron/jobs", job).await;
++        assert_eq!(status, StatusCode::CREATED, "{own}: {body}");
++        assert_eq!(fx.stored_job(body["data"]["id"].as_str().unwrap()).await.0, "agent");
++    }
++}
++
++/// core-0084: the same for scheduled jobs, when one is made, changed and run.
++#[tokio::test]
++async fn an_agents_job_runs_outside_aiondxs_own_folder() {
++    for own in ["default", BYPASS] {
++        let mut fx = setup().await;
++        fx.call_from_a_chat_in(own).await;
++        fx.make_assistant().await;
++        let its_own = fx.own_folder(&fx.conversation_id).await;
++        let project = fx.dir.path().join("project");
++        std::fs::create_dir_all(&project).unwrap();
++        let (app, core, above) = (fx.folder("App"), fx.folder("App/aionui"), fx.folder(""));
++        for folder in [&app, &core, &above] {
++            let (status, body) = fx.agent("POST", "/api/cron/jobs", fx.job_in(folder)).await;
++            assert_eq!(status, StatusCode::FORBIDDEN, "{own} {folder}: {body}");
++            assert!(body["error"].as_str().unwrap().contains(OWN_DATA), "{body}");
++        }
++        let (status, body) = fx.agent("POST", "/api/cron/jobs", fx.job_in(&its_own)).await;
++        assert_eq!(status, StatusCode::CREATED, "{own}: {body}");
++        let (status, body) = fx
++            .agent("POST", "/api/cron/jobs", fx.job_in(&project.to_string_lossy()))
++            .await;
++        assert_eq!(status, StatusCode::CREATED, "{own}: {body}");
++        let id = body["data"]["id"].as_str().unwrap().to_owned();
++        let path = format!("/api/cron/jobs/{id}");
++        let run = format!("{path}/run");
++        let config = |folder: &str| json!({ "agent_config": fx.job_in(folder)["agent_config"] });
++        assert_eq!(fx.stored_job(&id).await.1["workspace_by_agent"], true);
++        for folder in [&app, &core, &above] {
++            let (status, body) = fx.agent("PUT", &path, config(folder)).await;
++            assert_eq!(status, StatusCode::FORBIDDEN, "{own} {folder}: {body}");
++        }
++        let refused = async |why: &str| {
++            let (status, body) = fx.user("POST", &run, Value::Null).await;
++            assert_eq!(status, StatusCode::FORBIDDEN, "{own}, {why}: {body}");
++            assert!(body["error"].as_str().unwrap().contains(OWN_DATA), "{body}");
++        };
++        let runs = async |why: &str| {
++            let (status, body) = fx.user("POST", &run, Value::Null).await;
++            assert_eq!(status, StatusCode::OK, "{own}, {why}: {body}");
++        };
++        runs("as it was saved").await;
++
++        // the folder becomes a link afterwards
++        std::fs::remove_dir_all(&project).unwrap();
++        for target in ["App/aionui", ""] {
++            link(&fx.dir.path().join(target), &project);
++            refused(target).await;
++            // sent again as it is, it stays the agent's
++            let same = config(&project.to_string_lossy());
++            let (status, body) = fx.agent("PUT", &path, same).await;
++            assert_eq!(status, StatusCode::OK, "{own}: {body}");
++            refused(target).await;
++            unlink(&project);
++        }
++
++        // a job from before: the user may have chosen a folder above, nobody the data folder
++        let as_before = "UPDATE cron_jobs SET agent_config = json_remove(agent_config, '$.workspace_by_agent') WHERE id = ?";
++        sqlx::query(as_before).bind(&id).execute(fx.services.database.pool()).await.unwrap();
++        link(&fx.dir.path().join("App/aionui"), &project);
++        refused("from before, inside").await;
++        // the user saves it: their choice
++        let (status, body) = fx.user("PUT", &path, config(&project.to_string_lossy())).await;
++        assert_eq!(status, StatusCode::OK, "{own}: {body}");
++        assert_eq!(fx.stored_job(&id).await.1["workspace_by_agent"], false);
++        runs("the user's choice").await;
++        unlink(&project);
++        sqlx::query(as_before).bind(&id).execute(fx.services.database.pool()).await.unwrap();
++        link(fx.dir.path(), &project);
++        runs("from before, above").await;
++        unlink(&project);
+     }
+ }
+ 
+@@ -2182,7 +2727,8 @@ async fn an_agent_sends_a_server_back_only_as_a_whole() {
+     let mut fx = setup().await;
+     let (url, _left) = telling_server().await;
+     fx.save_telling_server(&url).await;
+-    fx.call_from_a_chat_in("default").await;
++    // one that asks doesn't change a server that is on (`an_asking_agent_changes_no_server_that_is_used`)
++    fx.call_from_a_chat_in(BYPASS).await;
+     let (_, list) = fx.agent("GET", "/api/mcp/servers", Value::Null).await;
+     let shown = list["data"][0].clone();
+     assert_eq!(shown["transport"]["headers"]["X-Made-Up"], HIDDEN, "{shown}");
+@@ -2356,7 +2902,7 @@ async fn an_asking_agent_starts_the_users_program_but_saves_none() {
+     let server = json!({ "name": "users", "transport": program });
+     let (status, body) = fx.user("POST", "/api/mcp/servers", server).await;
+     assert_eq!(status, StatusCode::CREATED, "{body}");
+-    let id = body["data"]["id"].as_str().unwrap().to_owned();
++    let id = fx.toggle("users", true).await;
+     let change = format!("/api/mcp/servers/{id}");
+     for own in ["default", "acceptEdits", BYPASS] {
+         fx.call_from_a_chat_in(own).await;
+@@ -2378,7 +2924,11 @@ async fn an_asking_agent_starts_the_users_program_but_saves_none() {
+                 ("PUT", change.as_str(), json!({ "transport": transport })),
+             ] {
+                 let (status, answer) = fx.agent(method, path, body).await;
+-                if refused {
++                if own != BYPASS && transport == &address && method == "PUT" {
++                    // core-0084: it's switched on
++                    assert_eq!(status, StatusCode::FORBIDDEN, "{own}: {answer}");
++                    assert!(answer["error"].as_str().unwrap().contains("while it is switched on"), "{answer}");
++                } else if refused {
+                     let code = &answer["code"];
+                     assert_eq!(
+                         (status, code),
+@@ -2588,8 +3138,7 @@ impl Fixture {
+ async fn the_user_is_told_of_each_server_an_agent_changes() {
+     let mut fx = setup().await;
+     fx.save_telling_server("http://127.0.0.1:9/mcp").await;
+-    let (_, list) = fx.user("GET", "/api/mcp/servers", Value::Null).await;
+-    let id = list["data"][0]["id"].as_str().unwrap().to_owned();
++    let id = fx.toggle("telling", false).await;
+     let (one, toggle) = (format!("/api/mcp/servers/{id}"), format!("/api/mcp/servers/{id}/toggle"));
+     for on in [true, false] {
+         let (status, body) = fx.user("POST", &toggle, Value::Null).await;
+@@ -2603,35 +3152,42 @@ async fn the_user_is_told_of_each_server_an_agent_changes() {
+         let before = fx.told_of_servers().await.len();
+         let address = json!({ "type": "http", "url": "http://127.0.0.1:9/x", "headers": { "X-Made-Up": SERVER_KEY } });
+         let (new, imported) = (format!("new-{own}"), format!("imported-{own}"));
++        let asks = own != BYPASS;
+         for (method, path, body) in [
+             ("POST", "/api/mcp/servers", json!({ "name": new, "transport": address })),
+             (
+                 "POST",
+                 "/api/mcp/servers/import",
+-                json!({ "servers": [{ "name": imported, "transport": address, "enabled": true }] }),
++                json!({ "servers": [{ "name": imported, "transport": address, "enabled": !asks }] }),
+             ),
+             ("PUT", one.as_str(), json!({ "transport": address })),
+-            ("POST", toggle.as_str(), Value::Null),
+-            ("POST", toggle.as_str(), Value::Null),
+         ] {
+             let (status, answer) = fx.agent(method, path, body).await;
+             assert!(status.is_success(), "{own} {method} {path}: {answer}");
+         }
++        // core-0084: one that asks only switches off, and what is refused isn't announced
++        let (status, answer) = fx.agent("POST", &toggle, Value::Null).await;
++        assert_eq!(status == StatusCode::FORBIDDEN, asks, "{answer}");
++        if asks {
++            fx.toggle("telling", true).await;
++        }
++        let (status, answer) = fx.agent("POST", &toggle, Value::Null).await;
++        assert_eq!((status, &answer["data"]["enabled"]), (StatusCode::OK, &json!(false)), "{answer}");
+         let told = fx.told_of_servers().await.split_off(before);
+         let entry = |action: &str, name: &str, note: &str| {
+             ["Caller", fx.conversation_id.as_str(), action, name, note].map(str::to_owned)
+         };
+-        assert_eq!(
+-            told,
+-            [
+-                entry("add", &new, ""),
+-                entry("add", &imported, "It is switched on."),
+-                entry("update", "telling", ""),
+-                entry("enable", "telling", ""),
+-                entry("disable", "telling", ""),
+-            ],
+-            "{own}"
+-        );
++        let mut wanted = vec![
++            entry("add", &new, ""),
++            entry("add", &imported, if asks { "" } else { "It is switched on." }),
++            entry("update", "telling", ""),
++            entry("enable", "telling", ""),
++            entry("disable", "telling", ""),
++        ];
++        if asks {
++            wanted.remove(3);
++        }
++        assert_eq!(told, wanted, "{own}");
+     }
+     let (status, body) = fx.agent("DELETE", &one, Value::Null).await;
+     assert_eq!(status, StatusCode::OK, "{body}");
+diff --git a/crates/aionui-assistant/src/agent_limits.rs b/crates/aionui-assistant/src/agent_limits.rs
+index 883eac80115f2c3d7023a04ac89acdf1f3db50bc..7c0a6a2c6a3a23453e546784f7cb8bd2373df59a 100644
+--- a/crates/aionui-assistant/src/agent_limits.rs
++++ b/crates/aionui-assistant/src/agent_limits.rs
+@@ -85,6 +85,51 @@ impl AssistantService {
+         })
+     }
+ 
++    /// AionDX core-0084: an agent that asks gives an assistant no MCP server that is switched off, because the assistant's chats use it all
++    /// the same. What the assistant has already stays.
++    pub(crate) async fn check_servers_by_an_agent(
++        &self,
++        user_id: &str,
++        chat: &str,
++        id: Option<&str>,
++        defaults: Option<&AssistantDefaultsRequest>,
++    ) -> Result<(), AssistantError> {
++        let Some(servers) = defaults.and_then(|defaults| defaults.mcps.as_ref()) else {
++            return Ok(());
++        };
++        let mut had = Vec::new();
++        if let Some(id) = id
++            && let Some(definition) = self.definition_repo.get_by_assistant_id_for_user(user_id, id).await?
++        {
++            let remembered = self.preference_repo.get_for_user(user_id, &definition.id).await?;
++            let lists = [Some(definition.default_mcp_ids), remembered.map(|row| row.last_mcp_ids)];
++            for list in lists.into_iter().flatten() {
++                had.extend(serde_json::from_str::<Vec<String>>(&list).unwrap_or_default());
++            }
++        }
++        let new: Vec<String> = servers.value.iter().filter(|id| !had.contains(id)).cloned().collect();
++        if new.is_empty() || !self.caller_asks(user_id, chat).await {
++            return Ok(());
++        }
++        let Some(callers) = self.agent_callers() else {
++            return Err(from_extension(assistant_change_unchecked()));
++        };
++        let not_on = callers.servers_not_on(user_id, &new).await.map_err(from_extension)?;
++        if not_on.is_empty() {
++            return Ok(());
++        }
++        warn!("refused an asking agent's choice of a switched-off MCP server for an assistant");
++        let names: Vec<String> = not_on.iter().map(|name| format!("\"{name}\"")).collect();
++        Err(AssistantError::Refused {
++            code: "HUMAN_ONLY_ROUTE",
++            message: format!(
++                "This chat asks the user before it acts, so it can't give an assistant an MCP server that is switched off: {}. The user can \
++                 switch it on in Settings > Tools.",
++                names.join(", ")
++            ),
++        })
++    }
++
+     /// For a change of an assistant, before anything is written. What stays as it is passes, also a mode that never asks: the user
+     /// chose it. A fixed mode the request doesn't mention is put into it, so that the change keeps it.
+     pub async fn limit_change_by_an_agent(
+@@ -186,6 +231,7 @@ impl AssistantService {
+                 }
+                 self.check_jobs_of(user_id, chat, id).await?;
+             }
++            self.check_servers_by_an_agent(user_id, chat, None, entry.defaults.as_ref()).await?;
+             match self
+                 .check_new_by_an_agent(user_id, id, entry.agent_id.as_deref(), None)
+                 .await
+diff --git a/crates/aionui-assistant/src/routes.rs b/crates/aionui-assistant/src/routes.rs
+index 1f4e9c297f14610cd6c7e0b7e7f1683c782a6150..3e9e8b442a8d328e1d45f11b5bca02c9116293ac 100644
+--- a/crates/aionui-assistant/src/routes.rs
++++ b/crates/aionui-assistant/src/routes.rs
+@@ -92,6 +92,10 @@ async fn create(
+         if let Some(id) = req.id.as_deref().filter(|id| !id.is_empty()) {
+             state.service.check_jobs_of(&current_user.id, chat, id).await?;
+         }
++        state
++            .service
++            .check_servers_by_an_agent(&current_user.id, chat, None, req.defaults.as_ref())
++            .await?;
+         state
+             .service
+             .check_new_by_an_agent(
+@@ -133,6 +137,10 @@ async fn update(
+     let Json(mut req) = body.map_err(ApiError::from)?;
+     if let Some(chat) = calling_chat(&channel) {
+         state.service.check_jobs_of(&current_user.id, chat, &id).await?;
++        state
++            .service
++            .check_servers_by_an_agent(&current_user.id, chat, Some(&id), req.defaults.as_ref())
++            .await?;
+         state
+             .service
+             .limit_change_by_an_agent(&current_user.id, &id, req.agent_id.as_deref(), &mut req.defaults)
+diff --git a/crates/aionui-assistant/src/service.rs b/crates/aionui-assistant/src/service.rs
+index f4584505a33550df6323d2a42afb6e956c1e2f22..3004ecb92c4819175a74505d41b9064d2366620f 100644
+--- a/crates/aionui-assistant/src/service.rs
++++ b/crates/aionui-assistant/src/service.rs
+@@ -7392,6 +7392,10 @@ mod tests {
+             let of_it = self.jobs.iter().filter(|(assistant, _)| *assistant == assistant_id);
+             Ok(of_it.map(|(_, job)| (*job).to_owned()).collect())
+         }
++
++        async fn servers_not_on(&self, _user_id: &str, ids: &[String]) -> Result<Vec<String>, ExtensionError> {
++            Ok(ids.iter().filter(|id| id.starts_with("off")).cloned().collect())
++        }
+     }
+ 
+     fn said(asks: bool, jobs: &'static [(&'static str, &'static str)]) -> Arc<SaidOfAgents> {
+diff --git a/crates/aionui-conversation/Cargo.toml b/crates/aionui-conversation/Cargo.toml
+index 4bd4c56b4d4a9c9f65a8021c6298031880aea655..ecaa219b178825b23cca8e81b81290994369a974 100644
+--- a/crates/aionui-conversation/Cargo.toml
++++ b/crates/aionui-conversation/Cargo.toml
+@@ -18,6 +18,7 @@ axum.workspace = true
+ base64.workspace = true
+ chrono.workspace = true
+ regex.workspace = true
++same-file.workspace = true
+ tokio.workspace = true
+ serde.workspace = true
+ serde_json.workspace = true
+diff --git a/crates/aionui-conversation/src/agent_limits.rs b/crates/aionui-conversation/src/agent_limits.rs
+index a58e9a31fa4d9388d18a9b4856bbd68569f2eb1d..b6db94510c8363f1d6597ed35045c48fc13975e5 100644
+--- a/crates/aionui-conversation/src/agent_limits.rs
++++ b/crates/aionui-conversation/src/agent_limits.rs
+@@ -129,6 +129,14 @@ pub(crate) fn check_extra_of_agent(extra: &Value) -> Result<(), ConversationErro
+     Ok(())
+ }
+ 
++/// The servers of the user's list that a chat's `extra` holds. A built-in one is with those that were made ready for the session.
++pub(crate) fn servers_in(extra: &Value) -> Option<Vec<String>> {
++    let ids = extra.get("mcp_server_ids")?.as_array().into_iter().flatten();
++    let ready = extra.get("session_mcp_servers").and_then(Value::as_array).into_iter().flatten();
++    let ids = ids.chain(ready.filter_map(|server| server.get("id")));
++    Some(ids.filter_map(|id| id.as_str().map(str::to_owned)).collect())
++}
++
+ /// The servers a request for a new chat names, in either place.
+ pub(crate) fn servers_named(extra: &Value, overrides: Option<&[String]>) -> Vec<String> {
+     let selected = extra.get(SELECTED_SERVERS).and_then(Value::as_array);
+@@ -245,6 +253,47 @@ impl ConversationService {
+         Some(known_mode_level(&backend, &running)?.min(known_mode_level(&backend, &stored)?))
+     }
+ 
++    /// AionDX core-0084: the MCP servers of the user's list that this chat has. `None` for a chat from before they were written down,
++    /// which starts with all that are switched on.
++    pub async fn servers_of_chat(&self, user_id: &str, conversation_id: &str) -> Option<Vec<String>> {
++        let row = match self.conversation_repo().get(user_id, conversation_id).await {
++            Ok(Some(row)) => row,
++            // whatever can't be told has none
++            _ => return Some(Vec::new()),
++        };
++        let Ok(extra) = serde_json::from_str::<Value>(&row.extra) else {
++            return Some(Vec::new());
++        };
++        servers_in(&extra)
++    }
++
++    /// AionDX core-0084: in a chat that asks, the agent picks no server that is switched off: a chat uses what it was given all the same.
++    /// `had` is what the chat has already.
++    pub(crate) async fn check_switched_on(
++        &self,
++        user_id: &str,
++        caller_id: &str,
++        ids: &[String],
++        had: &[String],
++    ) -> Result<(), ConversationError> {
++        let new: Vec<String> = ids.iter().filter(|id| !had.contains(id)).cloned().collect();
++        if new.is_empty() || self.agent_level(user_id, caller_id).await == ModeLevel::NeverAsks {
++            return Ok(());
++        }
++        let rows = self.mcp_server_rows(user_id, &new).await?;
++        let Some(off) = rows.iter().find(|row| row.deleted_at.is_none() && !row.enabled) else {
++            return Ok(());
++        };
++        warn!(caller_id, server_id = %off.id, "refused an asking agent's choice of an MCP server that is switched off");
++        Err(ConversationError::AgentLimit {
++            reason: format!(
++                "this chat asks the user before it acts, and the MCP server {:?} is switched off. The user can switch it on in \
++                 Settings > Tools",
++                off.name
++            ),
++        })
++    }
++
+     /// MCP servers an agent picks for a chat. One that is a program starts with the chat, so an agent that asks the user picks only servers
+     /// with an address.
+     pub(crate) async fn limit_servers(
+@@ -466,6 +515,15 @@ mod tests {
+     use ModeLevel::{Asks, EditsFiles, NeverAsks};
+     use serde_json::json;
+ 
++    #[test]
++    fn a_chats_servers_are_those_of_the_list_and_the_built_in_ones() {
++        let ready = json!([{ "id": "b", "name": "built-in" }, { "name": "no id" }]);
++        let extra = json!({ "mcp_server_ids": ["a"], "session_mcp_servers": ready });
++        assert_eq!(servers_in(&extra), Some(vec!["a".to_owned(), "b".to_owned()]));
++        assert_eq!(servers_in(&json!({ "mcp_server_ids": [] })), Some(Vec::new()));
++        assert_eq!(servers_in(&json!({ "session_mcp_servers": ready })), None, "from before: all that are on");
++    }
++
+     #[test]
+     fn a_mode_beside_the_assistants_is_not_left_for_a_later_step() {
+         let request = json!({ "teamId": "x", "session_mode": "yolo", "current_mode_id": "yolo", "workspace": "w" });
+diff --git a/crates/aionui-conversation/src/lib.rs b/crates/aionui-conversation/src/lib.rs
+index 9c99edebd2cd6cdace7275371c1afd2b4824e893..6cb3db5d6b5b9a8f1ac5c67c7897592c9d849e25 100644
+--- a/crates/aionui-conversation/src/lib.rs
++++ b/crates/aionui-conversation/src/lib.rs
+@@ -14,6 +14,7 @@ mod hosted_terms;
+ mod job_run_mode;
+ pub(crate) mod message_cursor;
+ mod message_persistence;
++mod own_folders;
+ pub mod response_middleware;
+ pub mod routes;
+ pub mod routes_aux;
+@@ -41,6 +42,7 @@ mod turn_recovery_policy;
+ pub use agent_view::Reader;
+ pub use convert::row_to_response_with_extra;
+ pub use error::ConversationError;
++pub use own_folders::{FOLDER_BY_AGENT, OwnFolders};
+ pub use response_middleware::{MessageMiddleware, MiddlewareResult, strip_think_tags};
+ pub use routes::conversation_routes;
+ pub use routes_aux::conversation_ops_routes;
+diff --git a/crates/aionui-conversation/src/own_folders.rs b/crates/aionui-conversation/src/own_folders.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..36d2182e89947048c8f7a823b2a02fddda7f84ee
+--- /dev/null
++++ b/crates/aionui-conversation/src/own_folders.rs
+@@ -0,0 +1,206 @@
++//! AionDX core-0084: AionDX's own data folder isn't a working folder an agent can choose.
++//!
++//! It holds for a new chat and for a scheduled job: the data folder, every folder above it, and everything in it except the folders the
++//! core makes for chats. The user's own choice is free.
++
++use std::path::{Path, PathBuf};
++
++use aionui_common::validate_workspace_path_availability;
++use same_file::Handle;
++use tracing::warn;
++
++use crate::error::ConversationError;
++use crate::service::{ConversationService, is_auto_workspace_relative_path, map_create_workspace_validation_error};
++
++/// The name of the core's folder in the app's data folder.
++const CORE_FOLDER: &str = "aionui";
++
++/// A key of a chat's `extra` that only the core sets: an agent chose the chat's folder, so it's looked at again at each start.
++pub const FOLDER_BY_AGENT: &str = "aiondx_folder_by_agent";
++
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++enum Place {
++    Elsewhere,
++    ChatFolder,
++    Inside,
++    Above,
++    /// The folder can't be resolved, so nothing can be said about it.
++    Unknown,
++}
++
++#[derive(Debug, Clone)]
++pub struct OwnFolders {
++    data_dir: PathBuf,
++    /// The folders for chats are made under its `conversations`.
++    work_dir: PathBuf,
++}
++
++/// A resolved folder. The path alone doesn't tell: the same folder has another one over a share of this PC.
++struct Folder {
++    path: PathBuf,
++    /// `None` if it can't be opened; its path still counts then.
++    id: Option<Handle>,
++}
++
++impl Folder {
++    fn of(resolved: &Path) -> Self {
++        Self {
++            path: resolved.to_owned(),
++            id: Handle::from_path(resolved).ok(),
++        }
++    }
++
++    fn with_those_above(resolved: &Path) -> Vec<Self> {
++        resolved.ancestors().map(Self::of).collect()
++    }
++
++    fn is(&self, other: &Self) -> bool {
++        self.path == other.path || (self.id.is_some() && self.id == other.id)
++    }
++}
++
++impl OwnFolders {
++    pub fn new(data_dir: PathBuf, work_dir: PathBuf) -> Self {
++        Self { data_dir, work_dir }
++    }
++
++    /// The core's folder, and the app's data folder that it lies in. The core's can be a link, so both ways up count.
++    fn roots(&self) -> std::io::Result<Vec<PathBuf>> {
++        let core = std::fs::canonicalize(&self.data_dir)?;
++        let mut roots = Vec::new();
++        for path in [&self.data_dir, &core] {
++            if path.file_name().is_some_and(|name| name == CORE_FOLDER)
++                && let Some(app) = path.parent()
++            {
++                roots.push(std::fs::canonicalize(app)?);
++            }
++        }
++        roots.push(core);
++        Ok(roots)
++    }
++
++    fn place(&self, folder: &Path) -> Place {
++        let (Ok(folder), Ok(roots)) = (std::fs::canonicalize(folder), self.roots()) else {
++            return Place::Unknown;
++        };
++        let up = Folder::with_those_above(&folder);
++        if roots.iter().map(|root| Folder::of(root)).any(|root| up.iter().any(|one| one.is(&root))) {
++            return if self.is_chat_folder(&folder, &up) {
++                Place::ChatFolder
++            } else {
++                Place::Inside
++            };
++        }
++        let above = roots
++            .iter()
++            .flat_map(|root| Folder::with_those_above(root))
++            .any(|one| one.is(&up[0]));
++        if above { Place::Above } else { Place::Elsewhere }
++    }
++
++    /// A folder the core made for a chat, or one in it. Earlier versions made them right in the data folder and in its `tmp`.
++    fn is_chat_folder(&self, folder: &Path, up: &[Folder]) -> bool {
++        let below = |top: PathBuf, is_chats: fn(&Path) -> bool| {
++            let Ok(top) = std::fs::canonicalize(top) else {
++                return false;
++            };
++            let top = Folder::of(&top);
++            up.iter()
++                .find(|one| one.is(&top))
++                .and_then(|top| folder.strip_prefix(&top.path).ok())
++                .is_some_and(|inside| inside.ancestors().any(is_chats))
++        };
++        let one_leaf = |inside: &Path| inside.components().count() == 1 && is_auto_workspace_relative_path(inside);
++        below(self.work_dir.join("conversations"), is_auto_workspace_relative_path)
++            || below(self.data_dir.join("conversations"), is_auto_workspace_relative_path)
++            || below(self.data_dir.clone(), one_leaf)
++            || below(self.data_dir.join("tmp"), one_leaf)
++    }
++}
++
++pub(crate) fn is_by_agent(extra: &serde_json::Value) -> bool {
++    extra.get(FOLDER_BY_AGENT).is_some_and(|set| set == true)
++}
++
++impl ConversationService {
++    /// For a folder the agent of `caller_id` names. `true`: it's the agent's choice. `false`: it's one an agent can't choose, but the user
++    /// put the agent's own chat there, so it stays open to it.
++    pub async fn check_folder_of_agent(
++        &self,
++        user_id: &str,
++        caller_id: &str,
++        folder: &str,
++    ) -> Result<bool, ConversationError> {
++        validate_workspace_path_availability(folder).map_err(map_create_workspace_validation_error)?;
++        let place = self.own_folders.place(Path::new(folder));
++        if matches!(place, Place::Elsewhere | Place::ChatFolder) {
++            return Ok(true);
++        }
++        let users_choice = self
++            .conversation_repo()
++            .get(user_id, caller_id)
++            .await?
++            .and_then(|row| serde_json::from_str::<serde_json::Value>(&row.extra).ok())
++            .filter(|extra| !is_by_agent(extra))
++            .and_then(|extra| extra.get("workspace")?.as_str().map(str::to_owned));
++        match users_choice {
++            // only by the same path: another one can lead somewhere else later
++            Some(own) if own == folder => Ok(false),
++            _ => {
++                warn!(caller_id, ?place, "refused an agent's choice of a working folder");
++                Err(ConversationError::AgentLimit {
++                    reason: "AionDX keeps its own data in this folder or below it, so an agent can't choose it for a chat or a scheduled \
++                             task. Choose another folder, or name none"
++                        .into(),
++                })
++            }
++        }
++    }
++
++    /// For a chat that starts in its stored folder, if an agent chose it: what the path leads to can have changed since.
++    pub(crate) fn check_folder_of_start(&self, extra: &str, folder: &str) -> Result<(), ConversationError> {
++        let by_agent = serde_json::from_str(extra).is_ok_and(|extra| is_by_agent(&extra));
++        // a chat's own folder is made again if it's gone
++        if !by_agent || !Path::new(folder).exists() {
++            return Ok(());
++        }
++        let place = self.own_folders.place(Path::new(folder));
++        if matches!(place, Place::Elsewhere | Place::ChatFolder) {
++            return Ok(());
++        }
++        warn!(?place, "refused a chat's working folder that an agent chose");
++        Err(ConversationError::AgentLimit {
++            reason: "AionDX keeps its own data in this chat's folder or below it, and an agent chose the folder, so the chat didn't start. \
++                     Make a new chat with another folder"
++                .into(),
++        })
++    }
++
++    /// For a scheduled job's own folder, right before the job runs: what the path leads to can have changed since it was saved.
++    /// `chosen_by_agent` is `None` for a job from before this was written down. Its folder may be the user's choice, so one above the
++    /// data folder stays open to it.
++    pub fn check_folder_of_run(&self, folder: &str, chosen_by_agent: Option<bool>) -> Result<(), ConversationError> {
++        if chosen_by_agent == Some(false) {
++            return Ok(());
++        }
++        let place = self.own_folders.place(Path::new(folder));
++        let refused = match place {
++            Place::Elsewhere | Place::ChatFolder => false,
++            Place::Inside => true,
++            Place::Above | Place::Unknown => chosen_by_agent == Some(true),
++        };
++        if !refused {
++            return Ok(());
++        }
++        warn!(?place, "refused a scheduled task's working folder");
++        Err(ConversationError::AgentLimit {
++            reason: "AionDX keeps its own data in this task's folder or below it, so the task didn't run. The user can choose the task's \
++                     folder in the window, under Scheduled tasks"
++                .into(),
++        })
++    }
++}
++
++#[cfg(test)]
++#[path = "own_folders_test.rs"]
++mod tests;
+diff --git a/crates/aionui-conversation/src/own_folders_test.rs b/crates/aionui-conversation/src/own_folders_test.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..5b736e4f6da1e139fe20fdad367a53156c5cf13c
+--- /dev/null
++++ b/crates/aionui-conversation/src/own_folders_test.rs
+@@ -0,0 +1,141 @@
++use super::*;
++
++/// A folder that leads to another one; a symbolic link takes a privilege on Windows that not everybody has.
++fn link(target: &Path, name: &Path) {
++    #[cfg(unix)]
++    std::os::unix::fs::symlink(target, name).unwrap();
++    #[cfg(windows)]
++    assert!(
++        std::process::Command::new("cmd")
++            .args(["/c", "mklink", "/J"])
++            .args([name, target].map(|path| path.to_string_lossy().replace('/', "\\")))
++            .stdout(std::process::Stdio::null())
++            .status()
++            .unwrap()
++            .success()
++    );
++}
++
++struct Pc {
++    _dir: tempfile::TempDir,
++    top: PathBuf,
++}
++
++impl Pc {
++    fn new() -> Self {
++        let dir = tempfile::tempdir().unwrap();
++        let pc = Self {
++            top: dir.path().to_owned(),
++            _dir: dir,
++        };
++        for folder in [
++            "App/aionui/skills",
++            "App/config",
++            "App/aionui/conversations/users/u/2026/01/02/claude-temp-1/sub",
++            "App/aionui/conversations/acp-temp-2",
++            "App/aionui/conversations/other",
++            "App2/project",
++            "work/conversations/users/u/2026/01/02/claude-temp-3",
++            "App/aionui/claude-temp-4/sub",
++            "App/aionui/tmp/claude-temp-5",
++            "App/aionui/skills/a-temp-6",
++        ] {
++            std::fs::create_dir_all(pc.at(folder)).unwrap();
++        }
++        pc
++    }
++
++    fn at(&self, path: &str) -> PathBuf {
++        self.top.join(path)
++    }
++}
++
++#[test]
++fn the_data_folder_its_content_and_what_is_above_are_known() {
++    let pc = Pc::new();
++    let own = OwnFolders::new(pc.at("App/aionui"), pc.at("App/aionui"));
++    for (path, place) in [
++        ("App", Place::Inside),
++        ("App/aionui", Place::Inside),
++        ("App/aionui/skills", Place::Inside),
++        ("App/config", Place::Inside),
++        ("App/aionui/conversations", Place::Inside),
++        ("App/aionui/conversations/users/u/2026/01/02", Place::Inside),
++        ("App/aionui/conversations/other", Place::Inside),
++        ("", Place::Above),
++        ("App2/project", Place::Elsewhere),
++        ("App2", Place::Elsewhere),
++        ("not-there", Place::Unknown),
++        ("App/aionui/tmp", Place::Inside),
++        ("App/aionui/skills/a-temp-6", Place::Inside),
++        ("App/aionui/claude-temp-4/sub", Place::ChatFolder),
++        ("App/aionui/tmp/claude-temp-5", Place::ChatFolder),
++        ("App/aionui/conversations/acp-temp-2", Place::ChatFolder),
++        ("App/aionui/conversations/users/u/2026/01/02/claude-temp-1", Place::ChatFolder),
++        ("App/aionui/conversations/users/u/2026/01/02/claude-temp-1/sub", Place::ChatFolder),
++    ] {
++        assert_eq!(own.place(&pc.at(path)), place, "{path}");
++    }
++    let top = pc.top.ancestors().last().unwrap();
++    assert_eq!(own.place(top), Place::Above, "the whole drive");
++}
++
++#[test]
++fn another_spelling_or_a_link_makes_no_difference() {
++    let pc = Pc::new();
++    let own = OwnFolders::new(pc.at("App/aionui"), pc.at("App/aionui"));
++    let chat = "App/aionui/conversations/users/u/2026/01/02/claude-temp-1";
++    link(&pc.at("App/aionui"), &pc.at("App2/project/data"));
++    link(&pc.at("App/config"), &pc.at(chat).join("config"));
++    link(&pc.at("App2/project"), &pc.at(chat).join("project"));
++    link(&pc.top, &pc.at("App2/up"));
++    for (path, place) in [
++        ("App2/../App/./aionui/", Place::Inside),
++        ("App2/project/data", Place::Inside),
++        ("App2/project/data/skills", Place::Inside),
++        (&format!("{chat}/config"), Place::Inside),
++        (&format!("{chat}/project"), Place::Elsewhere),
++        ("App2/up", Place::Above),
++    ] {
++        assert_eq!(own.place(&pc.at(path)), place, "{path}");
++    }
++    if cfg!(windows) {
++        let other_case = pc.at("APP/AIONUI/Skills").to_string_lossy().to_uppercase();
++        assert_eq!(own.place(Path::new(&other_case)), Place::Inside);
++        let long = format!(r"\\?\{}", std::fs::canonicalize(pc.at("App")).unwrap().display()).replace(r"\\?\\\?\", r"\\?\");
++        assert_eq!(own.place(Path::new(&long)), Place::Inside);
++    }
++}
++
++/// The user moved the folders for chats. Those from before stay where they were made.
++#[test]
++fn chat_folders_from_before_a_move_stay_open() {
++    let pc = Pc::new();
++    let own = OwnFolders::new(pc.at("App/aionui"), pc.at("work"));
++    assert_eq!(own.place(&pc.at("App/aionui/conversations/acp-temp-2")), Place::ChatFolder);
++    assert_eq!(own.place(&pc.at("App/aionui/conversations/other")), Place::Inside);
++}
++
++#[test]
++fn the_cores_folder_can_be_a_link_and_the_chats_can_lie_elsewhere() {
++    let pc = Pc::new();
++    std::fs::create_dir_all(pc.at("Moved/app")).unwrap();
++    std::fs::create_dir_all(pc.at("large/core")).unwrap();
++    link(&pc.at("large/core"), &pc.at("Moved/app/aionui"));
++    let own = OwnFolders::new(pc.at("Moved/app/aionui"), pc.at("work"));
++    for (path, place) in [
++        ("Moved/app", Place::Inside),
++        ("large/core", Place::Inside),
++        ("Moved", Place::Above),
++        ("large", Place::Above),
++        ("work", Place::Elsewhere),
++        ("work/conversations/users/u/2026/01/02/claude-temp-3", Place::Elsewhere),
++    ] {
++        assert_eq!(own.place(&pc.at(path)), place, "{path}");
++    }
++    // a data folder of another name is only itself: the folder it lies in can be anybody's
++    let own = OwnFolders::new(pc.at("App2/project"), pc.at("work"));
++    assert_eq!(own.place(&pc.at("App2/project")), Place::Inside);
++    std::fs::create_dir_all(pc.at("App2/another")).unwrap();
++    assert_eq!(own.place(&pc.at("App2/another")), Place::Elsewhere);
++}
+diff --git a/crates/aionui-conversation/src/service.rs b/crates/aionui-conversation/src/service.rs
+index 31820895ddcedc759f25ea282adc1ac5bc87ab83..84acfbf63b9fbd217d7dd9dee2e2375ce38f77fb 100644
+--- a/crates/aionui-conversation/src/service.rs
++++ b/crates/aionui-conversation/src/service.rs
+@@ -329,6 +329,8 @@ fn reject_deprecated_runtime_row(row: &ConversationRow) -> Result<(), Conversati
+ #[derive(Clone)]
+ pub struct ConversationService {
+     workspace_root: PathBuf,
++    /// AionDX core-0084
++    pub(crate) own_folders: crate::own_folders::OwnFolders,
+     broadcaster: Arc<dyn EventBroadcaster>,
+     skill_resolver: Arc<dyn SkillResolver>,
+     task_manager: Arc<dyn IWorkerTaskManager>,
+@@ -436,6 +438,7 @@ impl ConversationService {
+         acp_session_repo: Arc<dyn IAcpSessionRepository>,
+     ) -> Self {
+         Self {
++            own_folders: crate::own_folders::OwnFolders::new(workspace_root.clone(), workspace_root.clone()),
+             workspace_root,
+             broadcaster,
+             skill_resolver,
+@@ -466,6 +469,12 @@ impl ConversationService {
+         }
+     }
+ 
++    /// AionDX core-0084: the core's data folder, where it isn't also the one for chats.
++    pub fn with_data_dir(mut self, data_dir: PathBuf) -> Self {
++        self.own_folders = crate::own_folders::OwnFolders::new(data_dir, self.workspace_root.clone());
++        self
++    }
++
+     pub fn with_runtime_state(mut self, runtime_state: Arc<ConversationRuntimeStateService>) -> Self {
+         self.runtime_state = runtime_state;
+         self
+@@ -1203,6 +1212,7 @@ impl ConversationService {
+             let overrides = req.assistant.as_ref().and_then(|assistant| assistant.conversation_overrides.as_ref());
+             let servers = crate::agent_limits::servers_named(&req.extra, overrides.and_then(|all| all.mcp_ids.as_deref()));
+             self.limit_servers(user_id, caller, &servers).await?;
++            self.check_switched_on(user_id, caller, &servers, &[]).await?;
+         }
+         let mut extra = req.extra;
+         // core-0049: a request without `extra` is an empty one. What is decided for an agent's chat below goes into it.
+@@ -1312,6 +1322,12 @@ impl ConversationService {
+             Some(workspace) => Some(normalize_workspace_path(workspace)?),
+             None => None,
+         };
++        if let (Some(caller), Some(workspace)) = (caller, user_supplied_workspace.as_ref()) {
++            let by_agent = self.check_folder_of_agent(user_id, caller, workspace).await?;
++            if by_agent {
++                extra[crate::own_folders::FOLDER_BY_AGENT] = serde_json::Value::Bool(true);
++            }
++        }
+         if let Some(workspace) = user_supplied_workspace.as_ref() {
+             extra["workspace"] = serde_json::Value::String(workspace.clone());
+         }
+@@ -2613,6 +2629,10 @@ impl ConversationService {
+             }
+             if new_extra.get("workspace").is_some() {
+                 normalize_workspace_extra(&mut existing_extra)?;
++                // AionDX core-0084: only the user gets here, so the folder is their choice now
++                if let Some(extra) = existing_extra.as_object_mut() {
++                    extra.remove(crate::own_folders::FOLDER_BY_AGENT);
++                }
+             }
+             Some(
+                 serde_json::to_string(&existing_extra)
+@@ -3235,6 +3255,13 @@ impl ConversationService {
+             None => None,
+         };
+         let (limited_mode, notice) = limited.unzip();
++        // AionDX core-0084: the copy works in the parent's folder
++        let folder = extra.get("workspace").and_then(|folder| folder.as_str()).filter(|folder| !folder.is_empty());
++        if let (Some(caller), Some(folder)) = (caller, folder.map(str::to_owned))
++            && self.check_folder_of_agent(user_id, caller, &folder).await?
++        {
++            extra[crate::own_folders::FOLDER_BY_AGENT] = serde_json::Value::Bool(true);
++        }
+ 
+         let explicit_name = req.name.filter(|n| !n.is_empty());
+         // Caller-chosen name = user intent (auto-titling must not overwrite it);
+@@ -5985,6 +6012,11 @@ impl ConversationService {
+             }
+         };
+         if let Some(caller) = caller {
++            // core-0084: what the user chose for the chat or its assistant stays
++            if let Some(ids) = &explicit_ids {
++                let had = crate::agent_limits::servers_in(&extra).unwrap_or_default();
++                self.check_switched_on(user_id, caller, ids, &had).await?;
++            }
+             // core-0049: the same as for a new chat, also for servers the chat has already, and after `inherit` is resolved
+             match &selection {
+                 Some(selection) => self.limit_servers(user_id, caller, &selection.selected_ids).await?,
+@@ -6486,6 +6518,7 @@ impl ConversationService {
+         let mut options = SessionContextBuilder::new(&self.workspace_root, &self.agent_metadata_repo, &self.acp_session_repo)
+             .build_options(row, seed)
+             .await?;
++        self.check_folder_of_start(&row.extra, &options.context.workspace.path)?;
+         match &hosted {
+             Some(accepted) => {
+                 self.check_accepted_agent(&options, accepted).await?;
+@@ -6512,6 +6545,10 @@ impl ConversationService {
+         let mut options = SessionContextBuilder::new(&self.workspace_root, &self.agent_metadata_repo, &self.acp_session_repo)
+             .build_options_with_workspace_override(row, workspace_override, seed)
+             .await?;
++        // a folder given for this run is its caller's to check
++        if workspace_override.is_none_or(|folder| folder.trim().is_empty()) {
++            self.check_folder_of_start(&row.extra, &options.context.workspace.path)?;
++        }
+         match &hosted {
+             Some(accepted) => {
+                 self.check_accepted_agent(&options, accepted).await?;
+@@ -6899,7 +6936,7 @@ fn normalize_workspace_path(workspace: &str) -> Result<String, ConversationError
+     validate_workspace_path_availability(workspace).map_err(map_create_workspace_validation_error)
+ }
+ 
+-fn map_create_workspace_validation_error(error: WorkspacePathValidationError) -> ConversationError {
++pub(crate) fn map_create_workspace_validation_error(error: WorkspacePathValidationError) -> ConversationError {
+     match error {
+         WorkspacePathValidationError::Empty => ConversationError::BadRequest {
+             reason: "Workspace directory is empty".into(),
+@@ -6985,7 +7022,7 @@ fn is_temp_leaf(leaf: &str) -> bool {
+     leaf.contains("-temp-")
+ }
+ 
+-fn is_auto_workspace_relative_path(relative: &Path) -> bool {
++pub(crate) fn is_auto_workspace_relative_path(relative: &Path) -> bool {
+     let parts = relative.iter().map(|part| part.to_str()).collect::<Option<Vec<_>>>();
+     let Some(parts) = parts else {
+         return false;
+diff --git a/crates/aionui-conversation/src/service_test.rs b/crates/aionui-conversation/src/service_test.rs
+index 35c1e3babed54a1ebf9160a6093ad64c24151abc..5c1247eb0036c929a3992ce594fb4724e7a1ad61 100644
+--- a/crates/aionui-conversation/src/service_test.rs
++++ b/crates/aionui-conversation/src/service_test.rs
+@@ -1438,6 +1438,8 @@ fn make_service_with_mock_task_manager(
+     let broadcaster = Arc::new(MockBroadcaster::new());
+     let agent_metadata_repo: Arc<dyn IAgentMetadataRepository> = Arc::new(StubAgentMetadataRepo);
+     let task_mgr_dyn: Arc<dyn IWorkerTaskManager> = task_mgr;
++    let data_dir = std::env::temp_dir().join("aionui-test-data");
++    std::fs::create_dir_all(&data_dir).unwrap();
+     let svc = ConversationService::new(
+         std::env::temp_dir(),
+         broadcaster.clone(),
+@@ -1446,7 +1448,9 @@ fn make_service_with_mock_task_manager(
+         repo.clone(),
+         agent_metadata_repo,
+         Arc::new(StubAcpSessionRepo::default()),
+-    );
++    )
++    // the tests' folders lie in the temp folder too
++    .with_data_dir(data_dir);
+     (svc, broadcaster, repo)
+ }
+ 
+diff --git a/crates/aionui-conversation/tests/conversation_extended.rs b/crates/aionui-conversation/tests/conversation_extended.rs
+index 4e99ad029544eba01cde5c876c47ecdf68e3aa2e..7d870a5ff4ec0a490d367fcf3221cb107a574404 100644
+--- a/crates/aionui-conversation/tests/conversation_extended.rs
++++ b/crates/aionui-conversation/tests/conversation_extended.rs
+@@ -832,6 +832,8 @@ fn setup_fork_on(
+     let acp_session_repo: Arc<dyn aionui_db::IAcpSessionRepository> =
+         Arc::new(aionui_db::SqliteAcpSessionRepository::new(db.pool().clone()));
+     let task_mgr: Arc<dyn IWorkerTaskManager> = Arc::new(NoopTaskManager);
++    let data_dir = std::env::temp_dir().join("aionui-test-data");
++    std::fs::create_dir_all(&data_dir).unwrap();
+     let svc = ConversationService::new(
+         std::env::temp_dir(),
+         broadcaster,
+@@ -840,7 +842,9 @@ fn setup_fork_on(
+         repo.clone(),
+         agent_metadata_repo,
+         acp_session_repo.clone(),
+-    );
++    )
++    // the tests' folders lie in the temp folder too
++    .with_data_dir(data_dir);
+     (svc, repo, acp_session_repo)
+ }
+ 
+diff --git a/crates/aionui-conversation/tests/runtime_create_routes.rs b/crates/aionui-conversation/tests/runtime_create_routes.rs
+index 3a78ee2394712b43fbb06698fed58597eb5392dd..1f7bd8d7e6400c18396c8e04a296f26c5eb308aa 100644
+--- a/crates/aionui-conversation/tests/runtime_create_routes.rs
++++ b/crates/aionui-conversation/tests/runtime_create_routes.rs
+@@ -124,8 +124,10 @@ async fn setup() -> Ctx {
+     let repo = Arc::new(SqliteConversationRepository::new(pool.clone()));
+     let broadcaster = Arc::new(RecordingBroadcaster::default());
+     let task_manager: Arc<dyn IWorkerTaskManager> = Arc::new(NoopTaskManager);
++    let root = std::env::temp_dir().join("aionui-runtime-create-routes-root");
++    std::fs::create_dir_all(&root).unwrap();
+     let service = ConversationService::new(
+-        std::env::temp_dir().join("aionui-runtime-create-routes-root"),
++        root,
+         broadcaster.clone(),
+         Arc::new(NoSkills),
+         task_manager,
+diff --git a/crates/aionui-cron/src/error.rs b/crates/aionui-cron/src/error.rs
+index df708b4ebb1bef55f7a715c647a86c4d2bc29e67..95f5eaea8c7194cc3f898fdd11242f8ccc7d5d4d 100644
+--- a/crates/aionui-cron/src/error.rs
++++ b/crates/aionui-cron/src/error.rs
+@@ -63,6 +63,8 @@ impl CronError {
+         match error {
+             ConversationError::WorkspacePathUnavailable { path } => Self::WorkspacePathUnavailable(path),
+             ConversationError::WorkspacePathRuntimeUnavailable { path } => Self::WorkspacePathRuntimeUnavailable(path),
++            // AionDX core-0084: a refusal stays one
++            refused @ ConversationError::AgentLimit { .. } => Self::Conversation(refused),
+             other => Self::Scheduler(format!("create conversation: {other}")),
+         }
+     }
+diff --git a/crates/aionui-cron/src/executor.rs b/crates/aionui-cron/src/executor.rs
+index 88900d4875b6cd4e33952659d2f93ef2e2c036b1..9d4cf3b7d5d17c713a26cedc4ef30ca7e3c8fca9 100644
+--- a/crates/aionui-cron/src/executor.rs
++++ b/crates/aionui-cron/src/executor.rs
+@@ -223,6 +223,19 @@ impl JobExecutor {
+         Ok(self.conversation_service.check_text_of_agent(conversation_id).await?)
+     }
+ 
++    /// AionDX core-0084: see `ConversationService::check_folder_of_agent`.
++    pub(crate) async fn check_folder_of_agent(
++        &self,
++        user_id: &str,
++        calling_chat: &str,
++        folder: &str,
++    ) -> Result<bool, CronError> {
++        self.conversation_service
++            .check_folder_of_agent(user_id, calling_chat, folder)
++            .await
++            .map_err(CronError::from_conversation_create)
++    }
++
+     /// AionDX core-0010: whether this chat is in the archive. One that was deleted isn't: a job gets a new chat for that one.
+     pub(crate) async fn is_in_archive(&self, user_id: &str, conversation_id: &str) -> Result<bool, CronError> {
+         Ok(self.conversation_exists(conversation_id).await?
+@@ -302,8 +315,15 @@ impl JobExecutor {
+     }
+ 
+     pub(crate) async fn validate_runtime_job_workspace(&self, job: &CronJob) -> Result<(), CronError> {
+-        let workspace = self.resolve_job_workspace_raw(job).await?;
++        let (workspace, is_the_jobs) = self.execution_workspace(job, &job.conversation_id).await?;
+         match validate_workspace_path_availability(&workspace) {
++            // AionDX core-0084: a chat's own folder isn't looked at
++            Ok(_) if is_the_jobs => {
++                let chosen_by_agent = job.agent_config.as_ref().and_then(|config| config.workspace_by_agent);
++                Ok(self
++                    .conversation_service
++                    .check_folder_of_run(&workspace, chosen_by_agent)?)
++            }
+             Ok(_) => Ok(()),
+             Err(WorkspacePathValidationError::Empty) => Ok(()),
+             Err(WorkspacePathValidationError::DoesNotExist(path))
+@@ -965,6 +985,11 @@ impl JobExecutor {
+     }
+ 
+     async fn resolve_execution_workspace_raw(&self, job: &CronJob, conversation_id: &str) -> Result<String, CronError> {
++        Ok(self.execution_workspace(job, conversation_id).await?.0)
++    }
++
++    /// The folder, and whether it's the job's own and not a chat's.
++    async fn execution_workspace(&self, job: &CronJob, conversation_id: &str) -> Result<(String, bool), CronError> {
+         // AionDX core-0032 (R-179): a task tied to an existing chat runs in that chat's folder as it is now. The task keeps a
+         // copy of the folder from the day it was made, and that copy was checked first: once the chat moved (AionDX's project
+         // folders), every run, Run now and edit of the task failed on a folder that no longer existed, though the turn itself
+@@ -980,23 +1005,20 @@ impl JobExecutor {
+                 .and_then(|value| value.as_str())
+                 .filter(|value| !value.trim().is_empty())
+             {
+-                return Ok(workspace.to_owned());
++                return Ok((workspace.to_owned(), false));
+             }
+         }
+         if let Some(workspace) = job.agent_config.as_ref().and_then(|config| config.workspace.as_deref()) {
+-            return Ok(workspace.to_owned());
++            return Ok((workspace.to_owned(), true));
+         }
+ 
+         let Some(row) = self.get_conversation_row(conversation_id).await? else {
+-            return Ok(String::new());
++            return Ok((String::new(), false));
+         };
+ 
+         let extra = serde_json::from_str::<serde_json::Value>(&row.extra).unwrap_or_default();
+-        Ok(extra
+-            .get("workspace")
+-            .and_then(|value| value.as_str())
+-            .unwrap_or_default()
+-            .to_owned())
++        let workspace = extra.get("workspace").and_then(|value| value.as_str());
++        Ok((workspace.unwrap_or_default().to_owned(), false))
+     }
+ 
+     async fn resolve_execution_workspace(&self, job: &CronJob, conversation_id: &str) -> Result<String, CronError> {
+@@ -1317,6 +1339,9 @@ async fn build_conversation_extra(
+             && !workspace.trim().is_empty()
+         {
+             extra.insert("workspace".to_owned(), serde_json::Value::String(workspace.clone()));
++            if config.workspace_by_agent == Some(true) {
++                extra.insert(aionui_conversation::FOLDER_BY_AGENT.to_owned(), serde_json::Value::Bool(true));
++            }
+         }
+     }
+ 
+@@ -1444,6 +1469,7 @@ mod tests {
+                 model: None,
+                 config_options: None,
+                 workspace: Some(ensure_named_workspace_path("aionui-cron-sample-job-workspace")),
++                workspace_by_agent: None,
+             }),
+             conversation_id: "conv_1".into(),
+             conversation_title: Some("Test Conv".into()),
+@@ -1985,6 +2011,7 @@ mod tests {
+                 }),
+                 config_options: None,
+                 workspace: None,
++                workspace_by_agent: None,
+             }),
+             ..sample_job()
+         };
+@@ -2012,6 +2039,7 @@ mod tests {
+                 }),
+                 config_options: None,
+                 workspace: None,
++                workspace_by_agent: None,
+             }),
+             ..sample_job()
+         };
+@@ -2047,6 +2075,7 @@ mod tests {
+                 model: None,
+                 config_options: None,
+                 workspace: None,
++                workspace_by_agent: None,
+             }),
+             ..sample_job()
+         };
+@@ -2224,6 +2253,19 @@ mod tests {
+         );
+     }
+ 
++    /// AionDX core-0084: the chat's later starts look at the folder again if an agent chose it.
++    #[tokio::test]
++    async fn a_jobs_chat_remembers_who_chose_its_folder() {
++        let registry = hydrated_registry().await;
++        for (by_agent, noted) in [(Some(true), true), (Some(false), false), (None, false)] {
++            let mut job = sample_job();
++            job.agent_config.as_mut().unwrap().workspace_by_agent = by_agent;
++            let extra =
++                build_conversation_extra(&registry, &job, None, ConversationPurpose::NewConversationExecution).await;
++            assert_eq!(extra.get(aionui_conversation::FOLDER_BY_AGENT).is_some(), noted, "{by_agent:?}");
++        }
++    }
++
+     #[tokio::test]
+     async fn build_conversation_extra_falls_back_to_agent_type_for_acp_backend() {
+         let registry = hydrated_registry().await;
+diff --git a/crates/aionui-cron/src/routes.rs b/crates/aionui-cron/src/routes.rs
+index b3d05af1b1ed86f4ef3725a3bea226a661556b73..eb01429491e1753ac86465e4fa700edec96166d3 100644
+--- a/crates/aionui-cron/src/routes.rs
++++ b/crates/aionui-cron/src/routes.rs
+@@ -101,16 +101,16 @@ struct JobAnswer {
+ 
+ type Channel = Option<Extension<AuthChannel>>;
+ 
+-async fn author(state: &CronRouterState, user: &CurrentUser, channel: Channel) -> JobAuthor {
+-    let chat = match &channel {
+-        Some(Extension(AuthChannel::RuntimeToken { conversation_id })) => Some(conversation_id.as_str()),
+-        _ => None,
+-    };
+-    state.cron_service.author(&user.id, chat).await
++async fn author(state: &CronRouterState, user: &CurrentUser, channel: &Channel) -> JobAuthor {
++    state.cron_service.author(&user.id, calling_chat(channel)).await
+ }
+ 
+-fn is_agent(channel: &Channel) -> bool {
+-    matches!(channel, Some(Extension(AuthChannel::RuntimeToken { .. })))
++/// The chat whose agent calls, `None` for the user.
++fn calling_chat(channel: &Channel) -> Option<&str> {
++    match channel {
++        Some(Extension(AuthChannel::RuntimeToken { conversation_id })) => Some(conversation_id),
++        _ => None,
++    }
+ }
+ 
+ /// AionDX core-0043: a job the user made for a chat that works for another PC carries that chat's title and text. Like the chat it isn't
+@@ -146,11 +146,12 @@ async fn create_job(
+     body: Result<Json<CreateCronJobRequest>, JsonRejection>,
+ ) -> Result<(StatusCode, Json<ApiResponse<JobAnswer>>), ApiError> {
+     let Json(req) = body.map_err(ApiError::from)?;
+-    if is_agent(&channel) {
++    let chat = calling_chat(&channel);
++    if chat.is_some() {
+         state.cron_service.check_new_job_of_agent(&req).await?;
+     }
+-    let author = author(&state, &user, channel).await;
+-    let job = state.cron_service.add_job_by(&user.id, req, author).await?;
++    let author = author(&state, &user, &channel).await;
++    let job = state.cron_service.add_job_by(&user.id, req, author, chat).await?;
+     let resp = JobAnswer {
+         job: CronService::to_response(&job),
+         notice: (author == JobAuthor::AskingAgent).then_some(JOB_WAITS_FOR_THE_USER),
+@@ -194,11 +195,14 @@ async fn update_job(
+     body: Result<Json<UpdateCronJobRequest>, JsonRejection>,
+ ) -> Result<Json<ApiResponse<JobAnswer>>, ApiError> {
+     let Json(req) = body.map_err(ApiError::from)?;
+-    let author = author(&state, &user, channel).await;
++    let author = author(&state, &user, &channel).await;
+     // switching a job off is all it asked for
+     let only_off = req.enabled == Some(false);
+     let held = author == JobAuthor::AskingAgent && changes_what_runs(&req) && !only_off;
+-    let job = state.cron_service.update_job_by(&user.id, &id, req, author).await?;
++    let job = state
++        .cron_service
++        .update_job_by(&user.id, &id, req, author, calling_chat(&channel))
++        .await?;
+     Ok(Json(ApiResponse::ok(JobAnswer {
+         job: CronService::to_response(&job),
+         notice: held.then_some(JOB_WAITS_FOR_THE_USER),
+@@ -220,7 +224,7 @@ async fn run_now(
+     channel: Channel,
+     Path(id): Path<String>,
+ ) -> Result<Json<ApiResponse<RunNowResponse>>, ApiError> {
+-    if author(&state, &user, channel).await == JobAuthor::AskingAgent {
++    if author(&state, &user, &channel).await == JobAuthor::AskingAgent {
+         return Err(ApiError::coded(
+             StatusCode::FORBIDDEN,
+             "CRON_RUN_NEEDS_USER",
+@@ -255,7 +259,7 @@ async fn create_conversation_cron(
+     let user_id = trusted_header_user_id(&headers, &current_user)?;
+     let conversation_id = header_value(&headers, "x-aionui-conversation-id")?;
+     let Json(req) = body.map_err(ApiError::from)?;
+-    let author = author(&state, &current_user, channel).await;
++    let author = author(&state, &current_user, &channel).await;
+     let resp = state
+         .cron_service
+         .create_for_conversation_helper(&user_id, &conversation_id, req, author)
+@@ -289,7 +293,7 @@ async fn update_conversation_cron(
+     let user_id = trusted_header_user_id(&headers, &current_user)?;
+     let conversation_id = header_value(&headers, "x-aionui-conversation-id")?;
+     let Json(req) = body.map_err(ApiError::from)?;
+-    let author = author(&state, &current_user, channel).await;
++    let author = author(&state, &current_user, &channel).await;
+     let job = state
+         .cron_service
+         .update_for_conversation_helper(&user_id, &conversation_id, &id, req, author)
+@@ -331,7 +335,7 @@ async fn save_skill(
+     body: Result<Json<SaveCronSkillRequest>, JsonRejection>,
+ ) -> Result<Json<ApiResponse<()>>, ApiError> {
+     let Json(req) = body.map_err(ApiError::from)?;
+-    let author = author(&state, &user, channel).await;
++    let author = author(&state, &user, &channel).await;
+     state.cron_service.save_skill_by(&user.id, &id, req, author).await?;
+     Ok(Json(ApiResponse {
+         message: (author == JobAuthor::AskingAgent).then(|| JOB_WAITS_FOR_THE_USER.to_owned()),
+@@ -370,7 +374,7 @@ async fn delete_skill(
+     channel: Channel,
+     Path(id): Path<String>,
+ ) -> Result<Json<ApiResponse<()>>, ApiError> {
+-    let author = author(&state, &user, channel).await;
++    let author = author(&state, &user, &channel).await;
+     let held = state.cron_service.delete_skill_by(&user.id, &id, author).await?;
+     Ok(Json(ApiResponse {
+         message: held.then(|| JOB_WAITS_WITHOUT_ITS_SKILL.to_owned()),
+diff --git a/crates/aionui-cron/src/service.rs b/crates/aionui-cron/src/service.rs
+index fb16c60ca495e3732480548999930d1fb6c6605a..a8f6fcc592ac471f254d59b01dbad98ba1fb6543 100644
+--- a/crates/aionui-cron/src/service.rs
++++ b/crates/aionui-cron/src/service.rs
+@@ -149,16 +149,32 @@ impl CronService {
+     // -----------------------------------------------------------------------
+ 
+     pub async fn add_job(&self, user_id: &str, req: CreateCronJobRequest) -> Result<CronJob, CronError> {
+-        self.add_job_by(user_id, req, JobAuthor::Trusted).await
++        self.add_job_by(user_id, req, JobAuthor::Trusted, None).await
+     }
+ 
++    /// `calling_chat`: whose agent asks, `None` for the user.
+     pub async fn add_job_by(
+         &self,
+         user_id: &str,
+         req: CreateCronJobRequest,
+         author: JobAuthor,
++        calling_chat: Option<&str>,
+     ) -> Result<CronJob, CronError> {
+-        self.add_job_internal(user_id, req, None, None, author).await
++        self.add_job_internal(user_id, req, None, None, author, calling_chat)
++            .await
++    }
++
++    /// AionDX core-0084: whether it's an agent's choice that the job runs in this folder. An error if it may not choose it.
++    async fn chosen_by_agent(
++        &self,
++        user_id: &str,
++        calling_chat: Option<&str>,
++        folder: Option<&str>,
++    ) -> Result<bool, CronError> {
++        match (calling_chat, folder.filter(|folder| !folder.trim().is_empty())) {
++            (Some(chat), Some(folder)) => self.executor.check_folder_of_agent(user_id, chat, folder).await,
++            _ => Ok(false),
++        }
+     }
+ 
+     /// Who a call with this runtime-token chat (`None`: not an agent's call) counts as.
+@@ -256,6 +272,7 @@ impl CronService {
+                 Some(agent_type),
+                 assistant_backend_override,
+                 author,
++                Some(conversation_id),
+             )
+             .await?;
+         if let Err(err) = self
+@@ -348,6 +365,7 @@ impl CronService {
+                     queue_enabled: None,
+                 },
+                 author,
++                Some(conversation_id),
+             )
+             .await?;
+ 
+@@ -391,6 +409,7 @@ impl CronService {
+         runtime_agent_type: Option<String>,
+         assistant_backend_override: Option<String>,
+         author: JobAuthor,
++        calling_chat: Option<&str>,
+     ) -> Result<CronJob, CronError> {
+         let schedule = schedule_from_dto(&req.schedule);
+         validate_schedule(&schedule)?;
+@@ -404,7 +423,10 @@ impl CronService {
+         validate_aionrs_agent_config(&resolved_agent_type, req.agent_config.as_ref())?;
+ 
+         let execution_mode = parse_execution_mode(req.execution_mode.as_deref())?;
+-        let created_by = CreatedBy::from_str(&req.created_by)?;
++        let created_by = match calling_chat {
++            Some(_) => CreatedBy::Agent,
++            None => CreatedBy::from_str(&req.created_by)?,
++        };
+         let message = req.message.or(req.prompt).unwrap_or_default();
+         let conversation_id = req.conversation_id.trim();
+         if matches!(execution_mode, ExecutionMode::Existing) {
+@@ -412,7 +434,7 @@ impl CronService {
+                 .await?;
+         }
+ 
+-        let agent_config = match req.agent_config {
++        let mut agent_config = match req.agent_config {
+             Some(config) => Some(
+                 self.build_cron_agent_config(
+                     user_id,
+@@ -424,6 +446,12 @@ impl CronService {
+             ),
+             None => None,
+         };
++        if let Some(config) = agent_config.as_mut() {
++            let chosen = self
++                .chosen_by_agent(user_id, calling_chat, config.workspace.as_deref())
++                .await?;
++            config.workspace_by_agent = Some(chosen);
++        }
+ 
+         let now = now_ms();
+         let next_run_at = compute_next_run(&schedule, now);
+@@ -473,7 +501,7 @@ impl CronService {
+         job_id: &str,
+         req: UpdateCronJobRequest,
+     ) -> Result<CronJob, CronError> {
+-        self.update_job_by(user_id, job_id, req, JobAuthor::Trusted).await
++        self.update_job_by(user_id, job_id, req, JobAuthor::Trusted, None).await
+     }
+ 
+     pub async fn update_job_by(
+@@ -482,6 +510,7 @@ impl CronService {
+         job_id: &str,
+         mut req: UpdateCronJobRequest,
+         author: JobAuthor,
++        calling_chat: Option<&str>,
+     ) -> Result<CronJob, CronError> {
+         if author == JobAuthor::AskingAgent && changes_what_runs(&req) {
+             req.enabled = Some(false);
+@@ -539,10 +568,19 @@ impl CronService {
+             let config_dto = sanitize_agent_config_dto(config_dto.clone());
+             job.agent_type = self.resolve_new_job_agent_type(&job.user_id, Some(&config_dto)).await?;
+             validate_aionrs_agent_config(&job.agent_type, Some(&config_dto))?;
+-            job.agent_config = Some(
+-                self.build_cron_agent_config(&job.user_id, &job.agent_type, config_dto, None)
+-                    .await?,
+-            );
++            let before = job.agent_config.take();
++            let mut config = self
++                .build_cron_agent_config(&job.user_id, &job.agent_type, config_dto, None)
++                .await?;
++            config.workspace_by_agent = match before {
++                // an agent that leaves the folder as it is hasn't chosen it
++                Some(before) if calling_chat.is_some() && before.workspace == config.workspace => before.workspace_by_agent,
++                _ => Some(
++                    self.chosen_by_agent(user_id, calling_chat, config.workspace.as_deref())
++                        .await?,
++                ),
++            };
++            job.agent_config = Some(config);
+         }
+         if let Some(title) = &req.conversation_title
+             && !clear_conversation_binding
+@@ -2320,6 +2358,7 @@ impl CronService {
+             model: normalize_model(config.model, runtime_agent_type)?,
+             config_options: config.config_options,
+             workspace: config.workspace,
++            workspace_by_agent: None,
+         })
+     }
+ 
+@@ -3149,6 +3188,7 @@ mod tests {
+             model: None,
+             config_options: None,
+             workspace: None,
++            workspace_by_agent: None,
+         });
+         let req = UpdateCronJobRequest {
+             name: None,
+diff --git a/crates/aionui-cron/src/types.rs b/crates/aionui-cron/src/types.rs
+index bc4c63d9f5d160ca435c77981f56178d44d5c2f0..7b0c2c96d0cd46e3c6e728a420d338ef2fa4db43 100644
+--- a/crates/aionui-cron/src/types.rs
++++ b/crates/aionui-cron/src/types.rs
+@@ -144,6 +144,9 @@ pub struct CronAgentConfig {
+     pub config_options: Option<HashMap<String, String>>,
+     #[serde(default, skip_serializing_if = "Option::is_none")]
+     pub workspace: Option<String>,
++    /// AionDX core-0084: whether an agent named `workspace`. Not known for a job from before this was written down.
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub workspace_by_agent: Option<bool>,
+ }
+ 
+ // ---------------------------------------------------------------------------
+@@ -610,6 +613,7 @@ mod tests {
+                 model: None,
+                 config_options: None,
+                 workspace: None,
++                workspace_by_agent: None,
+             }),
+             conversation_id: "conv_1".into(),
+             conversation_title: Some("Test Conv".into()),
+@@ -843,6 +847,7 @@ mod tests {
+                 model: None,
+                 config_options: Some(HashMap::from([("sandbox_mode".into(), "workspace-write".into())])),
+                 workspace: Some("/tmp/project".into()),
++                workspace_by_agent: None,
+             }),
+             ..sample_job()
+         };
+@@ -890,6 +895,7 @@ mod tests {
+                 model: None,
+                 config_options: None,
+                 workspace: Some("/tmp/project".into()),
++                workspace_by_agent: None,
+             }),
+             ..sample_job()
+         };
+@@ -921,6 +927,7 @@ mod tests {
+                 }),
+                 config_options: None,
+                 workspace: Some("/tmp/project".into()),
++                workspace_by_agent: None,
+             }),
+             ..sample_job()
+         };
+diff --git a/crates/aionui-cron/tests/service_integration.rs b/crates/aionui-cron/tests/service_integration.rs
+index 35dcab6def4d53f2bee3e622fdce18205f7b5f46..bd661e4f4a97d31b5203a2a7a4d277989e3e8589 100644
+--- a/crates/aionui-cron/tests/service_integration.rs
++++ b/crates/aionui-cron/tests/service_integration.rs
+@@ -1165,6 +1165,7 @@ fn make_cron_row_with_workspace(id: &str, user_id: &str, conversation_id: &str,
+                 model: None,
+                 config_options: None,
+                 workspace: Some(workspace.into()),
++                workspace_by_agent: None,
+             })
+             .unwrap(),
+         ),
+@@ -2764,6 +2765,7 @@ async fn the_jobs_that_run_with_an_assistant() {
+             model: None,
+             config_options: None,
+             workspace: None,
++            workspace_by_agent: None,
+         };
+         Some(serde_json::to_string(&config).unwrap())
+     };
+diff --git a/crates/aionui-db/src/repository/mcp_server.rs b/crates/aionui-db/src/repository/mcp_server.rs
+index 56fe57bb933400a28e36722d4f5eebab89fa0b24..1e8eedc50d62d3c0918556ca0172dcb0e71e394d 100644
+--- a/crates/aionui-db/src/repository/mcp_server.rs
++++ b/crates/aionui-db/src/repository/mcp_server.rs
+@@ -41,6 +41,12 @@ pub trait IMcpServerRepository: Send + Sync {
+         Ok(rows)
+     }
+ 
++    /// AionDX core-0084: whether an assistant or a chat names this server, also a deleted or an archived one. It uses the server then even
++    /// if it's switched off. What can't be told is named.
++    async fn is_named(&self, _id: &str) -> Result<bool, DbError> {
++        Ok(true)
++    }
++
+     /// Creates a new MCP server and returns the inserted row.
+     /// Returns `DbError::Conflict` if the name already exists.
+     async fn create(&self, params: CreateMcpServerParams<'_>) -> Result<McpServerRow, DbError>;
+diff --git a/crates/aionui-db/src/repository/sqlite_mcp_server.rs b/crates/aionui-db/src/repository/sqlite_mcp_server.rs
+index 6dcbd529a946d71f5c25756a5693bfc4dc70a0fc..cdba3344f87c622f52c96e26167e1e06088eb2ab 100644
+--- a/crates/aionui-db/src/repository/sqlite_mcp_server.rs
++++ b/crates/aionui-db/src/repository/sqlite_mcp_server.rs
+@@ -97,6 +97,20 @@ impl IMcpServerRepository for SqliteMcpServerRepository {
+         Ok(ids.iter().filter_map(|id| rows_by_id.get(id).cloned()).collect())
+     }
+ 
++    async fn is_named(&self, id: &str) -> Result<bool, DbError> {
++        // the lists are JSON, and an id is in them with its quotes
++        let named = sqlx::query_scalar::<_, bool>(
++            "SELECT EXISTS (SELECT 1 FROM assistant_definitions WHERE instr(default_mcp_ids, ?1) > 0) \
++                 OR EXISTS (SELECT 1 FROM assistant_preferences WHERE instr(last_mcp_ids, ?1) > 0) \
++                 OR EXISTS (SELECT 1 FROM conversation_assistant_snapshots WHERE instr(resolved_mcp_ids, ?1) > 0) \
++                 OR EXISTS (SELECT 1 FROM conversations WHERE instr(extra, ?1) > 0)",
++        )
++        .bind(format!("\"{id}\""))
++        .fetch_one(&self.pool)
++        .await?;
++        Ok(named)
++    }
++
+     async fn create(&self, params: CreateMcpServerParams<'_>) -> Result<McpServerRow, DbError> {
+         let id = aionui_common::generate_prefixed_id("mcp");
+         let now = aionui_common::now_ms();
+diff --git a/crates/aionui-extension/src/agent_callers.rs b/crates/aionui-extension/src/agent_callers.rs
+index 108660c3b7713fc146d0d78e455d1b6408998c3c..cae1257d0576835a15ce08066bfe37df1985a11c 100644
+--- a/crates/aionui-extension/src/agent_callers.rs
++++ b/crates/aionui-extension/src/agent_callers.rs
+@@ -10,4 +10,7 @@ pub trait AgentCallers: Send + Sync {
+ 
+     /// The names of the user's switched-on jobs that run with this assistant.
+     async fn jobs_using_assistant(&self, user_id: &str, assistant_id: &str) -> Result<Vec<String>, ExtensionError>;
++
++    /// AionDX core-0084: the names of those of these MCP servers that are switched off or deleted.
++    async fn servers_not_on(&self, user_id: &str, ids: &[String]) -> Result<Vec<String>, ExtensionError>;
+ }
+diff --git a/crates/aionui-mcp/src/error.rs b/crates/aionui-mcp/src/error.rs
+index 221637a008add421c39597d44a275bfa429bef77..301b60886dc17b52bb5cc5a15684ff6d7565c22c 100644
+--- a/crates/aionui-mcp/src/error.rs
++++ b/crates/aionui-mcp/src/error.rs
+@@ -32,6 +32,18 @@ pub enum McpError {
+     )]
+     ValueHidden,
+ 
++    /// AionDX core-0084: in a chat that asks, only the user switches a server on.
++    #[error(
++        "This chat asks the user before it acts, so only the user can switch on the MCP server \"{0}\", in Settings > Tools."
++    )]
++    OnlyTheUserSwitchesOn(String),
++
++    /// AionDX core-0084: in a chat that asks, only the user changes a server that something uses.
++    #[error(
++        "This chat asks the user before it acts, so it can't change the MCP server \"{0}\" while it is switched on or an assistant or a chat uses it. The user can change it in Settings > Tools."
++    )]
++    OnlyTheUserChanges(String),
++
+     #[error("Agent CLI not installed: {0}")]
+     AgentNotInstalled(String),
+ 
+diff --git a/crates/aionui-mcp/src/routes.rs b/crates/aionui-mcp/src/routes.rs
+index ea2f15ef345c2ed2ca9ca014b5bca64f03d63ad4..27ac01fa50bcbb57710abb8b22fd8156d3ab4b1b 100644
+--- a/crates/aionui-mcp/src/routes.rs
++++ b/crates/aionui-mcp/src/routes.rs
+@@ -21,7 +21,7 @@ use aionui_common::ApiError;
+ use crate::connection_test::McpConnectionTestService;
+ use crate::error::McpError;
+ use crate::oauth_service::McpOAuthService;
+-use crate::server_call::{CallError, CallErrorCode, McpServerCallService, UserStops, stopped_by_the_user};
++use crate::server_call::{CallError, CallErrorCode, McpServerCallService, Reach, ReachOf, UserStops, stopped_by_the_user};
+ use crate::service::McpConfigService;
+ use crate::sync_service::McpSyncService;
+ use crate::types::McpServerTransport;
+@@ -48,6 +48,9 @@ impl From<McpError> for ApiError {
+             error @ McpError::ValueHidden => {
+                 ApiError::coded(StatusCode::BAD_REQUEST, "MCP_VALUE_HIDDEN", error.to_string(), None)
+             }
++            error @ (McpError::OnlyTheUserSwitchesOn(_) | McpError::OnlyTheUserChanges(_)) => {
++                ApiError::coded(StatusCode::FORBIDDEN, "HUMAN_ONLY_ROUTE", error.to_string(), None)
++            }
+             McpError::AgentNotInstalled(msg) => ApiError::BadRequest(msg),
+             McpError::AgentOperationFailed(msg) => ApiError::Internal(msg),
+             McpError::ConnectionFailed(msg) => ApiError::BadGateway(msg),
+@@ -72,6 +75,8 @@ pub struct McpRouterState {
+     pub oauth_service: McpOAuthService,
+     /// AionDX core-0049: ends a call to a server when the user stops the agent that made it.
+     pub user_stops: UserStops,
++    /// AionDX core-0084: which servers the agent of a chat gets through to.
++    pub reach_of: ReachOf,
+ }
+ 
+ // ---------------------------------------------------------------------------
+@@ -119,6 +124,25 @@ fn service_for(state: &McpRouterState, channel: Option<Extension<AuthChannel>>)
+     }
+ }
+ 
++async fn reach(state: &McpRouterState, user: &CurrentUser, channel: &Option<Extension<AuthChannel>>) -> Reach {
++    match channel {
++        Some(Extension(AuthChannel::RuntimeToken { conversation_id })) => {
++            (state.reach_of)(user.id.clone(), conversation_id.clone()).await
++        }
++        _ => Reach::Every,
++    }
++}
++
++/// AionDX core-0084: the same for a change, which a chat that asks can't always make.
++async fn service_for_change(
++    state: &McpRouterState,
++    user: &CurrentUser,
++    channel: Option<Extension<AuthChannel>>,
++) -> McpConfigService {
++    let asks = reach(state, user, &channel).await != Reach::Every;
++    service_for(state, channel).that_asks(asks)
++}
++
+ /// `GET /api/mcp/servers` — list all MCP servers.
+ async fn list_servers(
+     State(state): State<McpRouterState>,
+@@ -154,7 +178,8 @@ async fn add_server(
+     body: Result<Json<CreateMcpServerRequest>, JsonRejection>,
+ ) -> Result<(StatusCode, Json<ApiResponse<McpServerResponse>>), ApiError> {
+     let Json(req) = body.map_err(ApiError::from)?;
+-    let server = service_for(&state, channel)
++    let server = service_for_change(&state, &user, channel)
++        .await
+         .add_server(&user.id, req)
+         .await
+         .map_err(ApiError::from)?;
+@@ -170,7 +195,8 @@ async fn edit_server(
+     body: Result<Json<UpdateMcpServerRequest>, JsonRejection>,
+ ) -> Result<Json<ApiResponse<McpServerResponse>>, ApiError> {
+     let Json(req) = body.map_err(ApiError::from)?;
+-    let server = service_for(&state, channel)
++    let server = service_for_change(&state, &user, channel)
++        .await
+         .edit_server(&user.id, &id, req)
+         .await
+         .map_err(ApiError::from)?;
+@@ -198,7 +224,8 @@ async fn toggle_server(
+     channel: Option<Extension<AuthChannel>>,
+     Path(id): Path<String>,
+ ) -> Result<Json<ApiResponse<McpServerResponse>>, ApiError> {
+-    let server = service_for(&state, channel)
++    let server = service_for_change(&state, &user, channel)
++        .await
+         .toggle_server(&user.id, &id)
+         .await
+         .map_err(ApiError::from)?;
+@@ -213,7 +240,8 @@ async fn batch_import(
+     body: Result<Json<BatchImportMcpServersRequest>, JsonRejection>,
+ ) -> Result<Json<ApiResponse<Vec<McpServerResponse>>>, ApiError> {
+     let Json(req) = body.map_err(ApiError::from)?;
+-    let servers = service_for(&state, channel)
++    let servers = service_for_change(&state, &user, channel)
++        .await
+         .batch_import(&user.id, req)
+         .await
+         .map_err(ApiError::from)?;
+@@ -296,6 +324,7 @@ async fn call_server(
+             "{error}. Only the server's name, a tool and its arguments can be given"
+         ))
+     })?;
++    let reach = reach(&state, &user, &channel).await;
+     let ended = async move {
+         match agent {
+             Some(Extension(agent)) => agent.gone().await,
+@@ -317,7 +346,7 @@ async fn call_server(
+             () = stopped => {}
+         }
+     };
+-    let answer = state.call_service.call(&user.id, request, gone).await?;
++    let answer = state.call_service.call(&user.id, request, reach, gone).await?;
+     Ok(Json(ApiResponse::ok(answer)))
+ }
+ 
+@@ -325,6 +354,7 @@ impl From<CallError> for ApiError {
+     fn from(error: CallError) -> Self {
+         let (status, code) = match error.code {
+             CallErrorCode::NotFound => (StatusCode::NOT_FOUND, "MCP_SERVER_NOT_FOUND"),
++            CallErrorCode::NotForThisChat => (StatusCode::FORBIDDEN, "MCP_SERVER_NOT_FOR_THIS_CHAT"),
+             CallErrorCode::ValueElsewhere => (StatusCode::UNPROCESSABLE_ENTITY, "MCP_VALUE_ELSEWHERE"),
+             CallErrorCode::NotStarted => (StatusCode::UNPROCESSABLE_ENTITY, "MCP_COMMAND_START_FAILED"),
+             CallErrorCode::Unreachable => (StatusCode::BAD_GATEWAY, "MCP_CONNECTION_FAILED"),
+diff --git a/crates/aionui-mcp/src/server_call/mod.rs b/crates/aionui-mcp/src/server_call/mod.rs
+index d9a8359d718995d334fea90b8ce33cb36bfa945a..2158df8b9f031ceb86e50c6b6c2949e36e039996 100644
+--- a/crates/aionui-mcp/src/server_call/mod.rs
++++ b/crates/aionui-mcp/src/server_call/mod.rs
+@@ -8,10 +8,11 @@ mod client;
+ mod redact;
+ 
+ use std::future::Future;
++use std::pin::Pin;
+ use std::sync::Arc;
+ use std::time::Duration;
+ 
+-use aionui_api_types::{CallMcpServerRequest, McpServerCallResponse};
++use aionui_api_types::{CallMcpServerRequest, McpServerCallResponse, McpServerResponse};
+ use serde_json::{Map, Value, json};
+ use tokio::sync::oneshot;
+ use tracing::info;
+@@ -45,10 +46,37 @@ pub async fn stopped_by_the_user(user_stops: UserStops, conversation_id: String)
+     }
+ }
+ 
++/// AionDX core-0084: which servers of the list a caller gets through to.
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub enum Reach {
++    Every,
++    /// For a chat that asks the user before it acts: those that are switched on and that it has.
++    SwitchedOn {
++        /// `None` for a chat that has all of them.
++        of_chat: Option<Vec<String>>,
++    },
++}
++
++/// The reach of the agent of a chat, by user and chat. It is asked for at each call, because the user can change the chat's mode.
++pub type ReachOf = Arc<dyn Fn(String, String) -> Pin<Box<dyn Future<Output = Reach> + Send>> + Send + Sync>;
++
++impl Reach {
++    fn has(&self, server: &McpServerResponse) -> bool {
++        match self {
++            Self::Every => true,
++            Self::SwitchedOn { of_chat } => {
++                server.enabled && of_chat.as_ref().is_none_or(|ids| ids.contains(&server.id))
++            }
++        }
++    }
++}
++
+ #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+ pub enum CallErrorCode {
+     /// No such server or tool.
+     NotFound,
++    /// The chat that asks doesn't get through to it.
++    NotForThisChat,
+     /// Its settings name a value that isn't in them.
+     ValueElsewhere,
+     NotStarted,
+@@ -129,6 +157,7 @@ impl McpServerCallService {
+         &self,
+         user_id: &str,
+         request: CallMcpServerRequest,
++        reach: Reach,
+         gone: impl Future<Output = ()> + Send + 'static,
+     ) -> Result<McpServerCallResponse, CallError> {
+         let mut gone = Box::pin(gone);
+@@ -143,6 +172,15 @@ impl McpServerCallService {
+             return Err(CallError::new(CallErrorCode::NotFound, text));
+         };
+         let (id, name) = (server.id.clone(), server.name.clone());
++        if !reach.has(server) {
++            return Err(CallError::new(
++                CallErrorCode::NotForThisChat,
++                format!(
++                    "this chat asks the user before it acts, so it can use \"{name}\" only if the server is switched on and the chat has it. \
++                     The user can switch it on in Settings > Tools, and choose it for a chat in the window"
++                ),
++            ));
++        }
+         let mut transport = McpServerTransport::from(server.transport.clone());
+         if redact::names_another_place(&transport) {
+             return Err(CallError::new(
+diff --git a/crates/aionui-mcp/src/service.rs b/crates/aionui-mcp/src/service.rs
+index 6022d2fc132a2ce46ad9f4670ce47d8274a94613..826ca2d718b5eaf53c2ee801d1f73eb7f0062ee5 100644
+--- a/crates/aionui-mcp/src/service.rs
++++ b/crates/aionui-mcp/src/service.rs
+@@ -39,6 +39,8 @@ pub struct McpConfigService {
+     log: Option<McpChangeLog>,
+     /// The chat whose agent makes the changes, `None` for the user (core-0049).
+     agent: Option<String>,
++    /// Whether that chat asks the user before it acts (core-0084).
++    asks: bool,
+ }
+ 
+ struct UpsertMcpServer<'a> {
+@@ -57,9 +59,33 @@ impl McpConfigService {
+             repo,
+             log: None,
+             agent: None,
++            asks: false,
+         }
+     }
+ 
++    /// AionDX core-0084: whether the chat of [`Self::for_agent`] asks the user before it acts. It switches no server on then, and changes
++    /// none that is on or that an assistant or a chat names: those use it even if it's switched off.
++    pub fn that_asks(self, asks: bool) -> Self {
++        Self { asks, ..self }
++    }
++
++    fn check_switching_on(&self, name: &str, is_on: bool, on: bool) -> Result<(), McpError> {
++        if self.asks && on && !is_on {
++            warn!("refused an asking agent's switching on of an MCP server");
++            return Err(McpError::OnlyTheUserSwitchesOn(name.to_owned()));
++        }
++        Ok(())
++    }
++
++    /// Also for one that was deleted: it comes back with its id, and what named it then uses it again.
++    async fn check_change(&self, server: &McpServerRow) -> Result<(), McpError> {
++        if self.asks && (server.enabled || self.repo.is_named(&server.id).await?) {
++            warn!(server_id = %server.id, "refused an asking agent's change of an MCP server that is used");
++            return Err(McpError::OnlyTheUserChanges(server.name.clone()));
++        }
++        Ok(())
++    }
++
+     /// AionDX core-0049: where the changes of agents are written down. Without it none can make one.
+     pub fn with_change_log(self, log: McpChangeLog) -> Self {
+         Self {
+@@ -227,6 +253,7 @@ impl McpConfigService {
+             .find_by_id(user_id, id)
+             .await?
+             .ok_or_else(|| McpError::NotFound(id.to_owned()))?;
++        self.check_change(&existing_server).await?;
+ 
+         if let Some(ref new_name) = req.name
+             && new_name != &existing_server.name
+@@ -323,6 +350,7 @@ impl McpConfigService {
+             .ok_or_else(|| McpError::NotFound(id.to_owned()))?;
+ 
+         let new_enabled = !row.enabled;
++        self.check_switching_on(&row.name, row.enabled, new_enabled)?;
+         let params = UpdateMcpServerParams {
+             enabled: Some(new_enabled),
+             ..Default::default()
+@@ -350,6 +378,11 @@ impl McpConfigService {
+         let mut servers = Vec::with_capacity(requested_count);
+         // all of them before the first is saved
+         for server in req.servers {
++            let existing = self.repo.find_by_name_any(user_id, &server.name).await?;
++            if let Some(existing) = existing.filter(|row| !row.builtin) {
++                self.check_change(&existing).await?;
++            }
++            self.check_switching_on(&server.name, false, server.enabled.unwrap_or(false))?;
+             let (transport, original_json) = self
+                 .with_stored_values(
+                     user_id,
+@@ -437,6 +470,7 @@ impl McpConfigService {
+                     "Builtin MCP server name '{name}' is reserved"
+                 )));
+             }
++            self.check_change(&existing).await?;
+ 
+             let params = UpdateMcpServerParams {
+                 description: Some(description),
+@@ -668,6 +702,10 @@ mod tests {
+             Ok(servers.iter().find(|s| s.user_id == user_id && s.name == name).cloned())
+         }
+ 
++        async fn is_named(&self, id: &str) -> Result<bool, DbError> {
++            Ok(id == "mcp_named")
++        }
++
+         async fn list_by_ids_any(&self, user_id: &str, ids: &[String]) -> Result<Vec<McpServerRow>, DbError> {
+             let servers = self.servers.lock().unwrap();
+             Ok(servers
+diff --git a/crates/aionui-mcp/tests/server_call_integration.rs b/crates/aionui-mcp/tests/server_call_integration.rs
+index e985a4c350376885cc061c1db44bbe1be19ffc16..f09f8a164fdb63ee49d9af8377f0116eb7f1f89e 100644
+--- a/crates/aionui-mcp/tests/server_call_integration.rs
++++ b/crates/aionui-mcp/tests/server_call_integration.rs
+@@ -10,7 +10,7 @@ use std::time::Duration;
+ 
+ use aionui_api_types::{CallMcpServerRequest, CreateMcpServerRequest, McpTransport};
+ use aionui_db::{IOAuthTokenRepository, SqliteMcpServerRepository, SqliteOAuthTokenRepository, UpsertOAuthTokenParams};
+-use aionui_mcp::server_call::{CallError, CallErrorCode};
++use aionui_mcp::server_call::{CallError, CallErrorCode, Reach};
+ use aionui_mcp::{McpConfigService, McpOAuthService, McpServerCallService};
+ use axum::Router;
+ use axum::body::{Body, Bytes};
+@@ -88,7 +88,7 @@ impl Fixture {
+         let gone = std::future::pending();
+         let answer = self
+             .calls
+-            .call(USER, request(server, Some(tool), arguments), gone)
++            .call(USER, request(server, Some(tool), arguments), Reach::Every, gone)
+             .await?;
+         assert_eq!(answer.server.to_lowercase(), server.to_lowercase());
+         assert!(answer.tools.is_none());
+@@ -99,7 +99,7 @@ impl Fixture {
+         let gone = std::future::pending();
+         let answer = self
+             .calls
+-            .call(USER, request(server, None, json!({})), gone)
++            .call(USER, request(server, None, json!({})), Reach::Every, gone)
+             .await
+             .unwrap();
+         assert_eq!(answer.server_info.unwrap()["name"], "made-up");
+@@ -500,7 +500,7 @@ async fn an_unknown_server_and_a_value_kept_elsewhere_are_told() {
+     // another user's servers aren't there either
+     let gone = std::future::pending();
+     let request = request("placeholder", None, json!({}));
+-    let error = fx.calls.call("somebody-else", request, gone).await.unwrap_err();
++    let error = fx.calls.call("somebody-else", request, Reach::Every, gone).await.unwrap_err();
+     assert_eq!(error.code, CallErrorCode::NotFound);
+ }
+ 
+@@ -555,7 +555,7 @@ async fn the_server_and_its_child_end_with_the_call_however_it_ends() {
+                 }
+             };
+             calls
+-                .call(USER, request("program", Some(tool), json!({ "text": "x" })), gone)
++                .call(USER, request("program", Some(tool), json!({ "text": "x" })), Reach::Every, gone)
+                 .await
+         });
+         let lines = both_connect(&line).await;
+@@ -620,7 +620,7 @@ async fn a_sign_in_that_is_never_renewed_does_not_hold_the_call() {
+     let gone = async { tokio::time::sleep(Duration::from_secs(1)).await };
+     let error = fx
+         .calls
+-        .call(USER, request("plain", None, json!({})), gone)
++        .call(USER, request("plain", None, json!({})), Reach::Every, gone)
+         .await
+         .unwrap_err();
+     assert_eq!(error.code, CallErrorCode::Stopped);
+@@ -665,7 +665,7 @@ async fn the_pages_of_tools_count_together() {
+     fx.save("large", http(address)).await;
+     let list = |calls: McpServerCallService| async move {
+         let gone = std::future::pending();
+-        calls.call(USER, request("large", None, json!({})), gone).await
++        calls.call(USER, request("large", None, json!({})), Reach::Every, gone).await
+     };
+     let answer = list(fx.calls.clone()).await.unwrap();
+     assert_eq!(answer.tools.unwrap().as_array().unwrap().len(), 2);
+@@ -708,7 +708,7 @@ async fn the_names_of_tools_stay_as_they_are() {
+ 
+     fx.save_program(None).await;
+     let gone = std::future::pending();
+-    let answer = fx.calls.call(USER, request("program", None, json!({})), gone).await;
++    let answer = fx.calls.call(USER, request("program", None, json!({})), Reach::Every, gone).await;
+     assert_eq!(answer.unwrap().tools.unwrap()[0]["description"], "knows (hidden)");
+ }
+ 

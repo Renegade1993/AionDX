@@ -1,4 +1,5 @@
 'use strict';
+require('../../tools/test-user.js');   // a made-up user: nothing real is found
 // test-skills-main.js - aiondx-skills-main.js (R-128 step 3) on made-up folders: a chat's skills from every layer, the nearest winning, the
 // switch written where Claude Code reads it, pins, and this chat's uses counted from its transcripts. Nothing real is read or written.
 //   node patches\0009-identity\test-skills-main.js

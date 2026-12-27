@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 'use strict';
+require('../../tools/test-user.js');   // a made-up user: nothing real is found
 /**
  * test-places-merge.js - chats move between PCs without losing anything (R-176, December 16th, 2026). aiondx-places-main.js with a stand-in
  * for Electron and the real mover (patches/0016-data-move), on made-up databases and folders in %TEMP%: two or more "PCs" and a folder

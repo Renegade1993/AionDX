@@ -1,0 +1,96 @@
+diff --git a/crates/aionui-runtime/src/spawn.rs b/crates/aionui-runtime/src/spawn.rs
+index cd782d54a3fc0f4dc120adfcad079637a6c5b49a..c91fa4da247e17e1c71a4d1db1dbaec978112da9 100644
+--- a/crates/aionui-runtime/src/spawn.rs
++++ b/crates/aionui-runtime/src/spawn.rs
+@@ -243,9 +243,38 @@ impl Builder {
+         if self.inner.as_std().get_program() == SCRIPT_SHELL {
+             self.inner.env("NoDefaultCurrentDirectoryInExePath", "1");
+         }
++        // AionDX core-0069: with that variable, cmd finds no program at all on a PATH that begins with an empty entry. The core's own
++        // PATH has none (`enhance_process_path`), but an agent's settings can name another one.
++        #[cfg(windows)]
++        if let Some(path) = self.path_set_here().and_then(without_empty_entries) {
++            self.inner.env("PATH", path);
++        }
++    }
++
++    #[cfg(windows)]
++    fn path_set_here(&self) -> Option<&OsStr> {
++        let mut set = self.inner.as_std().get_envs();
++        set.find(|(name, _)| name.eq_ignore_ascii_case("PATH"))?.1
+     }
+ }
+ 
++/// The PATH without its empty entries, everything else as it is. `None` if it has none.
++#[cfg(windows)]
++fn without_empty_entries(path: &OsStr) -> Option<OsString> {
++    use std::os::windows::ffi::{OsStrExt, OsStringExt};
++    let path: Vec<u16> = path.encode_wide().collect();
++    // Between quotation marks a semicolon belongs to the folder's name.
++    let mut quoted = false;
++    let entries: Vec<&[u16]> = path
++        .split(|unit| {
++            quoted ^= *unit == u16::from(b'"');
++            *unit == u16::from(b';') && !quoted
++        })
++        .collect();
++    let kept: Vec<&[u16]> = entries.iter().copied().filter(|entry| !entry.is_empty()).collect();
++    (kept.len() < entries.len()).then(|| OsString::from_wide(&kept.join(&u16::from(b';'))))
++}
++
+ fn command_from_program(program: &OsStr) -> Command {
+     command_from_plan(plan_program(program))
+ }
+@@ -505,6 +534,52 @@ mod tests {
+         }
+     }
+ 
++    #[cfg(windows)]
++    #[test]
++    fn only_the_empty_entries_of_a_path_go() {
++        for (path, left) in [
++            (r";C:\a;C:\b", r"C:\a;C:\b"),
++            (r"C:\a;;C:\b", r"C:\a;C:\b"),
++            (r"C:\a;C:\b;", r"C:\a;C:\b"),
++            (r#";;"C:\a;;x";C:\b\;C:\a;;"#, r#""C:\a;;x";C:\b\;C:\a"#),
++        ] {
++            assert_eq!(without_empty_entries(path.as_ref()), Some(left.into()), "{path}");
++        }
++        for path in [r"C:\a;C:\b", r#""C:\a;;x""#, r"C:\a; ;C:\b"] {
++            assert_eq!(without_empty_entries(path.as_ref()), None, "{path}");
++        }
++    }
++
++    /// The real cmd, with the variable that npm agents get.
++    #[cfg(windows)]
++    #[tokio::test]
++    async fn cmd_finds_a_program_wherever_the_path_has_an_empty_entry() {
++        let dir = tempfile::tempdir().unwrap();
++        let tools = dir.path().join("tools");
++        let elsewhere = dir.path().join("elsewhere");
++        for folder in [&tools, &elsewhere] {
++            std::fs::create_dir(folder).unwrap();
++        }
++        std::fs::write(tools.join("aiondx-probe.cmd"), "@echo found\r\n").unwrap();
++        let (tools, elsewhere) = (tools.to_str().unwrap(), elsewhere.to_str().unwrap());
++        for (name, path) in [
++            ("PATH", format!("{elsewhere};{tools}")),
++            ("PATH", format!(";{elsewhere};{tools}")),
++            ("Path", format!(";{elsewhere};{tools}")),
++            ("PATH", format!("{elsewhere};;{tools}")),
++            ("PATH", format!("{elsewhere};{tools};")),
++        ] {
++            let mut b = Builder::new("cmd");
++            b.args(["/d", "/c", "aiondx-probe"])
++                .env("NoDefaultCurrentDirectoryInExePath", "1")
++                .env(name, &path)
++                .current_dir(elsewhere)
++                .stdout(Stdio::piped());
++            let output = b.output().await.unwrap();
++            assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "found", "{name}={path}");
++        }
++    }
++
+     /// AionDX core-0057: a program that isn't a script, and what it starts, find their programs as before.
+     #[cfg(windows)]
+     #[tokio::test]

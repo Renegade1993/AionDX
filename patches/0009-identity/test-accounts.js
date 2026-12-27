@@ -1,4 +1,5 @@
 'use strict';
+require('../../tools/test-user.js');   // a made-up user: nothing real is found
 // test-accounts.js - "+ Add account" (aiondx-accounts.js) with a stand-in Claude Code: the sign-in each kind starts (full, token, console,
 // with SSO and the email), the long-lived key taken from setup-token's output and never handed to the page, the check of what was saved
 // (keys, renewal, scopes granted against those asked, Claude Code's own status), and the save into the launcher's accounts and the

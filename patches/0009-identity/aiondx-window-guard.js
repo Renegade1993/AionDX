@@ -113,13 +113,17 @@ function install(electron, ownPage) {
     const had = app.commandLine.getSwitchValue('blink-settings');
     app.commandLine.appendSwitch('blink-settings', (had ? had + ',' : '') + 'dnsPrefetchingEnabled=false');
   }
+  // a server that asks the main process itself for a certificate of this person gets none. Without an answer Electron takes the first that fits,
+  // from version 44 on. A window that asks is left as it is: the Docs pane's sign-in may need one.
+  app.on('select-client-certificate', (ev, wc, _url, _list, answer) => { if (!wc) { ev.preventDefault(); answer(); } });
   let corePort = 0;
   const asker = (details) => { const wc = details.webContents || (details.webContentsId ? webContents.fromId(details.webContentsId) : null); return wc && !wc.isDestroyed() ? wc : null; };
   // the dev server's page, never in the packaged app
   const isDevPage = (url) => !app.isPackaged && /^http:\/\/(localhost|127\.0\.0\.1):/.test(url);
   const ownServer = serverOfPath(app.getAppPath());
   const guarded = new WeakSet();
-  // every file: address, with or without a server's name in it (tools/test-live-window-guard.js checks both)
+  // every file: address, with or without a server's name in it (tools/test-live-window-guard.js checks both). These filters name no types on
+  // purpose: a request of a type a filter doesn't name goes past the listener.
   const files = { urls: ['file://*/*'] };
   const all = { urls: ['file://*/*', 'http://*/*', 'https://*/*', 'ws://*/*', 'wss://*/*'] };
   // one line in the log for each kind of thing and site

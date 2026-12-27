@@ -2,6 +2,7 @@
 /** aiondx-wake.js: each window is called every few seconds until it closes; a loading or destroyed window is left alone.
  *    node patches\0009-identity\test-wake.js */
 'use strict';
+require('../../tools/test-user.js');   // a made-up user: nothing real is found
 const { install, CALL } = require('./aiondx-wake');
 
 let ran = 0, failed = 0;

@@ -280,6 +280,9 @@ async function p2(c, A, B, tA, tB) {
 /** A team that asks first keeps asking whoever of it does the work: ask-first.js. Also a run of its own, `ask`. */
 const asks = (c, A, B, tA) => require('./ask-first').run(c, A, B, tA, { V1, addr, putGrants, rowsOf, show, teamTool });
 
+/** Mail that waits is refused on the team page: refuse.js. A run of its own. */
+const refuse = (c, A, B, tA, tB) => require('./refuse').run(c, A, B, tA, tB, { V1, addr, putGrants, rowsOf, show });
+
 /** The permission runs out while a card waits: neither "once" nor "always" may deliver it. Expiry moves no revision, so only the time says so. */
 async function expiredCard(c, A, B, tA, tB, bAddr) {
   const key = B.name + '>' + A.name, before = c.grants[key] || [], ends = Date.now() + 20000;
@@ -506,4 +509,4 @@ async function p4(c, A, B, tA, tB) {
 // ---------------------------------------------------------------- P6: shared teams (core-0043)
 const p6 = require('./phase6')({ ref, fullPeer, show, listOf, rowsOf, itemsOf, teamTool });
 
-module.exports = { asks, p2, p2same, p3, p4, p6 };
+module.exports = { asks, refuse, p2, p2same, p3, p4, p6 };

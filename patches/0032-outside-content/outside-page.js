@@ -161,6 +161,9 @@
     return 'data:image/svg+xml,' + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="240" height="80"><rect x="1" y="1" width="238" height="78" rx="8" fill="#f3f4f6" stroke="#9ca3af" stroke-dasharray="4 3"/><text x="120" y="44" text-anchor="middle" font-family="sans-serif" font-size="12" fill="#374151">' + xml(hostOf(href).slice(0, 34)) + '</text></svg>');
   }
 
+  /** What a style may not hold. A link into the drawing itself (url(#...)) loads nothing: Mermaid's own style sheet has some. */
+  const FROM_OUTSIDE = /url\((?!\s*["']?#)|image-set|@import|\\/i;
+
   /** An element of a diagram's label: its picture is a stand-in too, and nothing else in it brings an address of its own. */
   function tame(el) {
     const picture = /^(?:img|image)$/i.test(el.tagName);
@@ -170,8 +173,9 @@
       if (picture) el.setAttribute(name, stand(was)); else el.removeAttribute(name);
     }
     el.removeAttribute('srcset');
-    if (/url\(|image-set|\\/i.test(el.getAttribute('style') || '')) el.removeAttribute('style');
-    if (/^style$/i.test(el.tagName) && /url\(|image-set|@import|\\/i.test(el.textContent)) el.textContent = '';
+    if (FROM_OUTSIDE.test(el.getAttribute('style') || '')) el.removeAttribute('style');
+    // a tag in a style sheet is taken out later, so its text would no longer be the one that is looked at here
+    if (/^style$/i.test(el.tagName) && (el.firstElementChild || FROM_OUTSIDE.test(el.textContent))) el.textContent = '';
   }
 
   /** A diagram's text, or an error if a style in it or a person's picture names an address: Mermaid puts its drawing into the page before it cleans it, so

@@ -123,3 +123,7 @@ Observed on the 26th, agy 1.2.11:
 
 `PUT /api/agents/a9f3c21e/overrides {"command_override": "C:\\Users\\<you>\\AppData\\Local\\agy\\bin\\agy.exe"}`
 (the real agy), then delete `%LOCALAPPDATA%\AionDX\bin\agy.exe`.
+
+## December 24th, 2026: full PATH folders
+
+The real `agy.exe` is looked for in PATH folders given in full; empty and relative entries are passed over.

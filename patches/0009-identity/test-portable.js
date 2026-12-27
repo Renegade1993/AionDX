@@ -1,4 +1,5 @@
 'use strict';
+require('../../tools/test-user.js');   // a made-up user: nothing real is found
 // test-portable.js - the main process's aiondx:portable (R-102, 2026-11-12), run on its own: the block is taken out of apply.js's helper and given a
 // stand-in electron (app, dialog) and a stand-in mover that only records how it was started. Nothing is moved and no drive letter changes.
 //   node patches\0009-identity\test-portable.js

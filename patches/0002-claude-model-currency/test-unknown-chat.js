@@ -1,4 +1,5 @@
 'use strict';
+require('../../tools/test-user.js');   // a made-up user: nothing real is found
 // test-unknown-chat.js - a chat the database does not have runs on the config's default account (December 17th, 2026: the release tests'
 // own profiles start Claude chats this PC's database does not know; they ran on the default Claude folder, whose own sign-in had expired,
 // and every one failed). Only when the database was read and the chat is not in it, and only for a launch with the default folder (no

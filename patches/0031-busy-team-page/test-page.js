@@ -6,7 +6,7 @@ const fs = require('node:fs'), os = require('node:os'), path = require('node:pat
 const { createHash } = require('node:crypto'), { spawn } = require('node:child_process');
 const EDGE = 'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe', sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const root = path.resolve(process.argv[2], 'out', 'renderer'), without = process.argv.includes('--without'), assets = path.join(root, 'assets');
-const NEW = ['cut', 'tall', 'searches', 'place', 'first', 'twice', 'steps', 'double', 'open', 'clock', 'many', 'fields', 'undrawn', 'asleep', 'jump', 'fails', 'lease', 'same', 'own4', 'own1', 'ownask'];
+const NEW = ['cut', 'tall', 'searches', 'place', 'first', 'twice', 'steps', 'double', 'open', 'clock', 'many', 'fields', 'undrawn', 'asleep', 'jump', 'fails', 'lease', 'same', 'own4', 'own1', 'ownask', 'sized', 'late', 'ends'];
 const part = process.argv.includes('--part') ? process.argv[process.argv.indexOf('--part') + 1] : '';
 let wrong = 0, count = 0;
 const check = (id, what, ok, detail = '') => { const want = !(without && NEW.includes(id)); count++; if (!!ok !== want) wrong++; console.log((!!ok === want ? 'PASS  ' : 'FAIL  ') + (NEW.includes(id) ? '* ' : '  ') + what + (want ? '' : ' (not so without 0031)') + '   ' + detail); };
@@ -95,6 +95,13 @@ function inPage() {
     for (const end = performance.now() + 5000; performance.now() < end && window.rows(l).length <= had;) await frame();
     await new Promise((r) => setTimeout(r, 900));
     return e.isConnected ? Math.round(e.getBoundingClientRect().top - at) : 'gone';
+  };
+  // the same on a page so busy that it puts the older rows in only after a second or more: what is to happen 0.5 to 2 s after they came from the core comes first
+  window.late = async () => {
+    const real = window.setTimeout, l = window.lists()[0], had = window.rows(l).length; let early = true, sooner = 0;
+    const seen = new MutationObserver(() => { if (window.rows(l).length > had) { early = false; seen.disconnect(); } }); seen.observe(l, { childList: true, subtree: true });
+    window.setTimeout = function (f, ms, ...rest) { if (early && ms >= 500 && ms <= 2000 && /sizes|disconnect|requestAnimationFrame\(end\)/.test(String(f))) { sooner++; queueMicrotask(() => f(...rest)); return 0; } return real.call(window, f, ms, ...rest); };
+    try { return [await window.older(), window.rows(l).length - had, sooner]; } finally { window.setTimeout = real; seen.disconnect(); }
   };
   window.twoPages = async () => {
     const l = window.lists()[0], frame = () => new Promise((r) => requestAnimationFrame(r)), first = window.older();
@@ -237,6 +244,26 @@ async function hide(open, say, push, drop) {
   check('views', 'the single view shows its chat, and back beside each other all in view are drawn', /^0\/0\/[1-9]/.test(saw[0]) && saw[1] === 0 && /\/0\//.test(saw[2]) && saw[3] === 0, saw.join(' '));
   await p.js(`bar().style.scrollSnapType = 'none'; go(0)`); await away(12);
 
+  {
+  // no size container in a chat that isn't drawn, and it looks the same afterwards: a long line of code and an open card above someone who scrolled up
+  await p.js(`go(${atEnd})`); await p.js('list(12).scrollTop = 1e7'); await sleep(300);
+  say('c12', 'Some code:\n\n```\n' + 'a_long_line_'.repeat(40) + '\n```'); await sleep(300);
+  push({ conversation_id: 'c12', msg_id: 'asksize', turn_id: 't1', type: 'acp_permission', hidden: false, data: { session_id: 's1', tool_call: { tool_call_id: 'asksize', title: 'Bash with a title long enough for a second line', kind: 'execute', raw_input: { command: 'echo ' + 'word '.repeat(60) } }, options: [{ option_id: 'allow', name: 'Allow', kind: 'allow_once' }, { option_id: 'reject', name: 'Reject', kind: 'reject_once' }] } });
+  await p.until(`[...lane(12).querySelectorAll('[data-testid="message-acp-permission-card"]')].some((e) => e.textContent.includes('second line'))`, 5000);
+  for (let i = 0; i < 25; i++) { say('c12', 'After the card ' + i); await sleep(30); } await p.until('gap(12) < 5', 4000); await sleep(800);
+  await p.js(`(async () => { const l = list(12); for (let i = 0; i < 3; i++) { l.dispatchEvent(new WheelEvent('wheel', { deltaY: -200, bubbles: true })); l.scrollTop -= 200; await frame(); await frame(); } window.held = null; })()`); await sleep(600);
+  // the roots of the messages' texts as well
+  const sized = `(() => { const out = [], walk = (n) => { for (const e of n.querySelectorAll('*')) { const t = getComputedStyle(e).containerType; if (t && t !== 'normal') out.push(t); if (e.shadowRoot) walk(e.shadowRoot); } }; walk(lane(12)); return out.length; })()`;
+  const looks = `(() => { const l = list(12), rows = [...l.querySelectorAll('[id^="message-"]')]; return { high: rows.map((e) => [e.id, Math.round(e.offsetHeight), Math.round(e.scrollWidth)].join(' ')), all: l.scrollHeight }; })()`;
+  const before = [await p.js(sized), await p.js(looks), await p.js(spot)]; await p.js('go(0)'); const slept = await away(12);
+  const during = [await p.js(sized), await p.js(looks)], off12 = await p.js('lane(12).hidden === "until-found"');
+  const shown = await p.js(`(async () => { const b = bar(), t = performance.now(); b.scrollLeft = 1e6; await frame(); lane(12).getBoundingClientRect(); list(12).scrollHeight; await frame(); return Math.round(performance.now() - t); })()`); await sleep(1200);
+  const after = [await p.js(sized), await p.js(looks), await p.js(spot)], other = (a, b) => a.high.filter((h, i) => h !== b.high[i]).length;
+  check('sized', 'nothing in a chat that isn\'t drawn is a size container', slept && off12 && before[0] > 0 && during[0] === 0 && after[0] === before[0], `${before[0]}, then ${during[0]}, then ${after[0]}`);
+  check('looks', 'it looks the same afterwards, and someone who scrolled up is at the same place', (slept || without) && !other(before[1], after[1]) && before[1].all === after[1].all && Math.abs(before[2] - after[2]) <= 2, `${other(before[1], during[1])} rows other meanwhile, ${other(before[1], after[1])} afterwards; ${before[1].all}, ${during[1].all}, ${after[1].all} px high; at ${before[2]} px and ${after[2]} px; shown after ${shown} ms`);
+  }
+  await p.js('list(12).scrollTop = 1e7; go(0)'); await away(12);
+
   // the look stops, or something in it fails
   const lease = await p.js(`(async () => { const far = window.__aionDxFar; if (!far) return null; for (let i = 0; i < 6 && !far.far.size; i++) await new Promise((r) => setTimeout(r, 500)); const n = far.far.size; far.pause?.(); await new Promise((r) => setTimeout(r, 4000)); const left = document.querySelectorAll('[data-slot-id][hidden]').length; far.go?.(); return [n, left]; })()`);
   check('lease', 'when the look stops, every chat is drawn again', lease && lease[0] > 4 && lease[1] === 0, JSON.stringify(lease));
@@ -361,11 +388,14 @@ async function page() {
     // the tips look for an open question by themselves, every 0.7 s (patch 0001); this patch doesn't touch that
     const t0 = await p.js('tipSearches'), s = await p.rate('searches', () => sleep(3000)), tips = await p.js('tipSearches') - t0;
     check('searches', 'the page is looked over for a question\'s buttons about once a second', s <= 1.7, s.toFixed(1) + ' times a second, and ' + tips + ' times in all for the tips');
+    await p.js(`{ const l = lists()[0]; l._dxHold = { disconnect() { (window.cutAt ||= []).push(rows(l).length); } }; } 0`);   // as if a place were kept at this moment
     const f0 = await p.js('fieldSearches'), boxes = await p.rate('boxSearches', async () => { for (let i = 0; i < 12; i++) { say('c1', 'Short answer ' + i); await sleep(120); } });
     check('none', 'with no question in the page nobody looks for open cards, and for their texts about once a second', await p.js('fieldSearches') === f0 && boxes <= 1.7, await p.js('fieldSearches') - f0 + ' times, and ' + boxes.toFixed(1) + ' times a second');
     await p.until(count + ' < 100', 4000);
     const left = await p.js(count), high = await p.js('lists()[0].scrollHeight / lists()[0].clientHeight');
     check('cut', 'four chats side by side: one of 120 messages keeps its newest', left < 100 && left >= 40, left + ' rows');
+    const cutAt = await p.js('window.cutAt ?? []');
+    check('ends', 'a place still kept from older messages is let go before the chat is cut', cutAt.length === 1 && cutAt[0] >= 100, 'let go at ' + (cutAt.join(', ') || 'no') + ' rows');
     check('fill', 'what is left fills the chat at least twice', high >= 2, high.toFixed(1) + ' times its height');
     check('end', 'the newest message is still there', await p.js(newest('Short answer 11')));
     const seen = new Set(await p.js('rows(lists()[0])')), moved = [];
@@ -389,6 +419,8 @@ async function page() {
     // two loads, the second as soon as the first is there
     const held = await p.js('twoPages()');
     check('double', 'the reader stays in place when a second page follows the first at once', typeof held === 'number' && Math.abs(held) <= 4, 'moved by ' + held + ' px');
+    const late = await p.js('late()');
+    check('late', 'nor does the reader\'s row move when a busy page puts the older messages in late', Math.abs(late[0]) <= 4 && late[1] >= 20, `moved by ${late[0]} px, ${late[1]} more rows, ${late[2]} times ended before that`);
     await p.close();
 
     // a browser whose clock is behind the core's: what is cut comes back whole all the same

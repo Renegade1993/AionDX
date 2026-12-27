@@ -58,7 +58,7 @@
     rootWords: null,      // the person key's 24 words; recovery/import takes only these
     conversations: {},    // id -> a GET /api/conversations/{id} answer (data), for the members of fixture teams
     modeSwitches: [],     // POST /api/teams/{id}/session-mode on a fixture team
-    inbound: [],          // GET inbound?team=: {msgId, teamId, peer: {instanceId, label, personLabel}, receivedAt, waiting}
+    inbound: [],          // GET inbound?team=: {msgId, teamId, peer: {instanceId, label, personLabel}, receivedAt, waiting, kind, refusable, failing: {why, nextTryAt, endsAt}}; `busy` and `ask`, here only: an agent has it, and the id of its open question
     guards: {},           // teamId -> GET teams/{id}/guard's {guarded, mode, members: [{slotId, mode, asks}]}; a member on another PC has a personId too, mode null, and slotId null until it is in the team; unset answers 404
     seatModes: {          // backend -> the modes seat-requests/{id}/options lists ('claude' and the rest, as the core would)
       claude: [{ id: 'default', name: 'Ask first', asks: true }, { id: 'acceptEdits', name: 'Accept edits', asks: false }, { id: 'bypassPermissions', name: 'Full access', asks: false }],
@@ -105,6 +105,7 @@
     failNext: function (re, status, msg, code) { M.fail.push({ re: re, status: status, msg: msg, code: code }); },
     failAlways: function (re, status, msg, code) { M.fail.push({ re: re, status: status, msg: msg, code: code, keep: true }); },
     failClear: function () { M.fail = []; },
+    lose: null,           // {re, done}: the next matching call gets no answer; `done` says whether it was carried out
     addPeer: function (p, opts) {
       var peer = { instanceId: p.instanceId || 'i' + b32(25), personId: p.personId || (p.samePerson ? M.status.instance.personId : 'p' + b32(25)),
         personLabel: p.samePerson ? (M.status.instance.personLabel || 'Me') : (p.personLabel || 'Someone'), label: p.label || 'A PC', samePerson: !!p.samePerson,
@@ -276,6 +277,8 @@
   function ok(data) { return { status: 200, body: { success: true, data: data } }; }
   function err(status, msg, code) { return { status: status, body: { success: false, error: msg, code: code || 'error' } }; }
   function isInt(n, lo, hi) { return typeof n === 'number' && Math.floor(n) === n && n >= lo && n <= hi; }
+  /** a core that keeps an unpaired PC of one's own in the list, on the PC that holds the person key */
+  function staysUnpaired(p) { return !!(M.keepsUnpaired && p.samePerson && M.status.instance.isPersonKeyHolder && p.status !== 'revoked'); }
   function usable(p) { return p && p.status === 'active' && !M.blocked[p.personId]; }
   function peerView(p) {
     var n = M.grants.filter(function (g) { return g.peerPerson === p.personId && (!g.peerInstance || g.peerInstance === p.instanceId); }).length;
@@ -405,6 +408,8 @@
       var nd = named(iid, q('personId'));
       if (nd.err) return nd.err;
       var gone = nd.peer;
+      if (gone.status === 'unpaired') return err(409, 'this PC is unpaired already; revoke it if it is lost or stolen', 'CONFLICT');
+      if (staysUnpaired(gone)) { gone.status = 'unpaired'; gone.presence = 'offline'; return ok({ unpaired: true }); }
       M.peers = M.peers.filter(function (x) { return x !== gone; });
       // the core stops waiting for a PC that was unpaired
       if (s.instance.rotationUnreached) s.instance.rotationUnreached--;
@@ -641,6 +646,16 @@
       }
     }
     if (method === 'GET' && bare === '/inbound') return ok(M.inbound.filter(function (x) { return x.teamId === q('team'); }).map(function (x) { return Object.assign({}, x, { peer: withPerson(x.peer) }); }));
+    if (method === 'POST' && bare === '/inbound/refuse') {
+      if (!body || Object.keys(body).sort().join() !== 'instanceId,msgId,personId,teamId') return err(400, 'Name the team, the PC and the message', 'BAD_REQUEST');
+      var held = M.inbound.filter(function (x) { return x.teamId === body.teamId && x.msgId === body.msgId && samePeer(x.peer, body); })[0];
+      if (!held) return ok({ state: 'gone' });
+      if (held.kind !== 'message' && !(held.kind === 'order' && held.failing)) return err(400, 'This can\'t be refused here', 'BAD_REQUEST');
+      if (held.busy) return ok({ state: held.busy === true ? 'busy' : held.busy });
+      M.inbound = M.inbound.filter(function (x) { return x !== held; });
+      M.asks = M.asks.filter(function (x) { return x.id !== held.ask; });
+      return ok({ state: 'refused' });
+    }
     if (method === 'GET' && (m = /^\/teams\/([^/]+)\/guard$/.exec(bare))) {
       var g1 = M.guards[decodeURIComponent(m[1])];
       return g1 ? ok(g1) : err(404, 'no such route', 'not_found');
@@ -770,6 +785,8 @@
     M.calls.push(call);
     var f = path != null && M.fail.filter(function (x) { return x.re.test(method + ' ' + path); })[0];
     if (f) { if (!f.keep) M.fail.splice(M.fail.indexOf(f), 1); call.status = f.status; return respond(err(f.status, f.msg, f.code)); }
+    var gone = path != null && M.lose && M.lose.re.test(method + ' ' + path) ? M.lose : null;
+    if (gone) { M.lose = null; if (gone.done) route(method, path, body); return Promise.reject(new TypeError('Failed to fetch')); }
     if (path != null) { var res = route(method, path, body); call.status = res.status; return respond(res); }
     if (tr.kind === 'hostedTerms') {   // the core's texts (aionui-common's hosted_mode.rs)
       if (method === 'POST' && !/^\/(model|config|settings)\b/.test(String(body && (body.content || body.input)))) { call.status = 202; return respond(ok({ msg_id: 'm1' })); }

@@ -1,0 +1,2932 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index 2f7231f200c65fe63d52e48a90f28a8162ce2d93..a8c463a1bad93f6b7b230db82d001d8ae32fcb77 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -829,9 +829,11 @@ dependencies = [
+  "serde",
+  "serde_json",
+  "sha1",
++ "sha2 0.10.9",
+  "tempfile",
+  "thiserror 2.0.18",
+  "tokio",
++ "tower",
+  "tracing",
+  "which 7.0.3",
+ ]
+diff --git a/crates/aionui-api-types/src/lib.rs b/crates/aionui-api-types/src/lib.rs
+index 505be880d82798f4d388bdc0c4ccfb28a625d637..985d23e128eb0ec88ec72568f58c39611507562d 100644
+--- a/crates/aionui-api-types/src/lib.rs
++++ b/crates/aionui-api-types/src/lib.rs
+@@ -150,8 +150,9 @@ pub use member_tools::{
+ };
+ pub use office::{
+     CellCoord, CellRange, ConversionResultDto, ConversionTarget, DocumentConversionRequest, DocumentConversionResponse,
+-    ExcelSheetData, ExcelSheetImage, ExcelWorkbookData, PptJsonData, PptSlideData, PreviewState, PreviewStatusEvent,
+-    PreviewUrlResponse, RefreshPreviewRequest, RefreshPreviewResponse, StartPreviewRequest, StopPreviewRequest,
++    ExcelSheetData, ExcelSheetImage, ExcelWorkbookData, OfficecliError, OfficecliState, OfficecliView, PptJsonData,
++    PptSlideData, PreviewState, PreviewStatusEvent, PreviewUrlResponse, RefreshPreviewRequest, RefreshPreviewResponse,
++    StartPreviewRequest, StopPreviewRequest,
+ };
+ pub use project::{
+     AttachFolderRequest, ProjectDetailResponse, ProjectEntry, ProjectExplorer, ResolveRefRequest, ResolveRefResponse,
+diff --git a/crates/aionui-api-types/src/office.rs b/crates/aionui-api-types/src/office.rs
+index ea287158bd3fd2f9ed5068f0d6f326df41330205..df11d9ba1ec941d360a01d8b9e164e809e75400f 100644
+--- a/crates/aionui-api-types/src/office.rs
++++ b/crates/aionui-api-types/src/office.rs
+@@ -93,6 +93,50 @@ pub struct PreviewStatusEvent {
+     pub message: Option<String>,
+ }
+ 
++/// Whether there is an OfficeCLI here that can show files.
++#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
++#[serde(rename_all = "snake_case")]
++pub enum OfficecliState {
++    Ready,
++    Missing,
++    /// There is one, but it can't show files.
++    TooOld,
++    /// There is one, but it didn't answer in time. It isn't known to be too old, so it isn't replaced.
++    NoAnswer,
++    Installing,
++}
++
++/// Why installing OfficeCLI didn't work out. The program that was there before, if any, is as it was.
++#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
++pub enum OfficecliError {
++    #[serde(rename = "OFFICECLI_DOWNLOAD_FAILED")]
++    DownloadFailed,
++    /// The size or the checksum is wrong.
++    #[serde(rename = "OFFICECLI_CHECK_FAILED")]
++    CheckFailed,
++    #[serde(rename = "OFFICECLI_WRITE_FAILED")]
++    WriteFailed,
++    #[serde(rename = "OFFICECLI_NOT_RUNNING")]
++    NotRunning,
++}
++
++/// Response of `GET /api/officecli` and `POST /api/officecli/install`. Every field is always there.
++#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
++pub struct OfficecliView {
++    /// Always `true`: the pages know by it that a preview never installs anything by itself here.
++    pub asks_first: bool,
++    pub state: OfficecliState,
++    /// The version that would be installed.
++    pub version: String,
++    /// Its size; 0 if there is none for this system.
++    pub bytes: u64,
++    /// How much of it is here, while it's installing.
++    pub loaded: u64,
++    pub can_install: bool,
++    /// How the last install ended, if it didn't work out.
++    pub error: Option<OfficecliError>,
++}
++
+ // ---------------------------------------------------------------------------
+ // C. Document conversion
+ // ---------------------------------------------------------------------------
+diff --git a/crates/aionui-app/assets/builtin-skills/auto-inject/officecli/SKILL.md b/crates/aionui-app/assets/builtin-skills/auto-inject/officecli/SKILL.md
+index 1c8fa3f12901bc9b2a0d63e6249ec37c41664d18..6d98707c37955a36d78c508b77a18748a80ce5ad 100644
+--- a/crates/aionui-app/assets/builtin-skills/auto-inject/officecli/SKILL.md
++++ b/crates/aionui-app/assets/builtin-skills/auto-inject/officecli/SKILL.md
+@@ -25,17 +25,12 @@ AI-friendly CLI for .docx, .xlsx, .pptx. Single binary, no dependencies, no Offi
+ 
+ ## Install
+ 
+-If `officecli` is not installed:
++AionDX installs `officecli` when the user asks for it. If the command isn't found, look here first, and call it by this path:
+ 
+-```bash
+-# macOS / Linux
+-curl -fsSL https://d.officecli.ai/install.sh | bash
+-
+-# Windows (PowerShell)
+-irm https://d.officecli.ai/install.ps1 | iex
+-```
++- **Windows**: `$env:LOCALAPPDATA\OfficeCLI\officecli.exe`
++- **macOS / Linux**: `~/.local/bin/officecli`
+ 
+-Verify with `officecli --version`. If still not found after install, open a new terminal.
++If it isn't there either, don't install it yourself. Tell the user that this needs OfficeCLI and ask whether they want it. They can install it in AionDX: open a Word, Excel or PowerPoint file in the preview and press **Install and show**. Go on once they say it's there.
+ 
+ ---
+ 
+diff --git a/crates/aionui-app/assets/builtin-skills/morph-ppt-3d/SKILL.md b/crates/aionui-app/assets/builtin-skills/morph-ppt-3d/SKILL.md
+index 498b80c0a9f487811fadc2bd42f4eef768be8ff2..de644c804f4587d3a225983e7f7474a1a944a2b7 100644
+--- a/crates/aionui-app/assets/builtin-skills/morph-ppt-3d/SKILL.md
++++ b/crates/aionui-app/assets/builtin-skills/morph-ppt-3d/SKILL.md
+@@ -28,12 +28,12 @@ This file covers **3D-specific additions** and an **enriched design system** com
+ 
+ ## Setup
+ 
+-If `officecli` is missing:
++AionDX installs `officecli` when the user asks for it. If the command isn't found, look here first, and call it by this path:
+ 
+-- **macOS / Linux**: `curl -fsSL https://d.officecli.ai/install.sh | bash`
+-- **Windows (PowerShell)**: `irm https://d.officecli.ai/install.ps1 | iex`
++- **Windows**: `$env:LOCALAPPDATA\OfficeCLI\officecli.exe`
++- **macOS / Linux**: `~/.local/bin/officecli`
+ 
+-Verify with `officecli --version` (open a new terminal if PATH hasn't picked up). If install fails, download a binary from https://github.com/iOfficeAI/OfficeCLI/releases.
++If it isn't there either, don't install it yourself. Tell the user that this needs OfficeCLI and ask whether they want it. They can install it in AionDX: open a Word, Excel or PowerPoint file in the preview and press **Install and show**. Go on once they say it's there.
+ 
+ ## Use when
+ 
+diff --git a/crates/aionui-app/assets/builtin-skills/morph-ppt/SKILL.md b/crates/aionui-app/assets/builtin-skills/morph-ppt/SKILL.md
+index 638471b038d12666a9d220a28aac0150086709eb..180a36f9cb401fb2ce0c9b751fe0b2367e8aa575 100644
+--- a/crates/aionui-app/assets/builtin-skills/morph-ppt/SKILL.md
++++ b/crates/aionui-app/assets/builtin-skills/morph-ppt/SKILL.md
+@@ -27,12 +27,12 @@ When the pptx base rules cover it, the text here says `→ see pptx v2 §X`. Rea
+ 
+ ## Setup
+ 
+-If `officecli` is missing:
++AionDX installs `officecli` when the user asks for it. If the command isn't found, look here first, and call it by this path:
+ 
+-- **macOS / Linux**: `curl -fsSL https://d.officecli.ai/install.sh | bash`
+-- **Windows (PowerShell)**: `irm https://d.officecli.ai/install.ps1 | iex`
++- **Windows**: `$env:LOCALAPPDATA\OfficeCLI\officecli.exe`
++- **macOS / Linux**: `~/.local/bin/officecli`
+ 
+-Verify with `officecli --version` (open a new terminal if PATH hasn't picked up). If install fails, download a binary from https://github.com/iOfficeAI/OfficeCLI/releases.
++If it isn't there either, don't install it yourself. Tell the user that this needs OfficeCLI and ask whether they want it. They can install it in AionDX: open a Word, Excel or PowerPoint file in the preview and press **Install and show**. Go on once they say it's there.
+ 
+ ## ⚠️ Help-First Rule
+ 
+diff --git a/crates/aionui-app/assets/builtin-skills/officecli-academic-paper/SKILL.md b/crates/aionui-app/assets/builtin-skills/officecli-academic-paper/SKILL.md
+index e7f8684158e37eba7a958e931a60040d19858640..658222010f0e91decd4997b2193e88ae61c50b61 100644
+--- a/crates/aionui-app/assets/builtin-skills/officecli-academic-paper/SKILL.md
++++ b/crates/aionui-app/assets/builtin-skills/officecli-academic-paper/SKILL.md
+@@ -27,12 +27,12 @@ When the docx base rules cover it, the text here says `→ see docx v2 §X`. Rea
+ 
+ ## Setup
+ 
+-If `officecli` is missing:
++AionDX installs `officecli` when the user asks for it. If the command isn't found, look here first, and call it by this path:
+ 
+-- **macOS / Linux**: `curl -fsSL https://d.officecli.ai/install.sh | bash`
+-- **Windows (PowerShell)**: `irm https://d.officecli.ai/install.ps1 | iex`
++- **Windows**: `$env:LOCALAPPDATA\OfficeCLI\officecli.exe`
++- **macOS / Linux**: `~/.local/bin/officecli`
+ 
+-Verify with `officecli --version` (open a new terminal if PATH hasn't picked up). If install fails, download a binary from https://github.com/iOfficeAI/OfficeCLI/releases.
++If it isn't there either, don't install it yourself. Tell the user that this needs OfficeCLI and ask whether they want it. They can install it in AionDX: open a Word, Excel or PowerPoint file in the preview and press **Install and show**. Go on once they say it's there.
+ 
+ ## ⚠️ Help-First Rule
+ 
+diff --git a/crates/aionui-app/assets/builtin-skills/officecli-data-dashboard/SKILL.md b/crates/aionui-app/assets/builtin-skills/officecli-data-dashboard/SKILL.md
+index c3e0b428c798d3adeedb2da52bebdb42316e6f96..85cd75964d86d1207d270cdb8ea7441cbb545daa 100644
+--- a/crates/aionui-app/assets/builtin-skills/officecli-data-dashboard/SKILL.md
++++ b/crates/aionui-app/assets/builtin-skills/officecli-data-dashboard/SKILL.md
+@@ -25,12 +25,12 @@ A dashboard is not "a spreadsheet with charts". It is a composition: **one Dashb
+ 
+ ## Setup
+ 
+-If `officecli` is missing:
++AionDX installs `officecli` when the user asks for it. If the command isn't found, look here first, and call it by this path:
+ 
+-- **macOS / Linux**: `curl -fsSL https://d.officecli.ai/install.sh | bash`
+-- **Windows (PowerShell)**: `irm https://d.officecli.ai/install.ps1 | iex`
++- **Windows**: `$env:LOCALAPPDATA\OfficeCLI\officecli.exe`
++- **macOS / Linux**: `~/.local/bin/officecli`
+ 
+-Verify with `officecli --version` (open a new terminal if PATH hasn't picked up). If install fails, download a binary from https://github.com/iOfficeAI/OfficeCLI/releases.
++If it isn't there either, don't install it yourself. Tell the user that this needs OfficeCLI and ask whether they want it. They can install it in AionDX: open a Word, Excel or PowerPoint file in the preview and press **Install and show**. Go on once they say it's there.
+ 
+ ## ⚠️ Help-First Rule
+ 
+diff --git a/crates/aionui-app/assets/builtin-skills/officecli-docx/SKILL.md b/crates/aionui-app/assets/builtin-skills/officecli-docx/SKILL.md
+index 0a4a7b3c269e8d4da75cbfaeceabd34884ddc2ee..d1f374df69e035397e8e432d6fbef049a43afb5b 100644
+--- a/crates/aionui-app/assets/builtin-skills/officecli-docx/SKILL.md
++++ b/crates/aionui-app/assets/builtin-skills/officecli-docx/SKILL.md
+@@ -23,12 +23,12 @@ description: "Use this skill any time a .docx file is involved -- as input, outp
+ 
+ ## Setup
+ 
+-If `officecli` is missing:
++AionDX installs `officecli` when the user asks for it. If the command isn't found, look here first, and call it by this path:
+ 
+-- **macOS / Linux**: `curl -fsSL https://d.officecli.ai/install.sh | bash`
+-- **Windows (PowerShell)**: `irm https://d.officecli.ai/install.ps1 | iex`
++- **Windows**: `$env:LOCALAPPDATA\OfficeCLI\officecli.exe`
++- **macOS / Linux**: `~/.local/bin/officecli`
+ 
+-Verify with `officecli --version` (open a new terminal if PATH hasn't picked up). If install fails, download a binary from https://github.com/iOfficeAI/OfficeCLI/releases.
++If it isn't there either, don't install it yourself. Tell the user that this needs OfficeCLI and ask whether they want it. They can install it in AionDX: open a Word, Excel or PowerPoint file in the preview and press **Install and show**. Go on once they say it's there.
+ 
+ ## ⚠️ Help-First Rule
+ 
+diff --git a/crates/aionui-app/assets/builtin-skills/officecli-financial-model/SKILL.md b/crates/aionui-app/assets/builtin-skills/officecli-financial-model/SKILL.md
+index 79fdb41a7ed8a00e53e24149a3d07f203403b418..0a7d56caa0c37cd4e69a13f1a3eddc1938224ede 100644
+--- a/crates/aionui-app/assets/builtin-skills/officecli-financial-model/SKILL.md
++++ b/crates/aionui-app/assets/builtin-skills/officecli-financial-model/SKILL.md
+@@ -27,12 +27,12 @@ When the xlsx base rules cover it, the text here says `→ see xlsx v2 §X`. Rea
+ 
+ ## Setup
+ 
+-If `officecli` is missing:
++AionDX installs `officecli` when the user asks for it. If the command isn't found, look here first, and call it by this path:
+ 
+-- **macOS / Linux**: `curl -fsSL https://d.officecli.ai/install.sh | bash`
+-- **Windows (PowerShell)**: `irm https://d.officecli.ai/install.ps1 | iex`
++- **Windows**: `$env:LOCALAPPDATA\OfficeCLI\officecli.exe`
++- **macOS / Linux**: `~/.local/bin/officecli`
+ 
+-Verify with `officecli --version` (open a new terminal if PATH hasn't picked up). If install fails, download a binary from https://github.com/iOfficeAI/OfficeCLI/releases.
++If it isn't there either, don't install it yourself. Tell the user that this needs OfficeCLI and ask whether they want it. They can install it in AionDX: open a Word, Excel or PowerPoint file in the preview and press **Install and show**. Go on once they say it's there.
+ 
+ ## Help-First Rule
+ 
+diff --git a/crates/aionui-app/assets/builtin-skills/officecli-pitch-deck/SKILL.md b/crates/aionui-app/assets/builtin-skills/officecli-pitch-deck/SKILL.md
+index 97dd774bb5c8cd1534a00b7c2ad6ec13b0918c94..345cf0a026a6097c201e46daec970a33c5729ac5 100644
+--- a/crates/aionui-app/assets/builtin-skills/officecli-pitch-deck/SKILL.md
++++ b/crates/aionui-app/assets/builtin-skills/officecli-pitch-deck/SKILL.md
+@@ -27,12 +27,12 @@ When the pptx base rules cover it, the text here says `→ see pptx v2 §X`. Rea
+ 
+ ## Setup
+ 
+-If `officecli` is missing:
++AionDX installs `officecli` when the user asks for it. If the command isn't found, look here first, and call it by this path:
+ 
+-- **macOS / Linux**: `curl -fsSL https://d.officecli.ai/install.sh | bash`
+-- **Windows (PowerShell)**: `irm https://d.officecli.ai/install.ps1 | iex`
++- **Windows**: `$env:LOCALAPPDATA\OfficeCLI\officecli.exe`
++- **macOS / Linux**: `~/.local/bin/officecli`
+ 
+-Verify with `officecli --version` (open a new terminal if PATH hasn't picked up). If install fails, download a binary from https://github.com/iOfficeAI/OfficeCLI/releases.
++If it isn't there either, don't install it yourself. Tell the user that this needs OfficeCLI and ask whether they want it. They can install it in AionDX: open a Word, Excel or PowerPoint file in the preview and press **Install and show**. Go on once they say it's there.
+ 
+ ## ⚠️ Help-First Rule
+ 
+diff --git a/crates/aionui-app/assets/builtin-skills/officecli-pptx/SKILL.md b/crates/aionui-app/assets/builtin-skills/officecli-pptx/SKILL.md
+index 8db9ffeda2f9e59d91a3094c700179b380a01f1d..9750fce233486a1d0f5c12bd1f6a0be706be1e35 100644
+--- a/crates/aionui-app/assets/builtin-skills/officecli-pptx/SKILL.md
++++ b/crates/aionui-app/assets/builtin-skills/officecli-pptx/SKILL.md
+@@ -23,12 +23,12 @@ description: "Use this skill any time a .pptx file is involved -- as input, outp
+ 
+ ## Setup
+ 
+-If `officecli` is missing:
++AionDX installs `officecli` when the user asks for it. If the command isn't found, look here first, and call it by this path:
+ 
+-- **macOS / Linux**: `curl -fsSL https://d.officecli.ai/install.sh | bash`
+-- **Windows (PowerShell)**: `irm https://d.officecli.ai/install.ps1 | iex`
++- **Windows**: `$env:LOCALAPPDATA\OfficeCLI\officecli.exe`
++- **macOS / Linux**: `~/.local/bin/officecli`
+ 
+-Verify with `officecli --version` (open a new terminal if PATH hasn't picked up). If install fails, download a binary from https://github.com/iOfficeAI/OfficeCLI/releases.
++If it isn't there either, don't install it yourself. Tell the user that this needs OfficeCLI and ask whether they want it. They can install it in AionDX: open a Word, Excel or PowerPoint file in the preview and press **Install and show**. Go on once they say it's there.
+ 
+ ## ⚠️ Help-First Rule
+ 
+diff --git a/crates/aionui-app/assets/builtin-skills/officecli-word-form/SKILL.md b/crates/aionui-app/assets/builtin-skills/officecli-word-form/SKILL.md
+index fdcffe387df1cb1363a2dba3c8ef5c6923cef087..8deeb46e9184c6a6b472df51f2a7fa4182a66046 100644
+--- a/crates/aionui-app/assets/builtin-skills/officecli-word-form/SKILL.md
++++ b/crates/aionui-app/assets/builtin-skills/officecli-word-form/SKILL.md
+@@ -25,29 +25,12 @@ description: "Use this skill to create fillable Word forms (.docx) with real Con
+ 
+ ## BEFORE YOU START (CRITICAL)
+ 
+-**If `officecli` is not installed:**
++AionDX installs `officecli` when the user asks for it. If the command isn't found, look here first, and call it by this path:
+ 
+-`macOS / Linux`
++- **Windows**: `$env:LOCALAPPDATA\OfficeCLI\officecli.exe`
++- **macOS / Linux**: `~/.local/bin/officecli`
+ 
+-```bash
+-if ! command -v officecli >/dev/null 2>&1; then
+-    curl -fsSL https://d.officecli.ai/install.sh | bash
+-fi
+-```
+-
+-`Windows (PowerShell)`
+-
+-```powershell
+-if (-not (Get-Command officecli -ErrorAction SilentlyContinue)) {
+-    irm https://d.officecli.ai/install.ps1 | iex
+-}
+-```
+-
+-Verify: `officecli --version`
+-
+-If `officecli` is still not found after first install, open a new terminal and run the verify command again.
+-
+-If the install command above fails (e.g. blocked by security policy, no network access, or insufficient permissions), install manually — download the binary for your platform from https://github.com/iOfficeAI/OfficeCLI/releases — then re-run the verify command.
++If it isn't there either, don't install it yourself. Tell the user that this needs OfficeCLI and ask whether they want it. They can install it in AionDX: open a Word, Excel or PowerPoint file in the preview and press **Install and show**. Go on once they say it's there.
+ 
+ ## Help-First Rule
+ 
+diff --git a/crates/aionui-app/assets/builtin-skills/officecli-xlsx/SKILL.md b/crates/aionui-app/assets/builtin-skills/officecli-xlsx/SKILL.md
+index a3fb06269b07ae54e787651000835389961da3b0..213ff5b8034f921fc88fd4f30b3f702c0ef7bdc3 100644
+--- a/crates/aionui-app/assets/builtin-skills/officecli-xlsx/SKILL.md
++++ b/crates/aionui-app/assets/builtin-skills/officecli-xlsx/SKILL.md
+@@ -23,12 +23,12 @@ description: "Use this skill any time a .xlsx file is involved -- as input, outp
+ 
+ ## Setup
+ 
+-If `officecli` is missing:
++AionDX installs `officecli` when the user asks for it. If the command isn't found, look here first, and call it by this path:
+ 
+-- **macOS / Linux**: `curl -fsSL https://d.officecli.ai/install.sh | bash`
+-- **Windows (PowerShell)**: `irm https://d.officecli.ai/install.ps1 | iex`
++- **Windows**: `$env:LOCALAPPDATA\OfficeCLI\officecli.exe`
++- **macOS / Linux**: `~/.local/bin/officecli`
+ 
+-Verify with `officecli --version` (open a new terminal if PATH hasn't picked up). If install fails, download a binary from https://github.com/iOfficeAI/OfficeCLI/releases.
++If it isn't there either, don't install it yourself. Tell the user that this needs OfficeCLI and ask whether they want it. They can install it in AionDX: open a Word, Excel or PowerPoint file in the preview and press **Install and show**. Go on once they say it's there.
+ 
+ ## ⚠️ Help-First Rule
+ 
+diff --git a/crates/aionui-app/src/federation.rs b/crates/aionui-app/src/federation.rs
+index 3cf6e55712036cbcba88d21d096cd8966b817248..29cc25558d80eeb4eb8fe29a19b355b6a6cdda0e 100644
+--- a/crates/aionui-app/src/federation.rs
++++ b/crates/aionui-app/src/federation.rs
+@@ -65,6 +65,23 @@ impl ProfileOwner for AccountOfProfile {
+     }
+ }
+ 
++/// Who may install a program on this PC: the account the profile belongs to. Before any account has taken it over, and where there
++/// are none (local mode, the WebUI's own sign-in), that is the built-in one. If it can't be told, nobody may.
++pub(crate) struct OwnerInstalls(pub Arc<dyn ProfileOwner>);
++
++#[async_trait::async_trait]
++impl aionui_office::MayInstall for OwnerInstalls {
++    async fn may_install(&self, user_id: &str) -> bool {
++        match self.0.owner().await {
++            Ok(owner) => owner.as_deref().unwrap_or("system_default_user") == user_id,
++            Err(error) => {
++                tracing::warn!(%error, "couldn't tell whose profile this is; nothing is installed");
++                false
++            }
++        }
++    }
++}
++
+ /// Federation's desktop notices (`federation.pairStateChanged`, `federation.peerPresence`), sent to the owner's windows
+ /// only. `emit` never waits: one task looks up the owner and passes the notices on, in the order they came. With no
+ /// owner they go nowhere.
+@@ -159,6 +176,25 @@ mod tests {
+         }
+     }
+ 
++    #[tokio::test]
++    async fn only_the_profiles_owner_installs() {
++        use aionui_office::MayInstall;
++        let taken_over = || Ok(Some("u1".to_owned()));
++        for (owner, user, may) in [
++            (taken_over(), "u1", true),
++            (taken_over(), "u2", false),
++            (taken_over(), "system_default_user", false),
++            (Ok(None), "system_default_user", true),
++            (Ok(None), "u2", false),
++            (Err("busy".to_owned()), "system_default_user", false),
++            (Err("busy".to_owned()), "u1", false),
++        ] {
++            let what = format!("{owner:?} {user}");
++            let owner = OwnerInstalls(Arc::new(Told(Mutex::new(vec![owner]))));
++            assert_eq!(owner.may_install(user).await, may, "{what}");
++        }
++    }
++
+     #[tokio::test]
+     async fn a_notice_goes_to_the_owner_in_order_and_to_nobody_without_one() {
+         let bus = Arc::new(BroadcastEventBus::new(16));
+diff --git a/crates/aionui-app/src/router/state.rs b/crates/aionui-app/src/router/state.rs
+index a4ecac704c0511a175c2a77cfae189dd23af5f50..8f5a487d2f3910e54d11f2e8ce6f5643ec1bdb3d 100644
+--- a/crates/aionui-app/src/router/state.rs
++++ b/crates/aionui-app/src/router/state.rs
+@@ -1131,8 +1131,9 @@ pub fn build_office_state(services: &AppServices) -> OfficeRouterState {
+     let data_dir = services.data_dir.as_path();
+     let allowed_roots = default_allowed_roots(Some(services.work_dir.as_path()));
+ 
++    let officecli = Arc::new(aionui_office::Officecli::of_this_pc());
+     let spawner: Arc<dyn aionui_office::ProcessSpawner> =
+-        Arc::new(aionui_office::DefaultProcessSpawner::new(data_dir.to_path_buf()));
++        Arc::new(aionui_office::DefaultProcessSpawner::new(officecli.clone()));
+     let watch_manager = Arc::new(OfficecliWatchManager::new(spawner, services.event_bus.clone()));
+ 
+     let conversion_service = Arc::new(ConversionService::with_data_dir(None, data_dir.to_path_buf()));
+@@ -1140,6 +1141,8 @@ pub fn build_office_state(services: &AppServices) -> OfficeRouterState {
+ 
+     OfficeRouterState {
+         watch_manager,
++        officecli,
++        may_install: Arc::new(crate::federation::OwnerInstalls(services.profile_owner.clone())),
+         conversion_service,
+         proxy_service,
+         allowed_roots,
+diff --git a/crates/aionui-app/tests/agent_token_reach_e2e.rs b/crates/aionui-app/tests/agent_token_reach_e2e.rs
+index 600effc3494b6401897b2f2f42273aae2d102f10..5344b7714c595bc4f9f91cb0ba9e3e9ece7fb653 100644
+--- a/crates/aionui-app/tests/agent_token_reach_e2e.rs
++++ b/crates/aionui-app/tests/agent_token_reach_e2e.rs
+@@ -1536,6 +1536,8 @@ async fn an_agent_cannot_use_the_windows_way_to_files() {
+                 json!({ "file_path": nowhere, "to": "markdown" }),
+             ),
+             ("POST", "/api/word-preview/start", json!({ "file_path": nowhere })),
++            ("GET", "/api/officecli", json!({})),
++            ("POST", "/api/officecli/install", json!({})),
+         ] {
+             let (status, answer) = fx.agent(method, route, body).await;
+             assert_eq!(
+diff --git a/crates/aionui-app/tests/federation_owner_e2e.rs b/crates/aionui-app/tests/federation_owner_e2e.rs
+index d85803167f6b3a096c5d55a99e708744daa29f87..8370a7b0de9e4ab4c7e30fcb03e33d0376a2c029 100644
+--- a/crates/aionui-app/tests/federation_owner_e2e.rs
++++ b/crates/aionui-app/tests/federation_owner_e2e.rs
+@@ -313,6 +313,28 @@ async fn scenario() {
+         .broadcast(WebSocketMessage::new("test.marker", json!({ "user_id": second.id })));
+     assert_eq!(next_event(&mut seconds).await["name"], "test.marker");
+ 
++    // installing a program on this PC is the owner's, too. The owner's own press would really load one, so it isn't made here.
++    for (who, method, path, status, field, value) in [
++        (&owner, "GET", "/api/officecli", 200, "/data/can_install", json!(true)),
++        (&second, "GET", "/api/officecli", 200, "/data/can_install", json!(false)),
++        (
++            &second,
++            "POST",
++            "/api/officecli/install",
++            403,
++            "/code",
++            json!("OFFICECLI_NOT_OWNER"),
++        ),
++    ] {
++        let req = with_csrf(Request::builder().method(method).uri(path));
++        let req = req.header("authorization", format!("Bearer {}", who.token));
++        let resp = app.clone().oneshot(req.body(Body::empty()).unwrap()).await.unwrap();
++        assert_eq!(resp.status(), status, "{method} {path}");
++        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
++        let body: Value = serde_json::from_slice(&bytes).unwrap();
++        assert_eq!(body.pointer(field), Some(&value), "{body}");
++    }
++
+     services.federation.as_ref().unwrap().stop().await;
+ }
+ 
+diff --git a/crates/aionui-app/tests/office_e2e.rs b/crates/aionui-app/tests/office_e2e.rs
+index 08b6e9e91a374849a7779381314353d70378f551..89a25b2cfe20db7ddf5723508532ae4960595116 100644
+--- a/crates/aionui-app/tests/office_e2e.rs
++++ b/crates/aionui-app/tests/office_e2e.rs
+@@ -74,15 +74,14 @@ fn build_test_office_state(
+         ) -> Result<Box<dyn ProcessHandle>, OfficeError> {
+             Err(OfficeError::OfficecliNotFound)
+         }
+-        async fn install_officecli(&self) -> Result<(), OfficeError> {
+-            Err(OfficeError::InstallFailed("not available in test".into()))
+-        }
+-        async fn is_officecli_installed(&self) -> bool {
++    }
++
++    struct Nobody;
++    #[async_trait::async_trait]
++    impl aionui_office::MayInstall for Nobody {
++        async fn may_install(&self, _user_id: &str) -> bool {
+             false
+         }
+-        async fn check_update(&self, _doc_type: DocType) -> Result<(), OfficeError> {
+-            Ok(())
+-        }
+     }
+ 
+     struct NoopBroadcaster;
+@@ -99,6 +98,8 @@ fn build_test_office_state(
+ 
+     OfficeRouterState {
+         watch_manager: wm,
++        officecli: Arc::new(aionui_office::Officecli::of_this_pc()),
++        may_install: Arc::new(Nobody),
+         conversion_service: conversion,
+         proxy_service: proxy,
+         allowed_roots,
+@@ -166,7 +167,7 @@ async fn wp4_word_preview_officecli_not_available() {
+     assert_eq!(json["success"], true);
+     let url = json["data"]["url"].as_str().unwrap();
+     assert!(url.is_empty(), "url should be empty when officecli unavailable");
+-    assert_eq!(json["data"]["error"], "OFFICECLI_INSTALL_FAILED");
++    assert_eq!(json["data"]["error"], "OFFICECLI_NOT_FOUND");
+ }
+ 
+ #[tokio::test]
+@@ -189,7 +190,7 @@ async fn wp5_word_preview_with_workspace_accepts_non_sandbox_path() {
+     assert_eq!(resp.status(), StatusCode::OK);
+     let json = body_json(resp).await;
+     assert_eq!(json["success"], true);
+-    assert_eq!(json["data"]["error"], "OFFICECLI_INSTALL_FAILED");
++    assert_eq!(json["data"]["error"], "OFFICECLI_NOT_FOUND");
+ }
+ 
+ #[tokio::test]
+@@ -233,7 +234,7 @@ async fn ep1_excel_preview_with_workspace_accepts_non_sandbox_path() {
+     assert_eq!(resp.status(), StatusCode::OK);
+     let json = body_json(resp).await;
+     assert_eq!(json["success"], true);
+-    assert_eq!(json["data"]["error"], "OFFICECLI_INSTALL_FAILED");
++    assert_eq!(json["data"]["error"], "OFFICECLI_NOT_FOUND");
+ }
+ 
+ #[tokio::test]
+@@ -256,7 +257,7 @@ async fn pp1_ppt_preview_with_workspace_accepts_non_sandbox_path() {
+     assert_eq!(resp.status(), StatusCode::OK);
+     let json = body_json(resp).await;
+     assert_eq!(json["success"], true);
+-    assert_eq!(json["data"]["error"], "OFFICECLI_INSTALL_FAILED");
++    assert_eq!(json["data"]["error"], "OFFICECLI_NOT_FOUND");
+ }
+ 
+ // ── SO-1: Star Office detect route removed ───────────────────────────
+diff --git a/crates/aionui-auth/src/human_only.rs b/crates/aionui-auth/src/human_only.rs
+index 232717e8e4059bc777d548be6ab5db4eb18c44a4..5ed5cca365459ac606f833bffe84c0ead79d3881 100644
+--- a/crates/aionui-auth/src/human_only.rs
++++ b/crates/aionui-auth/src/human_only.rs
+@@ -97,6 +97,7 @@ const FILE_GROUPS: &[&str] = &[
+     "word-preview",
+     "excel-preview",
+     "ppt-preview",
++    "officecli",
+     "ppt-proxy",
+     "office-watch-proxy",
+ ];
+@@ -524,6 +525,8 @@ mod tests {
+             "/api/word-preview/start",
+             "/api/excel-preview/start",
+             "/api/ppt-preview/start",
++            "/api/officecli",
++            "/api/officecli/install",
+             "/api/ppt-proxy/1234/slide",
+             "/api/office-watch-proxy/1234",
+         ] {
+diff --git a/crates/aionui-office/Cargo.toml b/crates/aionui-office/Cargo.toml
+index a4ce00c52ccf4f00e4e929144d0262f8578406bb..a41254944800760d63230cafd7b7efd13eddf9e1 100644
+--- a/crates/aionui-office/Cargo.toml
++++ b/crates/aionui-office/Cargo.toml
+@@ -17,6 +17,8 @@ reqwest.workspace = true
+ which.workspace = true
+ calamine.workspace = true
+ sha1.workspace = true
++sha2.workspace = true
++tempfile.workspace = true
+ serde.workspace = true
+ serde_json.workspace = true
+ dashmap.workspace = true
+@@ -25,7 +27,7 @@ thiserror.workspace = true
+ async-trait.workspace = true
+ 
+ [dev-dependencies]
+-tempfile.workspace = true
+ rust_xlsxwriter.workspace = true
+ tokio = { workspace = true, features = ["test-util", "macros", "rt-multi-thread"] }
+ aionui-db.workspace = true
++tower.workspace = true
+diff --git a/crates/aionui-office/src/conversion.rs b/crates/aionui-office/src/conversion.rs
+index 8d63cf8963499c51c15d025b4f12050222d75c28..8d7da0240a20f3fb6317f8b16236666acd8a5676 100644
+--- a/crates/aionui-office/src/conversion.rs
++++ b/crates/aionui-office/src/conversion.rs
+@@ -13,7 +13,7 @@ use serde_json::Value;
+ use tracing::warn;
+ 
+ use crate::error::OfficeError;
+-use crate::officecli_runtime::resolve_officecli_path;
++use crate::officecli::any_officecli;
+ 
+ pub struct ConversionService {
+     officecli_path: Option<String>,
+@@ -239,7 +239,7 @@ async fn resolve_officecli(configured_path: &Option<String>) -> Result<String, O
+         return Ok(path.clone());
+     }
+ 
+-    if let Some(path) = resolve_officecli_path() {
++    if let Some(path) = any_officecli() {
+         return Ok(path.to_string_lossy().into_owned());
+     }
+ 
+diff --git a/crates/aionui-office/src/error.rs b/crates/aionui-office/src/error.rs
+index ae56db6186573c69cfcb0b8134ffafdf82b7c038..b86fda16acbee820a8a5163d624360282d924648 100644
+--- a/crates/aionui-office/src/error.rs
++++ b/crates/aionui-office/src/error.rs
+@@ -3,9 +3,6 @@ pub enum OfficeError {
+     #[error("officecli not found")]
+     OfficecliNotFound,
+ 
+-    #[error("officecli install failed: {0}")]
+-    InstallFailed(String),
+-
+     #[error("preview start failed: {0}")]
+     StartFailed(String),
+ 
+@@ -35,10 +32,6 @@ mod tests {
+     #[test]
+     fn display_messages() {
+         assert_eq!(OfficeError::OfficecliNotFound.to_string(), "officecli not found");
+-        assert_eq!(
+-            OfficeError::InstallFailed("installer error".into()).to_string(),
+-            "officecli install failed: installer error"
+-        );
+         assert_eq!(
+             OfficeError::PortTimeout("/a.docx".into()).to_string(),
+             "port readiness timeout for /a.docx"
+diff --git a/crates/aionui-office/src/lib.rs b/crates/aionui-office/src/lib.rs
+index 2c34354840af569deaedbb58a44998775b332e43..62bc7b494dc44d0192ff5ec9dee4341f010ed594 100644
+--- a/crates/aionui-office/src/lib.rs
++++ b/crates/aionui-office/src/lib.rs
+@@ -3,7 +3,7 @@
+ //! Office document preview, format conversion, and proxy.
+ pub mod conversion;
+ pub mod error;
+-mod officecli_runtime;
++pub mod officecli;
+ pub mod port;
+ pub mod proxy;
+ pub mod routes;
+@@ -13,8 +13,9 @@ pub mod watch_manager;
+ 
+ pub use conversion::ConversionService;
+ pub use error::OfficeError;
++pub use officecli::Officecli;
+ pub use proxy::{ProxyError, ProxyService};
+ pub use routes::{office_proxy_routes, office_routes};
+-pub use state::OfficeRouterState;
++pub use state::{MayInstall, OfficeRouterState};
+ pub use types::{DocType, OfficecliStatus};
+ pub use watch_manager::{DefaultProcessSpawner, OfficecliWatchManager, ProcessHandle, ProcessSpawner};
+diff --git a/crates/aionui-office/src/officecli.rs b/crates/aionui-office/src/officecli.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..3cd15721062a89e4e7ecaeea4231dc9470d4d974
+--- /dev/null
++++ b/crates/aionui-office/src/officecli.rs
+@@ -0,0 +1,222 @@
++//! OfficeCLI, the program that shows Office files: where it is, whether it can do that, and how it's installed.
++//!
++//! Looking never installs or loads anything. Installing starts only with [`Officecli::install`], which the owner's press leads to.
++
++use std::path::{Path, PathBuf};
++use std::sync::atomic::{AtomicU64, Ordering};
++use std::sync::{Arc, Mutex};
++use std::time::{Duration, SystemTime};
++
++use aionui_api_types::{OfficecliState, OfficecliView};
++use aionui_runtime::{Builder, resolve_command_path, resolve_command_paths};
++use tokio::task::JoinSet;
++
++mod install;
++#[cfg(test)]
++mod tests;
++
++pub use install::NotAvailable;
++use install::{Progress, Release};
++
++/// How long a program may take to answer both questions of [`can_watch`].
++const ANSWER_TIME: Duration = Duration::from_secs(15);
++
++type Places = Box<dyn Fn() -> Vec<PathBuf> + Send + Sync>;
++
++pub struct Officecli {
++    on_path: Places,
++    /// Where it's installed to, and looked for after the `PATH`.
++    own: Option<PathBuf>,
++    /// The version for this system, if there is one.
++    release: Option<Release>,
++    /// The folder of the releases.
++    from: String,
++    answer_time: Duration,
++    works: Mutex<Option<Works>>,
++    progress: Mutex<Progress>,
++    loaded: AtomicU64,
++}
++
++/// A program that could show files, as its file was then. It isn't asked again while the file stays the same.
++#[derive(Clone, PartialEq, Eq)]
++struct Works {
++    path: PathBuf,
++    changed: SystemTime,
++    bytes: u64,
++}
++
++impl Works {
++    fn of(path: &Path) -> Option<Self> {
++        let file = std::fs::metadata(path).ok().filter(|m| m.is_file())?;
++        Some(Self {
++            path: path.to_path_buf(),
++            changed: file.modified().ok()?,
++            bytes: file.len(),
++        })
++    }
++}
++
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub(crate) enum Found {
++    Ready(PathBuf),
++    /// There is one, but it can't show files.
++    TooOld,
++    /// None can show files for sure, and at least one didn't answer in time.
++    NoAnswer {
++        /// The one AionDX's own would replace.
++        own: bool,
++    },
++    Missing,
++}
++
++/// What a program answers to whether it can show files.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++enum Watch {
++    Can,
++    Cannot,
++    NoAnswer,
++}
++
++impl Officecli {
++    pub fn of_this_pc() -> Self {
++        let on_path = || resolve_command_paths("officecli");
++        Self::new(Box::new(on_path), own_place(), install::release(), install::RELEASES)
++    }
++
++    fn new(on_path: Places, own: Option<PathBuf>, release: Option<Release>, from: &str) -> Self {
++        Self {
++            on_path,
++            own,
++            release,
++            from: from.to_owned(),
++            answer_time: ANSWER_TIME,
++            works: Mutex::default(),
++            progress: Mutex::default(),
++            loaded: AtomicU64::new(0),
++        }
++    }
++
++    /// The first program that can show files: those on the `PATH`, then the one AionDX installs. An old one on the `PATH` doesn't hide it.
++    pub(crate) async fn find(&self) -> Found {
++        let mut places = (self.on_path)();
++        // its folder is on the `PATH` of this process too, see `aionui_runtime::enhance_process_path`
++        places.extend(
++            self.own
++                .clone()
++                .filter(|own| !places.iter().any(|place| is_same(place, own))),
++        );
++        let programs: Vec<Works> = places.iter().filter_map(|path| Works::of(path)).collect();
++        let known = self.works.lock().unwrap_or_else(|e| e.into_inner()).clone();
++        if let Some(known) = known.filter(|known| programs.contains(known)) {
++            return Found::Ready(known.path);
++        }
++        if programs.is_empty() {
++            return Found::Missing;
++        }
++        // all at once, so that one that hangs costs its time only once; the rest is ended with `answers`
++        let mut answers = JoinSet::new();
++        for (place, program) in programs.iter().enumerate() {
++            let path = program.path.clone();
++            let time = self.answer_time;
++            answers.spawn(async move { (place, can_watch(&path, time).await) });
++        }
++        let mut can = vec![None; programs.len()];
++        while let Some(answer) = answers.join_next().await {
++            let Ok((place, answer)) = answer else { continue };
++            can[place] = Some(answer);
++            // the first one in the order of the places, as soon as it's known that none before it can
++            let first = can.iter().position(|can| matches!(can, None | Some(Watch::Can)));
++            if let Some(first) = first.filter(|first| can[*first] == Some(Watch::Can)) {
++                let program = programs[first].clone();
++                *self.works.lock().unwrap_or_else(|e| e.into_inner()) = Some(program.clone());
++                return Found::Ready(program.path);
++            }
++        }
++        let mut silent = programs
++            .iter()
++            .zip(&can)
++            .filter(|(_, can)| **can != Some(Watch::Cannot))
++            .peekable();
++        if silent.peek().is_none() {
++            return Found::TooOld;
++        }
++        let is_own = |program: &Works| self.own.as_ref().is_some_and(|own| is_same(&program.path, own));
++        Found::NoAnswer {
++            own: silent.any(|(program, _)| is_own(program)),
++        }
++    }
++
++    /// `may_install`: whether the person who asks may.
++    pub async fn view(&self, may_install: bool) -> OfficecliView {
++        let (running, error) = self.progress();
++        let mut may_install = may_install;
++        let (state, loaded) = if running {
++            (OfficecliState::Installing, self.loaded.load(Ordering::SeqCst))
++        } else {
++            let state = match self.find().await {
++                Found::Ready(_) => OfficecliState::Ready,
++                Found::TooOld => OfficecliState::TooOld,
++                Found::NoAnswer { own } => {
++                    may_install &= !own;
++                    OfficecliState::NoAnswer
++                }
++                Found::Missing => OfficecliState::Missing,
++            };
++            (state, 0)
++        };
++        let release = self.release.as_ref().filter(|_| self.own.is_some());
++        OfficecliView {
++            asks_first: true,
++            state,
++            version: install::VERSION.to_owned(),
++            bytes: release.map_or(0, |r| r.bytes),
++            loaded,
++            can_install: may_install && release.is_some(),
++            error: error.filter(|_| !matches!(state, OfficecliState::Ready | OfficecliState::Installing)),
++        }
++    }
++}
++
++/// Any officecli that is here, for what an old one can do as well.
++pub(crate) fn any_officecli() -> Option<PathBuf> {
++    resolve_command_path("officecli").or_else(|| own_place().filter(|path| path.is_file()))
++}
++
++/// Where its own installer puts it, too, so there is only one of them.
++fn own_place() -> Option<PathBuf> {
++    let folder = |name: &str| std::env::var_os(name).map(PathBuf::from).filter(|p| p.is_absolute());
++    if cfg!(windows) {
++        folder("LOCALAPPDATA").map(|p| p.join("OfficeCLI").join("officecli.exe"))
++    } else {
++        folder("HOME").map(|p| p.join(".local").join("bin").join("officecli"))
++    }
++}
++
++fn is_same(one: &Path, other: &Path) -> bool {
++    if cfg!(windows) {
++        one.as_os_str().eq_ignore_ascii_case(other.as_os_str())
++    } else {
++        one == other
++    }
++}
++
++/// Whether this program runs and knows `watch`, which shows a file.
++async fn can_watch(program: &Path, time: Duration) -> Watch {
++    let answers = async {
++        for args in [&["--version"][..], &["watch", "--help"]] {
++            let mut ask = Builder::clean_cli(program);
++            ask.args(args);
++            if !ask.output().await.is_ok_and(|answer| answer.status.success()) {
++                return Watch::Cannot;
++            }
++        }
++        Watch::Can
++    };
++    let answer = tokio::time::timeout(time, answers).await.unwrap_or(Watch::NoAnswer);
++    match answer {
++        Watch::Can => {}
++        Watch::Cannot => tracing::warn!("an officecli was found that can't show files"),
++        Watch::NoAnswer => tracing::warn!("an officecli was found that didn't answer in time"),
++    }
++    answer
++}
+diff --git a/crates/aionui-office/src/officecli/install.rs b/crates/aionui-office/src/officecli/install.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..9a3e5dcb7b1102b2ceef5987f1608c9438f585e9
+--- /dev/null
++++ b/crates/aionui-office/src/officecli/install.rs
+@@ -0,0 +1,248 @@
++//! Installs one fixed version of OfficeCLI: the program file itself, checked against the size and checksum below before it runs.
++//!
++//! A new version is set here by hand, one that is at least a week old. Its checksums are compared in two places first: GitHub's own
++//! `digest` of each release file, and the release's `SHA256SUMS`. They are never asked for while installing.
++
++use std::io::Write;
++
++use aionui_api_types::OfficecliError;
++use sha2::{Digest, Sha256};
++
++use super::*;
++
++pub(super) const VERSION: &str = "1.0.165";
++pub(super) const RELEASES: &str = "https://github.com/iOfficeAI/OfficeCLI/releases/download";
++
++/// Until the server is reached, and between two parts of the file. There is no limit for the whole of it, as a line can be slow.
++const REACH_TIME: Duration = Duration::from_secs(20);
++const PART_TIME: Duration = Duration::from_secs(60);
++/// For the first start of the new file, which a virus scanner may look at.
++const FIRST_START_TIME: Duration = Duration::from_secs(60);
++
++/// The name of a file that isn't installed yet begins like this.
++const NEW_FILE: &str = "officecli-new-";
++const DAY: Duration = Duration::from_secs(24 * 3600);
++
++/// There is no file for this system.
++#[derive(Debug, PartialEq, Eq)]
++pub struct NotAvailable;
++
++#[derive(Debug, Clone)]
++pub(super) struct Release {
++    pub file: &'static str,
++    pub bytes: u64,
++    pub sha256: String,
++}
++
++#[derive(Default)]
++pub(super) struct Progress {
++    running: bool,
++    /// How the last install ended, if it didn't work out.
++    error: Option<OfficecliError>,
++}
++
++pub(super) fn release() -> Option<Release> {
++    let system = match std::env::consts::OS {
++        "linux" if Path::new("/etc/alpine-release").exists() => "alpine",
++        system => system,
++    };
++    release_for(system, std::env::consts::ARCH)
++}
++
++pub(super) fn release_for(system: &str, arch: &str) -> Option<Release> {
++    let (file, bytes, sha256) = match (system, arch) {
++        ("windows", "x86_64") => (
++            "officecli-win-x64.exe",
++            33_600_485,
++            "cd983991c456c820fc85121dabcf4694d58a86a627821cbdde3b4c5452688ed5",
++        ),
++        ("windows", "aarch64") => (
++            "officecli-win-arm64.exe",
++            34_038_769,
++            "2970f204d7b42a2358a061b532fa53aea740c866f2f62d79a75b235a6e8fc9a2",
++        ),
++        ("macos", "aarch64") => (
++            "officecli-mac-arm64",
++            33_979_392,
++            "060994f5833462a78753145f2b882b30edb5a96c7536ef68a5a3b5deada7d393",
++        ),
++        ("macos", "x86_64") => (
++            "officecli-mac-x64",
++            34_954_160,
++            "1cd125de6270b437439a96ecf1ebab9fa3717171ef46f5288c6080b98ec60de4",
++        ),
++        ("linux", "x86_64") => (
++            "officecli-linux-x64",
++            35_569_297,
++            "cd86f8811322388cbc3790f720aa712271182b467b94b21cc4e32b7d124e9396",
++        ),
++        ("linux", "aarch64") => (
++            "officecli-linux-arm64",
++            34_959_923,
++            "c70f153ade9e0a141b5054f6aa9b98b26d2066de121c35da9541cf25f5d30c48",
++        ),
++        ("alpine", "x86_64") => (
++            "officecli-linux-alpine-x64",
++            35_586_619,
++            "5f0a9b0540fada145f8ae9d8f6c48350298a0f903e3cfd3429962a086abb8a53",
++        ),
++        ("alpine", "aarch64") => (
++            "officecli-linux-alpine-arm64",
++            35_000_459,
++            "f9a17cdaaa9d17f1273ed0738def7e1bf2da59d78891704d2a7ea52114921b6e",
++        ),
++        _ => return None,
++    };
++    Some(Release {
++        file,
++        bytes,
++        sha256: sha256.to_owned(),
++    })
++}
++
++/// The one install that runs. Its end is written down however it ends.
++struct Running {
++    officecli: Arc<Officecli>,
++    error: Option<OfficecliError>,
++}
++
++impl Running {
++    /// `None`: one runs already.
++    fn begin(officecli: &Arc<Officecli>) -> Option<Self> {
++        let mut progress = officecli.progress.lock().unwrap_or_else(|e| e.into_inner());
++        if progress.running {
++            return None;
++        }
++        *progress = Progress {
++            running: true,
++            error: None,
++        };
++        officecli.loaded.store(0, Ordering::SeqCst);
++        Some(Self {
++            officecli: Arc::clone(officecli),
++            error: Some(OfficecliError::DownloadFailed),
++        })
++    }
++
++    fn end(mut self, error: Option<OfficecliError>) {
++        self.error = error;
++    }
++}
++
++impl Drop for Running {
++    fn drop(&mut self) {
++        let mut progress = self.officecli.progress.lock().unwrap_or_else(|e| e.into_inner());
++        *progress = Progress {
++            running: false,
++            error: self.error,
++        };
++    }
++}
++
++impl Officecli {
++    /// Whether an install runs, and how the last one failed.
++    pub(super) fn progress(&self) -> (bool, Option<OfficecliError>) {
++        let progress = self.progress.lock().unwrap_or_else(|e| e.into_inner());
++        (progress.running, progress.error)
++    }
++
++    /// Starts installing and returns at once; [`Officecli::view`] says how far it is. Joins an install that runs already, and does
++    /// nothing if there is a program that can show files, or if its own didn't answer in time.
++    pub async fn install(self: &Arc<Self>) -> Result<(), NotAvailable> {
++        let (Some(release), Some(own)) = (self.release.clone(), self.own.clone()) else {
++            return Err(NotAvailable);
++        };
++        if self.progress().0 || matches!(self.find().await, Found::Ready(_) | Found::NoAnswer { own: true }) {
++            return Ok(());
++        }
++        let Some(running) = Running::begin(self) else {
++            return Ok(());
++        };
++        tokio::spawn(async move {
++            let done = running.officecli.load(&release, &own).await;
++            match &done {
++                Ok(()) => tracing::info!(version = VERSION, "officecli was installed"),
++                Err(error) => tracing::warn!(version = VERSION, ?error, "officecli was not installed"),
++            }
++            running.end(done.err());
++        });
++        Ok(())
++    }
++
++    /// Nothing of the new file stays behind unless all of this works, and the one that was there isn't touched before.
++    async fn load(&self, release: &Release, own: &Path) -> Result<(), OfficecliError> {
++        let not_written = |error: std::io::Error| {
++            tracing::warn!(%error, "officecli: couldn't write its file");
++            OfficecliError::WriteFailed
++        };
++        // an error of the server's can name its address, which can hold a key for the file
++        let not_loaded = |error: reqwest::Error| {
++            tracing::warn!(error = %error.without_url(), "officecli: couldn't load its file");
++            OfficecliError::DownloadFailed
++        };
++        let folder = own.parent().ok_or(OfficecliError::WriteFailed)?;
++        std::fs::create_dir_all(folder).map_err(not_written)?;
++        remove_left_over(folder);
++
++        let client = reqwest::Client::builder()
++            .https_only(self.from.starts_with("https:"))
++            .connect_timeout(REACH_TIME)
++            .read_timeout(PART_TIME)
++            .user_agent("aioncore")
++            .build()
++            .map_err(not_loaded)?;
++        let from = format!("{}/v{VERSION}/{}", self.from, release.file);
++        let answer = client.get(from).send().await.and_then(|a| a.error_for_status());
++        let mut answer = answer.map_err(not_loaded)?;
++        if answer.content_length().is_some_and(|bytes| bytes != release.bytes) {
++            return Err(OfficecliError::CheckFailed);
++        }
++
++        // on Windows only a file with the right ending can be started
++        let ending = own.extension().map(|e| format!(".{}", e.to_string_lossy()));
++        let mut new = tempfile::Builder::new()
++            .prefix(NEW_FILE)
++            .suffix(ending.as_deref().unwrap_or_default())
++            .tempfile_in(folder)
++            .map_err(not_written)?;
++        let (mut hash, mut loaded) = (Sha256::new(), 0);
++        while let Some(part) = answer.chunk().await.map_err(not_loaded)? {
++            loaded += part.len() as u64;
++            if loaded > release.bytes {
++                return Err(OfficecliError::CheckFailed);
++            }
++            hash.update(&part);
++            new.write_all(&part).map_err(not_written)?;
++            self.loaded.store(loaded, Ordering::SeqCst);
++        }
++        if loaded != release.bytes || format!("{:x}", hash.finalize()) != release.sha256 {
++            return Err(OfficecliError::CheckFailed);
++        }
++        #[cfg(unix)]
++        {
++            use std::os::unix::fs::PermissionsExt;
++            let may_run = std::fs::Permissions::from_mode(0o755);
++            new.as_file().set_permissions(may_run).map_err(not_written)?;
++        }
++        new.as_file().sync_all().map_err(not_written)?;
++
++        // closed first: Windows starts no file that is open for writing
++        let new = new.into_temp_path();
++        if can_watch(&new, FIRST_START_TIME).await != Watch::Can {
++            return Err(OfficecliError::NotRunning);
++        }
++        new.persist(own).map_err(|e| not_written(e.error))
++    }
++}
++
++/// Files of an install that AionDX was closed in. A younger one can belong to another AionDX that installs right now.
++pub(super) fn remove_left_over(folder: &Path) {
++    for file in std::fs::read_dir(folder).into_iter().flatten().flatten() {
++        let is_new_file = file.file_name().to_string_lossy().starts_with(NEW_FILE);
++        let changed = file.metadata().and_then(|m| m.modified()).ok();
++        let is_old = changed.and_then(|at| at.elapsed().ok()).is_some_and(|age| age > DAY);
++        if is_new_file && is_old {
++            let _ = std::fs::remove_file(file.path());
++        }
++    }
++}
+diff --git a/crates/aionui-office/src/officecli/tests.rs b/crates/aionui-office/src/officecli/tests.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..52fb6d7186cd5a543a22277084534e59be72a25a
+--- /dev/null
++++ b/crates/aionui-office/src/officecli/tests.rs
+@@ -0,0 +1,555 @@
++//! Every program here is a small script that notes how it was started in `ran.txt` beside it, and every download comes from a server
++//! of the test's own on 127.0.0.1.
++
++use aionui_api_types::OfficecliError;
++use aionui_auth::CurrentUser;
++use axum::Extension;
++use axum::body::Body;
++use axum::http::{Request, StatusCode};
++use serde_json::{Value, json};
++use sha2::{Digest, Sha256};
++use tokio::io::{AsyncReadExt, AsyncWriteExt};
++use tokio::net::TcpListener;
++use tokio::sync::Semaphore;
++use tower::ServiceExt;
++
++use super::*;
++use crate::types::DocType;
++use crate::watch_manager::{DefaultProcessSpawner, OfficecliWatchManager, ProcessSpawner};
++use crate::{ConversionService, MayInstall, OfficeError, OfficeRouterState, ProxyService, office_routes};
++
++const PROGRAM: &str = if cfg!(windows) { "officecli.cmd" } else { "officecli" };
++
++/// `watches`: whether it knows `watch`. `mark` makes two of them differ.
++fn program(watches: bool, mark: &str) -> Vec<u8> {
++    let end = i32::from(!watches);
++    if cfg!(windows) {
++        format!(
++            "@echo off\r\nrem {mark}\r\n>>\"%~dp0ran.txt\" echo {mark} %OFFICECLI_SKIP_UPDATE% %*\r\nif \"%1\"==\"watch\" exit /b {end}\r\nexit /b 0\r\n"
++        )
++    } else {
++        format!(
++            "#!/bin/sh\necho {mark} $OFFICECLI_SKIP_UPDATE \"$@\" >> \"$(dirname \"$0\")/ran.txt\"\nif [ \"$1\" = watch ]; then exit {end}; fi\n"
++        )
++    }
++    .into_bytes()
++}
++
++fn put(folder: &Path, content: &[u8]) -> PathBuf {
++    std::fs::create_dir_all(folder).unwrap();
++    let path = folder.join(PROGRAM);
++    std::fs::write(&path, content).unwrap();
++    #[cfg(unix)]
++    std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
++    path
++}
++
++fn ran(folder: &Path) -> String {
++    std::fs::read_to_string(folder.join("ran.txt")).unwrap_or_default()
++}
++
++fn names(folder: &Path) -> Vec<String> {
++    let files = std::fs::read_dir(folder).into_iter().flatten().flatten();
++    let mut names: Vec<String> = files.map(|f| f.file_name().into_string().unwrap()).collect();
++    names.sort();
++    names
++}
++
++#[derive(Clone, Copy, Debug, PartialEq)]
++enum Sends {
++    All,
++    /// It says the full length and closes halfway.
++    Half,
++    /// It says no length and closes halfway.
++    HalfWithoutLength,
++    /// It says no length, sends more than there should be, and never ends.
++    MoreWithoutLength,
++    /// It says a length that isn't the release's, and never ends.
++    OtherLength,
++    NotThere,
++}
++
++struct Server {
++    base: String,
++    asked: Arc<Mutex<Vec<String>>>,
++    /// An answer waits until there is a permit.
++    go: Arc<Semaphore>,
++}
++
++impl Server {
++    async fn start(file: Vec<u8>, sends: Sends) -> Self {
++        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
++        let base = format!("http://{}", listener.local_addr().unwrap());
++        let asked = Arc::new(Mutex::new(Vec::new()));
++        let go = Arc::new(Semaphore::new(100));
++        let (seen, gate) = (Arc::clone(&asked), Arc::clone(&go));
++        tokio::spawn(async move {
++            let mut open = Vec::new();
++            while let Ok((mut line, _)) = listener.accept().await {
++                let mut head = Vec::new();
++                while !head.ends_with(b"\r\n\r\n") {
++                    let Ok(byte) = line.read_u8().await else { break };
++                    head.push(byte);
++                }
++                let first = String::from_utf8_lossy(&head)
++                    .lines()
++                    .next()
++                    .unwrap_or_default()
++                    .to_owned();
++                seen.lock().unwrap().push(first);
++                gate.acquire().await.unwrap().forget();
++                let half = file.len() / 2;
++                let more = [&file[..], b"more"].concat();
++                let (status, length, body) = match sends {
++                    Sends::All => ("200 OK", Some(file.len()), &file[..]),
++                    Sends::Half => ("200 OK", Some(file.len()), &file[..half]),
++                    Sends::HalfWithoutLength => ("200 OK", None, &file[..half]),
++                    Sends::MoreWithoutLength => ("200 OK", None, &more[..]),
++                    Sends::OtherLength => ("200 OK", Some(more.len()), &file[..]),
++                    Sends::NotThere => ("404 Not Found", Some(0), &[][..]),
++                };
++                let length = length.map(|n| format!("content-length: {n}\r\n")).unwrap_or_default();
++                let head = format!("HTTP/1.1 {status}\r\n{length}connection: close\r\n\r\n");
++                let _ = line.write_all(head.as_bytes()).await;
++                let _ = line.write_all(body).await;
++                if matches!(sends, Sends::MoreWithoutLength | Sends::OtherLength) {
++                    open.push(line);
++                } else {
++                    let _ = line.shutdown().await;
++                }
++            }
++        });
++        Self { base, asked, go }
++    }
++
++    fn asked(&self) -> usize {
++        self.asked.lock().unwrap().len()
++    }
++}
++
++struct Pc {
++    dir: tempfile::TempDir,
++    server: Server,
++    officecli: Arc<Officecli>,
++}
++
++impl Pc {
++    /// `file` is what the release holds, by its size and checksum; the server sends `sent` for it.
++    async fn new(file: &[u8], sent: &[u8], sends: Sends) -> Self {
++        let dir = tempfile::tempdir().unwrap();
++        let server = Server::start(sent.to_vec(), sends).await;
++        let release = Release {
++            file: "officecli-for-this",
++            bytes: file.len() as u64,
++            sha256: format!("{:x}", Sha256::digest(file)),
++        };
++        let on_path = dir.path().join("path").join(PROGRAM);
++        let places = move || vec![on_path.clone()];
++        let own = dir.path().join("own").join(PROGRAM);
++        let officecli = Officecli::new(Box::new(places), Some(own), Some(release), &server.base);
++        Self {
++            dir,
++            server,
++            officecli: Arc::new(officecli),
++        }
++    }
++
++    /// One whose release is all right.
++    async fn good() -> Self {
++        let new = program(true, "new");
++        Self::new(&new, &new, Sends::All).await
++    }
++
++    fn own(&self) -> PathBuf {
++        self.dir.path().join("own")
++    }
++
++    fn path(&self) -> PathBuf {
++        self.dir.path().join("path")
++    }
++
++    async fn state(&self) -> OfficecliState {
++        self.officecli.view(true).await.state
++    }
++
++    async fn installed(&self) -> OfficecliView {
++        let done = async {
++            loop {
++                let view = self.officecli.view(true).await;
++                if view.state != OfficecliState::Installing {
++                    return view;
++                }
++                tokio::time::sleep(Duration::from_millis(20)).await;
++            }
++        };
++        tokio::time::timeout(Duration::from_secs(60), done)
++            .await
++            .expect("it ends")
++    }
++
++    async fn router(&self, may: bool) -> axum::Router {
++        struct May(bool);
++        #[async_trait::async_trait]
++        impl MayInstall for May {
++            async fn may_install(&self, user_id: &str) -> bool {
++                assert_eq!(user_id, "u1");
++                self.0
++            }
++        }
++        struct NoEvents;
++        impl aionui_realtime::EventBroadcaster for NoEvents {
++            fn broadcast(&self, _: aionui_api_types::WebSocketMessage<Value>) {}
++        }
++        let db = aionui_db::init_database_memory().await.unwrap();
++        let projects = Arc::new(aionui_db::SqliteProjectStore::new(db.pool().clone()));
++        let project = Arc::new(aionui_project::ProjectService::new(
++            projects,
++            self.dir.path().to_path_buf(),
++        ));
++        let spawner = Arc::new(DefaultProcessSpawner::new(Arc::clone(&self.officecli)));
++        let watch_manager = Arc::new(OfficecliWatchManager::new(spawner, Arc::new(NoEvents)));
++        office_routes(OfficeRouterState {
++            watch_manager: Arc::clone(&watch_manager),
++            officecli: Arc::clone(&self.officecli),
++            may_install: Arc::new(May(may)),
++            conversion_service: Arc::new(ConversionService::new(None)),
++            proxy_service: Arc::new(ProxyService::new(watch_manager)),
++            allowed_roots: vec![self.dir.path().to_path_buf()],
++            project,
++        })
++        .layer(Extension(CurrentUser {
++            id: "u1".into(),
++            username: "u1".into(),
++            user_type: aionui_db::UserType::Local,
++            status: aionui_db::UserStatus::Active,
++        }))
++    }
++}
++
++async fn ask(router: &axum::Router, method: &str, path: &str, body: Value) -> (StatusCode, Value) {
++    let request = Request::builder().method(method).uri(path);
++    let request = request.header("content-type", "application/json");
++    let request = request.body(Body::from(body.to_string())).unwrap();
++    let answer = router.clone().oneshot(request).await.unwrap();
++    let status = answer.status();
++    let bytes = axum::body::to_bytes(answer.into_body(), 1 << 20).await.unwrap();
++    (status, serde_json::from_slice(&bytes).unwrap())
++}
++
++#[tokio::test]
++async fn nothing_is_asked_for_before_the_press() {
++    let pc = Pc::good().await;
++    let router = pc.router(true).await;
++    let file = pc.dir.path().join("file");
++    std::fs::write(&file, "x").unwrap();
++    for kind in ["word", "excel", "ppt"] {
++        let route = format!("/api/{kind}-preview/start");
++        let (status, answer) = ask(&router, "POST", &route, json!({ "file_path": file })).await;
++        assert_eq!(status, StatusCode::OK, "{answer}");
++        assert_eq!(answer["data"]["error"], "OFFICECLI_NOT_FOUND", "{kind}");
++    }
++    let bytes = program(true, "new").len();
++    let (status, answer) = ask(&router, "GET", "/api/officecli", Value::Null).await;
++    assert_eq!(status, StatusCode::OK);
++    assert_eq!(
++        answer,
++        json!({ "success": true, "data": {
++            "asks_first": true, "state": "missing", "version": "1.0.165", "bytes": bytes, "loaded": 0, "can_install": true, "error": null,
++        }})
++    );
++    assert_eq!(pc.server.asked(), 0);
++    assert!(!pc.own().exists());
++
++    let (status, answer) = ask(&router, "POST", "/api/officecli/install", Value::Null).await;
++    assert_eq!(
++        (status, &answer["data"]["state"]),
++        (StatusCode::OK, &json!("installing")),
++        "{answer}"
++    );
++    assert_eq!(pc.installed().await.state, OfficecliState::Ready);
++    assert_eq!(
++        *pc.server.asked.lock().unwrap(),
++        ["GET /v1.0.165/officecli-for-this HTTP/1.1"]
++    );
++    assert_eq!(std::fs::read(pc.own().join(PROGRAM)).unwrap(), program(true, "new"));
++    assert_eq!(names(&pc.own()), [PROGRAM, "ran.txt"]);
++
++    // ready: another press loads nothing
++    let (_, answer) = ask(&router, "POST", "/api/officecli/install", Value::Null).await;
++    assert_eq!(answer["data"]["state"], "ready");
++    assert_eq!(pc.server.asked(), 1);
++}
++
++#[tokio::test]
++async fn a_file_that_is_not_the_release_is_never_run_and_leaves_nothing() {
++    let new = program(true, "new");
++    let mut other = new.clone();
++    *other.last_mut().unwrap() ^= 1;
++    for (sent, sends, error) in [
++        (&other, Sends::All, OfficecliError::CheckFailed),
++        (&new, Sends::OtherLength, OfficecliError::CheckFailed),
++        (&new, Sends::MoreWithoutLength, OfficecliError::CheckFailed),
++        (&new, Sends::HalfWithoutLength, OfficecliError::CheckFailed),
++        (&new, Sends::Half, OfficecliError::DownloadFailed),
++        (&new, Sends::NotThere, OfficecliError::DownloadFailed),
++    ] {
++        for old_one in [false, true] {
++            let pc = Pc::new(&new, sent, sends).await;
++            let old = program(false, "old");
++            if old_one {
++                put(&pc.own(), &old);
++            }
++            pc.officecli.install().await.unwrap();
++            // not only once a server that never ends has been silent for long enough
++            let view = tokio::time::timeout(Duration::from_secs(20), pc.installed()).await;
++            let view = view.unwrap_or_else(|_| panic!("{sends:?}: still loading"));
++            assert_eq!(view.error, Some(error), "{sends:?}");
++            assert_eq!(pc.server.asked(), 1, "{sends:?}");
++            assert!(!ran(&pc.own()).contains("new"), "{sends:?}");
++            if old_one {
++                assert_eq!(view.state, OfficecliState::TooOld);
++                assert_eq!(names(&pc.own()), [PROGRAM, "ran.txt"], "{sends:?}");
++                assert_eq!(std::fs::read(pc.own().join(PROGRAM)).unwrap(), old);
++            } else {
++                assert_eq!(view.state, OfficecliState::Missing);
++                assert!(names(&pc.own()).is_empty(), "{sends:?}");
++            }
++        }
++    }
++}
++
++#[tokio::test]
++async fn a_new_file_that_cannot_show_files_does_not_replace_the_old_one() {
++    let new = program(false, "new");
++    let pc = Pc::new(&new, &new, Sends::All).await;
++    let old = program(false, "old");
++    put(&pc.own(), &old);
++    pc.officecli.install().await.unwrap();
++    let view = pc.installed().await;
++    assert_eq!(
++        (view.state, view.error),
++        (OfficecliState::TooOld, Some(OfficecliError::NotRunning))
++    );
++    assert_eq!(std::fs::read(pc.own().join(PROGRAM)).unwrap(), old);
++    assert_eq!(names(&pc.own()), [PROGRAM, "ran.txt"]);
++    let view = serde_json::to_value(view).unwrap();
++    assert_eq!(view["error"], "OFFICECLI_NOT_RUNNING");
++}
++
++#[tokio::test]
++async fn a_folder_that_cannot_be_written_is_said_and_the_next_press_tries_again() {
++    let pc = Pc::good().await;
++    std::fs::write(pc.own(), "a file where the folder should be").unwrap();
++    pc.officecli.install().await.unwrap();
++    assert_eq!(pc.installed().await.error, Some(OfficecliError::WriteFailed));
++    assert_eq!(pc.server.asked(), 0);
++
++    std::fs::remove_file(pc.own()).unwrap();
++    pc.officecli.install().await.unwrap();
++    let view = pc.installed().await;
++    assert_eq!((view.state, view.error), (OfficecliState::Ready, None));
++}
++
++#[tokio::test]
++async fn two_presses_are_one_install() {
++    let pc = Pc::good().await;
++    pc.server.go.forget_permits(100);
++    let (one, two) = tokio::join!(pc.officecli.install(), pc.officecli.install());
++    assert_eq!((one, two), (Ok(()), Ok(())));
++    let view = pc.officecli.view(true).await;
++    assert_eq!((view.state, view.error), (OfficecliState::Installing, None));
++    pc.officecli.install().await.unwrap();
++    pc.server.go.add_permits(100);
++    assert_eq!(pc.installed().await.state, OfficecliState::Ready);
++    assert_eq!(pc.server.asked(), 1);
++}
++
++#[tokio::test]
++async fn an_old_one_is_not_replaced_by_looking_and_the_preview_takes_the_new_one() {
++    let pc = Pc::good().await;
++    let old = program(false, "old");
++    let old_path = put(&pc.path(), &old);
++    let spawner = DefaultProcessSpawner::new(Arc::clone(&pc.officecli));
++    for doc_type in [DocType::Word, DocType::Ppt] {
++        let answer = spawner.spawn_officecli("a file", 1, doc_type).await;
++        assert!(matches!(answer, Err(OfficeError::OfficecliNotFound)));
++    }
++    assert_eq!(pc.state().await, OfficecliState::TooOld);
++    assert_eq!(pc.server.asked(), 0);
++
++    pc.officecli.install().await.unwrap();
++    assert_eq!(pc.installed().await.state, OfficecliState::Ready);
++    assert_eq!(std::fs::read(old_path).unwrap(), old);
++    let preview = spawner.spawn_officecli("a file", 1, DocType::Ppt).await;
++    assert!(preview.is_ok(), "it runs as long as this is held");
++    let started = async {
++        while !ran(&pc.own()).contains("a file") {
++            tokio::time::sleep(Duration::from_millis(20)).await;
++        }
++    };
++    tokio::time::timeout(Duration::from_secs(30), started)
++        .await
++        .expect("the new one is started");
++    for folder in [pc.own(), pc.path()] {
++        let lines = ran(&folder);
++        assert!(!lines.is_empty());
++        for line in lines.lines() {
++            let mut words = line.split_whitespace();
++            assert_eq!(words.nth(1), Some("1"), "it may not update itself: {line}");
++            assert!(matches!(words.next(), Some("--version" | "watch")), "{line}");
++        }
++    }
++}
++
++#[tokio::test]
++async fn the_first_that_works_is_taken_and_one_that_hangs_does_not_add_up() {
++    let dir = tempfile::tempdir().unwrap();
++    let [slow, good, later] = ["slow", "good", "later"].map(|name| dir.path().join(name));
++    let hangs = if cfg!(windows) {
++        "@echo off\r\nping -n 60 127.0.0.1 >nul\r\n"
++    } else {
++        "#!/bin/sh\nsleep 60\n"
++    };
++    let old = put(&slow, &program(false, "old"));
++    let [good, later] = [&good, &later].map(|folder| put(folder, &program(true, "new")));
++    let find = |places: Vec<PathBuf>| async move {
++        let officecli = Officecli::new(Box::new(move || places.clone()), None, None, "");
++        officecli.find().await
++    };
++    let places = vec![old, good.clone(), later];
++    assert_eq!(find(places.clone()).await, Found::Ready(good.clone()));
++
++    put(&slow, hangs.as_bytes());
++    let two = put(&dir.path().join("slow too"), hangs.as_bytes());
++    let begun = std::time::Instant::now();
++    assert_eq!(
++        find(vec![places[0].clone(), two, good.clone()]).await,
++        Found::Ready(good)
++    );
++    assert!(
++        begun.elapsed() < ANSWER_TIME + Duration::from_secs(8),
++        "{:?}",
++        begun.elapsed()
++    );
++}
++
++#[tokio::test]
++async fn one_that_does_not_answer_in_time_is_not_replaced() {
++    let slow = if cfg!(windows) {
++        "@echo off\r\nping -n 60 127.0.0.1 >nul\r\n"
++    } else {
++        "#!/bin/sh\nsleep 60\n"
++    };
++    let with_less_time = |mut pc: Pc| {
++        Arc::get_mut(&mut pc.officecli).unwrap().answer_time = Duration::from_secs(6);
++        pc
++    };
++    let pc = with_less_time(Pc::good().await);
++    let own = put(&pc.own(), slow.as_bytes());
++    let router = pc.router(true).await;
++    for (method, path) in [("GET", "/api/officecli"), ("POST", "/api/officecli/install")] {
++        let (status, answer) = ask(&router, method, path, Value::Null).await;
++        assert_eq!(status, StatusCode::OK, "{answer}");
++        assert_eq!(answer["data"]["state"], "no_answer", "{method}");
++        assert_eq!(answer["data"]["can_install"], false, "{method}");
++    }
++    assert_eq!(pc.server.asked(), 0);
++    assert_eq!(std::fs::read(own).unwrap(), slow.as_bytes());
++
++    // Elsewhere it isn't replaced anyway: another one is installed beside it.
++    let pc = with_less_time(Pc::good().await);
++    let there = put(&pc.path(), slow.as_bytes());
++    let view = pc.officecli.view(true).await;
++    assert_eq!((view.state, view.can_install), (OfficecliState::NoAnswer, true));
++    pc.officecli.install().await.unwrap();
++    assert_eq!(pc.installed().await.state, OfficecliState::Ready);
++    assert_eq!(std::fs::read(there).unwrap(), slow.as_bytes());
++}
++
++#[tokio::test]
++async fn its_own_folder_on_the_path_is_not_asked_twice() {
++    let pc = Pc::good().await;
++    let own = put(&pc.own(), &program(true, "own"));
++    let found = own.clone();
++    let on_path = move || vec![found.clone()];
++    let officecli = Officecli::new(Box::new(on_path), Some(own.clone()), None, "");
++    assert_eq!(officecli.find().await, Found::Ready(own));
++    assert_eq!(ran(&pc.own()).lines().count(), 2, "one version, one help");
++}
++
++#[tokio::test]
++async fn one_that_works_is_asked_once_until_its_file_changes() {
++    let pc = Pc::good().await;
++    put(&pc.path(), &program(true, "here"));
++    for _ in 0..3 {
++        assert_eq!(pc.state().await, OfficecliState::Ready);
++    }
++    assert_eq!(ran(&pc.path()).lines().count(), 2);
++    put(&pc.path(), &program(false, "changed"));
++    assert_eq!(pc.state().await, OfficecliState::TooOld);
++}
++
++#[tokio::test]
++async fn only_who_may_installs_and_only_what_there_is() {
++    let pc = Pc::good().await;
++    let router = pc.router(false).await;
++    let (_, answer) = ask(&router, "GET", "/api/officecli", Value::Null).await;
++    assert_eq!(answer["data"]["can_install"], false);
++    let (status, answer) = ask(&router, "POST", "/api/officecli/install", Value::Null).await;
++    assert_eq!(
++        (status, &answer["code"]),
++        (StatusCode::FORBIDDEN, &json!("OFFICECLI_NOT_OWNER"))
++    );
++
++    let mut pc = pc;
++    let own = pc.own().join(PROGRAM);
++    pc.officecli = Arc::new(Officecli::new(Box::new(Vec::new), Some(own), None, &pc.server.base));
++    let router = pc.router(true).await;
++    let (_, answer) = ask(&router, "GET", "/api/officecli", Value::Null).await;
++    assert_eq!(
++        (&answer["data"]["can_install"], &answer["data"]["bytes"]),
++        (&json!(false), &json!(0))
++    );
++    let (status, answer) = ask(&router, "POST", "/api/officecli/install", Value::Null).await;
++    assert_eq!(
++        (status, &answer["code"]),
++        (StatusCode::CONFLICT, &json!("OFFICECLI_NOT_AVAILABLE"))
++    );
++    assert_eq!(pc.server.asked(), 0);
++    assert!(!pc.own().exists());
++}
++
++#[test]
++fn every_release_file_has_its_size_and_checksum() {
++    let mut files = std::collections::HashSet::new();
++    let mut checksums = std::collections::HashSet::new();
++    for system in ["windows", "macos", "linux", "alpine"] {
++        for arch in ["x86_64", "aarch64"] {
++            let release = install::release_for(system, arch).unwrap();
++            assert!((30_000_000..40_000_000).contains(&release.bytes), "{}", release.file);
++            assert_eq!(release.sha256.len(), 64);
++            assert!(release.sha256.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f')));
++            assert!(files.insert(release.file) && checksums.insert(release.sha256));
++        }
++    }
++    assert!(install::release_for("freebsd", "x86_64").is_none());
++    assert!(install::RELEASES.starts_with("https://github.com/iOfficeAI/OfficeCLI/"));
++}
++
++#[test]
++fn only_an_old_left_over_of_an_install_is_removed() {
++    let dir = tempfile::tempdir().unwrap();
++    for name in ["officecli-new-old.exe", "officecli-new-young.exe", "officecli.exe"] {
++        std::fs::write(dir.path().join(name), "x").unwrap();
++    }
++    let long_ago = SystemTime::now() - Duration::from_secs(25 * 3600);
++    for name in ["officecli-new-old.exe", "officecli.exe"] {
++        let file = std::fs::File::options()
++            .write(true)
++            .open(dir.path().join(name))
++            .unwrap();
++        file.set_modified(long_ago).unwrap();
++    }
++    install::remove_left_over(dir.path());
++    assert_eq!(names(dir.path()), ["officecli-new-young.exe", "officecli.exe"]);
++}
+diff --git a/crates/aionui-office/src/officecli_runtime.rs b/crates/aionui-office/src/officecli_runtime.rs
+deleted file mode 100644
+index 2ec16c16d26a649e9f0d78794f8fcd23ac8a3054..0000000000000000000000000000000000000000
+--- a/crates/aionui-office/src/officecli_runtime.rs
++++ /dev/null
+@@ -1,209 +0,0 @@
+-use std::ffi::{OsStr, OsString};
+-#[cfg(test)]
+-use std::path::Path;
+-use std::path::PathBuf;
+-
+-use aionui_runtime::resolve_command_path;
+-
+-// The mirror serves the same install scripts and release assets as GitHub
+-// (install.sh itself already downloads assets mirror-first). Fetching the
+-// script must follow the same order: raw.githubusercontent.com is unreachable
+-// from many server deployments (aionui#3212 follow-up).
+-pub(crate) const OFFICECLI_INSTALL_SH_MIRROR_URL: &str = "https://d.officecli.ai/install.sh";
+-pub(crate) const OFFICECLI_INSTALL_PS1_MIRROR_URL: &str = "https://d.officecli.ai/install.ps1";
+-pub(crate) const OFFICECLI_INSTALL_SH_URL: &str =
+-    "https://raw.githubusercontent.com/iOfficeAI/OfficeCli/main/install.sh";
+-pub(crate) const OFFICECLI_INSTALL_PS1_URL: &str =
+-    "https://raw.githubusercontent.com/iOfficeAI/OfficeCli/main/install.ps1";
+-pub(crate) const OFFICECLI_LATEST_RELEASE_URL: &str = "https://github.com/iOfficeAI/OfficeCli/releases/latest";
+-
+-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+-pub(crate) enum OfficecliInstallPlatform {
+-    Unix,
+-    Windows,
+-}
+-
+-#[derive(Debug, Clone, PartialEq, Eq)]
+-pub(crate) struct OfficecliInstallCommand {
+-    pub program: OsString,
+-    pub args: Vec<OsString>,
+-}
+-
+-pub(crate) fn resolve_officecli_path() -> Option<PathBuf> {
+-    resolve_command_path("officecli").or_else(resolve_known_officecli_install_path)
+-}
+-
+-pub(crate) fn install_command() -> OfficecliInstallCommand {
+-    if cfg!(windows) {
+-        install_command_for_platform(OfficecliInstallPlatform::Windows)
+-    } else {
+-        install_command_for_platform(OfficecliInstallPlatform::Unix)
+-    }
+-}
+-
+-pub(crate) fn install_command_for_platform(platform: OfficecliInstallPlatform) -> OfficecliInstallCommand {
+-    match platform {
+-        OfficecliInstallPlatform::Windows => OfficecliInstallCommand {
+-            program: OsString::from("powershell.exe"),
+-            args: vec![
+-                OsString::from("-NoProfile"),
+-                OsString::from("-ExecutionPolicy"),
+-                OsString::from("Bypass"),
+-                OsString::from("-Command"),
+-                OsString::from(format!(
+-                    "$ErrorActionPreference='Stop'; try {{ $s = irm {OFFICECLI_INSTALL_PS1_MIRROR_URL} }} catch {{ $s = irm {OFFICECLI_INSTALL_PS1_URL} }}; iex $s"
+-                )),
+-            ],
+-        },
+-        OfficecliInstallPlatform::Unix => OfficecliInstallCommand {
+-            program: OsString::from("bash"),
+-            args: vec![
+-                OsString::from("-lc"),
+-                // Download to a temp file rather than piping: a connection
+-                // dropped mid-stream would otherwise let the fallback output
+-                // concatenate after a partial script.
+-                OsString::from(format!(
+-                    "f=$(mktemp) || exit 1; (curl -fsSL {OFFICECLI_INSTALL_SH_MIRROR_URL} -o \"$f\" || curl -fsSL {OFFICECLI_INSTALL_SH_URL} -o \"$f\") && bash \"$f\"; s=$?; rm -f \"$f\"; exit $s"
+-                )),
+-            ],
+-        },
+-    }
+-}
+-
+-fn resolve_known_officecli_install_path() -> Option<PathBuf> {
+-    resolve_known_officecli_install_path_from_env(
+-        std::env::var_os("HOME").as_deref(),
+-        std::env::var_os("LOCALAPPDATA").as_deref(),
+-    )
+-}
+-
+-fn resolve_known_officecli_install_path_from_env(
+-    home: Option<&OsStr>,
+-    local_app_data: Option<&OsStr>,
+-) -> Option<PathBuf> {
+-    let mut candidates = Vec::new();
+-
+-    if let Some(local_app_data) = local_app_data {
+-        candidates.push(PathBuf::from(local_app_data).join("OfficeCli").join("officecli.exe"));
+-    }
+-
+-    if let Some(home) = home {
+-        candidates.push(PathBuf::from(home).join(".local").join("bin").join("officecli"));
+-    }
+-
+-    candidates.into_iter().find(|path| path.is_file())
+-}
+-
+-#[cfg(test)]
+-pub(crate) fn resolve_officecli_path_from_env_for_test(
+-    path_env: Option<&OsStr>,
+-    home: Option<&Path>,
+-    local_app_data: Option<&Path>,
+-) -> Option<PathBuf> {
+-    find_officecli_in_path(path_env).or_else(|| {
+-        resolve_known_officecli_install_path_from_env(home.map(Path::as_os_str), local_app_data.map(Path::as_os_str))
+-    })
+-}
+-
+-#[cfg(test)]
+-fn find_officecli_in_path(path_env: Option<&OsStr>) -> Option<PathBuf> {
+-    let path_env = path_env?;
+-    for dir in std::env::split_paths(path_env) {
+-        let candidate = dir.join("officecli");
+-        if candidate.is_file() {
+-            return Some(candidate);
+-        }
+-
+-        #[cfg(windows)]
+-        {
+-            let candidate = dir.join("officecli.exe");
+-            if candidate.is_file() {
+-                return Some(candidate);
+-            }
+-        }
+-    }
+-    None
+-}
+-
+-#[cfg(test)]
+-pub(crate) fn install_command_for_test(platform: OfficecliInstallPlatform) -> OfficecliInstallCommand {
+-    install_command_for_platform(platform)
+-}
+-
+-#[cfg(test)]
+-mod tests {
+-    use super::*;
+-
+-    fn write_marker_file(path: &std::path::Path) {
+-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+-        std::fs::write(path, b"#!/bin/sh\nexit 0\n").unwrap();
+-    }
+-
+-    #[test]
+-    fn officecli_resolution_uses_path_binary_not_legacy_prefix() {
+-        let tmp = tempfile::tempdir().unwrap();
+-        let path_bin = tmp.path().join("path-bin").join("officecli");
+-        let legacy_bin = ["runtime", "node", "tools", "officecli", "bin", "officecli"]
+-            .into_iter()
+-            .fold(tmp.path().to_path_buf(), |path, segment| path.join(segment));
+-        write_marker_file(&path_bin);
+-        write_marker_file(&legacy_bin);
+-
+-        let path_env = std::env::join_paths([path_bin.parent().unwrap()]).unwrap();
+-        let resolved = resolve_officecli_path_from_env_for_test(Some(&path_env), Some(tmp.path()), None);
+-
+-        assert_eq!(resolved, Some(path_bin));
+-    }
+-
+-    #[test]
+-    fn officecli_resolution_discovers_windows_installer_location() {
+-        let tmp = tempfile::tempdir().unwrap();
+-        let local_app_data = tmp.path().join("LocalAppData");
+-        let officecli_exe = local_app_data.join("OfficeCli").join("officecli.exe");
+-        std::fs::create_dir_all(officecli_exe.parent().unwrap()).unwrap();
+-        std::fs::write(&officecli_exe, b"fake exe").unwrap();
+-
+-        let resolved = resolve_officecli_path_from_env_for_test(None, None, Some(&local_app_data));
+-
+-        assert_eq!(resolved, Some(officecli_exe));
+-    }
+-
+-    #[test]
+-    fn official_installer_commands_use_official_officecli_channel() {
+-        let unix = install_command_for_test(OfficecliInstallPlatform::Unix);
+-        let windows = install_command_for_test(OfficecliInstallPlatform::Windows);
+-        let unix_text = format!("{:?} {:?}", unix.program, unix.args);
+-        let windows_text = format!("{:?} {:?}", windows.program, windows.args);
+-
+-        assert!(unix_text.contains("iOfficeAI/OfficeCli/main/install.sh"));
+-        assert!(windows_text.contains("iOfficeAI/OfficeCli/main/install.ps1"));
+-    }
+-
+-    // Servers that cannot reach raw.githubusercontent.com (the common case on
+-    // mainland-China clouds, see aionui#3212 follow-up) must still be able to
+-    // fetch the installer: the official mirror comes first, GitHub is the
+-    // fallback.
+-    #[test]
+-    fn installer_commands_try_mirror_before_github() {
+-        let unix = install_command_for_test(OfficecliInstallPlatform::Unix);
+-        let windows = install_command_for_test(OfficecliInstallPlatform::Windows);
+-        let unix_text = format!("{:?} {:?}", unix.program, unix.args);
+-        let windows_text = format!("{:?} {:?}", windows.program, windows.args);
+-
+-        let unix_mirror = unix_text.find("https://d.officecli.ai/install.sh");
+-        let unix_github = unix_text.find("iOfficeAI/OfficeCli/main/install.sh");
+-        assert!(unix_mirror.is_some(), "unix installer must include the mirror URL");
+-        assert!(unix_mirror < unix_github, "unix installer must try the mirror first");
+-
+-        let windows_mirror = windows_text.find("https://d.officecli.ai/install.ps1");
+-        let windows_github = windows_text.find("iOfficeAI/OfficeCli/main/install.ps1");
+-        assert!(
+-            windows_mirror.is_some(),
+-            "windows installer must include the mirror URL"
+-        );
+-        assert!(
+-            windows_mirror < windows_github,
+-            "windows installer must try the mirror first"
+-        );
+-    }
+-}
+diff --git a/crates/aionui-office/src/routes.rs b/crates/aionui-office/src/routes.rs
+index 6e7318f54e35821c03e9b35ba5db9289a50748b7..e958caaa0effe39bab723ba061a0af1ee6e3e605 100644
+--- a/crates/aionui-office/src/routes.rs
++++ b/crates/aionui-office/src/routes.rs
+@@ -9,8 +9,8 @@ use axum::routing::{get, post};
+ use std::path::{Path as FsPath, PathBuf};
+ 
+ use aionui_api_types::{
+-    ApiResponse, DocumentConversionRequest, PreviewUrlResponse, RefreshPreviewRequest, RefreshPreviewResponse,
+-    StartPreviewRequest, StopPreviewRequest,
++    ApiResponse, DocumentConversionRequest, OfficecliView, PreviewUrlResponse, RefreshPreviewRequest,
++    RefreshPreviewResponse, StartPreviewRequest, StopPreviewRequest,
+ };
+ use aionui_auth::CurrentUser;
+ use aionui_common::ApiError;
+@@ -25,7 +25,6 @@ impl From<OfficeError> for ApiError {
+     fn from(err: OfficeError) -> Self {
+         match err {
+             OfficeError::OfficecliNotFound => ApiError::BadRequest("officecli not found".into()),
+-            OfficeError::InstallFailed(_) => ApiError::Internal("officecli install failed".into()),
+             OfficeError::StartFailed(msg) => ApiError::Internal(format!("preview start failed: {msg}")),
+             OfficeError::PortTimeout(path) => {
+                 ApiError::Internal(format!("preview service readiness timeout for {path}"))
+@@ -61,6 +60,8 @@ pub fn office_routes(state: OfficeRouterState) -> Router {
+         .route("/api/ppt-preview/start", post(start_ppt_preview))
+         .route("/api/ppt-preview/stop", post(stop_ppt_preview))
+         .route("/api/ppt-preview/refresh", post(refresh_ppt_preview))
++        .route("/api/officecli", get(officecli))
++        .route("/api/officecli/install", post(install_officecli))
+         .route("/api/document/convert", post(convert_document))
+         .with_state(state)
+ }
+@@ -80,6 +81,41 @@ struct ProxyPortPath {
+     path: Option<String>,
+ }
+ 
++// -- OfficeCLI itself ------------------------------------------------------
++
++/// `GET /api/officecli`. Only looks.
++async fn officecli(
++    State(state): State<OfficeRouterState>,
++    Extension(user): Extension<CurrentUser>,
++) -> Json<ApiResponse<OfficecliView>> {
++    let may_install = state.may_install.may_install(&user.id).await;
++    Json(ApiResponse::ok(state.officecli.view(may_install).await))
++}
++
++/// `POST /api/officecli/install`. What is installed is fixed in the core, so the request says nothing about it.
++async fn install_officecli(
++    State(state): State<OfficeRouterState>,
++    Extension(user): Extension<CurrentUser>,
++) -> Result<Json<ApiResponse<OfficecliView>>, ApiError> {
++    if !state.may_install.may_install(&user.id).await {
++        return Err(ApiError::coded(
++            StatusCode::FORBIDDEN,
++            "OFFICECLI_NOT_OWNER",
++            "Only the account this AionDX profile belongs to can install OfficeCLI.",
++            None,
++        ));
++    }
++    if state.officecli.install().await.is_err() {
++        return Err(ApiError::coded(
++            StatusCode::CONFLICT,
++            "OFFICECLI_NOT_AVAILABLE",
++            "There is no OfficeCLI for this system.",
++            None,
++        ));
++    }
++    Ok(Json(ApiResponse::ok(state.officecli.view(true).await)))
++}
++
+ // -- Preview start/stop/refresh handlers ----------------------------------
+ 
+ async fn start_word_preview(
+@@ -388,7 +424,6 @@ fn file_error_to_api_error(error: FileError) -> ApiError {
+ fn preview_error_code(error: &OfficeError) -> &'static str {
+     match error {
+         OfficeError::OfficecliNotFound => "OFFICECLI_NOT_FOUND",
+-        OfficeError::InstallFailed(_) => "OFFICECLI_INSTALL_FAILED",
+         OfficeError::PortTimeout(_) => "OFFICECLI_PORT_TIMEOUT",
+         OfficeError::StartFailed(_)
+         | OfficeError::Io(_)
+@@ -503,12 +538,6 @@ mod tests {
+         assert!(matches!(err, ApiError::BadRequest(_)));
+     }
+ 
+-    #[test]
+-    fn install_failed_maps_to_internal() {
+-        let err = ApiError::from(OfficeError::InstallFailed("installer stderr".into()));
+-        assert!(matches!(err, ApiError::Internal(msg) if msg == "officecli install failed"));
+-    }
+-
+     #[test]
+     fn start_failed_maps_to_internal() {
+         let err = ApiError::from(OfficeError::StartFailed("spawn error".into()));
+@@ -595,15 +624,14 @@ mod tests {
+             ) -> Result<Box<dyn ProcessHandle>, OfficeError> {
+                 Err(OfficeError::OfficecliNotFound)
+             }
+-            async fn install_officecli(&self) -> Result<(), OfficeError> {
+-                Err(OfficeError::InstallFailed("noop".into()))
+-            }
+-            async fn is_officecli_installed(&self) -> bool {
++        }
++
++        struct Nobody;
++        #[async_trait::async_trait]
++        impl crate::state::MayInstall for Nobody {
++            async fn may_install(&self, _user_id: &str) -> bool {
+                 false
+             }
+-            async fn check_update(&self, _doc_type: DocType) -> Result<(), OfficeError> {
+-                Ok(())
+-            }
+         }
+ 
+         struct NoopBroadcaster;
+@@ -624,6 +652,8 @@ mod tests {
+ 
+         OfficeRouterState {
+             watch_manager: wm,
++            officecli: Arc::new(crate::officecli::Officecli::of_this_pc()),
++            may_install: Arc::new(Nobody),
+             conversion_service: conversion,
+             proxy_service: proxy,
+             allowed_roots: vec![std::env::temp_dir()],
+diff --git a/crates/aionui-office/src/state.rs b/crates/aionui-office/src/state.rs
+index 7368be73765487adf2f68604ec4c37c65a3b1251..b84a3b57bbe7c077f16f7eeb937f7d94020d4657 100644
+--- a/crates/aionui-office/src/state.rs
++++ b/crates/aionui-office/src/state.rs
+@@ -2,12 +2,21 @@ use std::path::PathBuf;
+ use std::sync::Arc;
+ 
+ use crate::conversion::ConversionService;
++use crate::officecli::Officecli;
+ use crate::proxy::ProxyService;
+ use crate::watch_manager::OfficecliWatchManager;
+ 
++/// Who may install a program on this PC: its owner, and no other account that is signed in here.
++#[async_trait::async_trait]
++pub trait MayInstall: Send + Sync {
++    async fn may_install(&self, user_id: &str) -> bool;
++}
++
+ #[derive(Clone)]
+ pub struct OfficeRouterState {
+     pub watch_manager: Arc<OfficecliWatchManager>,
++    pub officecli: Arc<Officecli>,
++    pub may_install: Arc<dyn MayInstall>,
+     pub conversion_service: Arc<ConversionService>,
+     pub proxy_service: Arc<ProxyService>,
+     pub allowed_roots: Vec<PathBuf>,
+diff --git a/crates/aionui-office/src/watch_manager.rs b/crates/aionui-office/src/watch_manager.rs
+index 7800bdc6249f0ba253983b6cc284bd9974acc485..a35310d2d564a94707da496042b884516b26b284 100644
+--- a/crates/aionui-office/src/watch_manager.rs
++++ b/crates/aionui-office/src/watch_manager.rs
+@@ -1,4 +1,4 @@
+-use std::path::{Path, PathBuf};
++use std::path::Path;
+ use std::sync::Arc;
+ use std::time::Duration;
+ 
+@@ -9,7 +9,7 @@ use dashmap::DashMap;
+ use tokio::sync::Mutex;
+ 
+ use crate::error::OfficeError;
+-use crate::officecli_runtime::{OFFICECLI_LATEST_RELEASE_URL, install_command, resolve_officecli_path};
++use crate::officecli::{Found, Officecli};
+ use crate::port::{allocate_port, is_port_listening};
+ use crate::types::DocType;
+ 
+@@ -17,7 +17,6 @@ const POLL_INTERVAL_MS: u64 = 100;
+ const POLL_MAX_ATTEMPTS: u32 = 150;
+ const START_PORT_MAX_ATTEMPTS: usize = 3;
+ const STOP_DELAY_MS: u64 = 500;
+-const VERSION_CHECK_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
+ 
+ // ---------------------------------------------------------------------------
+ // ProcessSpawner trait — abstraction for child process management
+@@ -31,12 +30,6 @@ pub trait ProcessSpawner: Send + Sync {
+         port: u16,
+         doc_type: DocType,
+     ) -> Result<Box<dyn ProcessHandle>, OfficeError>;
+-
+-    async fn install_officecli(&self) -> Result<(), OfficeError>;
+-
+-    async fn is_officecli_installed(&self) -> bool;
+-
+-    async fn check_update(&self, doc_type: DocType) -> Result<(), OfficeError>;
+ }
+ 
+ pub trait ProcessHandle: Send + Sync {
+@@ -65,7 +58,6 @@ pub struct OfficecliWatchManager {
+     sessions: DashMap<WatchSessionKey, WatchSession>,
+     spawner: Arc<dyn ProcessSpawner>,
+     broadcaster: Arc<dyn EventBroadcaster>,
+-    last_version_check: Mutex<Option<std::time::Instant>>,
+ }
+ 
+ #[derive(Clone, Debug, Eq, Hash, PartialEq)]
+@@ -91,7 +83,6 @@ impl OfficecliWatchManager {
+             sessions: DashMap::new(),
+             spawner,
+             broadcaster,
+-            last_version_check: Mutex::new(None),
+         }
+     }
+ 
+@@ -118,9 +109,6 @@ impl OfficecliWatchManager {
+         match &result {
+             Ok(port) => {
+                 self.broadcast_status_for_user(user_id, doc_type, PreviewState::Ready, None);
+-                if doc_type == DocType::Ppt {
+-                    self.maybe_check_update(doc_type).await;
+-                }
+                 Ok(*port)
+             }
+             Err(e) => {
+@@ -132,7 +120,6 @@ impl OfficecliWatchManager {
+                 );
+                 Err(match e {
+                     OfficeError::OfficecliNotFound => OfficeError::OfficecliNotFound,
+-                    OfficeError::InstallFailed(m) => OfficeError::InstallFailed(m.clone()),
+                     OfficeError::StartFailed(m) => OfficeError::StartFailed(m.clone()),
+                     OfficeError::PortTimeout(m) => OfficeError::PortTimeout(m.clone()),
+                     OfficeError::Io(io) => OfficeError::StartFailed(format!("IO error: {io}")),
+@@ -148,10 +135,7 @@ impl OfficecliWatchManager {
+     async fn try_start(&self, user_id: &str, resolved: &str, doc_type: DocType) -> Result<u16, OfficeError> {
+         for attempt in 1..=START_PORT_MAX_ATTEMPTS {
+             let port = allocate_port()?;
+-            match self
+-                .spawn_officecli_with_install(user_id, resolved, port, doc_type)
+-                .await
+-            {
++            match self.spawner.spawn_officecli(resolved, port, doc_type).await {
+                 Ok(process) => {
+                     self.poll_port_ready(port, resolved).await?;
+ 
+@@ -187,24 +171,6 @@ impl OfficecliWatchManager {
+         ))
+     }
+ 
+-    async fn spawn_officecli_with_install(
+-        &self,
+-        user_id: &str,
+-        resolved: &str,
+-        port: u16,
+-        doc_type: DocType,
+-    ) -> Result<Box<dyn ProcessHandle>, OfficeError> {
+-        match self.spawner.spawn_officecli(resolved, port, doc_type).await {
+-            Ok(process) => Ok(process),
+-            Err(OfficeError::OfficecliNotFound) => {
+-                self.broadcast_status_for_user(user_id, doc_type, PreviewState::Installing, None);
+-                self.spawner.install_officecli().await?;
+-                self.spawner.spawn_officecli(resolved, port, doc_type).await
+-            }
+-            Err(error) => Err(error),
+-        }
+-    }
+-
+     async fn poll_port_ready(&self, port: u16, file_path: &str) -> Result<(), OfficeError> {
+         for _ in 0..POLL_MAX_ATTEMPTS {
+             if is_port_listening(port).await {
+@@ -314,24 +280,6 @@ impl OfficecliWatchManager {
+         (!entry.aborted && entry.process.is_alive()).then_some(entry.port)
+     }
+ 
+-    async fn maybe_check_update(&self, doc_type: DocType) {
+-        let mut last = self.last_version_check.lock().await;
+-        let should_check = match *last {
+-            Some(t) => t.elapsed() >= VERSION_CHECK_INTERVAL,
+-            None => true,
+-        };
+-        if should_check {
+-            *last = Some(std::time::Instant::now());
+-            drop(last);
+-            let spawner = Arc::clone(&self.spawner);
+-            tokio::spawn(async move {
+-                if let Err(e) = spawner.check_update(doc_type).await {
+-                    tracing::warn!("officecli version check failed: {e}");
+-                }
+-            });
+-        }
+-    }
+-
+     fn broadcast_status_for_user(
+         &self,
+         user_id: &str,
+@@ -367,12 +315,12 @@ impl Drop for OfficecliWatchManager {
+ // ---------------------------------------------------------------------------
+ 
+ pub struct DefaultProcessSpawner {
+-    _data_dir: PathBuf,
++    officecli: Arc<Officecli>,
+ }
+ 
+ impl DefaultProcessSpawner {
+-    pub fn new(data_dir: PathBuf) -> Self {
+-        Self { _data_dir: data_dir }
++    pub fn new(officecli: Arc<Officecli>) -> Self {
++        Self { officecli }
+     }
+ }
+ 
+@@ -408,10 +356,10 @@ impl ProcessSpawner for DefaultProcessSpawner {
+         port: u16,
+         _doc_type: DocType,
+     ) -> Result<Box<dyn ProcessHandle>, OfficeError> {
+-        let officecli = resolve_officecli_path().ok_or(OfficeError::OfficecliNotFound)?;
+-        if !officecli_supports_watch(&officecli).await {
++        // only looks: a preview never installs anything
++        let Found::Ready(officecli) = self.officecli.find().await else {
+             return Err(OfficeError::OfficecliNotFound);
+-        }
++        };
+ 
+         let mut builder = CmdBuilder::new(&officecli);
+         builder
+@@ -434,80 +382,6 @@ impl ProcessSpawner for DefaultProcessSpawner {
+             child: Mutex::new(Some(child)),
+         }))
+     }
+-
+-    async fn install_officecli(&self) -> Result<(), OfficeError> {
+-        let command = install_command();
+-        tracing::info!(
+-            platform = std::env::consts::OS,
+-            "installing officecli via official iOfficeAI/OfficeCli installer"
+-        );
+-
+-        let mut builder = CmdBuilder::clean_cli(&command.program);
+-        builder.args(command.args.iter());
+-        let output = builder
+-            .output()
+-            .await
+-            .map_err(|e| OfficeError::InstallFailed(e.to_string()))?;
+-
+-        if !output.status.success() {
+-            tracing::warn!(
+-                status = ?output.status.code(),
+-                "officecli official installer failed"
+-            );
+-            return Err(OfficeError::InstallFailed("official OfficeCLI installer failed".into()));
+-        }
+-        Ok(())
+-    }
+-
+-    async fn is_officecli_installed(&self) -> bool {
+-        let Some(officecli) = resolve_officecli_path() else {
+-            return false;
+-        };
+-
+-        officecli_supports_watch(&officecli).await
+-    }
+-
+-    async fn check_update(&self, _doc_type: DocType) -> Result<(), OfficeError> {
+-        let officecli = resolve_officecli_path().ok_or(OfficeError::OfficecliNotFound)?;
+-        if !officecli_supports_watch(&officecli).await {
+-            return Err(OfficeError::OfficecliNotFound);
+-        }
+-
+-        let mut builder = CmdBuilder::clean_cli(&officecli);
+-        builder.arg("--version");
+-        let output = builder
+-            .output()
+-            .await
+-            .map_err(|e| OfficeError::StartFailed(e.to_string()))?;
+-
+-        if !output.status.success() {
+-            return Ok(());
+-        }
+-
+-        let local_version = normalize_officecli_version(&String::from_utf8_lossy(&output.stdout));
+-        let response = reqwest::Client::new()
+-            .get(OFFICECLI_LATEST_RELEASE_URL)
+-            .send()
+-            .await
+-            .map_err(|e| OfficeError::StartFailed(e.to_string()))?;
+-        let remote_version = response
+-            .url()
+-            .path_segments()
+-            .and_then(|mut segments| segments.next_back())
+-            .map(normalize_officecli_version)
+-            .unwrap_or_default();
+-
+-        if !remote_version.is_empty() && remote_version != local_version {
+-            tracing::info!(
+-                local_version = %local_version,
+-                remote_version = %remote_version,
+-                "officecli update available, installing via official installer"
+-            );
+-            self.install_officecli().await?;
+-        }
+-
+-        Ok(())
+-    }
+ }
+ 
+ // ---------------------------------------------------------------------------
+@@ -536,33 +410,8 @@ fn is_port_in_use_message(message: &str) -> bool {
+         || message.contains("os error 10048")
+ }
+ 
+-fn normalize_officecli_version(raw: &str) -> String {
+-    raw.split_whitespace()
+-        .last()
+-        .unwrap_or_default()
+-        .trim_start_matches('v')
+-        .to_owned()
+-}
+-
+-async fn officecli_supports_watch(officecli: &Path) -> bool {
+-    let mut version = CmdBuilder::clean_cli(officecli);
+-    version.arg("--version");
+-    if !version.output().await.is_ok_and(|o| o.status.success()) {
+-        return false;
+-    }
+-
+-    let mut watch_help = CmdBuilder::clean_cli(officecli);
+-    watch_help.args(["watch", "--help"]);
+-    let ok = watch_help.output().await.is_ok_and(|o| o.status.success());
+-    if !ok {
+-        tracing::warn!("officecli exists but does not expose watch command");
+-    }
+-    ok
+-}
+-
+ fn public_preview_error_message(error: &OfficeError) -> String {
+     match error {
+-        OfficeError::InstallFailed(_) => "officecli install failed".to_owned(),
+         OfficeError::OfficecliNotFound => "officecli not found".to_owned(),
+         _ => error.to_string(),
+     }
+@@ -605,8 +454,6 @@ mod tests {
+     struct MockSpawner {
+         installed: AtomicBool,
+         spawn_count: AtomicU32,
+-        install_count: AtomicU32,
+-        update_count: AtomicU32,
+         fail_spawn: AtomicBool,
+         fail_with_address_in_use_once: AtomicBool,
+         start_listener: AtomicBool,
+@@ -617,8 +464,6 @@ mod tests {
+             Self {
+                 installed: AtomicBool::new(true),
+                 spawn_count: AtomicU32::new(0),
+-                install_count: AtomicU32::new(0),
+-                update_count: AtomicU32::new(0),
+                 fail_spawn: AtomicBool::new(false),
+                 fail_with_address_in_use_once: AtomicBool::new(false),
+                 start_listener: AtomicBool::new(true),
+@@ -656,21 +501,6 @@ mod tests {
+ 
+             Ok(Box::new(MockProcessHandle::new()))
+         }
+-
+-        async fn install_officecli(&self) -> Result<(), OfficeError> {
+-            self.install_count.fetch_add(1, Ordering::SeqCst);
+-            self.installed.store(true, Ordering::SeqCst);
+-            Ok(())
+-        }
+-
+-        async fn is_officecli_installed(&self) -> bool {
+-            self.installed.load(Ordering::SeqCst)
+-        }
+-
+-        async fn check_update(&self, _doc_type: DocType) -> Result<(), OfficeError> {
+-            self.update_count.fetch_add(1, Ordering::SeqCst);
+-            Ok(())
+-        }
+     }
+ 
+     struct RecordingBroadcaster {
+@@ -728,12 +558,6 @@ mod tests {
+         assert_ne!(first, second);
+     }
+ 
+-    #[test]
+-    fn install_failed_public_preview_message_is_sanitized() {
+-        let err = OfficeError::InstallFailed("installer stderr".into());
+-        assert_eq!(public_preview_error_message(&err), "officecli install failed");
+-    }
+-
+     #[test]
+     fn port_in_use_start_failure_detects_platform_messages() {
+         for message in [
+@@ -753,24 +577,6 @@ mod tests {
+         assert!(!is_port_in_use_start_failure(&OfficeError::OfficecliNotFound));
+     }
+ 
+-    #[cfg(unix)]
+-    #[tokio::test]
+-    async fn officecli_capability_probe_requires_watch_command() {
+-        let tmp = tempfile::tempdir().unwrap();
+-        let officecli = tmp.path().join("officecli");
+-        std::fs::write(
+-            &officecli,
+-            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then exit 0; fi\nif [ \"$1\" = \"watch\" ] && [ \"$2\" = \"--help\" ]; then exit 1; fi\nexit 0\n",
+-        )
+-        .unwrap();
+-        use std::os::unix::fs::PermissionsExt;
+-        let mut perms = std::fs::metadata(&officecli).unwrap().permissions();
+-        perms.set_mode(0o755);
+-        std::fs::set_permissions(&officecli, perms).unwrap();
+-
+-        assert!(!officecli_supports_watch(&officecli).await);
+-    }
+-
+     #[tokio::test]
+     async fn start_creates_session() {
+         let spawner = Arc::new(MockSpawner::new());
+@@ -976,21 +782,20 @@ mod tests {
+     }
+ 
+     #[tokio::test]
+-    async fn auto_install_when_not_found() {
+-        let spawner = Arc::new(MockSpawner::new());
+-        spawner.installed.store(false, Ordering::SeqCst);
+-        let broadcaster = Arc::new(RecordingBroadcaster::new());
+-        let mgr = make_manager(Arc::clone(&spawner), Arc::clone(&broadcaster));
+-
+-        let dir = tempfile::tempdir().unwrap();
+-        let file = dir.path().join("test.docx");
+-        std::fs::write(&file, b"test").unwrap();
++    async fn a_preview_without_officecli_ends_at_once_and_says_so() {
++        for doc_type in [DocType::Word, DocType::Excel, DocType::Ppt] {
++            let spawner = Arc::new(MockSpawner::new());
++            spawner.installed.store(false, Ordering::SeqCst);
++            let broadcaster = Arc::new(RecordingBroadcaster::new());
++            let mgr = make_manager(Arc::clone(&spawner), Arc::clone(&broadcaster));
+ 
+-        let port = mgr.start(file.to_str().unwrap(), DocType::Word).await.unwrap();
+-        assert!(port > 0);
+-        assert_eq!(spawner.install_count.load(Ordering::SeqCst), 1);
+-        // First spawn fails (not installed), then install, then second spawn succeeds
+-        assert_eq!(spawner.spawn_count.load(Ordering::SeqCst), 2);
++            let answer = mgr.start("a file", doc_type).await;
++            assert!(matches!(answer, Err(OfficeError::OfficecliNotFound)), "{answer:?}");
++            assert_eq!(spawner.spawn_count.load(Ordering::SeqCst), 1);
++            let events = broadcaster.events();
++            let states: Vec<_> = events.iter().filter_map(|e| e.data["state"].as_str()).collect();
++            assert_eq!(states, ["starting", "error"]);
++        }
+     }
+ 
+     #[tokio::test]
+@@ -1013,26 +818,6 @@ mod tests {
+         assert_eq!(events[1].data["state"], "ready");
+     }
+ 
+-    #[tokio::test]
+-    async fn broadcasts_installing_on_auto_install() {
+-        let spawner = Arc::new(MockSpawner::new());
+-        spawner.installed.store(false, Ordering::SeqCst);
+-        let broadcaster = Arc::new(RecordingBroadcaster::new());
+-        let mgr = make_manager(Arc::clone(&spawner), Arc::clone(&broadcaster));
+-
+-        let dir = tempfile::tempdir().unwrap();
+-        let file = dir.path().join("test.docx");
+-        std::fs::write(&file, b"test").unwrap();
+-
+-        mgr.start(file.to_str().unwrap(), DocType::Word).await.unwrap();
+-
+-        let events = broadcaster.events();
+-        let states: Vec<&str> = events.iter().filter_map(|e| e.data["state"].as_str()).collect();
+-        assert!(states.contains(&"starting"));
+-        assert!(states.contains(&"installing"));
+-        assert!(states.contains(&"ready"));
+-    }
+-
+     #[tokio::test]
+     async fn broadcasts_error_on_failure() {
+         let spawner = Arc::new(MockSpawner::new());
+@@ -1064,44 +849,16 @@ mod tests {
+         std::fs::write(&file, b"test").unwrap();
+ 
+         let resolved = resolve_path(file.to_str().unwrap()).unwrap();
+-        let port = allocate_port().unwrap();
++        // Held but not listening until the check is over, so no other program can answer there,
++        // except one that listens on all addresses.
++        let held = tokio::net::TcpSocket::new_v4().unwrap();
++        held.bind("127.0.0.1:0".parse().unwrap()).unwrap();
++        let port = held.local_addr().unwrap().port();
+         let result = mgr.poll_port_ready(port, &resolved).await;
++        drop(held);
+         assert!(matches!(result, Err(OfficeError::PortTimeout(_))));
+     }
+ 
+-    #[tokio::test]
+-    async fn ppt_triggers_version_check() {
+-        let spawner = Arc::new(MockSpawner::new());
+-        let broadcaster = Arc::new(RecordingBroadcaster::new());
+-        let mgr = make_manager(Arc::clone(&spawner), Arc::clone(&broadcaster));
+-
+-        let dir = tempfile::tempdir().unwrap();
+-        let file = dir.path().join("test.pptx");
+-        std::fs::write(&file, b"test").unwrap();
+-
+-        mgr.start(file.to_str().unwrap(), DocType::Ppt).await.unwrap();
+-
+-        // Give the spawned task a moment
+-        tokio::time::sleep(Duration::from_millis(50)).await;
+-        assert_eq!(spawner.update_count.load(Ordering::SeqCst), 1);
+-    }
+-
+-    #[tokio::test]
+-    async fn word_does_not_trigger_version_check() {
+-        let spawner = Arc::new(MockSpawner::new());
+-        let broadcaster = Arc::new(RecordingBroadcaster::new());
+-        let mgr = make_manager(Arc::clone(&spawner), Arc::clone(&broadcaster));
+-
+-        let dir = tempfile::tempdir().unwrap();
+-        let file = dir.path().join("test.docx");
+-        std::fs::write(&file, b"test").unwrap();
+-
+-        mgr.start(file.to_str().unwrap(), DocType::Word).await.unwrap();
+-
+-        tokio::time::sleep(Duration::from_millis(50)).await;
+-        assert_eq!(spawner.update_count.load(Ordering::SeqCst), 0);
+-    }
+-
+     #[tokio::test]
+     async fn stop_nonexistent_is_no_op() {
+         let spawner = Arc::new(MockSpawner::new());
+diff --git a/crates/aionui-office/tests/proxy_integration.rs b/crates/aionui-office/tests/proxy_integration.rs
+index 1c4df3f6b320176fa98ee48851e82fdbbb8e2f90..b12333dbcc48ebffc0dee15c057086929f7d3514 100644
+--- a/crates/aionui-office/tests/proxy_integration.rs
++++ b/crates/aionui-office/tests/proxy_integration.rs
+@@ -65,18 +65,6 @@ impl ProcessSpawner for HttpMockSpawner {
+         });
+         Ok(Box::new(MockProcessHandle::new()))
+     }
+-
+-    async fn install_officecli(&self) -> Result<(), OfficeError> {
+-        Ok(())
+-    }
+-
+-    async fn is_officecli_installed(&self) -> bool {
+-        true
+-    }
+-
+-    async fn check_update(&self, _doc_type: DocType) -> Result<(), OfficeError> {
+-        Ok(())
+-    }
+ }
+ 
+ struct TcpOnlySpawner;
+@@ -94,18 +82,6 @@ impl ProcessSpawner for TcpOnlySpawner {
+         std::mem::forget(listener);
+         Ok(Box::new(MockProcessHandle::new()))
+     }
+-
+-    async fn install_officecli(&self) -> Result<(), OfficeError> {
+-        Ok(())
+-    }
+-
+-    async fn is_officecli_installed(&self) -> bool {
+-        true
+-    }
+-
+-    async fn check_update(&self, _doc_type: DocType) -> Result<(), OfficeError> {
+-        Ok(())
+-    }
+ }
+ 
+ struct NoopBroadcaster;
+diff --git a/crates/aionui-office/tests/watch_manager_integration.rs b/crates/aionui-office/tests/watch_manager_integration.rs
+index 8b1aef972985e6314e790fbd9e2a202f21c203c8..f374a5a3f394104f3fe20546290f071b88dc3e73 100644
+--- a/crates/aionui-office/tests/watch_manager_integration.rs
++++ b/crates/aionui-office/tests/watch_manager_integration.rs
+@@ -1,6 +1,5 @@
+ use std::sync::Arc;
+ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+-use std::time::Duration;
+ 
+ use aionui_api_types::WebSocketMessage;
+ use aionui_office::{DocType, OfficeError, OfficecliWatchManager, ProcessHandle, ProcessSpawner};
+@@ -35,7 +34,6 @@ impl ProcessHandle for MockHandle {
+ struct TestSpawner {
+     installed: AtomicBool,
+     spawn_count: AtomicU32,
+-    install_count: AtomicU32,
+ }
+ 
+ impl TestSpawner {
+@@ -43,7 +41,6 @@ impl TestSpawner {
+         Self {
+             installed: AtomicBool::new(installed),
+             spawn_count: AtomicU32::new(0),
+-            install_count: AtomicU32::new(0),
+         }
+     }
+ }
+@@ -68,20 +65,6 @@ impl ProcessSpawner for TestSpawner {
+ 
+         Ok(Box::new(MockHandle::new()))
+     }
+-
+-    async fn install_officecli(&self) -> Result<(), OfficeError> {
+-        self.install_count.fetch_add(1, Ordering::SeqCst);
+-        self.installed.store(true, Ordering::SeqCst);
+-        Ok(())
+-    }
+-
+-    async fn is_officecli_installed(&self) -> bool {
+-        self.installed.load(Ordering::SeqCst)
+-    }
+-
+-    async fn check_update(&self, _doc_type: DocType) -> Result<(), OfficeError> {
+-        Ok(())
+-    }
+ }
+ 
+ struct TestBroadcaster {
+@@ -167,11 +150,11 @@ async fn wp3_stop_terminates_session() {
+ }
+ 
+ // ---------------------------------------------------------------------------
+-// WP-4: Auto-install when officecli not found
++// WP-4: without officecli a preview says so
+ // ---------------------------------------------------------------------------
+ 
+ #[tokio::test]
+-async fn wp4_auto_install_on_not_found() {
++async fn wp4_not_found_is_said_and_nothing_is_installed() {
+     let spawner = Arc::new(TestSpawner::new(false));
+     let broadcaster = Arc::new(TestBroadcaster::new());
+     let mgr = OfficecliWatchManager::new(spawner.clone(), broadcaster.clone());
+@@ -179,14 +162,10 @@ async fn wp4_auto_install_on_not_found() {
+     let dir = tempfile::tempdir().unwrap();
+     let path = create_temp_file(&dir, "doc.docx");
+ 
+-    let port = mgr.start(&path, DocType::Word).await.unwrap();
+-    assert!(port > 0);
+-    assert_eq!(spawner.install_count.load(Ordering::SeqCst), 1);
+-
+-    let states = broadcaster.event_states();
+-    assert!(states.contains(&"starting".to_string()));
+-    assert!(states.contains(&"installing".to_string()));
+-    assert!(states.contains(&"ready".to_string()));
++    let answer = mgr.start(&path, DocType::Word).await;
++    assert!(matches!(answer, Err(OfficeError::OfficecliNotFound)), "{answer:?}");
++    assert_eq!(spawner.spawn_count.load(Ordering::SeqCst), 1);
++    assert_eq!(broadcaster.event_states(), ["starting", "error"]);
+ }
+ 
+ // ---------------------------------------------------------------------------
+@@ -231,25 +210,6 @@ async fn pp1_ppt_independent_session_pool() {
+     assert!(!mgr.is_active_port(port, DocType::Word));
+ }
+ 
+-// ---------------------------------------------------------------------------
+-// PP-3: PPT triggers background version check
+-// ---------------------------------------------------------------------------
+-
+-#[tokio::test]
+-async fn pp3_ppt_background_version_check() {
+-    let spawner = Arc::new(TestSpawner::new(true));
+-    let broadcaster = Arc::new(TestBroadcaster::new());
+-    let mgr = OfficecliWatchManager::new(spawner, broadcaster);
+-
+-    let dir = tempfile::tempdir().unwrap();
+-    let path = create_temp_file(&dir, "slides.pptx");
+-
+-    mgr.start(&path, DocType::Ppt).await.unwrap();
+-
+-    tokio::time::sleep(Duration::from_millis(50)).await;
+-    // Version check is fire-and-forget; we just verify it doesn't panic
+-}
+-
+ // ---------------------------------------------------------------------------
+ // Status event naming per doc type
+ // ---------------------------------------------------------------------------
+diff --git a/crates/aionui-runtime/src/core_env.rs b/crates/aionui-runtime/src/core_env.rs
+index 5aaa0a3161b21c102274184ccbd94a2b3d0af3ee..8627d3d5529c4f41ca7c3d545a1f577e743517c6 100644
+--- a/crates/aionui-runtime/src/core_env.rs
++++ b/crates/aionui-runtime/src/core_env.rs
+@@ -20,6 +20,10 @@ const SECRETS: [&str; 3] = [BOOTSTRAP_SECRET_ENV, JWT_SECRET_ENV, ENCRYPTION_SEC
+ /// its tools, under the chat's permission mode.
+ pub(crate) const NO_FILE_MENTIONS_ENV: &str = "CLAUDE_CODE_DISABLE_FILE_MENTIONS";
+ 
++/// Every child gets this one, set to `1`, too: with it an OfficeCLI doesn't update itself, whoever starts it, also an agent
++/// (<https://github.com/iOfficeAI/OfficeCLI/blob/v1.0.165/README.md>).
++pub(crate) const NO_OFFICECLI_UPDATE_ENV: &str = "OFFICECLI_SKIP_UPDATE";
++
+ /// What the builder and [`crate::agent_process_env`] leave out: debugging and agent state that belongs to the parent, and the
+ /// core's own secrets.
+ pub(crate) fn never_inherited() -> impl Iterator<Item = &'static str> {
+diff --git a/crates/aionui-runtime/src/lib.rs b/crates/aionui-runtime/src/lib.rs
+index 07f0ac7a659fdbd8934270f8c09df3f7a0682756..06bac7b0c003d474b84452b32eab440663750f50 100644
+--- a/crates/aionui-runtime/src/lib.rs
++++ b/crates/aionui-runtime/src/lib.rs
+@@ -32,7 +32,7 @@ pub use node_runtime::{
+ };
+ pub use npm_start::{NpmStartError, install_again, is_start_script, npx_start, script_start, started_entry};
+ pub use registry_npx_lock::{RegistryNpxLockError, pin_registry_npx_args, should_skip_registry_npx_version_probe};
+-pub use resolver::{resolve_command_in, resolve_command_path};
++pub use resolver::{resolve_command_in, resolve_command_path, resolve_command_paths};
+ pub use shell_env::{ShellProbeReport, ShellProbeStatus, enhance_process_path, login_shell_probe_report};
+ pub use this_pc_proxy::reach_this_pc_past_proxy;
+ mod spawn;
+diff --git a/crates/aionui-runtime/src/resolver.rs b/crates/aionui-runtime/src/resolver.rs
+index 880b87ce7385e3e0d953eb2aab0eb08654f9058f..227705c87c56bc962fcfd6fa45599b4c08af1bc0 100644
+--- a/crates/aionui-runtime/src/resolver.rs
++++ b/crates/aionui-runtime/src/resolver.rs
+@@ -15,20 +15,30 @@ pub fn resolve_command_path(cmd: &str) -> Option<PathBuf> {
+ 
+ /// AionDX: entries of the `PATH` that aren't absolute (`.`, `bin`, an empty one) are left out: they mean whatever folder something runs in.
+ fn look_up(cmd: &str) -> Option<PathBuf> {
+-    look_up_on(cmd, &std::env::var_os("PATH")?)
++    look_up_on(cmd, &std::env::var_os("PATH")?).next()
+ }
+ 
+-fn look_up_on(cmd: &str, path: &std::ffi::OsStr) -> Option<PathBuf> {
++/// Every `cmd` on the `PATH`, in its order, for a program of which the first one may not do.
++pub fn resolve_command_paths(cmd: &str) -> Vec<PathBuf> {
++    let path = std::env::var_os("PATH").unwrap_or_default();
++    let found: Vec<PathBuf> = look_up_on(cmd, &path).collect();
++    if found.is_empty() {
++        return windows_shim_fallback(cmd).into_iter().collect();
++    }
++    found
++}
++
++fn look_up_on(cmd: &str, path: &std::ffi::OsStr) -> impl Iterator<Item = PathBuf> {
+     let absolute: Vec<_> = std::env::split_paths(path)
+         .filter(|entry| entry.is_absolute())
+         .collect();
+     // An empty list would be one empty entry again, the folder the core runs in.
+-    if absolute.is_empty() {
+-        return None;
+-    }
+-    which::which_in_global(cmd, Some(std::env::join_paths(absolute).ok()?))
+-        .ok()?
+-        .next()
++    let path = (!absolute.is_empty())
++        .then(|| std::env::join_paths(absolute).ok())
++        .flatten();
++    path.and_then(|path| which::which_in_global(cmd, Some(path)).ok())
++        .into_iter()
++        .flatten()
+ }
+ 
+ #[cfg(windows)]
+@@ -123,7 +133,7 @@ mod tests {
+         #[cfg(unix)]
+         std::fs::set_permissions(&program, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+         let relative = tmp.path().strip_prefix(&here).unwrap();
+-        assert_eq!(look_up_on(name, relative.as_os_str()), None);
++        assert_eq!(look_up_on(name, relative.as_os_str()).next(), None);
+         // directly in the folder this runs in, with nothing absolute on the PATH
+         let direct = tempfile::Builder::new()
+             .prefix("widget")
+@@ -134,10 +144,10 @@ mod tests {
+         std::fs::set_permissions(direct.path(), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+         let direct = direct.path().file_name().unwrap().to_str().unwrap();
+         for path in ["", ".", "bin"] {
+-            assert_eq!(look_up_on(direct, path.as_ref()), None, "{path:?}");
++            assert_eq!(look_up_on(direct, path.as_ref()).next(), None, "{path:?}");
+         }
+         let both = std::env::join_paths([Path::new("."), relative, Path::new(""), tmp.path()]).unwrap();
+-        assert_eq!(look_up_on(name, &both), Some(program));
++        assert_eq!(look_up_on(name, &both).collect::<Vec<_>>(), [program]);
+     }
+ 
+     #[test]
+diff --git a/crates/aionui-runtime/src/shell_env.rs b/crates/aionui-runtime/src/shell_env.rs
+index b9f0c15258e806705248a56d4e65eba945edcca8..7470021e38c5ef84346e8393c50b39589996a95e 100644
+--- a/crates/aionui-runtime/src/shell_env.rs
++++ b/crates/aionui-runtime/src/shell_env.rs
+@@ -162,6 +162,7 @@ fn platform_extra_bins() -> Vec<PathBuf> {
+ 
+ fn platform_extra_bins_at(home: Option<&Path>) -> Vec<PathBuf> {
+     let mut out: Vec<PathBuf> = Vec::new();
++    let mut always: Vec<PathBuf> = Vec::new();
+     let mut push_if_dir = |p: PathBuf| {
+         if p.is_dir() {
+             out.push(p);
+@@ -174,6 +175,10 @@ fn platform_extra_bins_at(home: Option<&Path>) -> Vec<PathBuf> {
+         push_if_dir(h.join("go").join("bin"));
+         push_if_dir(h.join(".deno").join("bin"));
+         push_if_dir(h.join(".bun").join("bin"));
++        // AionDX: where OfficeCLI is installed, also while the core runs
++        #[cfg(not(windows))]
++        always.push(h.join(".local").join("bin"));
++        #[cfg(windows)]
+         push_if_dir(h.join(".local").join("bin"));
+         push_if_dir(h.join(".volta").join("bin"));
+         // Agent CLIs whose vendor installer uses a private directory rather
+@@ -190,6 +195,12 @@ fn platform_extra_bins_at(home: Option<&Path>) -> Vec<PathBuf> {
+             push_if_dir(PathBuf::from(&appdata).join("npm"));
+         }
+         if let Ok(local) = std::env::var("LOCALAPPDATA") {
++            // AionDX: also when it isn't there yet. OfficeCLI can be installed while the core runs, and scripts of skills call it by its name.
++            always.extend(
++                Some(PathBuf::from(&local))
++                    .filter(|p| p.is_absolute())
++                    .map(|p| p.join("OfficeCLI")),
++            );
+             push_if_dir(PathBuf::from(&local).join("pnpm"));
+             push_if_dir(PathBuf::from(&local).join("fnm_multishells"));
+             // winget package shims (stable since App Installer 1.4).
+@@ -218,6 +229,7 @@ fn platform_extra_bins_at(home: Option<&Path>) -> Vec<PathBuf> {
+         }
+     }
+ 
++    out.extend(always);
+     out
+ }
+ 
+@@ -539,6 +551,19 @@ mod tests {
+         assert!(!bins.iter().any(|p| p.ends_with(".mimocode/bin")), "{bins:?}");
+     }
+ 
++    #[test]
++    fn officeclis_folder_is_there_before_it_is_installed() {
++        let home = tempfile::tempdir().unwrap();
++        let folder = if cfg!(windows) {
++            PathBuf::from(std::env::var("LOCALAPPDATA").unwrap()).join("OfficeCLI")
++        } else {
++            home.path().join(".local").join("bin")
++        };
++        let bins = platform_extra_bins_at(Some(home.path()));
++        assert_eq!(bins.last(), Some(&folder), "after everything else");
++        assert_eq!(bins.iter().filter(|bin| **bin == folder).count(), 1);
++    }
++
+     #[test]
+     fn platform_extra_bins_at_handles_no_home() {
+         let bins = platform_extra_bins_at(None);
+diff --git a/crates/aionui-runtime/src/spawn.rs b/crates/aionui-runtime/src/spawn.rs
+index c91fa4da247e17e1c71a4d1db1dbaec978112da9..f6dc0c1a337d87a99199535fd3e397d5e9890d92 100644
+--- a/crates/aionui-runtime/src/spawn.rs
++++ b/crates/aionui-runtime/src/spawn.rs
+@@ -30,7 +30,7 @@ use std::process::Stdio;
+ use tokio::process::{Child, Command};
+ 
+ use crate::ResolvedCommand;
+-use crate::core_env::{NO_FILE_MENTIONS_ENV, never_inherited};
++use crate::core_env::{NO_FILE_MENTIONS_ENV, NO_OFFICECLI_UPDATE_ENV, never_inherited};
+ use crate::hosted_env;
+ use crate::resolver::resolve_command_path;
+ 
+@@ -237,6 +237,7 @@ impl Builder {
+     /// AionDX core-0048: set last, so that it's there whatever the caller has cleared or set.
+     fn last_env(&mut self) {
+         self.inner.env(NO_FILE_MENTIONS_ENV, "1");
++        self.inner.env(NO_OFFICECLI_UPDATE_ENV, "1");
+         hosted_env::leave_out_the_owners(&mut self.inner);
+         // core-0057: a script takes the programs it names from the PATH, not from the folder it's started in. Only for scripts:
+         // everything the program starts later gets this too.
+@@ -488,6 +489,22 @@ mod tests {
+         assert!(stdout.contains("ND:unset"), "got: {stdout}");
+     }
+ 
++    /// Also for an agent, whose environment is cleared and set anew.
++    #[tokio::test]
++    async fn no_child_lets_officecli_update_itself() {
++        for agent in [false, true] {
++            let mut b = if agent {
++                Builder::new("sh")
++            } else {
++                Builder::clean_cli("sh")
++            };
++            b.env_remove("OFFICECLI_SKIP_UPDATE").env("OFFICECLI_SKIP_UPDATE", "0");
++            b.args(["-c", "echo $OFFICECLI_SKIP_UPDATE"]);
++            let out = b.output().await.unwrap();
++            assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "1", "{agent}");
++        }
++    }
++
+     #[tokio::test]
+     async fn spawn_returns_child_with_pid() {
+         let mut b = Builder::new("sh");
+diff --git a/crates/aionui-session/src/backend/codex_title.rs b/crates/aionui-session/src/backend/codex_title.rs
+index f3f62376035878cc2205736ada7c273b891cdcbd..7b4f8661dbc86090ad080ceb1d185445dfb1d633 100644
+--- a/crates/aionui-session/src/backend/codex_title.rs
++++ b/crates/aionui-session/src/backend/codex_title.rs
+@@ -799,15 +799,26 @@ mod tests {
+         }
+     }
+ 
+-    /// A real child process, started the way a title run starts codex, that prints the names (only the names) of its variables.
++    /// A real child process, started the way a title run starts codex, that prints the names of its variables, and the value
++    /// only of the runtime's own switches.
+     #[tokio::test]
+     async fn the_title_process_gets_only_the_listed_variables() {
+         let root = tempfile::tempdir().unwrap();
+         let script = root.path().join(if cfg!(windows) { "names.cmd" } else { "names" });
++        // The runtime's spawn Builder sets these, always to "1": the first for every agent, only claude reads it; the second for a
++        // `.cmd` or `.bat` file, as the codex of this test is one on Windows (core-0057); the third for every program, so that an
++        // OfficeCLI doesn't update itself (core-0077).
++        let builder = [
++            "CLAUDE_CODE_DISABLE_FILE_MENTIONS",
++            "NODEFAULTCURRENTDIRECTORYINEXEPATH",
++            "OFFICECLI_SKIP_UPDATE",
++        ];
+         let body = if cfg!(windows) {
+-            "@echo off\r\nfor /f \"delims==\" %%n in ('set') do @echo %%n\r\necho END\r\n"
++            let values: String = builder.iter().map(|n| format!("echo ={n}=%{n}%\r\n")).collect();
++            format!("@echo off\r\nfor /f \"delims==\" %%n in ('set') do @echo %%n\r\n{values}echo END\r\n")
+         } else {
+-            "#!/bin/sh\nenv | sed 's/=.*//'\necho END\n"
++            let values: String = builder.iter().map(|n| format!("echo \"={n}=${n}\"\n")).collect();
++            format!("#!/bin/sh\nenv | sed 's/=.*//'\n{values}echo END\n")
+         };
+         std::fs::write(&script, body).unwrap();
+         #[cfg(unix)]
+@@ -866,12 +877,10 @@ mod tests {
+         );
+         // what the shell that runs the script adds by itself
+         let shell = ["PROMPT", "PWD", "OLDPWD", "SHLVL", "_"];
+-        // The runtime's spawn Builder sets these (always "1"): the first for every agent, only claude reads it; the second for a
+-        // `.cmd` or `.bat` file, as the codex of this test is one on Windows (core-0057).
+-        let builder = [
+-            "CLAUDE_CODE_DISABLE_FILE_MENTIONS",
+-            "NODEFAULTCURRENTDIRECTORYINEXEPATH",
+-        ];
++        let (values, names): (Vec<_>, Vec<_>) = names.into_iter().partition(|n| n.starts_with('='));
++        for name in builder.iter().filter(|b| names.iter().any(|n| n == *b)) {
++            assert!(values.contains(&format!("={name}=1")), "{name} isn't \"1\"");
++        }
+         let extra: Vec<_> = names
+             .iter()
+             .filter(|n| !TITLE_ENVIRONMENT.contains(&n.as_str()))

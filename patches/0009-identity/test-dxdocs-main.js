@@ -1,4 +1,5 @@
 'use strict';
+require('../../tools/test-user.js');   // a made-up user: nothing real is found
 // test-dxdocs-main.js - the DX Docs main-process side (aiondx-dxdocs-main.js): only folders handed out by "where" are usable, list and read
 // with comments, the user's save, and the watcher telling the page when an agent changes a doc. A made-up folder; no window.
 //   node patches\0009-identity\test-dxdocs-main.js

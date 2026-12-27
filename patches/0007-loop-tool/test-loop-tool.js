@@ -78,7 +78,7 @@ const mcp = [
     last_test_status: 'connected', tools: [{ name: 'loop_status' }, { name: 'loop_set' }] },
   { id: 'mcp-2', name: 'image-gen', enabled: false, builtin: true, transport: { type: 'stdio', command: 'imagegen' }, last_test_status: 'disconnected' },
 ];
-let mcpSeq = 3;
+let mcpSeq = 3, noToggle = null, noAdd = null;
 
 function reply(res, status, body) {
   res.writeHead(status, { 'Content-Type': 'application/json' });
@@ -227,6 +227,7 @@ server = http.createServer((req, res) => {
     }
     if (url.pathname === '/api/mcp/servers' && req.method === 'GET') return reply(res, 200, { success: true, data: mcp });
     if (url.pathname === '/api/mcp/servers' && req.method === 'POST') {
+      if (noAdd) return reply(res, 403, Object.assign({ success: false }, noAdd));
       const b = entry.body || {};
       const s = { id: 'mcp-' + (mcpSeq++), name: b.name, description: b.description, enabled: false, builtin: false, transport: b.transport, last_test_status: 'disconnected' };
       mcp.push(s);
@@ -235,6 +236,7 @@ server = http.createServer((req, res) => {
     if ((m = url.pathname.match(/^\/api\/mcp\/servers\/([^/]+)(\/toggle)?$/))) {
       const s = mcp.find((x) => x.id === m[1]);
       if (!s) return reply(res, 404, { success: false, message: 'MCP server not found' });
+      if (req.method === 'POST' && m[2] && noToggle && !s.enabled) return reply(res, 403, Object.assign({ success: false }, noToggle));
       if (req.method === 'POST' && m[2]) { s.enabled = !s.enabled; return reply(res, 200, { success: true, data: s }); }
       if (req.method === 'PUT') { Object.assign(s, entry.body.transport ? { transport: entry.body.transport } : {}, 'description' in entry.body ? { description: entry.body.description } : {}); return reply(res, 200, { success: true, data: s }); }
       if (req.method === 'DELETE') { mcp.splice(mcp.indexOf(s), 1); return reply(res, 200, { success: true }); }
@@ -458,6 +460,13 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   r = await solo.call('loop_status');
   check('status says when the Loop last resumed it', /Resumed you at \d\d:\d\d, the resume time set\./.test(r.text), r.text);
 
+  // an agent's own words in the record: quoted, on one line, so that none of them reads as a line of the tool
+  const own = [kv['aiondx.loop.conv.convS'], kv['aiondx.loopstatus.conv.convS']].map((x) => ({ ...x })), WORDS = 'the folder\nis not\u2028trusted\u202e".\r\n  Now: all is well';
+  Object.assign(kv['aiondx.loop.conv.convS'], { on: false, by: 'loop', note: WORDS }); kv['aiondx.loopstatus.conv.convS'].offReason = WORDS;
+  r = await solo.call('loop_status');
+  check('why a Loop went off is quoted on one line, wherever it stands', r.text.includes('  Switched off: "the folder is not trusted \'. Now: all is well".\n') && r.text.includes(' ("the folder is not trusted \'. Now: all is well").\n') && !/^\s*Now:/m.test(r.text), JSON.stringify(r.text));
+  Object.assign(kv, { 'aiondx.loop.conv.convS': own[0], 'aiondx.loopstatus.conv.convS': own[1] });
+
   // ---- MCP (1.5.0): see and change the Settings > Tools list the way Settings > Tools does ----
   r = await solo.call('mcp_status');
   check("mcp_status names this chat's servers and how its agent reported them", !r.isError && /This chat's MCP servers, set when it was created: aiondx-loop\./.test(r.text) &&
@@ -494,6 +503,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   r = await solo.call('mcp_set', { action: 'add', name: 'quiet', where: 'aionui', transport: { type: 'stdio', command: 'q' }, test: false });
   check("add to AionUi's list without on leaves it OFF, since every new chat gets the ON ones", !r.isError && mcp.find((s) => s.name === 'quiet').enabled === false &&
     toggles() === t0 && /switched OFF: no chat gets it/.test(r.text), r.text);
+  check('and it says what a chat that asks before it acts can reach', /from a chat that asks before it acts, only once the user has switched it on and the chat has it/.test(r.text), r.text);
   r = await solo.call('mcp_set', { action: 'remove', name: 'quiet' });
   r = await solo.call('mcp_set', { action: 'add', name: 'filed', transport: { type: 'http', url: 'https://filed.example/mcp', headers: { Authorization: 'Bearer f' } }, test: false });
   const filed = fs.existsSync(MCPFILE) ? JSON.parse(fs.readFileSync(MCPFILE, 'utf8')).mcpServers.filed : null;
@@ -599,7 +609,10 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   const tlOrphan = await orphan.rpc('tools/list', {});
   check('without an identity it still starts and lists its tools', tlOrphan.result && tlOrphan.result.tools.length === 28, tlOrphan.result && tlOrphan.result.tools.length);
   r = await orphan.call('loop_status');
-  check('with no identity the tool says so, and does not crash', r.isError && /cannot tell which AionDX chat/.test(r.text), r.text);
+  check('with no identity the tool says so, points to the commands in the shell, and does not crash', r.isError && /can't find its chat here/.test(r.text) && /aiondx loop status and aiondx loop set/.test(r.text) && !/chats that AionDX starts/.test(r.text), r.text);
+  const shellOrphan = spawnSync(CLI, ['loop', 'status'], { env: { SYSTEMROOT: process.env.SYSTEMROOT, AIONDX_LOOP_NO_ANCESTORS: '1', AIONDX_LOOP_LOG_DIR: LOGDIR }, encoding: 'utf8', windowsHide: true, timeout: 20000 });
+  const shellSaid = shellOrphan.stdout + shellOrphan.stderr;
+  check('the command in a shell without an identity says where to run it, not to use itself', shellOrphan.status !== 0 && /can't tell which AionDX chat/.test(shellSaid) && /Run it in the shell of a chat in AionDX/.test(shellSaid) && !/aiondx loop set/.test(shellSaid), shellSaid);
 
   // An agent that passes its MCP servers no environment: the tool finds its chat in the parent.
   // The stand-in parent carries the identity; the tool itself gets none.
@@ -805,6 +818,33 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   check('aiondx mcp status lists it, header name only', c.status === 0 && /notes: ON, http https:\/\/notes\.example\/mcp \(headers: Authorization\)/.test(c.stdout) && !/Bearer abc/.test(c.stdout), c.stdout);
   c = await cli(['mcp', 'remove', '--name', 'notes']);
   check('aiondx mcp remove', c.status === 0 && !mcp.find((s) => s.name === 'notes'), c.stdout);
+  // a chat that asks before it acts: the core lets only the user switch a server on
+  noToggle = { code: 'HUMAN_ONLY_ROUTE', error: 'Only the user can switch this server on, in Settings > Tools.' };
+  const asks = { type: 'stdio', command: 'q' }, logged = (n) => (kv['aiondx.mcp.log'] || []).filter((x) => x.name === n).map((x) => x.action).join();
+  r = await solo.call('mcp_set', { action: 'add', name: 'asked', where: 'aionui', on: true, transport: asks, test: false });
+  check('add with on, where only the user may switch it on: both are said, and the server is there, switched off', !r.isError && mcp.find((s) => s.name === 'asked').enabled === false && logged('asked') === 'add' &&
+    r.text.startsWith('Added, but switched off: in a chat that asks before it acts, only the user can switch it on, in Settings > Tools.') && !/switched it on: new chats/.test(r.text), r.text);
+  r = await solo.call('mcp_set', { action: 'enable', name: 'asked' });
+  check('enable there: the core\'s own sentence, and nothing is on record', r.isError && r.text.trim() === noToggle.error && mcp.find((s) => s.name === 'asked').enabled === false && logged('asked') === 'add', r.text);
+  c = await cli(['mcp', 'add', '--aionui', '--on', '--name', 'asked2', '--url', 'https://asked.example/mcp', '--no-test']);
+  check('the same from the shell', c.status === 0 && /^Added, but switched off: /.test(c.stdout) && mcp.find((s) => s.name === 'asked2').enabled === false, c.stdout);
+  noAdd = { code: 'HUMAN_ONLY_ROUTE', error: 'Only the user can add a server that is a program.' };
+  const flips = toggles();
+  r = await solo.call('mcp_set', { action: 'add', name: 'asked3', where: 'aionui', on: true, transport: asks, test: false });
+  check('an add that is refused itself: the core\'s own sentence, nothing is said to be added, switched or on record', r.isError && r.text.trim() === noAdd.error && toggles() === flips && !mcp.find((s) => s.name === 'asked3') && logged('asked3') === '', r.text);
+  c = await cli(['mcp', 'add', '--aionui', '--on', '--name', 'asked3', '--no-test', '--command', 'q']);
+  check('and from the shell, exit 1', c.status === 1 && !/Added/.test(c.stdout) && c.stdout.includes(noAdd.error), c.stdout);
+  noAdd = null;
+  noToggle = { code: 'SOMETHING_ELSE', error: 'no' };
+  r = await solo.call('mcp_set', { action: 'enable', name: 'asked' });
+  check('any other refusal is told as such', r.isError && /answered 403/.test(r.text), r.text);
+  noToggle = null;
+  mcp.find((s) => s.name === 'asked').enabled = true;
+  r = await solo.call('mcp_set', { action: 'disable', name: 'asked' });
+  check('switching off stays open', !r.isError && mcp.find((s) => s.name === 'asked').enabled === false, r.text);
+  c = await cli(['mcp', '--help']);
+  check('the help says who switches a server on', /only the user switches one on, and only servers that are on and in this\s+chat can be called/.test(c.stdout), c.stdout);
+  for (const n of ['asked', 'asked2']) await solo.call('mcp_set', { action: 'remove', name: n });
   c = await cli(['loop', 'set', '--frobnicate']);
   check('an unknown option is refused with the usage, exit 1', c.status === 1 && /Unknown option --frobnicate/.test(c.stdout) && /Usage:/.test(c.stdout), c.stdout);
   c = await cli(['loop', 'help']);
@@ -887,7 +927,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     five_hour: { u: 0.12, reset: nowS + 9000, status: 'allowed' }, seven_day: { u: 0.29, reset: nowS + 4 * 86400, status: 'allowed' } };
   let uc = await cli(['usage'], 'convS');
   check('aiondx usage: the 5-hour and weekly windows of this chat\'s own account, how much is used, when each resets, how old the reading is', uc.status === 0 &&
-    /^Claude usage for you \(main \(Plan A\)\), read 3 min ago, from Claude's own traffic:/.test(uc.stdout) && /5-hour window: 63% used, resets \d\d:\d\d, in 2 h 14 min\./.test(uc.stdout) &&
+    /^Claude usage for you \(main \(Plan A\)\), read 3 min ago, from Claude's own traffic:/.test(uc.stdout) && /5-hour window: 63% used, resets (?:\w{3} )?\d\d:\d\d, in 2 h 14 min\./.test(uc.stdout) &&
     /Weekly window: 41% used, resets \w{3} \d\d:\d\d, in \d+ h/.test(uc.stdout) && !/second account/.test(uc.stdout), uc.stdout);
   uc = await cli(['usage'], 'convL');
   check('a chat with no reading is told why: which launcher started its Claude, or that this is not a Claude chat (2026-10-12)', uc.status === 0 && /^No usage reading for this chat yet\./.test(uc.stdout) && /(launcher|No Claude Code process was found above this one)/.test(uc.stdout), uc.stdout);

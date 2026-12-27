@@ -2,7 +2,7 @@
 /**
  * pack-asar.js - packs an extracted AionUi app into an asar the way the stock one is packed.
  *
- *   node tools\pack-asar.js <extracted dir> <stock app.asar> <output app.asar>
+ *   node tools\pack-asar.js <extracted dir> <stock app.asar> <output app.asar> [--replaced <folder in the app>=<its source folder>]
  *
  * WHY. `asar pack` with no options puts every file inside the archive. The stock app.asar marks 214
  * files "unpacked": four native modules (better-sqlite3, keytar, @napi-rs/canvas, rollup), the JS
@@ -20,6 +20,9 @@
  * records (1,901,568 bytes on disk, 1,902,080 in the header, both dated September 9th's install),
  * and the file on disk is the one every AionUi 2.2.2 PC runs. The packer writes copies of the
  * unpacked files to <output>.unpacked, which is not shipped.
+ *
+ * --replaced names a module that AionDX ships in another version (better-sqlite3, tools\window-runtime.json): the stock marks inside that
+ * folder don't count, its .node files are the unpacked ones, and every file there must be the one in the source folder, no more and no less.
  */
 'use strict';
 
@@ -28,16 +31,20 @@ const path = require('path');
 const crypto = require('crypto');
 const asar = require(require.resolve('@electron/asar', { paths: [path.join(__dirname, '..', 'vendor')] }));
 
-const [extArg, stockArg, outArg] = process.argv.slice(2);
+const [extArg, stockArg, outArg, flag, replacedArg] = process.argv.slice(2);
 if (!extArg || !stockArg || !outArg) { console.error('usage: node pack-asar.js <extracted dir> <stock app.asar> <output app.asar>'); process.exit(2); }
 const ext = path.resolve(extArg), stock = path.resolve(stockArg), out = path.resolve(outArg);
 
+const cut = flag === '--replaced' && replacedArg ? replacedArg.indexOf('=') : 0;
+if ((flag && flag !== '--replaced') || (flag && cut < 1)) { console.error('--replaced <folder in the app>=<its source folder>'); process.exit(2); }
+const replaced = flag ? { rel: replacedArg.slice(0, cut), src: path.resolve(replacedArg.slice(cut + 1)) } : null;
 const header = asar.getRawHeader(stock).header;
 const unpackedFiles = new Map();   // relative path (forward slashes) -> integrity hash from the stock header
 const unpackedDirs = new Set();
 (function walk(node, pre) {
   for (const [k, v] of Object.entries(node.files || {})) {
     const p = pre ? pre + '/' + k : k;
+    if (replaced && p === replaced.rel) continue;
     if (v.files) { if (v.unpacked) unpackedDirs.add(p); walk(v, p); }
     else if (v.unpacked) unpackedFiles.set(p, v.integrity && v.integrity.hash);
   }
@@ -54,6 +61,14 @@ for (const [rel, hash] of unpackedFiles) {
   const installed = path.join(onDisk, ...rel.split('/'));
   if (fs.existsSync(installed) && sha(installed) !== got) { console.error('changed unpacked file (AionDX must not patch it): ' + rel); bad++; }
   if (hash && hash !== got) console.log('note: ' + rel + ' differs from the stock header\'s hash (as AionUi installed it)');
+}
+if (replaced) {
+  const list = (d, rel) => fs.readdirSync(d, { withFileTypes: true }).flatMap((e) => (e.isDirectory() ? list(path.join(d, e.name), rel + e.name + '/') : [rel + e.name]));
+  const here = path.join(ext, ...replaced.rel.split('/')), mine = list(here, ''), source = list(replaced.src, '');
+  for (const f of new Set(mine.concat(source))) {
+    if (!mine.includes(f) || !source.includes(f) || sha(path.join(here, f)) !== sha(path.join(replaced.src, f))) { console.error('not the file of the replaced module: ' + replaced.rel + '/' + f); bad++; }
+    else if (/\.node$/.test(f)) unpackedFiles.set(replaced.rel + '/' + f, null);
+  }
 }
 if (bad) { console.error(bad + ' problem(s); nothing written.'); process.exit(1); }
 
@@ -82,8 +97,8 @@ asar.createPackageFromStreams(out, streams).then(() => {
   const marked = asar.getRawHeader(out).header;
   let n = 0;
   (function walk(node) { for (const v of Object.values(node.files || {})) { if (v.files) walk(v); else if (v.unpacked) n++; } })(marked);
-  console.log(`packed ${streams.length} entries into ${out}; ${n} file(s) marked unpacked (stock: ${unpackedFiles.size})`);
-  if (n !== unpackedFiles.size) { console.error('unpacked count differs from stock'); process.exit(1); }
+  console.log(`packed ${streams.length} entries into ${out}; ${n} file(s) marked unpacked (expected: ${unpackedFiles.size})`);
+  if (n !== unpackedFiles.size) { console.error('unpacked count differs from what was expected'); process.exit(1); }
   // Every packed entry's recorded hash is its own source file's.
   let wrong = 0, checked = 0;
   (function walk(node, rel) {

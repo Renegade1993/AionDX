@@ -1,4 +1,5 @@
 'use strict';
+require('../../tools/test-user.js');   // a made-up user: nothing real is found
 // test-signin.js - the main process's aiondx:signin (patches/0009-identity), run on its own: the block is taken out of apply.js's helper,
 // given a stand-in electron, and pointed at a stand-in Claude Code (a small program named claude.exe that runs a script that
 // acts like `claude auth login` and `claude auth status --json`). No network, nothing real is signed in.
@@ -51,7 +52,10 @@ const k = body.indexOf('(function __aiondxSignin');
 const block = body.slice(k, body.indexOf(HELPER_END, k));
 const handlers = {};
 const electron = { ipcMain: { handle: (name, fn) => { handlers[name] = fn; } } };
-process.env.PATH = bin + path.delimiter + process.env.PATH;
+// nothing but the stand-in can be found: neither on the PATH nor in the user's own folder
+process.env.PATH = '.' + path.delimiter + bin + path.delimiter + path.join(process.env.WINDIR || 'C:\\Windows', 'System32');
+process.env.Path = process.env.PATH;
+process.env.AIONDX_SIGNIN_HOME = root;
 process.env.CLAUDE_CODE_OAUTH_TOKEN = 'inherited';
 new Function('path__namespace', 'fs__namespace', 'require$$0$2', 'require', block)(path, fs, electron, require);
 const call = (req) => handlers['aiondx:signin'](null, req);
@@ -141,7 +145,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     fs.rmSync(path.join(root, 'installer.exe'));
     r = await call({ op: 'install', agent: 'claude' });
     check('install when it is already there: nothing run, says so', r.ok && r.already === true, JSON.stringify(r));
-    delete process.env.AIONDX_CLAUDE_INSTALLER; delete process.env.AIONDX_SIGNIN_HOME;
+    delete process.env.AIONDX_CLAUDE_INSTALLER; process.env.AIONDX_SIGNIN_HOME = root;
     process.env.PATH = savedPath;
   } catch (e) {
     check('no exception', false, e.stack);

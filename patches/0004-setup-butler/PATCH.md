@@ -140,3 +140,7 @@ backup of antigravity....which needs clearer instructions".
 - Tests: `test-apply.js` 22/22 (a made-up home with Claude Code, Codex, Antigravity, keys in instructions and in
   JSON and TOML MCP configs, a skill with node_modules and a .env), `test-setup-cli.js` 8/8 (both commands, and
   both again with no Node.js, on AionUi.exe as Node), `test-survey.js` 18/18, `test-install.js` 10/10.
+
+## December 24th, 2026: the scan's own programs
+
+`survey.js` starts `schtasks.exe` and `reg.exe` by their full path in Windows' System32, and runs everything it starts in the user's own folder.

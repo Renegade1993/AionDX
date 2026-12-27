@@ -456,15 +456,42 @@ what was sent. `tools\privacy-check.js --files patches\0011-voice\aiondx-voice.j
 pattern list would also catch an ElevenLabs-shaped key if one were ever hardcoded here, which none
 is - the key always comes from the settings record at call time).
 
+## Where the cursor goes when dictated text arrives
+
+The text goes into the message box of the chat it was spoken in. The cursor goes there too, behind the text, unless the user has gone on elsewhere:
+
+- the cursor is in another field one types or chooses in (a checkbox or a button is none; a page in a frame counts whole), or
+- the last thing clicked or given the cursor since the microphone button was pressed lies outside that message box.
+
+A click into another chat before the dictation doesn't count, and pressing Stop is a click in the own message box. Hands-free mode puts its text in the same way and only looks at the first point, because nobody presses a button there.
+
+Test: `node patches\0011-voice\test-dictation-cursor.js`, 14 checks in about 12 seconds. The seven marked `*` fail without this rule (`--script <another aiondx-voice-ui.js>` runs the same cases on another copy).
+
+## What is typed into the voice settings
+
+The API key and the wake phrase are saved 0.4 seconds after the last key, or at once when the field is left.
+
+- **The text typed last is what gets stored.** Until it is, the field keeps it, whatever the page does meanwhile.
+- **"Saved." shows only when nothing typed is left to store.** Until then it says "Saving...".
+- **A text that can't be saved** stays in the field, with the reason below. Leaving the field again tries once more.
+- **Stored settings that can't be read aren't written over.** The save fails instead, with the reason.
+- **Saves run one after the other,** because each one reads the stored record, changes it and writes it back. An answer the panel asked for before a save doesn't count after it.
+
+A window closed within the 0.4 seconds, with the cursor still in the field, doesn't store the text.
+
+Test: `node patches\0011-voice\test-voice-fields.js`, with the real voice module and a stand-in store whose answers can be slow or refused. The cases marked `*` fail without this rule (`--script <another aiondx-voice-ui.js>`).
+
 ## Files
 
 | file | what |
 |---|---|
 | `aiondx-voice.js` | the interface, `createElevenLabsProvider`, the provider registry (`createProvider`, `listProviders`), `createSettingsStore`, `createVoiceClient` (the flat convenience wrapper), the wake-phrase/utterance-capture VAD engine (`startWakeListener`, `stopWakeListener`, `captureUtterance`, `createMicSource`, `matchWakePhrase`), piece-by-piece reading (`splitForSpeech`, `playChunked`), what is worth sending (`cleanTranscript`, `isStopCommand`), and barge-in (`startBargeInListener`, `stopBargeInListener`) |
-| `test-voice.js` | 59 checks against a stand-in HTTP server standing in for both ElevenLabs and the settings store - no real network, no real AionUi, no real key |
+| `test-voice.js` | 62 checks against a stand-in HTTP server standing in for both ElevenLabs and the settings store - no real network, no real AionUi, no real key |
 | `test-wake.js` | 52 checks for the wake-phrase listener, its matching, utterance capture and the transcript filter, against a fake level source and a fake recorder - no real microphone |
 | `test-speak.js` | 36 checks for `splitForSpeech` and `playChunked`, against a fake Audio element and a synthesize() the test answers piece by piece |
 | `test-barge.js` | 24 checks for barge-in: a fake microphone whose level is the reply leaking in, with and without the user talking over it, the capture after it, stopping, and the real-microphone path with fake getUserMedia/AudioContext/MediaRecorder |
+| `test-dictation-cursor.js` | where the cursor goes when dictated text arrives: two chats, a stand-in microphone, real mouse input in headless Edge |
+| `test-voice-fields.js` | the key and the wake phrase in the voice settings: what is stored, what the field and the status show; real keys and mouse in headless Edge |
 | `aiondx-voice-ui.js` | the composer's mic button (idle/recording/transcribing, matching patch 0001's 28x28 Arco circle pills), a speaker button on each agent reply (idle/loading/playing, stops on a second click or the clip ending), and a settings panel section on Settings > Appearance (provider, API key, voice, from `listVoices()` when the provider offers one) |
 | `dev-harness.html`, `voice-provider.stub.js`, `dev-smoke-test.js` | a UI-only dev loop: a minimal composer/message/settings DOM plus a stand-in `window.__aionDxVoice` (not shipped), driven with real mouse and a fake microphone in headless Edge, 16/16 |
 | `dev-harness-real.html`, `dev-smoke-test-real.js` | the same real-mouse check against the actual `aiondx-voice.js`, with only `window.fetch` stubbed (the settings store and ElevenLabs' three endpoints) - no real network or key, 14/14 |

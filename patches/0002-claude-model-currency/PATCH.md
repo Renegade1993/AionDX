@@ -521,8 +521,8 @@ The launcher adds no folders (`--add-dir`), no pinned skills and no plan hooks (
 claude.ai's connectors and artifacts off, whatever the project of the chat says. AionCore's arguments go on unchanged and in order, an empty
 one too. If the launcher itself fails, Claude still starts with the connectors off.
 
-- Without the chat's id, the launcher also leaves out what it does for other chats at a start: the proxy, the refresh of the model list, the
-  launch record, and moving a command line of more than 30,000 characters into files. Windows takes one of up to 32,767.
+- Without the chat's id, the launcher also leaves out what it does for other chats at a start: the proxy (except its usage tap, see December
+  26th, 2026), the refresh of the model list, the launch record, and moving a command line of more than 30,000 characters into files. Windows takes one of up to 32,767.
 - As for other chats, the session it goes on with is brought along when the account has changed, and an AionDX on a drive keeps a copy of its
   history there. The user's own notes about the folder (`memory`) are not brought along.
 - Tests: `node patches\0002-claude-model-currency\test-hosted-member.js` (45 checks): started as
@@ -553,3 +553,30 @@ and the `settings.json` in its folder names a provider.
 - The refresh of the model list keeps to the same rule: it asks for an account's models at Anthropic, and for those of an agent whose own
   variables name a provider there. The model list in a folder's settings isn't refreshed from another provider.
 - Test: `node patches\0002-claude-model-currency\test-account-address.js` (93 checks, about 25 seconds).
+
+## December 24th, 2026: claude.cmd without the router
+
+When `claude.cmd` starts Claude Code itself in a chat, it sets `CLAUDE_CODE_DISABLE_ATTACHMENTS=1`, since it doesn't know the version.
+`test-claude-cmd.js` covers it.
+
+The launcher, the model lists and their refresh look for Claude Code and Codex in PATH folders given in full; empty and relative entries are passed
+over. Test: `node tools\test-planted-programs.js`.
+
+## December 26th, 2026: the plan's usage for an agent that works for a team on another PC
+
+AionCore names no chat for such an agent, so it can't ask AionDX how much of the plan is used. Its launcher now reads that from the answers
+Claude gets anyway, and `aiondx usage` (patch 0007) shows it to the agent.
+
+- Claude starts as before: the same program, the same arguments in the same order, and AionCore's own pipes. Only `ANTHROPIC_BASE_URL` points to
+  the usage tap in `claude-stream-proxy.js`, which passes each request on to the address the start had, or to Anthropic. Nothing else of
+  the proxy runs: no approvals, no Unsend, no cache or context report, and no message is changed.
+- Each reading replaces the one before in a small file in the temp folder, `aiondx-plan-usage-<process>-<random>.json`: the time, the
+  status, and for the 5-hour and the weekly window how much is used, when it resets and its status. No account, plan, name or key. Claude gets
+  the file's path as `AIONDX_PLAN_USAGE_FILE`.
+- The file goes when Claude ends by itself. If AionDX stops the launcher, as End does, the file stays until a later start of such an agent
+  removes it: only files with exactly this kind of name, older than a day, whose launcher no longer runs.
+- Claude starts without the tap, as before, when the tap can't start, `usageMeter` or `usageTap` is `false`, `AIONDX_NO_USAGE` is `1`, another
+  provider is named, the start is no session (`--version`), or `HTTPS_PROXY`, `HTTP_PROXY` or `ALL_PROXY` is set: the tap doesn't go through a
+  network proxy.
+- Not covered: the usage meter in AionDX's window has no reading for such a chat.
+- Tests: `node patches\0002-claude-model-currency\test-hosted-member.js`, with a stand-in for the service on 127.0.0.1 and the built `aiondx.exe`.

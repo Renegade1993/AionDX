@@ -42,7 +42,7 @@
  * Shim entirely: copy /Y claude.cmd.ORIGINAL claude.cmd
  */
 
-const { spawnSync } = require('child_process');
+const { spawn, spawnSync } = require('child_process');
 const path = require('path');
 const fs = require('fs');
 const os = require('os');
@@ -59,7 +59,7 @@ const HERE = __dirname;
  */
 const HOSTED = process.env.AIONDX_HOSTED_MEMBER === '1';
 function closeConnectors(env) { env.ENABLE_CLAUDEAI_MCP_SERVERS = 'false'; env.CLAUDE_CODE_DISABLE_ARTIFACT = '1'; }
-if (HOSTED) closeConnectors(process.env);
+if (HOSTED) { closeConnectors(process.env); delete process.env.AIONDX_PLAN_USAGE_FILE; }   // the file is this start's own, never one it came with
 /** Whether a start's variables say which sign-in or which provider Claude uses. The default account's key must not go to another address.
  *  The user's own .claude folder says nothing: that's where Claude looks anyway, and a portable AionDX names it for every start. */
 const SIGN_IN_VARS = ['CLAUDE_CODE_OAUTH_TOKEN', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_API_KEY', 'ANTHROPIC_BASE_URL', 'ANTHROPIC_PROFILE', 'ANTHROPIC_FEDERATION_RULE_ID',
@@ -215,7 +215,7 @@ function versionOf(exe, cache) {
 function claudeOnPath() {
   const out = [];
   const add = (exe) => { if (fs.existsSync(exe) && !out.some((x) => x.toLowerCase() === exe.toLowerCase())) out.push(exe); };
-  const dirs = String(process.env.PATH || '').split(';').map((d) => d.trim().replace(/^"|"$/g, '')).filter(Boolean);
+  const dirs = String(process.env.PATH || '').split(';').map((d) => d.trim().replace(/^"|"$/g, '')).filter((d) => /^(?:[a-z]:[\\/]|\\\\)/i.test(d));   // only folders given in full
   // An npm prefix of the user's own choosing (a request of 2026-10-12: a PC whose npm prefix is %LOCALAPPDATA%\Programs\nodejs, with an
   // older hand-made router in it, so the folder itself is skipped below). The package's own claude.exe is Claude Code, never a shim.
   if (process.env.LOCALAPPDATA) dirs.push(path.join(process.env.LOCALAPPDATA, 'Programs', 'nodejs'));
@@ -519,18 +519,20 @@ function guardSkills(env) {
 
 let LAUNCH_FOR = { dataDir: '', convId: '' };   // the chat this launch is for, so a failed start goes into its launch record
 function convIdOf() { return process.env.AIONDX_CONVERSATION_ID || process.env.AIONUI_CONVERSATION_ID; } // legacy-name
+/** What a plain launch starts: Claude, or the guard in front of it for a chat that asks before it acts. */
+function programFor(env) {
+  const guard = guardFor(args);
+  if (!guard) return { exe: RESOLVED.exe, argv: args };
+  try { guardSkills(env); } catch (e) { routerLog('guard skills: ' + e.message); }
+  return { exe: guard, argv: [RESOLVED.exe].concat(args) };
+}
 function handOff(env) {
   // An older Claude without the proxy, which changes the @ signs for it: no attachments at all, so no file a message names is read.
   if (convIdOf() && isStreamSession() && !knowsFileMentionSwitch()) {
     env = Object.assign({}, env || process.env, { CLAUDE_CODE_DISABLE_ATTACHMENTS: '1' });
   }
-  const guard = guardFor(args);
-  if (guard) { try { guardSkills(env); } catch (e) { routerLog('guard skills: ' + e.message); } }
-  const r = guard ? spawnSync(guard, [RESOLVED.exe].concat(args), { stdio: 'inherit', env: env || process.env, windowsHide: true }) : spawnSync(RESOLVED.exe, args, {
-    stdio: 'inherit',
-    env: env || process.env,
-    windowsHide: true,
-  });
+  const what = programFor(env);
+  const r = spawnSync(what.exe, what.argv, { stdio: 'inherit', env: env || process.env, windowsHide: true });
   mirrorBack();
   if (r.error) { recordLaunchFailure(LAUNCH_FOR.dataDir, LAUNCH_FOR.convId, r.error.message); console.error(r.error.message); process.exit(1); }
   process.exit(typeof r.status === 'number' ? r.status : 1);
@@ -655,6 +657,76 @@ function proxyOff(env, convId, dbPath, usage, cfg) {
     log: (m) => routerLog(`conv=${convId} ${m}`),
     onStartFail: (msg) => recordLaunchFailure(LAUNCH_FOR.dataDir, convId, msg),
   }).then((code) => { mirrorBack(); process.exit(code); }, () => { mirrorBack(); process.exit(1); });
+}
+
+/*
+ * The plan's usage for an agent that works for a team on another PC (December 26th, 2026). AionCore names no chat for it, so it has no proxy and
+ * nothing of AionDX to ask. Its Claude is started as in a plain launch, with the same program, arguments and pipes; only its requests go
+ * through the proxy's usage tap, and what the answers' headers say about the two usage windows goes into one small file in the temp folder.
+ * `aiondx usage` reads it there (AIONDX_PLAN_USAGE_FILE). It holds numbers, times and status words: no account, plan, name or key.
+ */
+const PLAN_FILE = /^aiondx-plan-usage-(\d{1,10})-[0-9a-f]{16}\.json(\.new)?$/;
+function planReading(u) {
+  const word = (s) => (typeof s === 'string' && /^[a-z_]{1,32}$/.test(s) ? s : null);
+  const win = (w) => ({ u: w.u, reset: w.reset, status: word(w.status) });
+  return { at: Date.now(), status: word(u.status), five_hour: win(u.five_hour), seven_day: win(u.seven_day) };
+}
+/** What a launcher that was ended hard has left: older than a day, and its process is gone. */
+function sweepPlanFiles(dir) {
+  try {
+    for (const name of fs.readdirSync(dir)) {
+      const m = PLAN_FILE.exec(name), f = path.join(dir, name);
+      if (!m) continue;
+      try {
+        const st = fs.lstatSync(f);
+        if (!st.isFile() || Date.now() - st.mtimeMs < 24 * 3600000) continue;
+        try { process.kill(Number(m[1]), 0); continue; } catch (e) { if (e.code !== 'ESRCH') continue; }
+        fs.unlinkSync(f);
+      } catch { /* gone, or not ours to delete */ }
+    }
+  } catch { /* no temp folder to read */ }
+}
+/** Whether this start's requests can go through the tap. It asks the service itself, so not behind a network proxy, and never for another provider. */
+function hostedTap(env, cfg, apart) {
+  if (!isStreamSession() || apart || otherProvider(env) || (cfg && cfg.usageTap === false)) return false;
+  if (Object.keys(env).some((k) => /^(https?|all)_proxy$/i.test(k) && String(env[k] || '').trim())) return false;
+  const u = usageFor(env, cfg, '');
+  return !!(u && u.key);
+}
+function launchHosted(env) {
+  const dir = os.tmpdir();
+  let startTap;
+  try { ({ startTap } = require(path.join(HERE, 'claude-stream-proxy.js'))); } catch (e) { routerLog(`hosted: no usage tap (${e.message}); plain launch`); handOff(env); return; }
+  sweepPlanFiles(dir);
+  const file = path.join(dir, `aiondx-plan-usage-${process.pid}-${require('crypto').randomBytes(8).toString('hex')}.json`);
+  const drop = () => { for (const f of [file + '.new', file]) { try { fs.unlinkSync(f); } catch { /* not there */ } } };
+  let over = false;
+  const onResponse = (i) => {
+    if (over || !i.usage) return;
+    try {
+      fs.writeFileSync(file + '.new', JSON.stringify(planReading(i.usage)), { flag: 'wx', mode: 0o600 });
+      fs.renameSync(file + '.new', file);
+    } catch { try { fs.unlinkSync(file + '.new'); } catch { /* the next answer brings the next reading */ } }
+  };
+  const upstream = String(env.ANTHROPIC_BASE_URL || '').trim() || undefined;
+  Promise.resolve().then(() => startTap({ upstream, onResponse, log: (m) => routerLog('hosted: ' + m) })).then((tap) => {
+    const what = programFor(env);
+    const done = (code, failed) => {
+      if (over) return;
+      over = true;
+      tap.close();
+      drop();
+      mirrorBack();
+      if (failed) console.error(failed);
+      process.exit(code);
+    };
+    let child;
+    try {
+      child = spawn(what.exe, what.argv, { stdio: 'inherit', windowsHide: true, env: Object.assign({}, env, { ANTHROPIC_BASE_URL: tap.url, AIONDX_PLAN_USAGE_FILE: file }) });
+    } catch (e) { done(1, e.message); return; }
+    child.on('error', (e) => done(1, e.message));
+    child.on('exit', (code) => done(typeof code === 'number' ? code : 1));
+  }, (e) => { routerLog(`hosted: no usage tap (${e.message}); plain launch`); handOff(env); });
 }
 
 /** Keep this account's model picker current (a request of 2026-10-11): when the saved catalog in its config folder is older than six hours
@@ -1022,6 +1094,7 @@ try {
   LAUNCH_FOR = { dataDir: dbPath ? path.dirname(path.dirname(dbPath)) : '', convId };
   // Without the chat's id there is no proxy (it answers for a chat) and no launch record, and nothing is moved into files: they carry the
   // chat's id in their name to be written over, and hold the agent's own key.
+  if (unnamed && hostedTap(env, cfg, apart)) { launchHosted(env); return; }
   if (unnamed) handOff(env);
   fitCommandLine(LAUNCH_FOR.dataDir, convId);
   if (!(cfg && cfg.streamProxy === false) && isStreamSession()) proxyOff(env, convId, dbPath, usageFor(env, cfg, label), cfg);

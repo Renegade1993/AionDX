@@ -1,7 +1,7 @@
 # Core-0065 · AionCore uses the patched Aion CLI engine
 
 `0001-patched-engine.patch` changes the `aionui-ai-agent` crate of AionCore v0.2.2, its `Cargo.toml` and its `Cargo.lock`. It belongs
-together with [engine-0001](../engine-0001-auto-edit-folder/PATCH.md) to engine-0006, which change the engine itself.
+together with [engine-0001](../engine-0001-auto-edit-folder/PATCH.md) to engine-0007, which change the engine itself.
 
 ## What changes
 
@@ -24,4 +24,4 @@ together with [engine-0001](../engine-0001-auto-edit-folder/PATCH.md) to engine-
 
 ## Revert
 
-Remove this folder together with engine-0001 to engine-0006 and rebuild the core. The build stops if only one of the two is gone.
+Remove this folder together with engine-0001 to engine-0007 and rebuild the core. The build stops if only one of the two is gone.

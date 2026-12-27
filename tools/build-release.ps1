@@ -11,7 +11,8 @@
 #                           0010 applied, packed with the stock header's unpack rules (tools\pack-asar.js)
 #   resources\aiondx\       the per-user payload: bin (Loop tool, Antigravity sign-in wrapper, Claude
 #                           launcher, all built from source here), skills, icons, release.json
-#   AionDX.exe              AionUi.exe renamed, with the AionDX icon and version strings (brand-exe.mjs)
+#   AionDX.exe              Electron's own program file, renamed, with the AionDX icon and version strings (brand-exe.mjs). Electron and
+#                           better-sqlite3 come from their publishers, in the versions tools\window-runtime.json names
 #   LICENSE.AionUi.txt, LICENSE.AionCore.txt, NOTICE.AionDX.txt   Apache-2.0: the licences, and what changed
 # AionUi's updater file (resources\app-update.yml) and uninstaller are left out: AionDX is not updated by
 # AionUi's feed (the app also sets AionUi's own AIONUI_DISABLE_AUTO_UPDATE, patch 0009).
@@ -21,11 +22,13 @@
 # until the next build, for tools\smoke-standalone.js. Research: ! LLM Files\Research\
 # 2026-09-26_installer-and-breadcrumbs.md.
 param(
-  [string]$Version = '0.28.23',
+  [string]$Version = '0.28.25',
   [string]$AionUiDir = 'C:\Program Files\AionUi',
   # Ship AionDX's own AionCore build (vendor\aioncore) in place of the stock binary. Off unless given: a patched
   # AionCore goes to another PC only after it has passed its tests here (September 26th).
   [switch]$AionDxCore,
+  # A core built from other patches than this checkout's is refused, because the page counts on them. -OtherCore allows it, for tests only.
+  [switch]$OtherCore,
   # Stop after the staged app and its privacy checks, before the installer is compiled (for tests on the staged app).
   [switch]$StageOnly,
   # The words asking for this installer. An installer is cut only when the owner asks for one (November 16th, 2026: "please do not
@@ -39,6 +42,7 @@ $ErrorActionPreference = 'Stop'
 if (-not $StageOnly -and $AskedFor.Trim().Length -lt 3) {
   throw 'An installer is cut only when the owner asks for one. Pass -AskedFor "<their words asking for it>", or -StageOnly to stage the app for tests.'
 }
+if ($OtherCore -and -not $StageOnly) { throw '-OtherCore is for tests on a staged app only; an installer takes the core of this checkout' }
 if ($Version -notmatch '^\d+(\.\d+){1,3}(-[0-9A-Za-z.]+)?$') { throw "-Version must look like 0.1.0 (got '$Version')" }
 $root = Split-Path -Parent $PSScriptRoot   # the repo root (this script lives in tools\); was a hardcoded 'C:\AI Projects\AionDX' junction, which an untrusted-mount-point restriction now blocks for child processes
 # The base: an installed AionUi, else the copy unpacked from its official installer (tools\fetch-aionui-base.js).
@@ -46,6 +50,8 @@ if (-not (Test-Path (Join-Path $AionUiDir 'AionUi.exe'))) { $AionUiDir = Join-Pa
 $STOCK_SHA = '95b6352bca6400e2990781398a0644f185e5b1b9f42706125ddeee21e72c7d73'   # AionUi 2.2.2's app.asar
 $EXE_SHA = '16360a60802c14b1842289362704b4c4731fe4db57fda3aad4346945c1dec6dc'     # AionUi 2.2.2's AionUi.exe, x64
 $AIONUI_VER = '2.2.2'
+$windowRuntime = Get-Content (Join-Path $PSScriptRoot 'window-runtime.json') -Raw | ConvertFrom-Json   # the only place that names Electron's version
+$ELECTRON_VER = [string]$windowRuntime.electron.version
 $CORE_SHA = '67eb02774bab3855b759ec9756c2e540cd17b64b850407fa4b8bad07fd8a0892'   # its bundled aioncore.exe v0.2.2
 $ISCC = Join-Path $env:LOCALAPPDATA 'Programs\Inno Setup 6\ISCC.exe'
 $csc = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
@@ -107,10 +113,16 @@ if (Test-Path $work) { Remove-Item $work -Recurse -Force }
 New-Item -ItemType Directory -Force "$work\stock", "$work\packed", $stage | Out-Null
 Copy-Item $Stock "$work\stock\app.asar"
 Copy-Item $Unpacked "$work\stock\app.asar.unpacked" -Recurse
+$runtime = "$work\window-runtime"
+Run $node @("$root\tools\fetch-window-runtime.js", $runtime) 'window runtime'
 
 # 2. The app.asar: extract the stock one, patch it as tools\do_patch.ps1 does, pack with stock's unpack rules.
 $ext = "$work\extracted"
 Run "$root\vendor\node_modules\.bin\asar.cmd" @('extract', "$work\stock\app.asar", $ext) 'asar extract'
+# better-sqlite3 (it opens an old AionUi database at start): the stock one runs only on AionUi's own Electron.
+$sqliteRel = 'node_modules\better-sqlite3'
+Remove-Item "$ext\$sqliteRel" -Recurse -Force
+Copy-Item "$runtime\better-sqlite3" "$ext\$sqliteRel" -Recurse
 $idx = Get-Content "$ext\out\renderer\index.html" -Raw
 if ($idx -notmatch 'aiondx-ui\.js') {
   $idx = $idx -replace '(<script type="module" crossorigin src="\./assets/index-[^"]+\.js"></script>)', "`$1`r`n    <script src=`"./aiondx-ui.js`" defer></script>"
@@ -157,8 +169,11 @@ if ($idx -notmatch 'aiondx-federation\.js') {
 foreach ($n in @('aiondx-federation.js', 'aiondx-federation-team.js')) { Copy-Item "$root\patches\0022-federation-ui\$n" "$ext\out\renderer\$n" -Force }
 Say "patch 0022: aiondx-federation.js, aiondx-federation-team.js and their script tags"
 # 0027-fast-streams and 0028-upstream-fixes share their numbers with two others. 0027-live-connection goes after 0027-fast-streams: it edits what that one wrote.
-foreach ($p in @('0003-local-account', '0006-butler-to-antigravity', '0009-identity', '0012-no-builtin-browser', '0013-chat-anchors', '0014-mcp-oauth-ui-state', '0017-dollar-text', '0018-reply-lane', '0019-question-notice', '0021-send-files-only', '0027-fast-streams', '0028-upstream-fixes', '0027-live-connection', '0028-restored-card', '0031-busy-team-page', '0029-start-gate', '0032-outside-content', '0033-web-access-guards', '0035-discard-guard', '0036-no-tool-at-start')) {
+# After each patch its marks are written down, and at the end all of them must still be there: a patch that puts a whole file in place can't undo an earlier one unseen.
+Remove-Item "$work\patch-marks.json" -ErrorAction SilentlyContinue
+foreach ($p in @('0003-local-account', '0006-butler-to-antigravity', '0009-identity', '0012-no-builtin-browser', '0013-chat-anchors', '0014-mcp-oauth-ui-state', '0017-dollar-text', '0018-reply-lane', '0019-question-notice', '0021-send-files-only', '0027-fast-streams', '0028-upstream-fixes', '0027-live-connection', '0028-restored-card', '0031-busy-team-page', '0029-start-gate', '0032-outside-content', '0033-web-access-guards', '0036-no-tool-at-start', '0038-office-question', '0039-diagrams', '0040-pdf-tabs', '0041-graphics-chip', '0042-window-comes-back', '0044-web-reload')) {
   Run $node @("$root\patches\$p\apply.js", $ext) "patch $p"
+  Run $node @("$root\tools\patch-marks.js", $ext, "$work\patch-marks.json", '--note') "patch marks after $p"
   Say "patch $p applied"
 }
 Run $node @("$root\patches\0010-official-identity\apply.js", $ext, $Version, '--report', "$work\0010-report.txt") 'patch 0010'
@@ -167,6 +182,9 @@ Say "patch 0010 applied (report: $work\0010-report.txt)"
 # resources\elevate.exe on the user's click) and window.aiondxMobile in the preload. After 0010, which edits the same preload line.
 Run $node @("$root\patches\0020-mobile-settings\apply.js", $ext) 'patch 0020 (main, preload)'
 Run $node @("$root\patches\0024-codex-usage\apply.js", $ext) 'patch 0024 (main, preload)'
+# After 0010, whose line for the crash reporter it changes.
+Run $node @("$root\patches\0037-quiet-start\apply.js", $ext) 'patch 0037'
+Say "patch 0037 applied (quiet start)"
 # The AionDX names (a request of 2026-11-01): AionUi is renamed to AionDX across the app, except the licence notices, web addresses and the stored values
 # tools\brand-names.js lists. Patch 0015 goes after it: it holds the old data folder's name, which must stay as written.
 # The two unpacked scripts stay stock here (the pack step refuses changes to unpacked files); they are renamed in the stage below.
@@ -178,16 +196,18 @@ Say "patch 0015 applied (data folder)"
 Run $node @("$root\patches\0009-identity\script-rule.js", $ext) 'script rule'
 Run $node @("$root\patches\0009-identity\script-rule.js", $ext, '--check') 'script rule check'
 # Content from the internet waits for a click. Its rule is in the main process (patch 0009), its boxes and buttons in the page (patch 0032): never one without the other.
-foreach ($f in @('index-S6lvnzMQ.js', 'index-CnpoPnoM.js', 'MessageList-CZ_dOsHL.js')) {
-  if (-not [IO.File]::ReadAllText("$ext\out\renderer\assets\$f").Contains('AIONDX-0032')) { throw "patch 0032-outside-content is missing in $f" }
+foreach ($f in @('assets\index-S6lvnzMQ.js', 'assets\index-CnpoPnoM.js', 'assets\MessageList-CZ_dOsHL.js', 'aiondx-mermaid.min.js')) {   # the last one draws the diagrams (patch 0039)
+  if (-not [IO.File]::ReadAllText("$ext\out\renderer\$f").Contains('AIONDX-0032')) { throw "patch 0032-outside-content is missing in $f" }
 }
-Say 'patch 0032: found in all three files of the page'
-Run $node @("$root\tools\pack-asar.js", $ext, "$work\stock\app.asar", "$work\packed\app.asar") 'pack'
+Say 'patch 0032: found in all three files of the page and in the diagrams'' file'
+Run $node @("$root\tools\patch-marks.js", $ext, "$work\patch-marks.json", '--check') 'patch marks'
+# The crash reporter has no address anywhere in the main process: looked at last, on what is packed.
+Run $node @("$root\tools\check-crash-address.js", $ext) 'crash reporter check'
+Run $node @("$root\tools\pack-asar.js", $ext, "$work\stock\app.asar", "$work\packed\app.asar", '--replaced', "node_modules/better-sqlite3=$runtime\better-sqlite3") 'pack'
 
-# 3. Stage the app. Everything AionUi's installer put here, except its uninstaller, its updater feed file
-#    and the asar copies (stock, previous, patched), which AionDX's own asar replaces.
-Get-ChildItem -LiteralPath $AionUiDir -File | Where-Object { $_.Name -ne 'Uninstall AionUi.exe' } | ForEach-Object { Copy-Item $_.FullName $stage }
-Copy-Item (Join-Path $AionUiDir 'locales') (Join-Path $stage 'locales') -Recurse
+# 3. Stage the app: Electron's files, and from AionUi's installer everything in resources except its updater feed file and the asar
+#    copies (stock, previous, patched), which AionDX's own asar replaces.
+Copy-Item "$runtime\electron\*" $stage -Recurse
 New-Item -ItemType Directory -Force "$stage\resources" | Out-Null
 foreach ($d in @('app.asar.unpacked', 'bundled-aioncore', 'hub', 'pet-states', 'pwa')) {
   $src = Join-Path $AionUiDir "resources\$d"
@@ -197,6 +217,9 @@ foreach ($f in @('app.png', 'elevate.exe', 'manifest.webmanifest', 'sw.js')) {
   $src = Join-Path $AionUiDir "resources\$f"
   if (Test-Path $src) { Copy-Item $src (Join-Path $stage "resources\$f") }
 }
+Remove-Item "$stage\resources\app.asar.unpacked\$sqliteRel" -Recurse -Force
+New-Item -ItemType Directory -Force "$stage\resources\app.asar.unpacked\$sqliteRel\prebuilds" | Out-Null
+Copy-Item "$runtime\better-sqlite3\prebuilds\*.node" "$stage\resources\app.asar.unpacked\$sqliteRel\prebuilds"
 # The unpacked scripts, the hub index and the other files AionUi's installer put beside the asar get the AionDX names too.
 foreach ($d in @('resources\app.asar.unpacked\out', 'resources\hub', 'resources\pet-states', 'resources\pwa', 'resources\sw.js', 'resources\manifest.webmanifest')) {
   $t = Join-Path $stage $d
@@ -217,6 +240,10 @@ if ($AionDxCore) {
   if (-not ($coreRec.stockSha256 -eq $CORE_SHA -and (Test-Path $coreBuilt) -and ((Sha $coreBuilt) -eq $coreRec.sha256))) {
     throw '-AionDxCore: the recorded AionDX build is for another AionCore, or its file changed since it was built'
   }
+  . (Join-Path $PSScriptRoot 'core-patches.ps1')
+  $mismatch = @(Get-CoreMismatch $coreRec (Join-Path $root 'patches'))
+  if ($mismatch -and -not $OtherCore) { throw "-AionDxCore: $($mismatch -join '; '). Build it again with tools\build-aioncore.ps1 -Patched" }
+  if ($mismatch) { Say "AionCore, for tests only: $($mismatch -join '; ')" }
   Copy-Item -LiteralPath $coreBuilt -Destination (Join-Path $stageCoreDir 'aioncore.exe') -Force
   Say "AionCore: AionDX's build of $($coreRec.tag) with $((@($coreRec.patches)) -join ', '), sha256 $($coreRec.sha256)"
   if ($coreRec.engine) { Say "Aion CLI engine: $($coreRec.engine.commit) with $((@($coreRec.engine.patches)) -join ', ')" }
@@ -232,10 +259,10 @@ Run $node @("$root\tools\core-strip-unlicensed.js", '--check', (Join-Path $stage
 # Node.js for a PC without it (2026-09-26, a tester's install: AionUi's browser tool runs npx by name, and that PC had
 # no Node on PATH). AionUi 2.2.2's own installer already puts Node's Windows build where AionCore's managed runtime
 # takes it (managed-resources\node\<dir>, MANAGED_NODE_VERSION in aionui-runtime managed.rs), but not on PATH. Here the
-# official zip, checked against nodejs.org's published SHA-256, is unpacked over that folder so the files shipped are
-# known, and the start hook (patch 0009) puts the folder on PATH when the PC has no Node of its own. The zip is
+# official zip, checked against nodejs.org's published SHA-256, takes the place of that folder, so the files shipped are
+# known and only one version is there, and the start hook (patch 0009) puts the folder on PATH when the PC has no Node of its own. The zip is
 # downloaded once into vendor\node.
-$NODE_VER = '24.11.0'
+$NODE_VER = '24.24.0'   # the same as AionCore's MANAGED_NODE_VERSION, and as NodeDir in installer\aiondx.iss; tools\check-node-runtime.js looks
 $nodeDirName = "node-v$NODE_VER-win-x64"
 $nodeCache = Join-Path $root 'vendor\node'
 $nodeZip = Join-Path $nodeCache "$nodeDirName.zip"
@@ -247,16 +274,21 @@ if (-not (Test-Path $nodeZip)) { Invoke-WebRequest "https://nodejs.org/dist/v$NO
 $wantNode = ((Get-Content $nodeSums) | Where-Object { $_ -match "\s$([regex]::Escape($nodeDirName)).zip$" } | Select-Object -First 1) -replace '\s.*$', ''
 if (-not $wantNode -or (Sha $nodeZip) -ne $wantNode.ToLowerInvariant()) { Remove-Item $nodeZip -Force; throw "$nodeDirName.zip does not match nodejs.org's SHA-256; deleted, run again to fetch it anew" }
 $nodeHome = Join-Path $stageCoreDir 'managed-resources\node'
+if (Test-Path $nodeHome) { Remove-Item $nodeHome -Recurse -Force }   # AionUi's own copy, which may be another version
 New-Item -ItemType Directory -Force $nodeHome | Out-Null
 Run "$env:WINDIR\System32\tar.exe" @('-xf', $nodeZip, '-C', $nodeHome) 'unpack Node.js'
 if (-not (Test-Path (Join-Path $nodeHome "$nodeDirName\node.exe"))) { throw "Node.js did not unpack to $nodeHome\$nodeDirName" }
+$nodeManifest = Join-Path $stageCoreDir 'managed-resources\manifest.json'
+$nm = Get-Content $nodeManifest -Raw | ConvertFrom-Json
+$nm.node.version = $NODE_VER; $nm.node.root = "node/$nodeDirName"
+[IO.File]::WriteAllText($nodeManifest, ($nm | ConvertTo-Json -Depth 8), (New-Object Text.UTF8Encoding $false))
 Say "Node.js $NODE_VER bundled (sha256 $wantNode) in resources\bundled-aioncore\win32-x64\managed-resources\node\$nodeDirName"
 Copy-Item "$work\packed\app.asar" "$stage\resources\app.asar"
 # AionUi's logo files beside the app (its own tray fallback, the WebUI's web-app icons and manifest) become AionDX's.
 Copy-Item "$root\patches\0009-identity\icon\png\aiondx-256.png" "$stage\resources\app.png" -Force
 foreach ($i in @('icon-180.png', 'icon-192.png', 'icon-512.png')) { if (Test-Path "$stage\resources\pwa\$i") { Copy-Item "$ext\out\renderer\pwa\$i" "$stage\resources\pwa\$i" -Force } }
 if (Test-Path "$stage\resources\manifest.webmanifest") { Copy-Item "$ext\out\renderer\manifest.webmanifest" "$stage\resources\manifest.webmanifest" -Force }
-Rename-Item (Join-Path $stage 'AionUi.exe') 'AionDX.exe'
+Rename-Item (Join-Path $stage 'electron.exe') 'AionDX.exe'
 Run $node @("$root\tools\brand-exe.mjs", (Join-Path $stage 'AionDX.exe'), "$root\patches\0009-identity\icon\aiondx.ico", $Version) 'brand AionDX.exe'
 Say "staged the app in $stage"
 
@@ -283,7 +315,7 @@ Copy-Item "$root\patches\0016-data-move\aiondx-data-move.js" $bin
 Copy-Item "$root\patches\0016-data-move\aiondx-portable-move.js" $bin   # R-102: moves the data folder to a drive while AionDX is closed
 Copy-Item "$root\patches\0016-data-move\aiondx-place-move.js" $bin      # R-130: a chat, a team or a group kept where the user chooses
 Copy-Item "$root\patches\0002-claude-model-currency\aiondx-refresh-launcher.js" $bin
-Set-Content -Path (Join-Path $bin "aiondx-data-move.cmd") -Encoding Ascii -Value @("@echo off", "rem Undo or repeat the move of AionUi's data folder (installer step): aiondx-data-move.cmd rollback | plan | run", "set NODE=%~dp0..\..\bundled-aioncore\win32-x64\managed-resources\node\node-v24.11.0-win-x64\node.exe", "if not exist ""%NODE%"" set NODE=node", """%NODE%"" ""%~dp0aiondx-data-move.js"" %*")
+Set-Content -Path (Join-Path $bin "aiondx-data-move.cmd") -Encoding Ascii -Value @("@echo off", "rem Undo or repeat the move of AionUi's data folder (installer step): aiondx-data-move.cmd rollback | plan | run", "set NODE=%~dp0..\..\bundled-aioncore\win32-x64\managed-resources\node\$nodeDirName\node.exe", "if not exist ""%NODE%"" set NODE=node", """%NODE%"" ""%~dp0aiondx-data-move.js"" %*")
 Copy-Item "$root\patches\0009-identity\icon\aiondx.ico" "$payload\icons\aiondx.ico"
 Copy-Item "$root\patches\0007-loop-tool\skill\aiondx-loop" "$payload\skills\aiondx-loop" -Recurse
 Copy-Item "$root\patches\0004-setup-butler\skill\aiondx-setup" "$payload\skills\aiondx-setup" -Recurse
@@ -302,7 +334,9 @@ AionDX is AionUi $AIONUI_VER (https://github.com/iOfficeAI/AionUi, Apache-2.0, b
 $aioncoreVer, changed by AionDX. The licences are in LICENSE.AionUi.txt and LICENSE.AionCore.txt.
 
 Files AionDX changed or added:
-- AionDX.exe: AionUi.exe, renamed, with the AionDX icon and version strings. Program code unchanged.
+- AionDX.exe and the files beside it: Electron $ELECTRON_VER from its GitHub release (MIT, LICENSE.electron.txt; Chromium's licences in
+  LICENSES.chromium.html). electron.exe is renamed and has the AionDX icon and version strings; program code unchanged.
+- node_modules\better-sqlite3 (in resources\app.asar and app.asar.unpacked): version $($windowRuntime.'better-sqlite3'.version) (MIT).
 - resources\app.asar: AionUi's app with these changes:
   0001 the Loop, Respond now, drafts, background colours, the agent control, Welcome to AionDX, the /plugin panel
        (out/renderer/aiondx-ui.js and one script tag in out/renderer/index.html)
@@ -338,6 +372,8 @@ Files AionDX changed or added:
   0024 Codex plan usage and context fill (main process, preload)
   0025 ChatGPT accounts and the Add an agent window (parts of 0001, 0007 and AionCore)
   0026 agents can use the user's own browser, where allowed (main process, preload, resources\aiondx\browser-extension)
+  0039 diagrams are drawn by Mermaid 11.17.2 with DOMPurify 3.5.2 and KaTeX 0.18.2 (out/renderer/aiondx-mermaid.min.js; the licences are
+       beside it, in aiondx-mermaid.LICENSES.txt)
 - resources\aiondx\: AionDX's own programs, skills and icon.
 - resources\bundled-aioncore\win32-x64\managed-resources\node\node-v$NODE_VER-win-x64\: Node.js $NODE_VER from
   nodejs.org, unchanged (MIT; its LICENSE is in that folder), for a PC without Node.
@@ -361,16 +397,17 @@ $stageBytes = (Get-ChildItem $stage -Recurse -File | Measure-Object Length -Sum)
 $release = [ordered]@{
   schema = 'aiondx.release/2'; name = 'AionDX'; kind = 'standalone'; version = $Version; build = $buildId; rendererBuild = $rendererBuild
   builtAtUtc = $built.ToString('yyyy-MM-ddTHH:mm:ssZ')
-  aionui = $AIONUI_VER; aioncore = $aioncoreVer; baseExeSha256 = $EXE_SHA; stockAsarSha256 = $STOCK_SHA; stockAioncoreSha256 = $CORE_SHA
+  electron = $ELECTRON_VER; aionui = $AIONUI_VER; aioncore = $aioncoreVer; baseExeSha256 = $EXE_SHA; stockAsarSha256 = $STOCK_SHA; stockAioncoreSha256 = $CORE_SHA
   aioncoreBuild = $(if ($coreRec) { [ordered]@{ by = 'AionDX'; tag = $coreRec.tag; patches = @($coreRec.patches); toolchain = $coreRec.toolchain; builtAt = $coreRec.builtAt } } else { 'stock' })
   files = [ordered]@{ 'AionDX.exe' = $exeSha; 'resources/app.asar' = $asarSha; 'resources/bundled-aioncore/win32-x64/aioncore.exe' = $coreSha }
   appBytes = $stageBytes
   patches = @('0001-renderer-dx', '0002-claude-model-currency', '0003-local-account', '0004-setup-butler', '0005-claude-exe-shim',
-    '0006-butler-to-antigravity', '0007-loop-tool', '0008-agy-signin', '0009-identity', '0010-official-identity', '0011-voice', '0020-mobile-settings', '0022-federation-ui', '0023-fed-cli', '0024-codex-usage', '0025-chatgpt', '0026-browser-connector', '0027-fast-streams', '0027-live-connection', '0028-restored-card', '0028-upstream-fixes', '0029-start-gate', '0031-busy-team-page', '0032-outside-content', '0033-web-access-guards', '0035-discard-guard', '0036-no-tool-at-start') + @($(if ($coreRec) { @($coreRec.patches) } else { @() }))
+    '0006-butler-to-antigravity', '0007-loop-tool', '0008-agy-signin', '0009-identity', '0010-official-identity', '0011-voice', '0020-mobile-settings', '0022-federation-ui', '0023-fed-cli', '0024-codex-usage', '0025-chatgpt', '0026-browser-connector', '0027-fast-streams', '0027-live-connection', '0028-restored-card', '0028-upstream-fixes', '0029-start-gate', '0031-busy-team-page', '0032-outside-content', '0033-web-access-guards', '0036-no-tool-at-start', '0037-quiet-start', '0038-office-question', '0039-diagrams', '0040-pdf-tabs', '0041-graphics-chip', '0042-window-comes-back', '0044-web-reload') + @($(if ($coreRec) { @($coreRec.patches) } else { @() }))
   userFiles = @($userFiles)
 }
 [IO.File]::WriteAllText("$payload\release.json", ($release | ConvertTo-Json -Depth 6), $utf8)
 Copy-Item "$payload\release.json" "$dist\release.json"
+Run $node @("$root\tools\check-node-runtime.js", $stage, '--zip', $nodeZip) 'the bundled Node.js'
 Say "app: $([math]::Round($stageBytes / 1MB)) MB; AionDX.exe $exeSha; app.asar $asarSha; aioncore.exe $coreSha"
 
 # 7. The README for the person installing it.
@@ -465,5 +502,5 @@ $setupSha = Sha $setup.FullName
 [IO.File]::WriteAllText("$dist\SHA256SUMS.txt", "$setupSha  $($setup.Name)`r`n", $utf8)
 Say "installer: $($setup.FullName) ($([math]::Round($setup.Length / 1MB, 1)) MB), sha256 $setupSha"
 # The working copies go (stock asar, its extraction, the packed asar); the staged app stays for the smoke test.
-foreach ($d in @("$work\stock", "$work\extracted", "$work\packed")) { Remove-Item $d -Recurse -Force -ErrorAction SilentlyContinue }
+foreach ($d in @("$work\stock", "$work\extracted", "$work\packed", $runtime)) { Remove-Item $d -Recurse -Force -ErrorAction SilentlyContinue }
 Say "done; staged app kept in $stage"

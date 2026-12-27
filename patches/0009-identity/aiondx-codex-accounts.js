@@ -63,7 +63,7 @@ function create(opts) {
 
   /** Codex's own program, codex.exe: a codex.exe on PATH (not AionDX's launcher), else the one npm unpacks beside codex.cmd. */
   const findCodex = o.findCodex || (() => {
-    const dirs = String(env0.PATH || env0.Path || '').split(path.delimiter).map((d) => d.replace(/^"|"$/g, '')).filter(Boolean);
+    const dirs = String(env0.PATH || env0.Path || '').split(path.delimiter).map((d) => d.trim().replace(/^"|"$/g, '')).filter((d) => /^(?:[a-z]:[\\/]|\\\\)/i.test(d));   // only folders given in full
     if (env0.APPDATA) dirs.push(path.join(env0.APPDATA, 'npm'));
     const vendor = (d) => path.join(d, 'node_modules', '@openai', 'codex', 'node_modules', '@openai', 'codex-win32-x64', 'vendor', 'x86_64-pc-windows-msvc', 'bin', 'codex.exe');
     for (const d of dirs) {

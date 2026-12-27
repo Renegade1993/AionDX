@@ -84,7 +84,7 @@ function claudeCandidates() {
   add(path.join(path.dirname(path.dirname(APPDATA)), '.local', 'bin', 'claude.exe'));
   add(pkg(path.join(APPDATA, 'npm')));
   add(pkg(path.join(LOCAL, 'Programs', 'nodejs')));
-  for (const d of String(process.env.PATH || '').split(';').map((x) => x.trim().replace(/^"|"$/g, '')).filter(Boolean)) {
+  for (const d of String(process.env.PATH || '').split(';').map((x) => x.trim().replace(/^"|"$/g, '')).filter((d) => /^(?:[a-z]:[\\/]|\\\\)/i.test(d))) {
     add(pkg(d));
     try { if (!fs.existsSync(path.join(d, 'claude-account-router.js'))) add(path.join(d, 'claude.exe')); } catch (e) { /* unreadable */ }
   }
@@ -192,7 +192,8 @@ const PKG = '@anthropic-ai/claude-code';
 function npmRun(argv, timeout) {
   const npm = process.env.AIONDX_NPM || 'npm.cmd';   // AIONDX_NPM: the tests' stand-in (a command line)
   const q = (a) => /[\s"&|<>^]/.test(a) ? '"' + String(a).replace(/"/g, '\\"') + '"' : a;
-  return spawnSync(npm + ' ' + argv.map(q).join(' '), [], { encoding: 'utf8', shell: true, windowsHide: true, timeout: timeout || 300000 });
+  const env = Object.assign({}, process.env, { npm_config_update_notifier: 'false' });   // nobody would see npm's hint about a newer npm
+  return spawnSync(npm + ' ' + argv.map(q).join(' '), [], { encoding: 'utf8', shell: true, windowsHide: true, timeout: timeout || 300000, env });
 }
 function npmPrefixes() {
   const out = [];
@@ -200,7 +201,7 @@ function npmPrefixes() {
   if (process.env.AIONDX_NPM_PREFIXES !== undefined) { process.env.AIONDX_NPM_PREFIXES.split(';').forEach(add); return out; }   // tests
   add(path.join(APPDATA, 'npm'));
   add(path.join(LOCAL, 'Programs', 'nodejs'));
-  for (const d of String(process.env.PATH || '').split(';').map((x) => x.trim().replace(/^"|"$/g, '')).filter(Boolean)) add(d);
+  for (const d of String(process.env.PATH || '').split(';').map((x) => x.trim().replace(/^"|"$/g, '')).filter((d) => /^(?:[a-z]:[\\/]|\\\\)/i.test(d))) add(d);
   return out;
 }
 const cmpVer = (a, b) => { const x = String(a).split('.').map(Number), y = String(b).split('.').map(Number); for (let i = 0; i < 3; i++) if ((x[i] || 0) !== (y[i] || 0)) return (x[i] || 0) - (y[i] || 0); return 0; };
@@ -417,7 +418,7 @@ const claudeProvider = {
 // each plan's current models). No model is called; a plan with a model the others lack adds it to the one Codex picker.
 function findCodex() {
   if (process.env.AIONDX_CODEX !== undefined) return process.env.AIONDX_CODEX || null;   // the tests' stand-in (a script run with node)
-  const dirs = String(process.env.PATH || process.env.Path || '').split(path.delimiter).map((d) => d.replace(/^"|"$/g, '')).filter(Boolean);
+  const dirs = String(process.env.PATH || process.env.Path || '').split(path.delimiter).map((d) => d.trim().replace(/^"|"$/g, '')).filter((d) => /^(?:[a-z]:[\\/]|\\\\)/i.test(d));   // only folders given in full
   dirs.push(path.join(APPDATA, 'npm'));
   const vendor = (d) => path.join(d, 'node_modules', '@openai', 'codex', 'node_modules', '@openai', 'codex-win32-x64', 'vendor', 'x86_64-pc-windows-msvc', 'bin', 'codex.exe');
   for (const d of dirs) {

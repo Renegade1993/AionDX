@@ -209,7 +209,8 @@ accepted mode, and the core's sentence replaces its general error notice.
 **It keeps its model too.** The menu of its model button opens for the effort, which its owner can still change. The model part of it is off and
 says why. A model button that only starts a stopped agent does just that and lists no models. Where such a chat is open on its own, the core's
 own sentence is shown when it refuses a mode or a model. A message that begins with `/model`, `/config` or `/settings` is refused by the core;
-AionUi has emptied the message box by then, so the text goes back into it, unless something else has been typed since, another chat is open, or AionDX sent it by itself.
+AionUi has emptied the message box by then. 0001 alone puts the text back, in front of what has been typed since, and shows the core's sentence;
+this page writes nothing into the box.
 
 **A mode set for the whole team:** AionUi drops the answer. The page now shows why it failed or which members didn't take it (the core's
 sentence), and names the members that keep the mode picked for them (`kept_own_mode`, core-0052). Settings > Federation shows such an
@@ -240,6 +241,16 @@ Admin requests refuse redirects (`redirect: 'error'`), and the page exposes no s
 - **Waiting mail** (`GET inbound?team=`): the badge adds "waiting: <why>", or only "waiting" for a reason the page doesn't know (the lead is on quiet, an agent that hasn't confirmed its mode, a member on another PC that works without asking, team runs without asking, paused, held, team is
   stopped, over their limit, needs your OK), matched by `msgId` (message rows carry no reason), and the strip lists what waits.
   A message that arrives live has a made-up DOM id; it is matched by the `msg_id` on the message React drew (its fiber).
+- **Refuse and Drop this order** (`POST inbound/refuse`, exactly `{teamId, personId, instanceId, msgId}`): a row of the waiting mail has
+  the button only if the core says `refusable: true`, names a `kind` the page knows (`message`, `order`), and names the person and the
+  PC. It asks once more, says what came of it (`refused`, `gone`, `busy`) and reads the list again, also after an error. When no answer comes, or none it knows, it says that it isn't known
+  whether that was done. An order that failed (`failing: {why, nextTryAt?, endsAt}`) is listed with its
+  reason and when it is given up, also when nothing else holds it. No time for a next try is named: `nextTryAt` is when the core looks
+  again, and a queued order starts as soon as its agent is free. One with `refusable: false` says that it can't be dropped right now. A core without these fields shows no button.
+  Checks: `click-fed-refuse.js`, section `federation-refuse` of the click test.
+- **A question's answer is taken after 0.7 seconds** (Drop this order, Refuse, Cancel of a handoff, Remove and Cancel of a member on
+  another PC): counted from when the question appeared or last moved, for the mouse and the keyboard. The second click of a double-click
+  never answers. `confirmable`, with `window.__aionDx.placesOf` from patch 0001. "Keep" works at once.
 - **A strip above the members:** this team's handoffs with Cancel (asked twice; the question survives a repaint), members hosted
   on other PCs with Remove, and **Add a member from another PC**.
 - A remote member's column says "Hosted on <PC> · <state>"; its tab, where there is no room for words, gets a state dot with
@@ -294,6 +305,11 @@ into the page. No 0.28.14 stage was built for this, so it runs on the 0.27.0 sta
 
 `test-live-fed-team.js` does the same for the team page. `node tools\check-page-script.js` on both scripts: no names declared
 twice, none read undeclared.
+
+**An unpaired PC of your own** stays in the list as "Unpaired, not revoked" when the core reports it so: on the PC that holds the person key, with
+Revoke and without Unpair, Permissions or Limits. The unpair dialog says that it stays listed. Where a code is entered, the line below "This is my
+own PC" says what to do with such a PC, also once it is revoked and still listed. A PC without a name is revoked by its short id, as in its row. With a core that leaves an unpaired PC out of the list nothing of this shows, except the dialog's sentence:
+so this goes out together with the core that keeps it. `click-fed.js` has eight checks for it (`M.keepsUnpaired` in the mock).
 
 ## Live run
 

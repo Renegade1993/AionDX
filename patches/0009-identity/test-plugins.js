@@ -1,14 +1,21 @@
 #!/usr/bin/env node
 /**
  * test-plugins.js: the main process's aiondx:plugins handler (the helper block in apply.js), run outside Electron with
- * a stand-in ipcMain. It checks what the handler refuses, then runs a real "claude plugin list --json" through it
- * when claude is on PATH (skipped, and said so, when it is not). 60 s deadline.
+ * a stand-in ipcMain. It checks what the handler refuses, and lists from a stand-in Claude Code. 60 s deadline.
+ * With --live it also runs the real "claude plugin list --json --available" and "claude plugin marketplace list", which only
+ * read, but start this PC's own Claude Code and ask the internet. Without it nothing real can be found.
  *
- *   node patches\0009-identity\test-plugins.js
+ *   node patches\0009-identity\test-plugins.js [--live]
  */
 'use strict';
+if (!process.argv.includes('--live')) require('../../tools/test-user.js');   // a made-up user: nothing real is found
 const fs = require('fs');
 const path = require('path');
+const LIVE = process.argv.includes('--live');
+if (!LIVE) {
+  for (const k of Object.keys(process.env)) if (/^path$/i.test(k)) delete process.env[k];
+  process.env.PATH = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32');
+}
 
 const deadline = setTimeout(() => { console.log('DEADLINE'); process.exit(2); }, 60000);
 const src = fs.readFileSync(path.join(__dirname, 'apply.js'), 'utf8').replace(/\r\n/g, '\n');
@@ -65,7 +72,7 @@ const check = (name, ok, detail) => results.push({ name, ok: !!ok, detail: detai
   } finally { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 250 }); }
 
   const pathDirs = String(process.env.PATH || '').split(path.delimiter);
-  const hasClaude = pathDirs.some((d) => ['claude.exe', 'claude.cmd'].some((n) => { try { return fs.statSync(path.join(d, n)).isFile(); } catch { return false; } }));
+  const hasClaude = LIVE && pathDirs.some((d) => ['claude.exe', 'claude.cmd'].some((n) => { try { return fs.statSync(path.join(d, n)).isFile(); } catch { return false; } }));
   if (hasClaude) {
     const r = await run(null, { args: ['list', '--json', '--available'] });
     let j = null;
@@ -75,7 +82,7 @@ const check = (name, ok, detail) => results.push({ name, ok: !!ok, detail: detai
     const m = await run(null, { args: ['marketplace', 'list'] });
     check('claude plugin marketplace list runs through it', m.ok && /marketplace/i.test(m.out), (m.error || m.err || '').slice(0, 300));
   } else {
-    console.log('SKIP  claude is not on PATH here: the live runs were not made');
+    console.log(LIVE ? 'SKIP  claude is not on PATH here: the live runs were not made' : 'SKIP  the two live runs: only with --live');
   }
 
   const failed = results.filter((x) => !x.ok);

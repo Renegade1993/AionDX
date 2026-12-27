@@ -354,15 +354,16 @@ function lookPage(markdown, req, docsDir, rendererDir) {
     return a + MD.esc(MD.diagramPictures(un(src), MD.standIn)) + b;
   });
   const mm = rendererDir ? path.join(rendererDir, 'aiondx-mermaid.min.js') : '';
+  const outside = rendererDir ? path.join(rendererDir, 'aiondx-outside-page.js') : '';   // patch 0032's: which diagrams show as their text; without it all do
   const kx = rendererDir ? path.join(rendererDir, 'aiondx-katex') : '';
   const has = (f) => f && fs.existsSync(f);
   return '<!doctype html><html><head><meta charset="utf-8"><title>drawing</title>' +
     (has(path.join(kx, 'katex.min.css')) ? '<link rel="stylesheet" href="' + pathToFileURL(path.join(kx, 'katex.min.css')).href + '">' : '') +
     '<style>' + LOOK_CSS + '</style></head><body class="aiondx-dx"><div class="dx-body" id="dx">' + html + '</div>' +
-    (has(mm) ? '<script src="' + pathToFileURL(mm).href + '"></script>' : '') + (has(path.join(kx, 'katex.min.js')) ? '<script src="' + pathToFileURL(path.join(kx, 'katex.min.js')).href + '"></script>' : '') +
+    (has(outside) ? '<script src="' + pathToFileURL(outside).href + '"></script>' : '') + (has(mm) ? '<script src="' + pathToFileURL(mm).href + '"></script>' : '') + (has(path.join(kx, 'katex.min.js')) ? '<script src="' + pathToFileURL(path.join(kx, 'katex.min.js')).href + '"></script>' : '') +
     '<script>(async function () {' +
     'try { document.querySelectorAll(".dx-math").forEach(function (el) { try { window.katex.render(el.getAttribute("data-tex") || "", el, { throwOnError: true, displayMode: el.classList.contains("dx-math--block"), trust: false, strict: "ignore" }); } catch (e) {} }); } catch (e) {}' +
-    'try { if (window.mermaid) { window.mermaid.initialize({ startOnLoad: false, securityLevel: "strict", theme: "default", flowchart: { htmlLabels: false } }); var hs = document.querySelectorAll(".dx-mermaid"); for (var i = 0; i < hs.length; i++) { try { var o = await window.mermaid.render("dxl" + i, hs[i].getAttribute("data-src") || ""); hs[i].innerHTML = o.svg; hs[i].setAttribute("data-drawn", "1"); } catch (e) { hs[i].setAttribute("data-drawn", "bad"); } } } } catch (e) {}' +
+    'try { if (window.mermaid) { window.mermaid.initialize({ startOnLoad: false, securityLevel: "strict", theme: "default", flowchart: { htmlLabels: false } }); var hs = document.querySelectorAll(".dx-mermaid"); for (var i = 0; i < hs.length; i++) { try { var o = await window.mermaid.render("dxl" + i, window.__dxOutside.drawing(hs[i].getAttribute("data-src") || "", true)); hs[i].innerHTML = o.svg; hs[i].setAttribute("data-drawn", "1"); } catch (e) { hs[i].setAttribute("data-drawn", "bad"); var why = document.createElement("div"); why.className = "dx-chart dx-chart--bad"; why.textContent = "This diagram could not be drawn: " + String((e && (e.message || e.str)) || e).split("\\n")[0].slice(0, 200); hs[i].insertBefore(why, hs[i].firstChild); var junk = document.getElementById("ddxl" + i); if (junk) junk.remove(); } } } } catch (e) {}' +
     'var b = document.getElementById("dx"); var only = b.children.length === 1 && !/^H[1-6]$/.test(b.children[0].tagName); if (only) b.style.width = "720px";' +
     'document.title = "ready:" + Math.ceil(b.getBoundingClientRect().width) + "x" + Math.ceil(b.scrollHeight); })();</script></body></html>';
 }
@@ -416,6 +417,8 @@ function lookService(dir, capture, rendererDir) {
 
 function install(electron) {
   const { ipcMain, app, BrowserWindow, shell } = electron;
+  // the pictures of a doc have the main screen's own sharpness; Electron draws a window that isn't shown at 1 unless it is told
+  const sharpness = () => { try { return electron.screen.getPrimaryDisplay().scaleFactor || 1; } catch { return 1; } };
   const printPdf = async (doc) => {
     // a link without a site (to a file beside the doc) leads nowhere in a PDF, and there it would name a folder of this PC
     const html = doc.replace(/(<a\b[^>]*?)\shref="(?!#|[a-z][a-z0-9+.-]*:)[^"]*"/gi, '$1');
@@ -432,7 +435,7 @@ function install(electron) {
   const svc = create({ dataDir: () => app.getPath('userData'), shell, printPdf, nativeImage: electron.nativeImage });
   // looks: a hidden window that draws offscreen (nothing reaches the screen) at the page's own size, then its frame as a PNG
   const capture = async (page) => {
-    const w = new BrowserWindow({ show: false, width: 800, height: 600, webPreferences: { offscreen: true, sandbox: true, contextIsolation: true, javascript: true, backgroundThrottling: false } });
+    const w = new BrowserWindow({ show: false, width: 800, height: 600, webPreferences: { offscreen: { deviceScaleFactor: sharpness() }, sandbox: true, contextIsolation: true, javascript: true, backgroundThrottling: false } });
     try {
       await w.loadFile(page);
       let size = null;

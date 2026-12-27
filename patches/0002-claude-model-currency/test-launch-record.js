@@ -1,4 +1,5 @@
 'use strict';
+require('../../tools/test-user.js');   // a made-up user: nothing real is found
 // test-launch-record.js - the launcher writes <data folder>\aiondx-launches\<conversation id>.json at each agent launch (R-112, the chat's
 // notification bell): when it started, its own pid (it lives as long as the agent), the project and account, whether Docs was on, and
 // whether the sign-in was full. A made-up data folder and a stand-in Claude named claude.exe (a hard link to node) so the launcher treats

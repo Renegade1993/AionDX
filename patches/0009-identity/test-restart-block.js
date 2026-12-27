@@ -5,6 +5,7 @@
  *   node patches\0009-identity\test-restart-block.js
  */
 'use strict';
+require('../../tools/test-user.js');   // a made-up user: nothing real is found
 const fs = require('fs');
 const os = require('os');
 const path = require('path');

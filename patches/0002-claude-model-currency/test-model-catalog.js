@@ -1,4 +1,5 @@
 'use strict';
+require('../../tools/test-user.js');   // a made-up user: nothing real is found
 // test-model-catalog.js - claude-model-catalog.js against a stand-in for Claude Code (a node script that answers `initialize`), in a temp folder.
 // Nothing real is touched and no inference is spent.
 const fs = require('fs');

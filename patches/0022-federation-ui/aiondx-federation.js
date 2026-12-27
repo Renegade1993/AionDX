@@ -892,6 +892,8 @@
     return order.map(function (k) { return by[k]; }).sort(function (a, b) { return (b.samePerson ? 1 : 0) - (a.samePerson ? 1 : 0); });
   }
 
+  function isPaired(i) { return i.status !== 'unpaired'; }
+  function isOver(i) { return i.status === 'unpaired' || i.status === 'revoked'; }   // only listed any more
   function paintPeers(force) {
     var box = ui.peers, away = false;
     var sig = JSON.stringify([peers, status && status.instance && status.instance.isPersonKeyHolder, peersRead, peersFailed, blockedList]);
@@ -912,15 +914,17 @@
       var name = el('div', 'aiondx-fed-person-name', pp.samePerson ? 'You' : personName(pp.label));
       name.setAttribute('data-testid', 'aiondx-fed-person-name');
       if (pp.samePerson) name.appendChild(el('span', 'aiondx-fed-tag', 'your PCs'));
+      var paired = pp.instances.filter(isPaired);
       var grantsN = pp.instances.reduce(function (n, i) { return n + (Number(i.grants) || 0); }, 0);
       var gt = tid(el('span', 'aiondx-fed-tag', grantsN ? grantsN + ' permission' + (grantsN === 1 ? '' : 's') : 'No permissions yet'), 'aiondx-fed-grant-count');
-      if (pp.instances.length) name.appendChild(gt);
+      if (paired.length) name.appendChild(gt);
       if (pp.blocked) name.appendChild(tid(el('span', 'aiondx-fed-tag aiondx-fed-tag-bad', 'Blocked'), 'aiondx-fed-blocked-tag'));
       head.appendChild(name);
       var acts = el('div', 'aiondx-fed-buttons-inline');
-      if (pp.instances.length) {
-        acts.appendChild(tid(button('Permissions', null, function () { openGrants(pp); }), 'aiondx-fed-open-grants'));
-        acts.appendChild(tid(button('Limits', null, function () { openBudgets(pp); }), 'aiondx-fed-open-limits'));
+      if (paired.length) {   // the choice of PCs in there has the paired ones only
+        var theirs = Object.assign({}, pp, { instances: paired });
+        acts.appendChild(tid(button('Permissions', null, function () { openGrants(theirs); }), 'aiondx-fed-open-grants'));
+        acts.appendChild(tid(button('Limits', null, function () { openBudgets(theirs); }), 'aiondx-fed-open-limits'));
       }
       // H1b: a person-wide emergency block, local and immediate; never for my own PCs (revoke one of those instead)
       if (!pp.samePerson) {
@@ -941,12 +945,13 @@
         var line = el('div');
         line.appendChild(presenceDot(i.presence));
         line.appendChild(el('span', null, clean(i.label) || (st === 'revoked' ? 'Revoked PC' : 'A PC')));
-        if (st !== 'active') line.appendChild(tid(el('span', 'aiondx-fed-tag ' + (st === 'pending' ? 'aiondx-fed-tag-warn' : 'aiondx-fed-tag-bad'), PEER_STATUS[st]), 'aiondx-fed-peer-status'));
+        if (st !== 'active') line.appendChild(tid(el('span', 'aiondx-fed-tag ' + (st === 'pending' || st === 'unpaired' ? 'aiondx-fed-tag-warn' : 'aiondx-fed-tag-bad'), PEER_STATUS[st]), 'aiondx-fed-peer-status'));
         main.appendChild(line);
         var idn = el('span', 'aiondx-fed-mono', shortId(i.instanceId));
         idn.title = String(i.instanceId || '');
         var sub = el('div', 'aiondx-fed-hint');
-        dotted(sub, [own(PRESENCE, i.presence) || 'Offline'].concat(i.presence === 'online' ? [] : [since('last seen ', i.lastSeen)], [idn]));
+        dotted(sub, (st === 'unpaired' ? (when(i.lastSeen) != null ? [since('last seen ', i.lastSeen)] : [])
+          : [own(PRESENCE, i.presence) || 'Offline'].concat(i.presence === 'online' ? [] : [since('last seen ', i.lastSeen)])).concat([idn]));
         main.appendChild(sub);
         // R3-1: a new PC of a person already paired with, when one is introduced (not in the first beta), arrives pending; its certificate chains to their person key, so no words to
         // compare, but it gets nothing until this PC's human activates it here
@@ -955,11 +960,12 @@
           (!pp.samePerson ? 'unpair it and tell them.' : holder ? 'don\'t activate it: press Revoke.' : 'don\'t activate it: revoke it from the PC that holds your person key (don\'t unpair it first).')));
         if (st === 'suspended') main.appendChild(el('div', 'aiondx-fed-hint', 'Its owner suspended their whole identity. Only pairing again, with new words to compare, ends that.'));
         if (st === 'revoked') main.appendChild(el('div', 'aiondx-fed-hint', 'Revoked by its owner\'s person key: it is refused for good.'));
+        if (st === 'unpaired') main.appendChild(tid(el('div', 'aiondx-fed-hint', 'This PC is no longer paired with this one, but it still has its certificate. If it is lost or stolen, or you don\'t know why it is listed here, press Revoke, which can\'t be undone. To use it again, pair it again.'), 'aiondx-fed-unpaired-hint'));
         r.appendChild(main);
         var a = el('div', 'aiondx-fed-buttons-inline');
         if (st === 'pending') a.appendChild(tid(button('Activate', 'primary', function () { confirmActivate(i, pp); }), 'aiondx-fed-activate'));
         if (pp.samePerson && holder && st !== 'revoked') a.appendChild(tid(button('Revoke', 'danger', function () { confirmRevoke(i); }), 'aiondx-fed-revoke'));
-        a.appendChild(tid(button('Unpair', null, function () { confirmUnpair(i, pp); }), 'aiondx-fed-unpair'));
+        if (st !== 'unpaired') a.appendChild(tid(button('Unpair', null, function () { confirmUnpair(i, pp); }), 'aiondx-fed-unpair'));
         r.appendChild(a);
         p.appendChild(r);
         if (st === 'active' && !pp.blocked && (own(PRESENCE, i.presence) || 'Offline') === 'Offline') away = true;
@@ -971,7 +977,8 @@
 
   // the core refuses a connection when the two clocks are further apart; it can't say so to a PC it doesn't know
   var CLOCKS = 'compare the clocks of both PCs: they may differ by two minutes at most. In Windows: Settings > Time & language > Date & time > Sync now.';
-  var PEER_STATUS = { pending: 'New PC, waiting for you', active: 'Active', suspended: 'Suspended', revoked: 'Revoked' };
+  var PEER_STATUS = { pending: 'New PC, waiting for you', active: 'Active', suspended: 'Suspended', revoked: 'Revoked',
+    unpaired: 'Unpaired, not revoked' };   // one of this person's own, on the PC that holds the person key: still listed, so that it can be revoked
 
   /** R3-1: a confirmation that lists what the PC gets (GET instances/{id}/activation), then POST instances/{id}/activate with the
    *  revision of exactly that list. The button works only once the whole preview is on the screen, for one press; when the
@@ -2509,7 +2516,8 @@
       var shared = !!inst.personId && (!inst.isPersonKeyHolder || peers.length > 0);
       mine.disabled = shared;
       if (shared) mine.checked = false;
-      ownHint.textContent = shared ? 'This PC already has a federation identity, so there is nothing to tick. If both PCs are already yours, they will see that by themselves.'
+      ownHint.textContent = shared && inst.isPersonKeyHolder && peers.every(isOver) ? 'Nothing to tick to pair again with your own PC. To add this PC to another PC\'s identity instead, first take every PC out of the list: revoke one that is listed as unpaired, then unpair it.'
+        : shared ? 'This PC already has a federation identity, so there is nothing to tick. If both PCs are already yours, they will see that by themselves.'
         : 'Tick it only if the PC that shows the code is yours too. This PC then acts as you there. If that PC belongs to somebody else, leave it empty. It works only while no PC is paired to this one.';
       ownWarn.hidden = !needsOwnAck();
     }
@@ -2577,7 +2585,7 @@
     if (pp.samePerson && i.status !== 'revoked') {
       var holds = !!(status && status.instance && status.instance.isPersonKeyHolder);
       d.box.appendChild(tid(el('div', 'aiondx-fed-keywarn', 'Unpairing only removes it here. It does not revoke it. ' + (holds
-        ? 'If it is lost or stolen, press Revoke instead: after unpairing you cannot revoke it from here.'
+        ? 'If it is lost or stolen, press Revoke instead. It stays in this list as unpaired, and you can still revoke it there.'
         : 'If it is lost or stolen, revoke it from the PC that holds your person key.')), 'aiondx-fed-unpair-norevoke'));
     }
     var yes = tid(button('Unpair', 'danger', function () {
@@ -2597,9 +2605,11 @@
   ];
   /** CONTRACT §2.3: the person key signs a revocation that every peer of this person is told about. Only on the key holder. */
   function confirmRevoke(i) {
+    // it can't be undone: a PC without a name goes by its short id, as in its row, never by words that could mean this one
+    var which = clean(i.label) ? '"' + clean(i.label) + '"' : 'The PC without a name (' + shortId(i.instanceId) + ')';
     var d = openDialog(null, 'aiondx-fed-revoke-dialog');
     d.box.appendChild(el('h3', null, 'Revoke one of your PCs'));
-    d.box.appendChild(el('p', null, '"' + (clean(i.label) || 'This PC') + '" will be refused by every PC you are paired with, including other people\'s, even if it is turned on again later. A team lead that is working on one of its messages is stopped. Use this for a lost or stolen PC. It cannot be undone: the PC would have to be set up as new.'));
+    d.box.appendChild(el('p', null, which + ' will be refused by every PC you are paired with, including other people\'s, even if it is turned on again later. A team lead that is working on one of its messages is stopped. Use this for a lost or stolen PC. It cannot be undone: the PC would have to be set up as new.'));
     if (sharedTeams()) d.box.appendChild(tid(el('p', null, 'Members you share with this PC end for good.'), 'aiondx-fed-revoke-members'));
     var list = el('div', 'aiondx-fed-grant-body');
     var picked = null;
@@ -2616,7 +2626,7 @@
       if (!picked) return;
       yes.disabled = true;
       api('POST', BASE + '/instances/' + enc(i.instanceId) + '/revoke?personId=' + enc(i.personId), { reason: picked }, { dialog: d, only: true }).then(function () {
-        closeOwn(d); note('Revoked "' + (clean(i.label) || 'the PC') + '". Your other PCs tell everyone you are paired with.'); refreshPeers();
+        closeOwn(d); note('Revoked: ' + which + '. Your other PCs tell everyone you are paired with.'); refreshPeers();
       }, function (e) { if (e.closed) { note('Not revoked' + UNSENT); return; } yes.disabled = false; failIn(d, 'Could not revoke: ' + e.message); });
     }), 'aiondx-fed-revoke-confirm');
     yes.disabled = true;

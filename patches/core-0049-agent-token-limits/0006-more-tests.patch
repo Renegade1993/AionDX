@@ -1,0 +1,24 @@
+diff --git a/crates/aionui-conversation/src/service_test/agent_token_test.rs b/crates/aionui-conversation/src/service_test/agent_token_test.rs
+index 6b9e52189e69356174a9e95bde6dfafab6f030ca..49b29b5c20671a69803e5d7e8078c5441d569f53 100644
+--- a/crates/aionui-conversation/src/service_test/agent_token_test.rs
++++ b/crates/aionui-conversation/src/service_test/agent_token_test.rs
+@@ -142,3 +142,19 @@ async fn an_agent_ends_turns_only_in_its_own_chat_or_as_lead_in_its_team() {
+         assert_eq!(answer, may, "{caller} {chat}");
+     }
+ }
++
++#[tokio::test]
++async fn an_agents_new_chat_takes_only_the_extra_that_is_open_to_agents() {
++    let (svc, _broadcaster, _repo) = make_service_with_mock_task_manager(Arc::new(MockTaskManager::new()));
++    let request = || {
++        let mut request = make_create_req_with_backend("claude");
++        request.extra["a key of tomorrow"] = json!("x");
++        request
++    };
++    let error = svc.create_by("user_1", request(), Some(ASKING)).await.unwrap_err();
++    match error {
++        ConversationError::AgentLimit { reason } => assert!(reason.contains("a key of tomorrow"), "{reason}"),
++        other => panic!("expected AgentLimit, got {other:?}"),
++    }
++    svc.create("user_1", request()).await.expect("the user's own way is as it was");
++}

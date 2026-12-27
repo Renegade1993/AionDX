@@ -257,6 +257,10 @@ out of settings.json, the cache folders deleted). Test plugin changes only throu
 - Verify: `node patches\0009-identity\test-window-guard.js`, `test-menu.js` (59), and in the built app `node tools\test-live-window-guard.js`
   (44; it needs a copy of the stage prepared for it, see its first lines).
 
+## December 24th, 2026: full PATH folders
+
+The accounts, the plugins and the sign-in look for Claude Code, Codex and Node.js in PATH folders given in full; empty and relative entries are passed over.
+
 ## December 24th, 2026 (0.28.21): what comes from the internet waits for a click
 
 - `aiondx-window-guard.js`: AionDX's own window asks its core, and the voice provider for its voice (exactly `https://api.elevenlabs.io`, only
@@ -281,3 +285,13 @@ out of settings.json, the cache folders deleted). Test plugin changes only throu
   Pictures are loaded without the system's proxy. On a phone or in a browser, pictures in a chat wait for a click too, but nothing cancels other requests there.
 - Verify: `test-window-guard.js` (184), `test-outside-net.js` (96), `test-skillhub.js` (45), `test-dxdocs-md.js` (53), `test-dxdocs-main.js`
   (44), and in the built app `node tools\test-live-window-guard.js`.
+
+## Electron 45
+
+- `aiondx-dialogs.js` (new, installed from the main process): a file dialog that is given no folder opens where the last one was used, also after
+  a restart (`aiondx-last-folder.json` in the data folder). Electron opens such a dialog in Downloads from version 43 on. A folder on another PC
+  isn't remembered, and a drive that doesn't answer within 2.5 seconds isn't used. Verify: `node patches\0009-identity\test-dialogs.js` (14).
+- `aiondx-menu.js`: Copy link waits for the clipboard's answer, which comes later from Electron 44 on.
+- `aiondx-dxdocs-main.js`: a doc's picture is drawn at the main screen's scale. Electron's own default is 1 from version 42 on.
+- `aiondx-window-guard.js`: a server that asks the main process for a client certificate gets none. Windows are left as they are.
+  `test-window-guard.js`: 188.

@@ -22,6 +22,10 @@ is written.
   The restored card can do this once the core sends the option's kind (`params.kind`). A long name scrolls.
 - Leaving plan mode says that the agent may then go ahead, and that the question doesn't say which mode follows.
 - "Always allow" says what it covers when the core sends that (`params.covers` of the option).
+- Claude takes "Allow Always" for that one call and asks again the next time. So on Claude's cards the button says "Allow (this agent will ask
+  again)", as on the phone. What it answers stays the same. ChatGPT's cards keep the name: the core writes beside it what it covers
+  (core-0062). The card knows the agent from the chat it is in.
+  Not on the card for leaving plan mode: Claude picks the mode that follows, and it may be one that doesn't ask.
 
 **What goes on below says so.** Title and description keep their line breaks; stock joins all lines into one, so a question about several
 commands reads like a single one. Long lines wrap, and a long text scrolls in its own place: the title from about 100 pixels on, the
@@ -50,10 +54,13 @@ the assistant for this channel has a permission setting of its own."
 All of it is set as plain text. Nothing is stored: the window reads the list again whenever it needs it, and an answered question is no longer
 in it. A question without `raw_input` from an older core keeps `command_type` as its detail.
 
+In a chat too low for the whole card, the answers stand side by side, in the same order, when all of them fit on one line uncut. Otherwise
+they're stacked as before.
+
 ## Verify
 
-`node patches/0028-restored-card/test-page.js <stock asar extraction>`: 286 checks in about ten minutes, in the real page in headless Edge, with
-0027 applied as well. `--part 1` to `5` run parts of it, which can go side by side.
+`node patches/0028-restored-card/test-page.js <stock asar extraction>`: 314 checks in about thirteen minutes, in the real page in headless Edge, with
+0027 applied as well. `--part 1` to `6` run parts of it, which can go side by side.
 26 kinds of question are drawn as the first card and as the restored one, compared as text and as markup, and every field of each input has
 to be on both. Then one turn with a tool, two questions about tools and one of the agent's own: all four rows have to stay. The rest is about
 answers from elsewhere, a change that is updated while its card is open, an answer the core refuses, the click that comes too early, "always", and long texts in the light and the dark theme.

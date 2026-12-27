@@ -81,6 +81,10 @@ static class ClaudeShim
                 return 1;
             }
             cmd = Quote(exe);
+            // As the router does it: Claude Code follows the core's switch for files a message names since 2.1.299. An older one gets no
+            // attachments at all in a chat; one whose version can't be read counts as older.
+            bool chat = !string.IsNullOrEmpty(Environment.GetEnvironmentVariable("AIONDX_CONVERSATION_ID")) || !string.IsNullOrEmpty(Environment.GetEnvironmentVariable("AIONUI_CONVERSATION_ID"));
+            if (chat && tail.Contains("stream-json") && !AtLeast(exe, new Version(2, 1, 299))) Environment.SetEnvironmentVariable("CLAUDE_CODE_DISABLE_ATTACHMENTS", "1");
         }
         if (tail.Length > 0) cmd += " " + tail;
         return Run(exe, cmd);
@@ -158,12 +162,18 @@ static class ClaudeShim
         string path = Environment.GetEnvironmentVariable("PATH") ?? "";
         foreach (string d in path.Split(';'))
         {
-            if (d.Trim().Length == 0) continue;
+            if (!InFull(d.Trim().Trim('"'))) continue;
             string p = null;
             try { p = Path.Combine(d.Trim().Trim('"'), "node.exe"); }
             catch (ArgumentException) { }
             if (p != null && File.Exists(p)) yield return p;
         }
+    }
+
+    /** A PATH folder counts only when it is given in full: an empty entry, "." or "tools" would mean the folder this was started in. */
+    static bool InFull(string dir)
+    {
+        return dir.StartsWith(@"\\") || (dir.Length > 2 && char.IsLetter(dir[0]) && dir[1] == ':' && (dir[2] == '\\' || dir[2] == '/'));
     }
 
     /** Read from node.exe's version resource, so nothing is started. Unreadable counts as too old. */
@@ -175,6 +185,17 @@ static class ClaudeShim
             Version v = new Version(vi.FileMajorPart, vi.FileMinorPart, vi.FileBuildPart);
             if (v.Major == 23) return v >= new Version(23, 4, 0);
             return v >= new Version(22, 13, 0);
+        }
+        catch (Exception) { return false; }
+    }
+
+    /** A program's version from its file, so nothing is started. One that can't be read is not new enough. */
+    static bool AtLeast(string exe, Version least)
+    {
+        try
+        {
+            FileVersionInfo vi = FileVersionInfo.GetVersionInfo(exe);
+            return new Version(vi.FileMajorPart, vi.FileMinorPart, vi.FileBuildPart) >= least;
         }
         catch (Exception) { return false; }
     }
@@ -236,7 +257,7 @@ static class ClaudeShim
             try
             {
                 string t = d.Trim().Trim('"');
-                if (t.Length == 0 || string.Equals(Path.GetFullPath(t).TrimEnd('\\'), Path.GetFullPath(dir).TrimEnd('\\'), StringComparison.OrdinalIgnoreCase)) continue;
+                if (!InFull(t) || string.Equals(Path.GetFullPath(t).TrimEnd('\\'), Path.GetFullPath(dir).TrimEnd('\\'), StringComparison.OrdinalIgnoreCase)) continue;
                 if (File.Exists(Path.Combine(t, "claude-account-router.js"))) continue;
                 string p = Path.Combine(t, "claude.exe");
                 if (File.Exists(p)) return p;

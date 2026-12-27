@@ -100,6 +100,7 @@ function holdPlace(scroller, content, reloads) {
   const top = scroller.getBoundingClientRect().top, marks = [];
   for (const e of content.children) if (e.id !== '' || e.querySelector('[id^="message-"]')) { if (e.getBoundingClientRect().bottom > top && marks.push([e, from(e)]) === 6) break; }
   const before = reloads();
+  let turn = 0, moved = false;
   const follow = () => {
     // a chat read again after a reconnect has its place kept by patch 0027-live-connection
     if (reloads() !== before) { sizes.disconnect(); return; }
@@ -108,12 +109,16 @@ function holdPlace(scroller, content, reloads) {
     if (Math.abs(by) < 1) return;
     scroller.scrollTop += by;
     for (const m of marks) if (m[0].isConnected) m[1] = from(m[0]);
+    if (turn) { moved = true; rest(); }
   };
   // Told of a new height before it is painted. The app's own ResizeObserver answers a frame late, which would show the wrong place for a moment.
   const Sizes = window.__AionSafeResizeObserver__ ? Object.getPrototypeOf(ResizeObserver) : ResizeObserver;
   const sizes = scroller._dxHold = new Sizes(follow);
   sizes.observe(content);
-  return () => setTimeout(() => sizes.disconnect(), 700);
+  // Called once the older messages have come. A busy page can draw them much later, so the 0.7 s begin with what they move, and again with every
+  // further move; the two frames let through what was put in but not laid out yet. If nothing moves at all, it ends after 6 s.
+  const rest = () => { const mine = ++turn, end = () => { if (mine === turn) sizes.disconnect(); }; setTimeout(() => requestAnimationFrame(() => requestAnimationFrame(end)), moved ? 700 : 6000); };
+  return rest;
 }
 
 /**
@@ -157,7 +162,9 @@ function hideFar() {
   if (window.__aionDxFar || !('onbeforematch' in document.documentElement) || !window.IntersectionObserver) return;
   const FAR = 'until-found', WAIT = 1000, LEASE = 3000, far = new Set(), style = document.createElement('style');
   // the app's own [hidden]{display:none} would take the column out of the row
-  style.textContent = '[data-slot-id][hidden="' + FAR + '"]{display:block}';
+  // nothing in a chat that isn't drawn is a size container: the engine of Electron 45 can end the page's process over one (electron/electron#56405)
+  const lane = '[data-slot-id][hidden="' + FAR + '"]';
+  style.textContent = lane + '{display:block}' + lane + ',' + lane + ' *{container-type:normal!important}';
   let columns = new Map(), row = null, eye = null, lease = 0, timer = 0;
   const draw = (e, hold = 0) => { const c = columns.get(e); if (c) c.since = performance.now() + hold; far.delete(e); if (e.getAttribute('hidden') === FAR) e.removeAttribute('hidden'); };
   const drawAll = () => { for (const e of [...far]) draw(e); };
@@ -235,6 +242,7 @@ const CHANGES = {
       () => 'isLoadingAnchor)return!0;if(performance.now()<(__s._dxJump||0)||__s.scrollHeight-__s.clientHeight-__s.scrollTop>80)return!1;const __open=dxOpenQuestions(' + list + ',' + rows[0][1] + ',' + holder[2] + '.current),__to=dxKeepNewest(' + list + ',' + rows[0][1] + ',__s,' + holder[2] + '.current,!!(__s.closest("[data-slot-id]")||{})._dxOff,__open);if(!__to)return!0;const __ahead=dxCoreAhead();if(__ahead===null)return!1;const __f=');
     out = swap(out, '.id)return;const __c="v1."', '.id)return!0;const __c="v1."', 'the first message kept');
     out = swap(out, 'JSON.stringify({created_at:__f.created_at,', 'JSON.stringify({created_at:__f.created_at+__ahead,', 'the time of the first message kept');   // what is shown already is left out of the older page
+    out = swap(out, 'const __c="v1."', '__s._dxHold?.disconnect();const __c="v1."', 'the end of a kept place');   // it would scroll by what the cut takes away
     out = swap(out, '__l.length>=__at?__l.slice(-__to):__l', '(__i=>__i>0?[...__l.slice(0,__i).filter(__m=>__open.has(__m.id)),...__l.slice(__i)]:__l)(__l.findIndex(__m=>__m.id===__f.id))', 'the cut itself');   // where the next older page ends, also when more has come meanwhile
     // a message higher than the 80 px is still being scrolled to when it has just been drawn: asked again until the chat is at its end
     out = once(out, /(oldestCursor:__c,hasMoreBefore:!0\}\)\))\},\[/, 'the end of the cut', (all, head) => head + ';return!0};if(!__cut())__n=setInterval(()=>{__cut()&&clearInterval(__n)},250);return()=>clearInterval(__n)},[');

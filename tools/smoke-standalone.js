@@ -30,7 +30,8 @@ const PORT = 9555;
 const guard = require('./protocol-handler').createGuard();
 // The one-click setup scans and imports this made-up home folder, never the real one (AIONDX_SETUP_TEST_HOME, patch 0009).
 const SETUP_HOME = path.join(os.tmpdir(), 'aiondx-smoke-home');
-const NODE_EXE = path.join(STAGE, 'resources', 'bundled-aioncore', 'win32-x64', 'managed-resources', 'node', 'node-v24.11.0-win-x64', 'node.exe');
+const NODE_VER = /^\$NODE_VER = '([\d.]+)'/m.exec(fs.readFileSync(path.join(__dirname, 'build-release.ps1'), 'utf8'))[1];
+const NODE_EXE = path.join(STAGE, 'resources', 'bundled-aioncore', 'win32-x64', 'managed-resources', 'node', 'node-v' + NODE_VER + '-win-x64', 'node.exe');
 const WANT_AGY = process.argv.includes('--agy');
 const results = [];
 const check = (name, ok, detail) => { results.push({ name, ok: !!ok, detail: detail === undefined ? '' : String(detail).slice(0, 300) }); };
@@ -140,7 +141,7 @@ async function target() {
     JSON.stringify(imp) + ' md=' + md.length + ' claude=' + claudeMd.length);
   // Node.js for a PC without it: the bundled copy runs.
   const nodeV = fs.existsSync(NODE_EXE) ? spawnSync(NODE_EXE, ['--version'], { encoding: 'utf8', windowsHide: true, timeout: 20000 }).stdout.trim() : '(missing)';
-  check('the bundled Node.js is there and runs', nodeV === 'v24.11.0', nodeV);
+  check('the bundled Node.js is there and runs', nodeV === 'v' + NODE_VER, nodeV);
   // Claude Code's plugins through the main process (/plugin): a read-only list, when this PC has claude.
   const plug = await js(`window.aiondxPlugins ? window.aiondxPlugins.run(['list', '--json']).then(r => ({ ok: r.ok, error: r.error || null,
     json: (() => { try { return Array.isArray(JSON.parse(r.out)); } catch (e) { return false; } })(), err: String(r.err || '').slice(0, 200) })) : { ok: false, error: 'no window.aiondxPlugins' }`);

@@ -4,6 +4,7 @@
  *   node patches\0002-claude-model-currency\test-refresh-launcher.js
  */
 'use strict';
+require('../../tools/test-user.js');   // a made-up user: nothing real is found
 const fs = require('fs');
 const os = require('os');
 const path = require('path');

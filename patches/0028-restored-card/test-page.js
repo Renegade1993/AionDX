@@ -12,7 +12,7 @@ const path = require('node:path');
 const http = require('node:http');
 const { createHash } = require('node:crypto');
 const { spawn } = require('node:child_process');
-const { patchCard, patchStyle, patchClock, patchChannels, about } = require('./apply.js');
+const { patchCard, patchStyle, patchClock, patchChannels, patchChat, about } = require('./apply.js');
 const { patchSocket, patchLanes } = require('../0027-live-connection/apply.js');   // applied before this one, to the same file
 const { patchAssets } = require('../0027-fast-streams/apply.js');   // and this one before both
 
@@ -82,6 +82,7 @@ const OPTIONS = [['allow', 'Allow', 'allow_once'], ['allow_always', 'Always allo
 (async () => {
   const sockets = new Set();
   let waiting = [], answered = [], channel = false, refuse = false;
+  let helpers = [];   // the assistants, as they are set today
   const conversation = { id: 'c1', name: 'Test chat', type: 'acp', created_at: Date.now() - 9e6, updated_at: Date.now() - 9e6, status: 'finished', source: 'aionui',
     extra: { backend: 'claude', workspace: 'C:/work', agent_name: 'Claude' }, model: null, runtime: IDLE };
   const answer = (route) => {
@@ -94,7 +95,8 @@ const OPTIONS = [['allow', 'Allow', 'allow_once'], ['allow_always', 'Always allo
     if (channel && route === '/api/channel/pairings') return { success: true, data: [{ code: '123456', platform_user_id: 'u9', platform_type: 'telegram', display_name: 'Somebody', requested_at: Date.now(), expires_at: Date.now() + 6e5 }] };
     if (channel && /^\/api\/channel\/(users|sessions)$/.test(route)) return { success: true, data: [] };
     if (/^\/api\/settings|\/(ensure|active-lease)$/.test(route)) return { success: true, data: {} };
-    if (/\/(jobs|assistants|teams|management|artifacts)$/.test(route)) return { success: true, data: [] };
+    if (route === '/api/assistants') return { success: true, data: helpers };
+    if (/\/(jobs|teams|management|artifacts)$/.test(route)) return { success: true, data: [] };
     return null;
   };
   const server = http.createServer((req, res) => {
@@ -114,7 +116,7 @@ const OPTIONS = [['allow', 'Allow', 'allow_once'], ['allow_always', 'Always allo
     let data = batched[path.basename(file)] !== undefined && path.basename(path.dirname(file)) === 'assets' ? Buffer.from(batched[path.basename(file)]) : fs.readFileSync(file);
     if (!asIs && /MessageList-[^/\\]+\.js$/.test(file)) data = patchCard(patchLanes(data.toString('utf8')));
     if (!asIs && /ChannelModalContent-[^/\\]+\.js$/.test(file)) data = patchChannels(data.toString('utf8'));
-    if (!asIs && file.endsWith('index-S6lvnzMQ.js')) data = patchSocket(data.toString('utf8'));
+    if (!asIs && file.endsWith('index-S6lvnzMQ.js')) data = patchChat(patchSocket(data.toString('utf8')));
     if (!asIs && /conversationTurnClock-[^/\\]+\.js$/.test(file)) data = patchClock(data.toString('utf8'));
     if (!stockStyle && !patched && /MessageList-[^/\\]+\.css$/.test(file)) data = patchStyle(data.toString('utf8'));
     if (file.endsWith('index.html')) data = data.toString('utf8').replace('<head>', '<head><script>try{localStorage.setItem("onboarding.openingGuideSeen_v1","true");' + seenBefore() + '}catch(e){}</script>').replace('</head>', own && !built ? '<script src="./aiondx-ui.js" defer></script></head>' : '</head>');
@@ -247,6 +249,47 @@ const OPTIONS = [['allow', 'Allow', 'allow_once'], ['allow_always', 'Always allo
       if (/^hostile/.test(name)) check(name + ': all of it is text, and what turns text around is marked', () => { assert.equal(back.tags, 0); assert.equal(back.ran, 0); assert.ok(back.text.includes('<b>bold</b>')); assert.ok(back.text.includes('[U+202E]') && back.text.includes('[U+2028]next[U+2029]line') && !/[\u202E\u2028\u2029]/.test(back.text)); });
     }
     if (!part || part === 3) {
+    const none = path.join(__dirname, 'no-such-folder'), tried = require('child_process').spawnSync(process.execPath, [path.join(__dirname, 'apply.js'), none, '--check'], { encoding: 'utf8' });
+    check('apply.js stops at an option it doesn\'t know, before it looks at the folder', () => assert.ok(tried.status === 2 && /nothing was changed, this is unknown: --check/.test(tried.stderr), tried.status + ' ' + tried.stderr));
+    check('a window that has an older version of this patch is turned down, not half changed', () => assert.throws(() => patchCard('window.__aionDxAbout=1;'), /older version of this patch/));
+    // "Allow Always" covers one call with Claude: its button says so, on both cards; with other agents, and beside other names, nothing changes
+    const labels = async (which) => { await drawn(which); return js(`[...document.querySelectorAll('[data-testid^="${PREFIX[which]}-option-"]')].map((b) => b.innerText.trim())`); };
+    const AGAIN = 'Allow (this agent will ask again)', named = (name) => [['allow', 'Allow', 'allow_once'], ['allow_always', name, 'allow_always'], ['reject', 'Reject', 'reject_once']];
+    for (const [backend, name, says] of [['claude', 'Allow Always', AGAIN], ['claude', 'Always allow', AGAIN], ['claude', 'Always allow edits in this folder', 'Always allow edits in this folder'], ['codex', 'Allow Always', 'Allow Always'], ['opencode', 'Allow Always', 'Allow Always']]) {
+      conversation.extra.backend = backend; waiting = []; answered = [];
+      await load(); for (let i = 0; i < 100 && !sockets.size; i++) await sleep(50); await sleep(400);
+      push('message.stream', { conversation_id: 'c1', msg_id: 'm-again', turn_id: 't1', type: 'acp_permission', hidden: false, data: { session_id: 's1', tool_call: { tool_call_id: 'r-again', title: 'Bash', raw_input: { command: 'ls' } }, options: named(name).map(([option_id, label, kind]) => ({ option_id, name: label, kind })) } });
+      const first = await labels('first');
+      waiting = [restored('again', { title: 'Bash', input: { command: 'ls' } }, { options: named(name).map(([value, label]) => ({ value, label })) })];
+      await load();
+      const back = await labels('back');
+      check(backend + ', "' + name + '": the button says ' + says, () => assert.deepEqual([first, back], [['Allow', says, 'Reject'], ['Allow', says, 'Reject']]));
+      if (says === AGAIN && name === 'Allow Always') {
+        await sleep(700); await js(`(() => { document.querySelector('[data-testid="message-permission-option-allow_always"]').click(); return 0; })()`); await sleep(400);
+        check('and it answers what it answered before', () => { assert.equal(answered.length, 1); assert.equal(answered[0][1].data.value, 'allow_always'); });
+      }
+    }
+    // leaving plan mode: Claude picks the mode that follows, which may not ask, so nothing is promised there
+    conversation.extra.backend = 'claude'; waiting = []; answered = [];
+    await load(); for (let i = 0; i < 100 && !sockets.size; i++) await sleep(50); await sleep(400);
+    push('message.stream', { conversation_id: 'c1', msg_id: 'm-plan', turn_id: 't1', type: 'acp_permission', hidden: false, data: { session_id: 's1', tool_call: { tool_call_id: 'r-plan', title: 'ExitPlanMode', raw_input: { plan: '1. one' } }, options: named('Allow Always').map(([option_id, label, kind]) => ({ option_id, name: label, kind })) } });
+    const planFirst = await labels('first');
+    waiting = [restored('plan', QUESTIONS.plan, { options: named('Allow Always').map(([value, label]) => ({ value, label })) })];
+    await load();
+    const planBack = await labels('back');
+    check('claude, leaving plan mode: the button keeps its name, on both cards', () => assert.deepEqual([planFirst, planBack], [['Allow', 'Allow Always', 'Reject'], ['Allow', 'Allow Always', 'Reject']]));
+    // the chat stays with the agent it was started with, whatever its assistant is set to today (AionUi looks that up when the assistant has a picture of its own)
+    for (const [started, today, says] of [['codex', 'claude', 'Allow Always'], ['claude', 'codex', AGAIN], ['', 'claude', 'Allow Always']]) {
+      const helper = { id: 'a1', name: 'Helper', avatar: 'C:/pictures/helper.png', source: 'user', enabled: true };
+      helpers = [{ ...helper, agent: { type: 'acp', acp_backend: today } }];
+      conversation.assistant = { ...helper, backend: started }; if (started) conversation.extra.backend = started; else delete conversation.extra.backend;
+      waiting = [restored('again', { title: 'Bash', input: { command: 'ls' } }, { options: named('Allow Always').map(([value, label]) => ({ value, label })) })];
+      await load();
+      const back = await labels('back');
+      check('started with ' + (started || 'an agent the chat doesn\'t name') + ', its assistant set to ' + today + ' today: the button says ' + says, () => assert.deepEqual(back, ['Allow', says, 'Reject']));
+    }
+    helpers = []; delete conversation.assistant;
+    conversation.extra.backend = 'claude'; waiting = []; answered = [];
     // an older core, and an agent that has no input to show
     waiting = [restored('old', QUESTIONS.command, { raw_input: undefined, action: 'exec', command_type: 'mv a b' })];
     await load(); await drawn('back');
@@ -266,21 +309,23 @@ const OPTIONS = [['allow', 'Allow', 'allow_once'], ['allow_always', 'Always allo
     const ask = (id, command, msg) => stream('acp_permission', { session_id: 's1', tool_call: { tool_call_id: id, title: 'Bash', kind: 'execute', raw_input: { command } }, options: OPTIONS.map(([option_id, label, kind]) => ({ option_id, name: label, kind })) }, msg);
     const rows = () => js(`(() => { const t = document.querySelector('[data-testid=message-list-scroller]').innerText, at = (x) => t.split(x).length - 1; return { tool: at('Tool row one'), a: at('question-a'), b: at('question-b'), own: at('Which way?'), after: at('Text after it'), cards: document.querySelectorAll('[data-testid="message-acp-permission-card"]').length, order: [...document.querySelectorAll('[data-testid="message-acp-permission-card"] code')].map((e) => e.innerText) }; })()`);
     const fresh = async () => { waiting = []; await load(); await until('the chat', `!!document.querySelector('[data-testid=message-list-scroller]')`); for (let i = 0; i < 100 && !sockets.size; i++) await sleep(50); await sleep(400); };
+    // the rows once they are as awaited, 15 seconds at most, and a moment later: something doubled or lost would show by then
+    const rowsWhen = async (there) => { for (const end = Date.now() + 15000; Date.now() < end && !there(await rows()); ) await sleep(50); await sleep(300); return rows(); };
     await fresh();
-    tool('t-1', 'in_progress', 'Tool row one'); await sleep(300);
-    const alone = await rows();
-    ask('t-1', 'question-a'); await drawn('first'); ask('t-2', 'question-b'); await sleep(300);
-    stream('ask', { session_id: 's1', request_id: 'q-1', questions: [{ question: 'Which way?', options: [{ label: 'Left' }, { label: 'Right' }] }] }); await sleep(300);
-    const all4 = await rows();
+    tool('t-1', 'in_progress', 'Tool row one');
+    const alone = await rowsWhen((r) => r.tool > 0);
+    ask('t-1', 'question-a'); await drawn('first'); ask('t-2', 'question-b'); await rowsWhen((r) => r.b === 1);
+    stream('ask', { session_id: 's1', request_id: 'q-1', questions: [{ question: 'Which way?', options: [{ label: 'Left' }, { label: 'Right' }] }] });
+    const all4 = await rowsWhen((r) => r.own === 1);
     check('the tool row, two cards and a question of one turn all stay', () => assert.deepEqual([alone.tool > 0, all4.tool, all4.a, all4.b, all4.own, all4.order], [true, alone.tool, 1, 1, 1, ['question-a', 'question-b']]));
-    tool('t-1', 'completed', 'Tool row one'); stream('content', { content: 'Text after it' }); ask('t-2', 'question-b'); await sleep(400);
-    const later = await rows();
+    tool('t-1', 'completed', 'Tool row one'); stream('content', { content: 'Text after it' }); ask('t-2', 'question-b');
+    const later = await rowsWhen((r) => r.after === 1);
     check('later frames of that turn overwrite none of them, and one sent again isn\'t doubled', () => assert.deepEqual([later.tool > 0, later.a, later.b, later.own, later.cards], [true, 1, 1, 1, 2]));
-    push('confirmation.remove', { conversation_id: 'c1', id: 't-1' }); await sleep(400);
-    const left = await rows();
+    push('confirmation.remove', { conversation_id: 'c1', id: 't-1' });
+    const left = await rowsWhen((r) => r.a === 0);
     check('a question answered elsewhere goes away, and only that one', () => assert.deepEqual([left.a, left.b, left.own], [0, 1, 1]));
-    ask('t-2', 'question-a', 'm-next'); await sleep(400);
-    const again = await rows();
+    ask('t-2', 'question-a', 'm-next');
+    const again = await rowsWhen((r) => r.order.join() === 'question-a');
     check('the same id in another turn is a new card, and the old one goes', () => assert.deepEqual([again.order], [['question-a']]));
     // an option is called what the agent likes; what it does is told where the name says something else, and a long one ends
     await fresh();
@@ -322,6 +367,7 @@ const OPTIONS = [['allow', 'Allow', 'allow_once'], ['allow_always', 'Always allo
     await click(at2); await until('the refusal', `!!document.querySelector('[data-testid="message-acp-permission-error"]')`);
     const kept = await js(`(() => { const b = document.querySelector('${V2}'); return !!b && !b.disabled && !b.closest('fieldset').disabled; })()`);
     const at3 = await js(`(() => { const r = document.querySelector('${V2}').getBoundingClientRect(); return [r.left + r.width / 2, r.top + r.height / 2]; })()`);   // the line about the refusal can move it
+    await js('new Promise((r) => setTimeout(() => r(0), 250))');   // the line moved the button, and the page marks that up to 100 ms later: only then can it be waited for
     await until('it to wake', `!document.querySelector('[data-aiondx-soon]')`);
     refuse = false; await click(at3); for (let i = 0; i < 60 && answered.length < 2; i++) await sleep(50);
     check('an answer the core refuses leaves the card open, and the choice goes out as it came', () => assert.deepEqual([kept, answered.map((a) => a[1].data)], [true, ['allow@2', 'allow@2']]));
@@ -399,7 +445,7 @@ const OPTIONS = [['allow', 'Allow', 'allow_once'], ['allow_always', 'Always allo
     if (process.argv.includes('--shots')) fs.writeFileSync(path.join(process.argv[process.argv.indexOf('--shots') + 1], 'channel.png'), Buffer.from((await cmd('Page.captureScreenshot', {})).data, 'base64'));
     }
     await cmd('Emulation.clearDeviceMetricsOverride');
-    if (!part || part === 4) {
+    if (!part || part === 4 || part === 6) {
     // what the card shows before anybody scrolls: `sees` are the texts of which every line stands in its box, above the note, and on the page
     const seen = (which, texts, nth = 0) => js(`(async () => { await new Promise((r) => setTimeout(r, 400)); const card = document.querySelectorAll('[data-testid="${PREFIX[which]}-card"]')[${nth}], codes = [...card.querySelectorAll('code')];
       const strip = (e) => (e.hasAttribute('data-aiondx-more') ? parseFloat(getComputedStyle(e, '::after').height) + parseFloat(getComputedStyle(e, '::after').paddingTop) : 0), lists = document.querySelector('[data-testid=message-list-scroller]').getBoundingClientRect();
@@ -415,8 +461,8 @@ const OPTIONS = [['allow', 'Allow', 'allow_once'], ['allow_always', 'Always allo
       const rows = Math.round(all.getBoundingClientRect().height / line), buttons = [...card.querySelectorAll('[data-testid^="${PREFIX[which]}-option-"]')];
       const press = []; for (const b of buttons) { b.scrollIntoView({ block: 'center' }); await new Promise((r) => setTimeout(r, 30)); const r = b.getBoundingClientRect(); press.push(r.top >= lists.top - 1 && r.bottom <= lists.bottom + 1 && b.contains(document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2))); }
       return { arrive, sees, note: e.getAttribute('data-aiondx-more') ?? '', rows, text: (e.clientHeight - strip(e)) / line, card: card.offsetHeight, list: lists.height, press: press.length === 3 && press.every(Boolean), wide: document.documentElement.scrollWidth <= innerWidth }; })()`);
-    const put = (id, q) => push('message.stream', { conversation_id: 'c1', msg_id: 'm-' + id, turn_id: 't1', type: 'acp_permission', hidden: false, data: { session_id: 's1',
-      tool_call: { tool_call_id: id, title: q.title, kind: q.kind, raw_input: q.input, content: q.content, locations: q.locations }, options: OPTIONS.map(([option_id, label, kind]) => ({ option_id, name: label, kind })) } });
+    const put = (id, q, answers = OPTIONS) => push('message.stream', { conversation_id: 'c1', msg_id: 'm-' + id, turn_id: 't1', type: 'acp_permission', hidden: false, data: { session_id: 's1',
+      tool_call: { tool_call_id: id, title: q.title, kind: q.kind, raw_input: q.input, content: q.content, locations: q.locations }, options: answers.map(([option_id, label, kind]) => ({ option_id, name: label, kind })) } });
     const fresh = async () => { waiting = []; await load(); await until('the chat', `!!document.querySelector('[data-testid=message-list-scroller]')`); for (let i = 0; i < 100 && !sockets.size; i++) await sleep(50); await sleep(400); };
     const picture = async (name) => { if (process.argv.includes('--shots')) fs.writeFileSync(path.join(process.argv[process.argv.indexOf('--shots') + 1], name + '.png'), Buffer.from((await cmd('Page.captureScreenshot', {})).data, 'base64')); };
     const EDIT = { title: 'Edit', kind: 'edit', input: { file_path: 'C:/work/a.ts', old_string: 'const a = 1;', new_string: 'const a = 2;' } }, PARTS = ['C:/work/a.ts', '"old_string": "const a = 1;"', '"new_string": "const a = 2;"'];
@@ -445,6 +491,48 @@ const OPTIONS = [['allow', 'Allow', 'allow_once'], ['allow_always', 'Always allo
       if (a.told) assert.ok(a.toldSeen, JSON.stringify(a));
       if (a.least + 48 <= a.list) assert.ok(whole, 'there is room for all of it ' + JSON.stringify(a));
     });
+    if (!part || part === 6) {
+    // in a low chat the answers stand side by side, when all of them fit into one row uncut
+    const chatOf = (high, wide) => js(`(() => { let s = document.getElementById('chatOf'); if (!s) { s = document.head.appendChild(document.createElement('style')); s.id = 'chatOf'; } s.textContent = '[data-testid=message-list-scroller]{${high ? 'max-height:' + high + 'px!important;' : ''}${wide ? 'max-width:' + wide + 'px!important;' : ''}}'; return 0; })()`);
+    const answers = (which) => js(`(async () => { await new Promise((r) => setTimeout(r, 500)); const all = [...document.querySelectorAll('[data-testid^="${PREFIX[which]}-option-"]')], g = all[0].parentElement, line = (l) => { const r = document.createRange(); r.selectNodeContents(l); return new Set([...r.getClientRects()].map((x) => Math.round(x.top))).size; };
+      let turns = 0; const o = new MutationObserver((l) => { turns += l.length; }); o.observe(g, { attributes: true }); await new Promise((r) => setTimeout(r, 700)); document.body.appendChild(document.createElement('i')).remove(); await new Promise((r) => setTimeout(r, 300)); o.disconnect();
+      const at = all.map((b) => b.getBoundingClientRect()), labels = all.map((b) => b.lastElementChild), card = g.closest('[class*="_card_"]').getBoundingClientRect(), list = document.querySelector('[data-testid=message-list-scroller]').getBoundingClientRect();
+      return { row: new Set(at.map((r) => Math.round(r.top))).size === 1, names: labels.map((l) => l.textContent), order: at.every((r, i) => !i || r.left >= at[i - 1].right - 1 || r.top >= at[i - 1].bottom - 1), lines: labels.map(line),
+        whole: labels.every((l) => l.scrollWidth <= l.clientWidth && l.scrollHeight <= l.clientHeight + 1) && at.every((r) => r.left >= card.left - 1 && r.right <= card.right + 1), press: all.every((b, i) => { const r = at[i]; return r.top >= list.top - 1 && r.bottom <= list.bottom + 1 && b.contains(document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2)); }), turns, group: g.offsetHeight, wide: g.clientWidth, list: Math.round(list.height) }; })()`);
+    const CLAUDE = [['allow', 'Allow', 'allow_once'], ['allow_always', 'Always Allow', 'allow_always'], ['reject', 'Reject', 'reject_once']], [CMD] = SEE['a command'];
+    const good = (v) => { assert.ok(v.order && v.whole && v.press, JSON.stringify(v)); assert.equal(v.turns, 0, 'it goes to and fro ' + JSON.stringify(v)); };
+    await cmd('Emulation.setDeviceMetricsOverride', { width: 800, height: 600, deviceScaleFactor: 1, mobile: false });
+    for (const which of ['first', 'back']) {
+      await fresh(); if (which === 'back') { waiting = [restored('see', CMD)]; await load(); }
+      await chatOf(230); if (which === 'first') put('see', CMD, CLAUDE);
+      await drawn(which); const v = await answers(which); console.log('      (' + which + ': ' + JSON.stringify(v) + ')');
+      await picture('row-low-' + which);
+      check('answers, a low chat, ' + which + ': they stand side by side, in their order, whole and on one line', () => { good(v); assert.ok(v.row, JSON.stringify(v)); assert.deepEqual(v.lines, [1, 1, 1]); });
+      await chatOf(0); await js(`document.querySelector('[data-testid=message-list-scroller]').scrollTop = 1e6`);
+      await cmd('Emulation.setDeviceMetricsOverride', { width: 1200, height: 900, deviceScaleFactor: 1, mobile: false });
+      const w = await answers(which); check('answers, the window made high again, ' + which + ': they stand one below the other', () => { good(w); assert.ok(!w.row, JSON.stringify(w)); });
+      await cmd('Emulation.setDeviceMetricsOverride', { width: 800, height: 600, deviceScaleFactor: 1, mobile: false });
+    }
+    // the row becomes a stack under a pointer that rests on "Reject": "Allow" keeps its corner and grows to where the pointer is
+    const mouse = (type, x, y) => cmd('Input.dispatchMouseEvent', { type, x, y, ...(type === 'mouseMoved' ? {} : { button: 'left', clickCount: 1 }) }), high = (height) => cmd('Emulation.setDeviceMetricsOverride', { width: 800, height, deviceScaleFactor: 1, mobile: false });
+    for (const which of ['first', 'back']) for (const wait of [60, 250]) {
+      await chatOf(0); await high(600); await fresh(); if (which === 'back') { waiting = [restored('see', CMD, { options: CLAUDE.map(([value, label]) => ({ value, label })) })]; await load(); } else put('see', CMD, CLAUDE);
+      answered = []; await drawn(which); await sleep(900);
+      const at = () => js(`(() => { const all = [...document.querySelectorAll('[data-testid^="${PREFIX[which]}-option-"]')], r = all.at(-1).getBoundingClientRect(); return { row: all[0].parentElement.hasAttribute('data-aiondx-row'), x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) }; })()`);
+      const a = await at(); await mouse('mouseMoved', a.x - 5, a.y); await mouse('mouseMoved', a.x, a.y); await sleep(200);
+      await high(700); await sleep(wait); const b = await at(), under = await js(`(document.elementFromPoint(${a.x}, ${a.y})?.closest('button')?.innerText || '').trim()`);
+      await mouse('mousePressed', a.x, a.y); await mouse('mouseReleased', a.x, a.y); await sleep(300); const early = answered.length;
+      check('answers, ' + which + ', a row becomes a stack under the pointer: a click ' + wait + ' ms later sends nothing', () => { assert.ok(a.row && !b.row && under === 'Allow', JSON.stringify([a, b, under])); assert.equal(early, 0, JSON.stringify(answered)); });
+      if (wait === 60) { await sleep(700); await mouse('mouseMoved', a.x + 4, a.y); await sleep(100); await mouse('mousePressed', a.x + 4, a.y); await mouse('mouseReleased', a.x + 4, a.y); await sleep(300); check('answers, ' + which + ': once it stands still, a click is sent', () => assert.equal(answered.length, 1, JSON.stringify(answered))); }
+    }
+    await fresh(); await chatOf(230, 300); put('see', CMD, CLAUDE); await drawn('first'); { const v = await answers('first'); await picture('row-narrow');
+      check('answers, a low and narrow chat: they stay one below the other', () => { good(v); assert.ok(!v.row, JSON.stringify(v)); }); }
+    await fresh(); await chatOf(230); put('see', CMD, [CLAUDE[0], ['allow_always', 'Always allow this command and everything that begins with the same words in this folder', 'allow_always'], CLAUDE[2]]); await drawn('first'); { const v = await answers('first'); await picture('row-long');
+      check('answers, a low chat and a long answer: they stay one below the other', () => { good(v); assert.ok(!v.row, JSON.stringify(v)); }); }
+    await fresh(); put('see', EDIT, CLAUDE); await cmd('Emulation.setDeviceMetricsOverride', { width: 1200, height: 800, deviceScaleFactor: 1, mobile: false }); await drawn('first'); { const v = await answers('first');
+      check('answers, a chat with room: they stay one below the other', () => { good(v); assert.ok(!v.row, JSON.stringify(v)); }); }
+    }
+    if (part !== 6) {
     // the app's window as it opens, a small one, and a column of a team
     for (const [size, width, height, column] of [['1200 x 800', 1200, 800], ['800 x 600', 800, 600], ['a team\'s column', 1200, 800, 380]]) {
       await cmd('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: false });
@@ -514,6 +602,7 @@ const OPTIONS = [['allow', 'Allow', 'allow_once'], ['allow_always', 'Always allo
     check('and that text did come in while they were watched', () => { assert.ok(streaming.under[1] > streaming.under[0] + 50, JSON.stringify(streaming)); });
     for (const height of [760, 700, 640, 600]) { await cmd('Emulation.setDeviceMetricsOverride', { width: 1200, height, deviceScaleFactor: 1, mobile: false }); await sleep(60); rests('in a window made ' + height + ' high', await still()); }
     await cmd('Emulation.clearDeviceMetricsOverride');
+    }
     }
     if (!putAway && (!part || part === 5)) {
     // with AionDX's own page script, in a small window: What's new opens at the bottom right, and the tips point at the message box

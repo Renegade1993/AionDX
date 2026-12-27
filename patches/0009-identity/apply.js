@@ -85,7 +85,7 @@ function __aiondxIconFile(name) {
   // when no node.exe is on PATH, that folder goes on the end of it, so npx-based MCP servers and the Claude launcher
   // work. A PC with its own Node keeps using it.
   try {
-    const dirs = String(process.env.PATH || "").split(";").filter(Boolean);
+    const dirs = String(process.env.PATH || "").split(";").map((d) => d.trim().replace(/^"|"$/g, "")).filter((d) => path__namespace.parse(d).root.length > 2);
     const hasNode = dirs.some((d) => { try { return fs__namespace.existsSync(path__namespace.join(d, "node.exe")); } catch { return false; } });
     const base = process.resourcesPath ? path__namespace.join(process.resourcesPath, "bundled-aioncore", "win32-x64", "managed-resources", "node") : "";
     if (!hasNode && base && fs__namespace.existsSync(base)) {
@@ -168,6 +168,12 @@ const aiondxWindowGuard = (function __aiondxWindowGuard() {
     const ownPage = require("node:url").pathToFileURL(path__namespace.join(__dirname, "..", "renderer", "index.html")).href;
     return require(path__namespace.join(__dirname, "..", "aiondx", "aiondx-window-guard.js")).install(require$$0$2, ownPage);
   } catch (e) { console.error("[AionDX] the window guard could not start", e); return null; }
+})();
+/** The system's file dialogs open where the last one was used: aiondx-dialogs.js (patches/0009-identity). */
+(function __aiondxDialogs() {
+  try {
+    require(path__namespace.join(__dirname, "..", "aiondx", "aiondx-dialogs.js")).install(require$$0$2);
+  } catch (e) { console.error("[AionDX] file dialogs won't remember their folder", e); }
 })();
 /** Claude Docs inside AionDX (R-110): a Claude Doc link opens in a pane beside the chat, with its own remembered claude.ai sign-in.
  *  The work is aiondx-docs.js (patches/0009-identity); the renderer draws the pane's frame and asks through the preload's aiondxDocs. */
@@ -297,7 +303,7 @@ const aiondxWindowGuard = (function __aiondxWindowGuard() {
     const OUT_MAX = 64 * 1024 * 1024;
     const FLAGS = { "--json": 0, "--available": 0, "--scope": 1, "--config": 1, "--accept-command": 1, "--keep-data": 0, "--all": 0 };
     const findClaude = () => {
-      const dirs = String(process.env.PATH || process.env.Path || "").split(path__namespace.delimiter).filter(Boolean);
+      const dirs = String(process.env.PATH || process.env.Path || "").split(path__namespace.delimiter).map((d) => d.trim().replace(/^"|"$/g, "")).filter((d) => path__namespace.parse(d).root.length > 2);
       for (const name of ["claude.exe", "claude.cmd"]) {
         for (const d of dirs) {
           const f = path__namespace.join(d.replace(/^"|"$/g, ""), name);
@@ -388,7 +394,7 @@ const aiondxWindowGuard = (function __aiondxWindowGuard() {
       } catch { resolve(""); }
     });
     const findClaude = () => {
-      const dirs = String(process.env.PATH || process.env.Path || "").split(path__namespace.delimiter).filter(Boolean);
+      const dirs = String(process.env.PATH || process.env.Path || "").split(path__namespace.delimiter).map((d) => d.trim().replace(/^"|"$/g, "")).filter((d) => path__namespace.parse(d).root.length > 2);
       for (const d of dirs) {
         const f = path__namespace.join(d.replace(/^"|"$/g, ""), "claude.exe");
         try { if (fs__namespace.statSync(f).isFile()) return f; } catch {}
@@ -1108,6 +1114,8 @@ fs.copyFileSync(path.join(__dirname, 'aiondx-menu.js'), path.join(ext, 'out', 'a
 notes.push('out/aiondx/aiondx-menu.js');
 fs.copyFileSync(path.join(__dirname, 'aiondx-window-guard.js'), path.join(ext, 'out', 'aiondx', 'aiondx-window-guard.js'));
 notes.push('out/aiondx/aiondx-window-guard.js');
+fs.copyFileSync(path.join(__dirname, 'aiondx-dialogs.js'), path.join(ext, 'out', 'aiondx', 'aiondx-dialogs.js'));
+notes.push('out/aiondx/aiondx-dialogs.js');
 fs.copyFileSync(path.join(__dirname, 'aiondx-outside-net.js'), path.join(ext, 'out', 'aiondx', 'aiondx-outside-net.js'));
 notes.push('out/aiondx/aiondx-outside-net.js');
 fs.copyFileSync(path.join(__dirname, 'aiondx-docs.js'), path.join(ext, 'out', 'aiondx', 'aiondx-docs.js'));

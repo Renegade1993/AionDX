@@ -1,0 +1,89 @@
+diff --git a/crates/aionui-runtime/src/npm_start.rs b/crates/aionui-runtime/src/npm_start.rs
+index 1497b3033b3fd802bf7e59be6311ffa49458cdac..b9436701c35ec08a0c4491534c5bf562401440a9 100644
+--- a/crates/aionui-runtime/src/npm_start.rs
++++ b/crates/aionui-runtime/src/npm_start.rs
+@@ -23,6 +23,9 @@ use crate::spawn::{Builder, kill_process_tree};
+ const INSTALL_TIMEOUT: Duration = Duration::from_secs(300);
+ /// How much of npm's own words goes into an error.
+ const INSTALL_ERROR_CHARS: usize = 600;
++/// What npm does beside installing, and whose answers nobody sees here: it sends the list of packages to ask for known security holes, and
++/// asks for a newer npm. Only for the core's own install: an agent that runs npm in a project gets npm as the user has set it up.
++const NOT_ASKED: [&str; 2] = ["npm_config_audit", "npm_config_update_notifier"];
+ 
+ #[derive(Debug, thiserror::Error)]
+ pub enum NpmStartError {
+@@ -246,6 +249,14 @@ async fn install_now(
+         .stdin(Stdio::null())
+         .stdout(Stdio::null())
+         .stderr(Stdio::piped());
++    // One the agent was given itself stays.
++    let own = |name: &str| runtime.env.iter().any(|(given, _)| given.eq_ignore_ascii_case(name));
++    npx.envs(
++        NOT_ASKED
++            .into_iter()
++            .filter(|name| !own(name))
++            .map(|name| (name, "false")),
++    );
+     let mut child = npx.spawn().map_err(|error| error.to_string())?;
+     let mut stderr = child.stderr.take();
+     let mut said = Vec::new();
+diff --git a/crates/aionui-runtime/src/npm_start_test.rs b/crates/aionui-runtime/src/npm_start_test.rs
+index cd1d0d5daddce9f629e6ba8c57ba080a6cfeafd1..cf674013ab0539ca71071fbd5b027b856ed4d167 100644
+--- a/crates/aionui-runtime/src/npm_start_test.rs
++++ b/crates/aionui-runtime/src/npm_start_test.rs
+@@ -462,6 +462,55 @@ fn the_proxy_variables_reach_the_install() {
+     assert!(matches!(started, Err(NpmStartError::Install { .. })));
+ }
+ 
++/// npm's extra questions are switched off for the core's own install, unless the agent has a value of its own, and never for the agent.
++#[cfg(windows)]
++#[tokio::test]
++async fn an_install_asks_nothing_beside_the_package_and_the_agent_keeps_its_npm() {
++    let root = tempfile::tempdir().unwrap();
++    let mut runtime = runtime(root.path());
++    let (script, seen) = (root.path().join("npx.cmd"), root.path().join("seen"));
++    write(&script, &format!("@set > \"{}\"\r\n", seen.display()));
++    runtime.npx_path = script;
++    let args = words(&["-y", "one@1.0.0"]);
++    let settings = async |runtime: &ResolvedNodeRuntime| {
++        let started = npx_start(runtime, &args).await;
++        assert!(matches!(started, Err(NpmStartError::Install { .. })));
++        let seen = std::fs::read_to_string(&seen).unwrap();
++        NOT_ASKED.map(|name| {
++            let line = seen
++                .lines()
++                .find_map(|line| line.split_once('=').filter(|(is, _)| is.eq_ignore_ascii_case(name)));
++            line.map(|(_, value)| value.trim_end().to_owned())
++        })
++    };
++    let off = || Some("false".to_owned());
++    assert_eq!(settings(&runtime).await, [off(), off()]);
++
++    let plain = runtime.env.clone();
++    runtime.env.push(("NPM_CONFIG_AUDIT".into(), "true".into()));
++    assert_eq!(
++        settings(&runtime).await,
++        [Some("true".to_owned()), off()],
++        "the agent's own value stays"
++    );
++
++    runtime.env = plain;
++    installed(
++        &root.path().join("cache"),
++        "one@1.0.0",
++        r#"{"version":"1.0.0","bin":"a.js"}"#,
++        "a.js",
++        "",
++    );
++    let (command, _) = npx_start(&runtime, &args).await.unwrap();
++    for (name, _) in &command.env {
++        assert!(
++            !NOT_ASKED.iter().any(|asked| name.eq_ignore_ascii_case(asked)),
++            "the agent got {name:?}"
++        );
++    }
++}
++
+ /// The lock is on a file, so another core that uses the same folder waits, too.
+ #[tokio::test]
+ async fn an_install_waits_for_another_cores() {

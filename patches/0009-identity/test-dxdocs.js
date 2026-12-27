@@ -1,4 +1,5 @@
 'use strict';
+require('../../tools/test-user.js');   // a made-up user: nothing real is found
 // test-dxdocs.js - the DX Docs engine (dxdocs.js) on a made-up folder: where a chat's docs live, a doc made as a skeleton of pending sections
 // and filled one by one, every update operation, all-or-nothing updates, history and restore, comments and replies, and the command line.
 //   node patches\0009-identity\test-dxdocs.js

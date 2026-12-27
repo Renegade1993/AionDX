@@ -1,4 +1,5 @@
 'use strict';
+require('../../tools/test-user.js');   // a made-up user: nothing real is found
 // test-claude-cmd.js - claude.cmd takes Node.js from the PATH only, never from the folder it is called in, and hands on everything as it did.
 // Made-up folders, a stand-in router and stand-ins for node and Claude; every variable the wrapper reads points there. Windows only.
 //   node patches\0002-claude-model-currency\test-claude-cmd.js [--cmd <another claude.cmd>]
@@ -104,6 +105,9 @@ const FALL = '-p process.execPath', fell = (r) => same(r.out, path.join(profile,
   t('a working folder with spaces, brackets, &, % and !', run(plain + ';' + SYS, 'a', { cwd: oddWork }), (r) => from(r, plain) && same(r.j.cwd, oddWork));
   const bare = dir('no router'); fs.copyFileSync(path.join(shim, 'claude.cmd'), path.join(bare, 'claude.cmd'));
   t('no launcher beside it: Claude itself', run(plain + ';' + SYS, FALL, { shim: bare }), fell);
+  const SWITCH = '-p "String(process.env.CLAUDE_CODE_DISABLE_ATTACHMENTS)"';
+  for (const k of ['AIONDX_CONVERSATION_ID', 'AIONUI_CONVERSATION_ID']) t(`Claude itself in a chat (${k}): no attachments, since its version isn't known here`, run(SYS, SWITCH, { env: { [k]: 'c1' } }), (r) => r.out === '1');
+  t('Claude itself outside a chat: as it is', run(SYS, SWITCH, { env: { AIONDX_CONVERSATION_ID: undefined, AIONUI_CONVERSATION_ID: undefined, CLAUDE_CODE_DISABLE_ATTACHMENTS: undefined } }), (r) => r.out === 'undefined');
   t('no Claude anywhere: it says so and ends with 1', run(SYS, FALL, { env: { USERPROFILE: root } }), (r) => r.code === 1 && /no Claude Code binary found/.test(r.err));
   for (const [name, ok, r] of await Promise.all(jobs)) check(name, ok, r);
 })().catch((e) => check('no exception', false, e.stack)).finally(() => {

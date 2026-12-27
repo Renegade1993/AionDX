@@ -1,4 +1,5 @@
 'use strict';
+require('../../tools/test-user.js');   // a made-up user: nothing real is found
 // test-dxdocs-md.js - DX Docs' Markdown renderer (dxdocs-md.js): each construct, escaping, unsafe links refused, pending sections.
 //   node patches\0009-identity\test-dxdocs-md.js
 const path = require('path');

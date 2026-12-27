@@ -70,6 +70,7 @@ const OUTBOX = [
 ];
 const HANDOFFS = [
   { handoffId: 'h1', direction: 'out', peer: { instanceId: 'inst-b', label: 'Bob desktop' }, title: 'Summarise the logs', state: 'offered', deadline: 1797990000000, createdAt: 1797900004000 },
+  { handoffId: 'h3', direction: 'out', peer: { instanceId: 'inst-b', label: 'Bob desktop' }, title: 'Tidy up', state: 'awaiting_approval', askFirstId: 'af2', deadline: 1797990000000, createdAt: 1797900005000 },
 ];
 
 function route(req, body) {
@@ -347,10 +348,12 @@ const sent = () => requests.filter((q) => q.method === 'POST' && q.url === '/api
     /^Handoff h2 offered to fed:p-bob\/inst-b\/service\/s-logs: offered\. Follow it with aiondx fed handoff status h2\.$/.test(r.out.trim()), JSON.stringify([r, requests.map((q) => q.body)]));
   fresh();
   r = await fed(['handoff', 'status']);
-  check('handoff status lists this chat\'s handoffs', r.code === 0 && requests[0].url === '/api/federation/v1/handoffs' && /^1 handoff:\n  h1  offered  direction=out  peer=Bob desktop  title=Summarise the logs/.test(r.out.trim()), r.out);
+  check('handoff status lists this chat\'s handoffs', r.code === 0 && requests[0].url === '/api/federation/v1/handoffs' && /^2 handoffs:\n  h1  offered  direction=out  peer=Bob desktop  title=Summarise the logs/.test(r.out.trim()), r.out);
   fresh();
   r = await fed(['handoff', 'status', 'h1']);
   check('handoff status ID asks for that one', r.code === 0 && requests[0].url === '/api/federation/v1/handoffs/h1' && /^1 handoff:\n  h1  offered/.test(r.out), JSON.stringify(r));
+  r = await fed(['handoff', 'status', 'h3']);
+  check('one that waits for the user says so, and names the card', r.code === 0 && /^1 handoff:\n  h3  awaiting_approval  askFirstId=af2  direction=out  peer=Bob desktop  title=Tidy up/.test(r.out), r.out);
   r = await fed(['handoff', 'only-a-service']);
   check('a handoff without a title exits 2', r.code === 2 && /Name the service and the title/.test(r.out), r.out);
 

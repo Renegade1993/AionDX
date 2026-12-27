@@ -26,6 +26,7 @@ function folders(name) {
     work: path.join(base, 'work'),
     logs: path.join(base, 'logs'),
     tokens: path.join(base, 'tokens'),
+    home: path.join(base, 'home'),
   };
 }
 
@@ -58,6 +59,13 @@ function fedDir(base) {
 /** In E2E mode the core keeps federation.log in that folder. */
 function fedLogFile(base) { const d = fedDir(base), f = d && path.join(d, 'federation.log'); return f && fs.existsSync(f) ? f : null; }
 
+/** The variables that lead a program to the user's folder and to its sign-in, all of them pointing below `home`. */
+function throwawayHome(home) {
+  const claude = path.join(home, '.claude'), codex = path.join(home, '.codex'), drive = path.parse(home).root.slice(0, 2);
+  for (const d of [claude, codex]) fs.mkdirSync(d, { recursive: true });
+  return { USERPROFILE: home, HOME: home, HOMEDRIVE: drive, HOMEPATH: home.slice(2), CLAUDE_CONFIG_DIR: claude, CODEX_HOME: codex };
+}
+
 async function start(name, o) {
   const f = folders(name);
   if (!o.keep) wipe(name);
@@ -72,7 +80,9 @@ async function start(name, o) {
   // o.lan (tools\fed-live\lan-run.js only, with the user's go): the core's own rules, loopback plus the addresses chosen in its settings, on 47840.
   if (!o.lan) Object.assign(env, { AIONDX_FED_PORT: String(o.fedPort), AIONDX_FED_BIND: '127.0.0.1' });
   const t0 = Date.now(), times = {};      // ms from the start until the page opened and until the core session was ready
-  const app = await launch({ stage: o.stage, port: o.cdpPort, profile: f.profile, keepProfile: !!o.keep, env, deadlineMs: o.deadlineMs || 900000 });
+  // o.home: a user folder and both sign-in folders of its own. Every run with stand-ins for Claude Code or Codex needs it: they stop outside it.
+  if (o.home) Object.assign(env, throwawayHome(f.home));
+  const app = await launch({ stage: o.stage, port: o.cdpPort, profile: f.profile, keepProfile: !!o.keep, env, deadlineMs: o.deadlineMs || 900000, args: o.args });
   times.page = Date.now() - t0;
   let ready = false;
   for (let i = 0; i < 180 && !ready; i++) { ready = await app.js('!!(window.__coreCsrfToken && window.__backendPort)'); if (!ready) await sleep(500); }
@@ -112,4 +122,4 @@ function withoutIds(line) {
     .replace(/( action=envelope_(?:in|out) outcome=[A-Za-z_.]{1,24}?)_id[0-9A-HJKMNP-TV-Z]{26}_to(team|service|conv)\/[A-Za-z0-9_-]{1,36}?_bytes(\d+)(?=[ _]|$)/, '$1 id=- to=$2/- bytes=$3');
 }
 
-module.exports = { start, folders, wipe, withoutIds, fedDir, fedLogFile, ROOT, sleep };
+module.exports = { throwawayHome, start, folders, wipe, withoutIds, fedDir, fedLogFile, ROOT, sleep };

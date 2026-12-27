@@ -63,24 +63,28 @@
   }
 
   /** Reads and writes the single aiondx.voice.config record. setConfig merges onto whatever is
-   *  already there (so setting the voice does not require re-sending the API key) and stamps `at`. */
+   *  already there (so setting the voice does not require re-sending the API key) and stamps `at`.
+   *  A record that could not be read is not written over: the save fails. getConfig answers null then. */
   function createSettingsStore(opts) {
     opts = opts || {};
     var request = opts.request || defaultRequest(opts);
 
-    function getConfig() {
+    function readConfig() {
       return request('GET', '/api/settings/client?keys=' + encodeURIComponent(VOICE_CONFIG_KEY)).then(function (r) {
-        if (!r.ok) return null;
+        if (!r.ok) return { failed: 'http ' + r.status };
         return r.json().then(function (j) {
           var data = j && (j.data || j);
-          return (data && data[VOICE_CONFIG_KEY]) || null;
+          return { config: (data && data[VOICE_CONFIG_KEY]) || null };
         });
       });
     }
 
+    function getConfig() { return readConfig().then(function (read) { return read.config || null; }); }
+
     function setConfig(patch) {
-      return getConfig().then(function (current) {
-        var next = Object.assign({}, current || {}, patch || {}, { at: Date.now() });
+      return readConfig().then(function (read) {
+        if (read.failed) throw new Error('voice settings not saved: they could not be read, ' + read.failed);
+        var next = Object.assign({}, read.config || {}, patch || {}, { at: Date.now() });
         var body = {};
         body[VOICE_CONFIG_KEY] = next;
         return request('PUT', '/api/settings/client', body).then(function (r) {

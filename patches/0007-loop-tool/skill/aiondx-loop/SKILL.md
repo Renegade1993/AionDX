@@ -177,7 +177,10 @@ a list. Windows PowerShell 5.1 loses double quotes inside an argument, so pass J
 
 Adding and changing servers (`mcp_set`, or the commands below) goes to the file unless you say
 `--aionui` (`where: "aionui"`): the Settings > Tools list feeds every new chat the servers switched ON, so
-a server added there stays OFF unless the user asks for `--on`. Every add is checked by connecting.
+a server added there stays OFF unless the user asks for `--on`. Every add is checked by connecting. In a chat that asks
+before it acts, only the user can switch a server of that list on (Settings > Tools), and you reach only those that are
+switched on and that this chat has. If you are refused, pass that on to the user in one sentence. Servers in the AionDX MCP
+file aren't affected.
 
 ```
 "{{AIONDX}}" mcp add --name example-github --url https://example.com/mcp --header 'Authorization=Bearer ${EXAMPLE_GITHUB_TOKEN}' --description "GitHub for the user's project" --note "the user asked"
@@ -213,6 +216,9 @@ shows them to you:
 "{{AIONDX}}" usage --codex    a ChatGPT (Codex) chat's plan: the same two windows, read from Codex's own records on this PC
 "{{AIONDX}}" usage --codex --account NAME    the same for one of the user's ChatGPT accounts (names from aiondx accounts)
 ```
+
+An agent that works for a team on another PC can run `"{{AIONDX}}" usage` too: it shows the account that agent runs on. The other `aiondx`
+commands don't work there, except `usage --codex`. At a limit, such an agent tells its team's lead.
 
 (`usage_status` does the same as a tool, and `loop_status` ends with a one-line summary.) The Loop's nudges end with
 the same summary. Look before a long job that would spend a lot, and when the usage is over about 70%, say so and

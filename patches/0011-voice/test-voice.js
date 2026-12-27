@@ -223,6 +223,14 @@ console.log = (...a) => { consoleLines.push(a.join(' ')); realLog(...a); };
     const merged = await store.setConfig({ voiceId: 'v2' });
     check('setConfig merges onto the existing record instead of replacing it', merged.apiKey === before.apiKey && merged.provider === before.provider && merged.voiceId === 'v2');
 
+    // the record can't be read, writing would work: nothing may be written over it
+    const writes = [], unread = AionDxVoice.createSettingsStore({ request: (method, path, b) => { if (method === 'GET') return Promise.resolve({ ok: false, status: 503 }); writes.push(b); return request(method, path, b); } });
+    threw = null;
+    try { await unread.setConfig({ voiceId: 'v3' }); } catch (e) { threw = e; }
+    check('a save fails when the stored record could not be read', threw && /not saved/.test(threw.message) && /http 503/.test(threw.message), threw && threw.message);
+    check('and the stored record stays as it was', writes.length === 0 && JSON.stringify(await store.getConfig()) === JSON.stringify(merged), writes.length);
+    check('getConfig still answers null then', (await unread.getConfig()) === null);
+
     await store.clearConfig();
     check('clearConfig removes the record', (await store.getConfig()) === null);
 

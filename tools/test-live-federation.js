@@ -8,11 +8,12 @@
  * the admin API is called from inside each page with its session, and pairing goes through Settings > Federation (app
  * patch 0022) when that card is in the page, else through the same admin routes the card calls.
  *
- *   node tools\test-live-federation.js [p1|p2|p3|p4|p6|all|intro|restart|update|ask] [--stage DIR] [--ui FILE] [--window DIR] [--keep]
+ *   node tools\test-live-federation.js [p1|p2|p3|p4|p6|all|intro|restart|update|ask|refuse] [--stage DIR] [--ui FILE] [--window DIR] [--keep]
  *     intro    a person's new PC introduced to that person's other PC, with three profiles; a run of its own, not part of all
  *     restart  restarts one of two paired copies again and again (tools\fed-live\restart-loop.js); a run of its own too
  *     update   an update from an earlier version (--old DIR) and the way back (tools\fed-live\update-back.js); a run of its own too
  *     ask      only p2's steps with a team that asks first (tools\fed-live\ask-first.js), after the pairing
+ *     refuse   mail that waits is refused on the team page (tools\fed-live\refuse.js), after the pairing
  *     --stage  the built app folder (default: vendor\release\stage\AionDX)
  *     --ui     patch 0022's aiondx-federation.js, evaluated into both pages when the stage doesn't have it yet
  *     --window patch 0022's folder: after A and B have closed, its two window tests (test-live-fed-ui.js, test-live-fed-team.js) run on
@@ -39,7 +40,7 @@ const { sleep } = inst;
 for (const k of Object.keys(process.env)) if (/^(CLAUDE|ANTHROPIC)/i.test(k)) delete process.env[k];
 const argv = process.argv.slice(2);
 const arg = (name) => { const i = argv.indexOf(name); return i >= 0 ? argv[i + 1] : null; };
-const phase = (argv.find((a) => /^(p[1-6]|all|intro|restart|update|ask)$/.test(a)) || 'p1');
+const phase = (argv.find((a) => /^(p[1-6]|all|intro|restart|update|ask|refuse)$/.test(a)) || 'p1');
 const STAGE = path.resolve(arg('--stage') || path.join(__dirname, '..', 'vendor', 'release', 'stage', 'AionDX'));
 const UI = arg('--ui');
 const WINDOW = arg('--window') && path.resolve(arg('--window'));
@@ -624,7 +625,7 @@ async function windowTest(id, file) {
   let unhandled = 0;
   process.on('unhandledRejection', (e) => { unhandled++; console.log('UNHANDLED ' + (e && e.stack || e)); });
   // The run's own limit ends through the finally below; live-app's (per instance, later) is only the backstop.
-  const RUN_MS = 60 * 60000, startOpts = (o) => Object.assign({ stage: STAGE, deadlineMs: RUN_MS + 10 * 60000 }, o);
+  const RUN_MS = 60 * 60000, startOpts = (o) => Object.assign({ stage: STAGE, deadlineMs: RUN_MS + 10 * 60000, home: phase === 'refuse' }, o);
   let limit;
   const tooLong = new Promise((_, rej) => { limit = setTimeout(() => rej(new Error('the run took longer than ' + RUN_MS / 60000 + ' minutes')), RUN_MS); });
   const introSteps = async (loop) => {
@@ -686,6 +687,7 @@ async function windowTest(id, file) {
             B = await inst.start('B', startOpts({ cdpPort: 9562, fedPort: PORT_B, keep: true })); opened.push(B); B.status = status; },
           currentB: () => B };
         if (phase === 'ask') await phases.asks(ctx, A, B, tA);
+        if (phase === 'refuse') await phases.refuse(ctx, A, B, tA, tB);
         if (want('p2')) await phases.p2(ctx, A, B, tA, tB);
         if (want('p3')) await phases.p3(ctx, A, B, tA, tB);
         if (want('p4')) await phases.p4(ctx, A, B, tA, tB);

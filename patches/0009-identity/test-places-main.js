@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 'use strict';
+require('../../tools/test-user.js');   // a made-up user: nothing real is found
 /**
  * test-places-main.js - aiondx-places-main.js (R-130) with a stand-in for Electron, running the real mover (patches/0016-data-move) on
  * made-up folders: two "PCs" (two databases and user folders) and a folder standing in for a drive's root. Nothing of this PC's chats.

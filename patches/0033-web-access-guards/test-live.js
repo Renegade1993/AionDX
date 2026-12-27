@@ -143,6 +143,20 @@ const isPage = (r) => r.status === 200 && /^text\/html/.test(r.headers['content-
 
     // ---- pairing, the way a person does it
     edge = await startEdge();
+    // behind a proxy that hands on another host: the page comes, and says why it can't pair
+    const proxy = http.createServer((req, res) => {
+      const on = http.request({ host: '127.0.0.1', port, path: req.url, method: req.method, headers: { ...req.headers, host: 'inside.example' }, agent: false }, (r) => { res.writeHead(r.statusCode, r.headers); r.pipe(res); });
+      on.on('error', () => res.destroy());
+      req.pipe(on);
+    });
+    await new Promise((resolve) => proxy.listen(0, '127.0.0.1', resolve));
+    const outside = await edge.open('http://127.0.0.1:' + proxy.address().port + '/');
+    const ready = await until('the field behind the proxy', 60000, () => outside.js(`(() => { const e = [...document.querySelectorAll('input')].filter((i) => i.offsetParent !== null && !/checkbox|radio|password/.test(i.type)); if (e.length !== 1) return false; e[0].focus(); return true; })()`).catch(() => false));
+    await outside.send('Input.insertText', { text: 'AAAAAA' });
+    await outside.js(`(() => { const i = document.activeElement; const b = i.form && i.form.querySelector('button[type="submit"],button:not([type="button"])') || [...document.querySelectorAll('button')].filter((x) => x.offsetParent !== null && !x.disabled).pop(); if (b) b.click(); return !!b; })()`);
+    check('behind a proxy that changes the host, the page says what to do', ready && await until('the reason', 10000, () => outside.js(`document.body.innerText.includes('X-Forwarded-Host')`).catch(() => false)), (await outside.js('document.body.innerText').catch(String)).slice(0, 300));
+    proxy.close();
+    proxy.closeAllConnections();
     const page = await edge.open('http://127.0.0.1:' + port + '/');
     const field = await until('the field for the code', 60000, () => page.js(`(() => { const e = [...document.querySelectorAll('input')].filter((i) => i.offsetParent !== null && !/checkbox|radio|password/.test(i.type)); if (e.length !== 1) return false; e[0].focus(); return true; })()`).catch(() => false));
     check('the browser asks for the pairing code', field, await page.js('document.body.innerText').catch(String));
@@ -172,6 +186,35 @@ const isPage = (r) => r.status === 200 && /^text\/html/.test(r.headers['content-
     check('after a reload it\'s still paired', await until('the app again', 60000, () => page.js(`!!document.querySelector('.layout-content')`).catch(() => false)));
 
     check('with a live connection again', await until('live', 20000, () => liveOf(page)), page.events().filter((e) => /webSocket/.test(e.method)).map((e) => e.method));
+
+    // ---- a page from another address, in the browser that is paired, gets nothing; the server's own page gets the core's answers
+    const other = http.createServer((req, res) => { res.writeHead(200, { 'content-type': 'text/html' }); res.end('<title>another page</title><p>another page'); });
+    await new Promise((resolve) => other.listen(0, '127.0.0.1', resolve));
+    const from = await edge.open('http://127.0.0.1:' + other.address().port + '/');
+    await until('the other page', 10000, () => from.js(`document.title === 'another page'`).catch(() => false));
+    /** What the server answers this page, also where the page itself may not see it: the browser's own record. */
+    const answered = async (p, method, url, more) => {
+      const before = p.events().length;
+      await p.js(`fetch(${JSON.stringify('http://127.0.0.1:' + port + url)}, ${JSON.stringify({ method, credentials: 'include', ...more })}).then(() => 1, () => 0)`);
+      return until('the answer', 5000, () => {
+        const seen = p.events().slice(before);
+        const sent = seen.find((e) => e.method === 'Network.requestWillBeSent' && e.params.request.method === method && e.params.request.url.endsWith(url));
+        const got = sent && seen.find((e) => /^Network.responseReceived/.test(e.method) && e.params.requestId === sent.params.requestId);
+        return got && (got.params.statusCode || got.params.response.status);
+      });
+    };
+    const live = (p) => p.js(`new Promise((resolve) => { const w = new WebSocket('ws://127.0.0.1:${port}/ws'); w.onopen = () => { w.close(); resolve('open'); }; w.onerror = () => resolve('refused'); setTimeout(() => resolve('no answer'), 5000); })`);
+    const text = { mode: 'no-cors', headers: { 'content-type': 'text/plain' }, body: '{}' };
+    for (const [name, method, url, more] of [['reads the settings', 'GET', '/api/settings/client', {}], ['sends something', 'POST', '/api/not-there', text], ['pairs', 'POST', '/auth/pair', text]]) {
+      const status = await answered(from, method, url, more);
+      check(`another page ${name}: 403`, status === 403, status);
+    }
+    const theirs = await live(from);
+    check('another page gets no live connection', theirs === 'refused', theirs);
+    const ours = [await answered(page, 'GET', '/api/settings/client', {}), await answered(page, 'POST', '/api/not-there', text), await live(page)];
+    check('the server\'s own page reads, sends and gets a live connection', ours[0] === 200 && ours[1] > 0 && ours[1] !== 403 && ours[2] === 'open', ours);
+    other.close();
+    other.closeAllConnections();
 
     // ---- the limits
     for (let i = 0; i < 5; i++) await inPage('/api/settings/client');
@@ -250,7 +293,8 @@ const isPage = (r) => r.status === 200 && /^text\/html/.test(r.headers['content-
     if (main) main.close();
     if (edge) await edge.close().catch((e) => console.log('Edge: ' + e.message));
     if (app) await app.close().catch((e) => check('the app was closed cleanly', false, e.message));
-    fs.rmSync(work, { recursive: true, force: true, maxRetries: 20, retryDelay: 250 });
+    // Windows can hold a file for a moment longer; that says nothing about the app
+    try { fs.rmSync(work, { recursive: true, force: true, maxRetries: 20, retryDelay: 250 }); } catch (e) { console.log(`left behind: ${work} (${e.code})`); }
   }
   console.log(`${pass} of ${pass + fail}`);
   process.exit(fail ? 1 : 0);

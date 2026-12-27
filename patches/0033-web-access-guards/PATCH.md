@@ -1,7 +1,7 @@
 # 0033 · The server for phone and browser
 
 With web access on, the desktop app's main process runs a small server: it hands out AionDX's page and passes everything else on to the core.
-This patch sets four things there (`out/main/chunks/static-server-*.js`).
+This patch sets five things there (`out/main/chunks/static-server-*.js`).
 
 - **The page:** whether an address is a file or gets the app's page is decided by looking for the file. Files, parts of files, redirects and
   refused addresses work as in AionUi 2.2.2.
@@ -13,6 +13,10 @@ This patch sets four things there (`out/main/chunks/static-server-*.js`).
 - **Ending:** switching web access off ends every open connection. Signing out ends the live connections and running answers of the session that
   is signed out. When a browser goes away, its requests to the core end too, except a change that has arrived completely: the
   core finishes it.
+- **Origin:** the core gets requests and live connections only from the server's own page. The `Origin` header has to name the host and port
+  the browser asked for (`Host`, or `X-Forwarded-Host` behind a proxy); then it's taken out and the request goes on. Any other origin gets 403
+  `OTHER_ORIGIN` with a sentence saying what a proxy has to do, and the pairing page shows it (in English). Without the header, as programs send it,
+  a request goes on as it is. A live connection is joined once the core has answered 101; any other answer is passed on, and both sides end.
 
 Built on the 2.2.2 bundles. `apply.js` stops if a place it changes looks different; `--check` only says whether it fits. Applied by
 `tools\build-release.ps1`.

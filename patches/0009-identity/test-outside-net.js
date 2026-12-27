@@ -6,6 +6,7 @@
  *   node patches\0009-identity\test-outside-net.js
  */
 'use strict';
+require('../../tools/test-user.js');   // a made-up user: nothing real is found
 const http = require('http'), zlib = require('zlib');
 const { load, isLocal, isBeside, saysLocal, pictureKind, pictures } = require('./aiondx-outside-net');
 let pass = 0, fail = 0;

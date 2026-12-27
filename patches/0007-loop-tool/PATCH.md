@@ -265,7 +265,7 @@ AionDX's (or AionUi's) own Electron as Node, hidden, with a 150 s limit and a wa
 
 a request. `loop_set until_stopped: true` / `aiondx loop set --until-stopped` (for when the user asks)
 writes `forever: true` and `foreverAt` into the Loop's record; the Loop engine (patch 0001 build `2026-09-26.6`)
-then never rests and never gives up. No agent can switch such a Loop off (`on: false`) or end the mode
+then never rests, and gives up only when the agent refuses two tries in a row for the same reason. No agent can switch such a Loop off (`on: false`) or end the mode
 (`until_stopped: false`) on its own: the tool refuses, names the Loops, and changes nothing. It allows it only when
 `aiondx.loopask.<the caller's chat or member>` holds the user's own request for a Loop off, typed in the caller's
 chat after the mode was set and in the last 30 minutes (the engine writes that key from what the user typed; no
@@ -480,3 +480,48 @@ doesn't connect to those servers itself any more:
 - Goes only with an AionCore that has core-0049.
 - 1.20.0 is the version of AionDX 0.28.16. This one has its changes, the federation commands above and the two changes after them.
 - Tests: `test-mcp-bridge.js` 88 (seven new). Its stand-in hides the values as AionCore does.
+
+## December 24th, 2026: where programs and MCP servers start
+
+- `aiondx` looks for programs in PATH folders given in full; empty and relative entries are passed over.
+- `aiondx mcp`: a server started with `npx` or `npm`, also through `cmd /c`, that has no `cwd` starts in `aiondx-mcp-start`, a folder in AionDX's data
+  folder with nothing but an empty `package.json`, so npm's settings are the user's own. One that needs the project's folder gets a `cwd`. Every other
+  server without a `cwd` starts in the current folder.
+- What a batch file from outside the folder the server starts in calls by name comes from the PATH's full folders, and so does a program on the PATH that is
+  started with `cmd /c`. Scripts in that folder or below it, and `cmd /c` with one of them, run as they are.
+- Limits: with a `cwd`, npx and npm use the settings and packages of that folder. A `cmd /c` line that first changes the folder, then calls a script there by
+  its bare name and then npx or npm doesn't find the script: write `cd sub && .\build.bat && npm start`, not `cd sub && build.bat && npm start`. A batch file from elsewhere calls a script in its current folder as
+  `.\name.bat`, and so does a command that such a server runs through `cmd.exe`. When a server that started in AionDX's own folder stops, the message
+  names the `cwd`.
+
+Test: `node tools\test-planted-programs.js`.
+
+## December 24th, 2026: when the server can't find its chat
+
+An agent that gives its MCP servers no variables, and isn't a parent of them either, leaves the Loop's server without its chat (Aion CLI with
+[engine-0007](../engine-0007-mcp-variables/PATCH.md)). Its tools say so and name the `aiondx` commands that do the same in the shell.
+
+Test: `test-loop-tool.js`.
+
+## December 25th, 2026: chats that ask before they act
+
+- In a chat that asks before it acts, only the user switches a server of the Settings > Tools list on, and the agent reaches only servers that are on and
+  that this chat has. AionCore decides that; the tool's help, its description and the skill say so.
+- `mcp add --aionui --on` there: the server is added and stays off, and the answer says both. `mcp enable` passes on AionCore's own sentence.
+- Switching off, and the servers of the AionDX MCP file, work as before.
+- Goes only with an AionCore that has core-0084.
+
+Test: `test-loop-tool.js`.
+
+## December 26th, 2026: `aiondx usage` for an agent that works for a team on another PC
+
+- With `AIONDX_HOSTED_MEMBER=1` and no chat named, `aiondx usage` needs neither: it reads the file its launcher keeps (`AIONDX_PLAN_USAGE_FILE`, patch
+  0002) and shows both windows "for the account this agent runs on". It takes only numbers, times and the known status words from the file, and
+  reads no more than 4 KB.
+- At a limit it says when the window resets and to tell the team's lead. Before the first answer from Claude it says that the reading is still to
+  come, and without the file's path that there is none for this agent.
+- `--all`, `alert` and `alerts` answer that such an agent sees only the account it runs on. `--codex` works as before.
+- Every other command that needs a chat says there that the agent has no access to AionDX here. It no longer looks for a chat in the processes
+  that started it.
+
+Test: `node patches\0002-claude-model-currency\test-hosted-member.js`.

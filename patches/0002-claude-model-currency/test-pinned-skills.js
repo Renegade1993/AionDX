@@ -1,4 +1,5 @@
 'use strict';
+require('../../tools/test-user.js');   // a made-up user: nothing real is found
 // test-pinned-skills.js - pinned skills (R-128) reach the agent at its start: the launcher adds each pinned SKILL.md to the system prompt
 // argument AionCore passes, from the nearest layer (the bound project's over the shared and the user's own), for a chat's own pins and its
 // team's. A made-up data folder and a stand-in Claude (a copy of Node named claude.exe that prints its arguments). Nothing real is touched.
