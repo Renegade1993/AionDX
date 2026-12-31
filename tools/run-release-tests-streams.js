@@ -2,7 +2,7 @@
 'use strict';
 // run-release-tests-streams.js - the release test set of run-release-tests.cmd, in three streams side by side, then the click suite in four
 // parts (each on a port of its own). Tests that share a port, a drive or a sign-in are in one stream, one after another. Start it hidden:
-//   tools\hidden-run.exe node "C:\AI Projects\AionDX\tools\run-release-tests-streams.js"
+//   tools\hidden-run.exe node "<this folder>\run-release-tests-streams.js"
 // Output: .tmp\release\<test>.out, and .tmp\release\SUMMARY.txt (one line per test; the last line is DONE). A test that fails here is run again
 // alone before it counts: three apps at once load the PC. Every test has a deadline; the file .tmp\release\STOP ends the run.
 const fs = require('fs');
@@ -27,7 +27,7 @@ const STREAMS = [
   ['patches/0016-data-move/test-place-move.js', 'patches/0016-data-move/test-place-move-second-pc.js', 'patches/0016-data-move/test-place-projects.js', 'patches/0009-identity/test-places-main.js',
     'patches/0009-identity/test-places-merge.js', live('drive'), live('places'), live('second-pc'), 'tools/profile-move/test-profile-move.js', live('follow')],
   // chats and teams with agents
-  [live('stopped-effort'), live('chatteam'), live('swap'), live('codex-resume'), live('lane-model'), live('maketeam'), live('attach'), live('model-pick'), live('lane-bolt'), live('dead-stop')],
+  [live('stopped-effort'), live('chatteam'), live('swap'), live('codex-resume'), live('lane-model'), live('maketeam'), live('attach'), live('model-pick'), live('lane-bolt'), live('dead-stop'), live('dead-line'), 'patches/0002-claude-model-currency/test-stop-first.js', 'patches/0002-claude-model-currency/test-stream-proxy.js'],
 ];
 const stopped = () => fs.existsSync(path.join(OUT, 'STOP'));
 function run(name, args, env, minutes) {

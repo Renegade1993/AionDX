@@ -216,7 +216,7 @@
     // ?setup=1: the main process's one-click setup (patch 0009's window.aiondxSetup), with a made-up survey of two apps.
     // Calls are kept in window.__setupCalls; window.__setupScanAnswer and __setupApplyAnswer replace the answers.
     if (q.get('setup') === '1') {
-      var HOME = 'C:\\Users\\tester';
+      var HOME = 'C:\\Home\\tester';
       window.__setupCalls = [];
       window.__setupSurvey = { at: '2026-09-26T12:00:00Z', home: HOME, platform: 'win', tools: [
         { id: 'claude-code', name: 'Claude Code', installed: true, locations: [
@@ -249,7 +249,7 @@
       window.__pluginCalls = [];
       window.__pluginState = {
         installed: [{ id: 'agent-sdk-dev@claude-plugins-official', version: 'fa59bc903774', scope: 'user', enabled: true,
-          installPath: 'C:\\Users\\tester\\.claude\\plugins\\cache\\claude-plugins-official\\agent-sdk-dev\\fa59bc903774',
+          installPath: 'C:\\Home\\tester\\.claude\\plugins\\cache\\claude-plugins-official\\agent-sdk-dev\\fa59bc903774',
           installedAt: '2026-09-27T01:49:05.839Z', lastUpdated: '2026-09-27T01:49:05.839Z' }],
         available: [
           { pluginId: 'agent-sdk-dev@claude-plugins-official', name: 'agent-sdk-dev', description: 'Development kit for working with the Claude Agent SDK', marketplaceName: 'claude-plugins-official', installCount: 51000 },
@@ -330,6 +330,7 @@
       var hit = routes[method + ' ' + path];
       // A route can be a function of the full URL and the body (an answer that depends on the query, say).
       if (typeof hit === 'function') hit = hit(String(url), body);
+      if (hit && hit.__hang) return new Promise(function () {});   // taken, and never answered
       if (hit && hit.__fail) return Promise.reject(new TypeError('Failed to fetch'));   // the connection is lost: no answer
       return Promise.resolve(new Response(JSON.stringify(hit || { success: false }), {
         status: hit ? (hit.__status || 200) : 404, headers: { 'Content-Type': 'application/json' }

@@ -1315,3 +1315,12 @@ reopens a closed tab usually brings it back.
   when signing out is asked for, not once it is confirmed, and whenever the sign-in page appears: also when the sign-in has expired, or when AionCore
   can't be reached while the page loads.
 - Messages AionDX sends by itself aren't stored if they start with `[AionDX`, as the Loop's do. Several held texts of one chat still go in each with a timer of its own, as before.
+
+## December 31st, 2026 (build 2026-12-31.1): scheduled messages, and the line when the window isn't live
+
+- A settings read that is older than one already taken is thrown away, and one that gets no answer in 20 seconds ends. An old read had put three scheduled messages back that were already sent.
+- A scheduled message that went out never comes back: what this page changed stands over an older read, and the ids that were sent are remembered for 30 days.
+- A send without an answer for 45 seconds is looked up in its chat. So is every message somebody began to send before, also with Try again. It's called failed only when the chat doesn't have it, with the reason.
+- The lightning buttons send first and stop after that in Claude chats, so the launcher can put the message first (patch 0002). With other agents they stop first, as before.
+- `Live updates are off. Reconnecting…` at the top while patch 0027 says so.
+- Click sections: `schedtruth`, `liveline`.

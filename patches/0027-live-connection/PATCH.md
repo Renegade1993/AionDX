@@ -91,3 +91,13 @@ with all others writing, how long until the notice and the card, for chats in vi
 
 Remove `0027-live-connection` from the patch list in `tools/build-release.ps1` and rebuild the desktop
 from stock files. The core's overload protection can remain in place.
+
+## December 31st, 2026: a connection that died without a close
+
+The engine dropped the window's connection, and no close ever arrived ([core-0090](../core-0090-live-window/PATCH.md) has the cause). The window took itself for connected and showed nothing new until a reload.
+
+- Every 15 seconds the window looks at when it last heard something. After 30 quiet seconds it sends `ping`. If nothing comes within 20 seconds, it leaves the old socket and opens a
+  new one, without waiting for the old one to close. A new connection that doesn't come up within 30 seconds is replaced the same way.
+- After that it goes on as after any lost connection: the open chats are read again.
+- `window.__aiondxLive` and the event `aiondx-live` say how the connection stands. Patch 0001 shows a line at the top when it's down for more than 4 seconds.
+- Test: `test-reconnect.js` has the case of a socket that never closes.

@@ -42,7 +42,7 @@ Otherwise run the program below from your shell. Both change the same Loop. In P
 "{{AIONDX}}" loop set --on --message "Work through queue.md from the top; run the tests after each item." --note "long list ahead"
 "{{AIONDX}}" loop set --hold 90 --note "waiting on a 70-minute spread; need the result when it lands"
 "{{AIONDX}}" loop set --resume-at 12:10 --resume-message "The new usage window is open: back to the queue." --note "user asked to slow down until 12:10"
-"{{AIONDX}}" loop set --compact --note "context is heavy after the long build"
+"{{AIONDX}}" loop set --compact --note "no room left for what the next job needs"
 "{{AIONDX}}" loop set --member all --until-stopped --note "user: keep everyone going until I stop it"
 "{{AIONDX}}" loop status --member all
 "{{AIONDX}}" loop set --member Worker --off --note "tournament still running"
@@ -359,9 +359,10 @@ itself (Git Credential Manager), the same sign-in the user's other repositories 
 ## How full your context is, and compaction
 
 `"{{AIONDX}}" context` (tool: `context_status`) gives the chat's tokens used, its window and the percentage, until when its prompt cache
-is good, and whether AionDX compacts it by itself. `loop status` shows the same line. Over half full: AionDX compacts the chat by itself
-a few minutes before the cache runs out, while the Loop is off and no turn is running (the user can switch that off by clicking the
-context ring). If it says automatic compaction is off, compact now with `"{{AIONDX}}" loop set --compact --note "over half full"`.
+is good, and whether AionDX compacts it by itself. `loop status` shows the same line.
+A large chat is no reason to compact: compaction throws away context that cost money to load, and work is best done with it full.
+Compact only when you need the room to take on information that matters more than what is there, or ahead of or at a closeout
+(`loop set --compact`). AionDX can also compact an idle chat over half full by itself (`compact.auto`); that switch is the user's.
 
 Right after a compaction (your context starts with a summary of the earlier conversation), the reading is the launcher's estimate,
 "Context: about 25K of 1000K tokens, ... compacted at 14:02 from 912K (an estimate until the next reply measures it)"; the ring shows the
@@ -557,7 +558,8 @@ a Keep box for every lane, the lead's too, and for the lanes left behind, Archiv
   resting. Past about 50 minutes a single reload is cheaper, so do not raise it further than the
   job needs.
 - You are told to hold, pause or slow down until a time: `--resume-at` that time, straight away.
-- Your context is large and the work ahead does not need the detail: `--compact`. AionDX sends
+- You need the room for information that matters more than what is in your context, or a closeout is coming: `--compact`.
+  Never only because the chat is large. AionDX sends
   the agent's own compact command (`/compact`, or `/compress` for Gemini CLI) the next time you
   stop. Agents with no compact command are refused.
 - The user asks about the Loop: run `loop status` and report what it says.

@@ -1,0 +1,199 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index b495e9ab..cc1f42a6 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -4071,9 +4071,9 @@ dependencies = [
+ 
+ [[package]]
+ name = "mio"
+-version = "1.2.0"
++version = "1.2.6"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "50b7e5b27aa02a74bac8c3f23f448f8d87ff11f92d3aac1a6ed369ee08cc56c1"
++checksum = "2cdc282e00476816b4c0672d24e3cbf09caf9fef4916d8910fd9ffcefaebdc0b"
+ dependencies = [
+  "libc",
+  "log",
+diff --git a/crates/aionui-app/src/router/team_conversation_adapters.rs b/crates/aionui-app/src/router/team_conversation_adapters.rs
+index 7890b6d4..6e6bfb66 100644
+--- a/crates/aionui-app/src/router/team_conversation_adapters.rs
++++ b/crates/aionui-app/src/router/team_conversation_adapters.rs
+@@ -166,6 +166,29 @@ impl AgentTurnExecutionPort for TeamConversationAdapters {
+             {
+                 Ok(outcome) => break outcome,
+                 Err(error) if waits_for_last_turn(&error) => {
++                    // AionDX core-0090: the agent can be in a turn it began by itself, from its own queue or after a background
++                    // task. The team doesn't know that turn, so a message waited for its end, many minutes later. It joins the turn.
++                    if let Some(turn_id) = self.join_running_turn(&request).await {
++                        if let Some(on_started) = on_started.as_ref() {
++                            on_started(ConversationAgentTurnStarted {
++                                conversation_id: conversation_id.clone(),
++                                turn_id: turn_id.clone(),
++                            })
++                            .await;
++                        }
++                        self.conversation_service
++                            .runtime_state()
++                            .wait_until_idle(&conversation_id)
++                            .await;
++                        return Ok(AgentTurnOutcome {
++                            conversation_id,
++                            turn_id,
++                            status: AgentTurnStatus::Completed,
++                            refusal: None,
++                            error_message: None,
++                            runtime: None,
++                        });
++                    }
+                     info!(
+                         conversation_id = %conversation_id,
+                         team_run_id = ?request.team_run_id,
+@@ -323,6 +346,45 @@ impl NativeSlashCommandPort for TeamConversationAdapters {
+ }
+ 
+ impl TeamConversationAdapters {
++    /// AionDX core-0090: hands a team's message to the turn the agent is in, and names that turn. None when it has to wait for its own turn:
++    /// a command, a text that needs leave to be sent, or an agent that can't take it now.
++    async fn join_running_turn(&self, request: &AgentTurnRequest) -> Option<String> {
++        if request.admission.is_some() || request.content.trim_start().starts_with('/') {
++            return None;
++        }
++        match self
++            .conversation_service
++            .steer_active_turn(
++                &request.user_id,
++                &request.conversation_id,
++                &request.content,
++                request.files.clone(),
++                false,
++                request.not_typed,
++                &self.task_manager,
++            )
++            .await
++        {
++            Ok(SteerActiveTurn::Delivered { turn_id }) => {
++                info!(
++                    conversation_id = %request.conversation_id,
++                    slot_id = %request.slot_id,
++                    turn_id = %turn_id,
++                    "team message joined the turn the agent had begun itself"
++                );
++                Some(turn_id)
++            }
++            Ok(SteerActiveTurn::NotAvailable { reason }) => {
++                debug!(conversation_id = %request.conversation_id, reason, "team message waits for the running turn");
++                None
++            }
++            Err(error) => {
++                debug!(conversation_id = %request.conversation_id, error = %error, "team message could not join the running turn");
++                None
++            }
++        }
++    }
++
+     /// Resolve the native slash-command NAME catalog for a conversation via the
+     /// degradation chain (spec §8-1): (a) live backend session capabilities,
+     /// (b) the persisted `agent_metadata.available_commands` snapshot, (c) the
+diff --git a/crates/aionui-realtime/src/handler.rs b/crates/aionui-realtime/src/handler.rs
+index 34752c5d..ac431203 100644
+--- a/crates/aionui-realtime/src/handler.rs
++++ b/crates/aionui-realtime/src/handler.rs
+@@ -269,6 +269,11 @@ fn handle_text_message(conn_id: ConnectionId, user_id: &str, text: &str, state:
+         "pong" => {
+             state.manager.update_last_ping(conn_id);
+         }
++        // AionDX core-0090: the window asks whether its connection still carries anything. No answer, and it opens a new one.
++        "ping" => {
++            state.manager.update_last_ping(conn_id);
++            state.manager.send_to(conn_id, WebSocketMessage::new("pong", json!({})));
++        }
+         "subscribe-show-open" => {
+             handle_subscribe_show_open(state, conn_id, msg.data);
+         }
+diff --git a/crates/aionui-realtime/src/manager.rs b/crates/aionui-realtime/src/manager.rs
+index 1447c342..9974e195 100644
+--- a/crates/aionui-realtime/src/manager.rs
++++ b/crates/aionui-realtime/src/manager.rs
+@@ -96,9 +96,13 @@ fn remove(connections: &Connections, conn_id: ConnectionId, cause: Removal) -> b
+         return false;
+     };
+     match cause {
++        // AionDX core-0090: how much was waiting says whether the window stood still or the messages were huge.
+         Removal::Overflow => warn!(
+             %conn_id,
+             code = RealtimeError::Backpressure.code(),
++            waiting = client.info.tx.max_capacity() - client.info.tx.capacity(),
++            waiting_bytes = client.stop.as_ref().map(|stop| stop.state.pending.load(Ordering::Relaxed)),
++            last_heard_secs = client.info.last_ping.elapsed().as_secs(),
+             "outbound queue full, closing connection to force resync"
+         ),
+         Removal::Closed => debug!(%conn_id, "client removed"),
+diff --git a/crates/aionui-realtime/tests/handler_integration.rs b/crates/aionui-realtime/tests/handler_integration.rs
+index 9c28d1ac..d43c5412 100644
+--- a/crates/aionui-realtime/tests/handler_integration.rs
++++ b/crates/aionui-realtime/tests/handler_integration.rs
+@@ -270,6 +270,48 @@ async fn a_dropped_client_is_told_and_its_socket_closes() {
+     assert_eq!(read_close(&mut stream).await, Some(1013));
+ }
+ 
++/// AionDX core-0090: a window that hears nothing asks, and an engine that is there answers.
++#[tokio::test]
++async fn a_ping_from_the_window_is_answered() {
++    let (state, manager) = default_state();
++    let addr = start_server(state).await;
++    let (mut tx, mut rx) = connect_with_token(addr, "valid-token").await;
++    wait_for_client(&manager).await;
++    tx.send(send_json(r#"{"name":"ping","data":{}}"#)).await.unwrap();
++    assert_eq!(read_text(&mut rx).await["name"], "pong");
++}
++
++/// AionDX core-0090: an agent started while a window was connected must not keep that window's connection open. With mio 1.2.0
++/// every program started here got a copy of the socket, so a dropped window went on showing "connected" and heard nothing more.
++#[tokio::test]
++async fn a_program_started_meanwhile_does_not_keep_a_dropped_connection_open() {
++    let (state, manager) = default_state();
++    let addr = start_server(state).await;
++    let (_sink, mut stream) = connect_with_token(addr, "valid-token").await;
++    wait_for_client(&manager).await;
++    let mut agent = if cfg!(windows) {
++        let mut ping = std::process::Command::new("ping");
++        ping.args(["-n", "30", "127.0.0.1"]);
++        ping
++    } else {
++        let mut sleep = std::process::Command::new("sleep");
++        sleep.arg("30");
++        sleep
++    }
++    .stdin(std::process::Stdio::piped())
++    .stdout(std::process::Stdio::piped())
++    .spawn()
++    .expect("a program that outlives the connection");
++
++    manager.remove_client(ConnectionId(1));
++
++    assert_eq!(read_close(&mut stream).await, Some(1013));
++    let ended = tokio::time::timeout(Duration::from_secs(5), async { while let Some(Ok(_)) = stream.next().await {} }).await;
++    let _ = agent.kill();
++    let _ = agent.wait();
++    assert!(ended.is_ok(), "the started program kept the connection open");
++}
++
+ #[tokio::test]
+ async fn revocation_between_lookup_and_registration_prevents_delivery() {
+     use std::sync::atomic::{AtomicBool, Ordering};
+diff --git a/crates/aionui-team/src/session.rs b/crates/aionui-team/src/session.rs
+index 07bfc2cd..35cc298f 100644
+--- a/crates/aionui-team/src/session.rs
++++ b/crates/aionui-team/src/session.rs
+@@ -3070,9 +3070,10 @@ pub(crate) fn delivery_exhausted_notice(slot_id: &str, undelivered: usize, reaso
+ 
+ /// AionDX core-0018: how a teammate's message reads when it arrives inside a running turn. It names the sender as the wake
+ /// payload does (`From \`slot\` [message]`) and says it came mid-turn, so the agent folds it into what it is doing.
++/// AionDX core-0090: it says nothing about a stop. The user can stop the turn before the agent reads this, and then it was untrue.
+ pub(crate) fn midturn_teammate_text(from_name: &str, from_slot_id: &str, content: &str) -> String {
+     format!(
+-        "## New Messages\n\n(Arrived while you were working. Read it and carry on; nothing was stopped.)\n- From `{from_slot_id}` ({}) [message]: {}\n",
++        "## New Messages\n\n(Arrived while you were working.)\n- From `{from_slot_id}` ({}) [message]: {}\n",
+         crate::prompts::one_line(from_name),
+         crate::prompts::quote_message_body(content),
+     )

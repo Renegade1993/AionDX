@@ -21,6 +21,38 @@ function patchSocket(source) {
   if (!refresh?.includes('await Tl()')) throw Error('0027 realtime refresh changed');
   let s = once(source, refresh, mark + `
 let dxClosing = false, dxOpened = null, dxLogin = 0;
+// A connection can be dead without a close ever arriving: the engine had dropped it, and the agents it had started kept their copy of the
+// socket open (core-0090). The window then showed nothing new for hours. So a window that hears nothing asks the engine, and opens a new
+// connection when no answer comes. It never waits for the old one to close. window.__aiondxLive tells the page how it stands.
+let dxHeard = 0, dxAsked = 0, dxWatch = null;
+const dxLiveTimes = { check: 15000, quiet: 30000, answer: 20000 };
+function dxTell(live) {
+  if (typeof window === 'undefined') return;
+  const was = window.__aiondxLive;
+  if (was && was.live === live) return;
+  window.__aiondxLive = { live, at: Date.now() };
+  window.dispatchEvent(new Event('aiondx-live'));
+}
+function dxDrop(why) {
+  const socket = En;
+  En = null;
+  dxAsked = 0;
+  dxOpened = null;
+  console.warn('[ensureWs] ' + why + ', opening a new connection');
+  dxTell(false);
+  try { socket.close(); } catch { /* it is dead already */ }
+  Rv();
+}
+function dxLook() {
+  if (dxClosing || ti || !En) return;
+  const now = performance.now();
+  if (now - dxHeard < dxLiveTimes.quiet) { dxAsked = 0; return; }
+  if (En.readyState === 0) { dxDrop('no connection after ' + Math.round((now - dxHeard) / 1000) + ' s'); return; }
+  if (!dxAsked) {
+    dxAsked = now;
+    try { En.send(JSON.stringify({ name: 'ping', data: {} })); } catch { dxDrop('the connection takes nothing'); }
+  } else if (now - dxAsked >= dxLiveTimes.answer) dxDrop('no answer on the live connection');
+}
 function dxCancelRetry() {
   if (Hs !== null) clearTimeout(Hs);
   Hs = null;
@@ -48,28 +80,31 @@ if (typeof window !== 'undefined') window.addEventListener('pagehide', event => 
   if (!event.persisted) {
     dxClosing = true;
     dxCancelRetry();
+    if (dxWatch !== null) clearInterval(dxWatch);
     if (En) En.close();
   }
 });
 `);
   s = once(s, 'function Si(){if(typeof window>',
-    'function Si(){if(dxClosing || Bc || Hs !== null || En) return;if(typeof window>');
+    'function Si(){if(dxClosing || Bc || Hs !== null || En) return;dxHeard = performance.now(), dxAsked = 0;' +
+    'if (dxWatch === null && typeof setInterval === "function") dxWatch = setInterval(dxLook, dxLiveTimes.check);if(typeof window>');
   // 0027-fast-streams goes first in a build. It hands live updates over in batches, and tells the page of a reconnect with an event of its own,
   // on which each chat empties its list and loads it again. The reload here keeps the list and the reader's place, so that event goes.
   // What waits for its batch belongs before the reconnect, so it is handed over first.
   const batched = s.includes('function __aiondxDispatch(');
   const tell = 'Pv(mF,{timestamp:Date.now()})';
   s = once(s, 'const n=Dv;Dv=!0,ei=0,n&&' + (batched ? '(' + tell + ',window.dispatchEvent(new Event("aiondx-reconnected")))' : tell),
-    'if(En!==t||dxClosing||ti)return;dxOpened=performance.now();const n=Dv;Dv=!0,n&&' + (batched ? '(window.__aiondxFlushStream(),' + tell + ')' : tell));
+    'if(En!==t||dxClosing||ti)return;dxOpened=dxHeard=performance.now();dxTell(true);const n=Dv;Dv=!0,n&&' + (batched ? '(window.__aiondxFlushStream(),' + tell + ')' : tell));
   s = once(s, 'const o=En===t;if(o&&(En=null),o&&Vr()&&n.code===yF){bF();return}Rv()', `
     if (En !== t) return;
     En = null;
+    dxTell(false);
     if (dxOpened !== null && performance.now() - dxOpened >= 30000) ei = 0;
     dxOpened = null;
     if (n.code === yF && Vr()) { fF(); return; }
     Rv()`);
   const deliver = batched ? 'a&&__aiondxDispatch(Pv,a,s)' : 'a&&Pv(a,s)';
-  s = once(s, 'Vr()&&gF(a,s)){fF();return}' + deliver, 'En!==t||dxClosing||ti)return;if(Vr()&&gF(a,s)){fF();return}' + (batched ? 'a&&dxHand(a,s)' : deliver));
+  s = once(s, 'Vr()&&gF(a,s)){fF();return}' + deliver, 'En!==t||dxClosing||ti)return;dxHeard=performance.now(),dxAsked=0;if(Vr()&&gF(a,s)){fF();return}' + (batched ? 'a&&dxHand(a,s)' : deliver));
   // A question for the user comes as a live update as well (the same three types as in the bundle's own list), and would wait for its batch: a
   // second or more for a chat out of view, longer in a hidden window, whose timers the browser slows down. Like every other event it is handed
   // over inside the socket's event, after what waits for its chat.

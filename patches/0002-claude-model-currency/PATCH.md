@@ -111,14 +111,14 @@ claude-sonnet-4-5-20250929[1m]
 ## Verify
 
 ```powershell
-node "C:\AI Projects\AionDX\tools\probe-acp-models.js" both
+node "tools\probe-acp-models.js" both
 ```
 
 Speaks ACP to the same wrapper AionUi spawns and prints the live list per account, so it answers
 "what will the picker show" without starting AionUi or trusting the database cache.
 
 ```powershell
-node "C:\AI Projects\AionDX\tools\sync-claude-model-catalog.js" both --dry-run
+node "tools\sync-claude-model-catalog.js" both --dry-run
 ```
 
 Rebuilds each catalog from that account's live entitlement and shows what would change.
@@ -580,3 +580,18 @@ Claude gets anyway, and `aiondx usage` (patch 0007) shows it to the agent.
   network proxy.
 - Not covered: the usage meter in AionDX's window has no reading for such a chat.
 - Tests: `node patches\0002-claude-model-currency\test-hosted-member.js`, with a stand-in for the service on 127.0.0.1 and the built `aiondx.exe`.
+
+## December 31st, 2026: the user's message comes first after a stop
+
+Claude Code keeps messages that arrive in the middle of a turn in a queue of its own. After an interrupt it starts the next turn with the oldest one, and
+a message marked `text_not_typed` (a teammate's) never shares a turn with one the user typed. When a teammate's message was waiting, the user's
+lightning message was read last.
+
+`claude-stream-proxy.js` now holds an interrupt back for a moment when the user wrote a message less than 10 seconds before it and others wait ahead of it. It takes those out of Claude's queue
+(`cancel_async_message`), lets the interrupt through, and sends them again behind the user's message.
+
+- Claude drops a message whose uuid it has seen, so each goes back under a new uuid of the same length. AionCore keeps seeing the old one, and never hears of the cancelling.
+- A message Claude has read already isn't sent again. If Claude doesn't answer within 1.5 seconds, the interrupt goes through anyway, and a message that is given back later is still sent, once.
+- A Stop without a new message, or with an older one, passes unchanged.
+- Not covered: Codex, and an agent that works for a team on another PC (it has no proxy).
+- Tests: `node patches\0002-claude-model-currency\test-stop-first.js` with a stand-in, `node tools\test-live-dead-line.js` with the real Claude Code in the built app.

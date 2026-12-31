@@ -746,6 +746,109 @@ function startProxy(opts) {
         if (typeof x === 'string') toChild(Buffer.from(x + '\n', 'utf8')); else if (!settle(x.perm)) toAionCore(x);
       }
     };
+    // ---- An interrupt with a message of the user's: that message first (R-222, December 31st, 2026)
+    // Claude keeps what arrives mid-turn in a queue of its own and starts the turn after an interrupt with the oldest entry. A teammate's
+    // message is marked text_not_typed and never shares a turn with one the user typed, so one that waited already went first, and the
+    // user's text came minutes later. Here the teammates' messages are taken out of the queue before the interrupt goes in, and put back
+    // behind it. Claude drops a message whose uuid it has seen, so each goes back under a new one of the same length; the answers to it
+    // are turned back into the old uuid, which is the one AionCore knows.
+    const waiting = new Map();   // uuid -> { line, typed, at }: written to Claude, not begun yet
+    const taking = new Map();    // request id -> uuid: asked back, no answer yet
+    const taken = new Set();     // uuids asked back: AionCore must not hear that they were cancelled
+    const alias = new Map();     // new uuid -> the one AionCore knows
+    let hold = null;             // { stop, after, got, timer }: an interrupt that waits for those answers
+    let firstSeq = 0;
+    const STOP_WAIT_MS = opts.stopWaitMs || 1500;
+    const fromUserMs = opts.fromUserMs || 10000;     // the message the interrupt belongs to was written just before it
+    const write = (buf) => { if (hold) hold.after.push(buf); else toChild(buf); };
+    function noteFrame(line) {
+      if (line.indexOf('"type":"user"') < 0) return;
+      const m = /"uuid":"([0-9A-Za-z-]{8,64})"\}\s*$/.exec(line.subarray(Math.max(0, line.length - 160)).toString('latin1'));
+      const id = m ? m[1] : (() => { try { return String(JSON.parse(line.toString('utf8')).uuid || ''); } catch { return ''; } })();
+      if (id) waiting.set(id, { line: Buffer.from(line), typed: line.indexOf('"text_not_typed":true') < 0, at: Date.now() });
+    }
+    function isStop(line) {
+      if (line.length > 4096 || line.indexOf('"interrupt"') < 0) return false;
+      try { const j = JSON.parse(line.toString('utf8')); return j.type === 'control_request' && !!j.request && j.request.subtype === 'interrupt'; } catch { return false; }
+    }
+    /** The teammates' messages that wait ahead of the user's latest one, when that one was written just now. */
+    function ahead() {
+      const all = [...waiting.entries()];
+      let mine = -1;
+      all.forEach(([, f], i) => { if (f.typed && Date.now() - f.at < fromUserMs) mine = i; });
+      return mine < 0 ? [] : all.slice(0, mine).filter(([, f]) => !f.typed);
+    }
+    function putBack(uuid, f) {
+      const fresh = require('crypto').randomBytes(uuid.length).toString('hex').slice(0, uuid.length);
+      alias.set(fresh, uuid);
+      const line = Buffer.from(f.line.toString('utf8').replace('"uuid":"' + uuid + '"', '"uuid":"' + fresh + '"'), 'utf8');
+      waiting.set(fresh, { line, typed: false, at: Date.now() });
+      toChild(line);
+    }
+    function letGo() {
+      if (!hold) return;
+      const h = hold; hold = null;
+      clearTimeout(h.timer);
+      toChild(h.stop);
+      h.got.sort((a, b) => a.f.at - b.f.at).forEach((x) => putBack(x.uuid, x.f));
+      h.after.forEach(toChild);
+      log(`interrupt: the user's message goes first, ${h.got.length} waiting message(s) put behind it`);
+    }
+    function takenOut(rid, resp) {
+      const x = taking.get(rid);
+      taking.delete(rid);
+      if (resp.subtype === 'success' && resp.response && resp.response.cancelled) {
+        if (hold) hold.got.push(x); else putBack(x.uuid, x.f);       // answered late: it still goes back in
+      } else taken.delete(x.uuid);
+      if (hold && !taking.size) letGo();
+    }
+    /** What AionCore sends: noted, and split where an interrupt has to wait. */
+    function fromAionCore(whole) {
+      let from = 0, i = 0;
+      while (i < whole.length) {
+        const nl = whole.indexOf(10, i);
+        const end = nl < 0 ? whole.length : nl + 1;
+        const line = whole.subarray(i, end);
+        noteFrame(line);
+        if (!hold && isStop(line)) {
+          const others = ahead();
+          if (others.length) {
+            if (i > from) write(fromCore(whole.subarray(from, i)));
+            hold = { stop: Buffer.from(line), after: [], got: [], timer: setTimeout(letGo, STOP_WAIT_MS) };
+            others.forEach(([uuid, f]) => {
+              const rid = 'aiondx-first-' + (++firstSeq);
+              taking.set(rid, { uuid, f });
+              taken.add(uuid);
+              waiting.delete(uuid);
+              toChild(Buffer.from(JSON.stringify({ type: 'control_request', request_id: rid, request: { subtype: 'cancel_async_message', message_uuid: uuid } }) + '\n', 'utf8'));
+            });
+            from = end;
+          }
+        }
+        i = end;
+      }
+      if (from < whole.length) write(fromCore(from ? whole.subarray(from) : whole));
+    }
+    /** Claude's word on a message it was given. Null: AionCore doesn't get this line. */
+    function lifecycle(buf) {
+      let j; try { j = JSON.parse(buf.toString('utf8')); } catch { return buf; }
+      if (!j || j.type !== 'command_lifecycle' || !j.command_uuid) return buf;
+      const id = String(j.command_uuid), done = /^(started|completed|cancell?ed)$/.test(String(j.state));
+      if (done) waiting.delete(id);
+      if (taken.has(id)) { if (/^cancell?ed$/.test(j.state)) return null; }
+      const was = alias.get(id);
+      if (!was) return buf;
+      if (j.state === 'queued') return null;                          // AionCore has heard that already
+      if (j.state !== 'started') alias.delete(id);
+      j.command_uuid = was;
+      return Buffer.from(JSON.stringify(j) + '\n', 'utf8');
+    }
+    /** Claude shows a message back when it reads it (--replay-user-messages); AionCore finds the message by its uuid. */
+    function shownBack(buf) {
+      let t = buf.toString('utf8');
+      for (const [fresh, was] of alias) t = t.replace('"uuid":"' + fresh + '"', '"uuid":"' + was + '"');
+      return Buffer.from(t, 'utf8');
+    }
     input.on('data', (chunk) => {
       const nl = chunk.lastIndexOf(10);
       if (nl < 0) { rest.push(chunk); restLen += chunk.length; return; }
@@ -753,12 +856,13 @@ function startProxy(opts) {
       if (restLen) { rest.push(chunk.subarray(0, nl + 1)); whole = Buffer.concat(rest); }
       else whole = chunk.subarray(0, nl + 1);
       if (approver) { try { approver.noteStdin(whole); } catch { /* the pass-through never depends on the log */ } }
-      toChild(fromCore(whole));
+      fromAionCore(whole);
       rest = []; restLen = 0;
       if (nl + 1 < chunk.length) { rest.push(chunk.subarray(nl + 1)); restLen = chunk.length - nl - 1; }
       flushInject();
     });
     input.on('end', () => {
+      letGo();
       if (restLen) {
         // the last line came without its line end: it may be a mode switch, and a line of our own must not run into it
         const last = Buffer.concat(inject.length ? rest.concat(Buffer.from('\n')) : rest);
@@ -786,6 +890,7 @@ function startProxy(opts) {
       let j;
       try { j = JSON.parse(buf.toString('utf8')); } catch { return; }
       const resp = (j && j.response) || {};
+      if (taking.has(resp.request_id)) { takenOut(resp.request_id, resp); return; }
       const p = pending.get(resp.request_id);
       if (!p) return;
       pending.delete(resp.request_id);
@@ -861,7 +966,7 @@ function startProxy(opts) {
             if (mode === 'swallow') {
               const whole = Buffer.concat(swallow);
               swallow = [];
-              if (swallowKind === 'perm') permLine(whole, out); else if (swallowKind === 'names') out.push(nameModels(whole)); else answer(whole);
+              if (swallowKind === 'perm') permLine(whole, out); else if (swallowKind === 'names') out.push(nameModels(whole)); else if (swallowKind === 'shown') out.push(shownBack(whole)); else answer(whole);
             }
             mode = 'start';
           }
@@ -893,6 +998,12 @@ function startProxy(opts) {
         } else if (approver && h.indexOf(CANUSE) >= 0) {
           swallowKind = 'perm';
           if (complete) permLine(h, out); else { swallow = [h]; mode = 'swallow'; }
+        } else if (alias.size && h.indexOf('"type":"user"') >= 0) {
+          swallowKind = 'shown';
+          if (complete) out.push(shownBack(h)); else { swallow = [h]; mode = 'swallow'; }
+        } else if (complete && h.indexOf('command_lifecycle') >= 0) {
+          const told = lifecycle(h);
+          if (told) out.push(told);
         } else if (complete && h.indexOf('control_cancel_request') >= 0 && takenBack(h)) {
           /* a retraction of a request AionCore never saw */
         } else if (teeing) {
@@ -944,6 +1055,7 @@ function startProxy(opts) {
       if (finished) return;
       finished = true;
       if (timer) clearInterval(timer);
+      if (hold) clearTimeout(hold.timer);
       usage.stop();
       if (tap) tap.close();
       if (late.length) toOut(Buffer.concat(late.splice(0).map((x) => x.perm)));

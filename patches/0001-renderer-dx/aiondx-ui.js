@@ -256,7 +256,7 @@
     '"Delivery retry limit reached" notice; those can be stale.';
 
   // Shared with agents; see the header.
-  var BUILD = '2026-12-25.10';
+  var BUILD = '2026-12-31.1';
   var PAGE_LOADED_AT = /[?&]dxopen=0(&|$)/.test(String(location.search || '')) ? 0 : Date.now();   // (the test harness passes dxopen=0) 2026-10-31: nothing the Loop does starts within a minute of the page opening, and a resume time that passed before it opened is dropped
   var SHARED_PREFIX = 'aiondx.loop.';
   var STATUS_PREFIX = 'aiondx.loopstatus.';
@@ -657,18 +657,27 @@
     return (port ? 'http://127.0.0.1:' + port : '') + path;
   }
 
-  async function getJson(url) {
-    var r = await fetch(apiUrl(url), { credentials: 'include' });
+  async function getJson(url, signal) {
+    var r = await fetch(apiUrl(url), signal ? { credentials: 'include', signal: signal } : { credentials: 'include' });
     if (!r.ok) return { err: r.status };
     return { data: unwrap(await r.json()) };
   }
   /** `kept`: the caller keeps the text itself (sendKept) and says what became of it */
-  async function postJson(url, body, kept) {
-    return fetch(apiUrl(url), {
+  async function postJson(url, body, kept, signal) {
+    var init = {
       method: 'POST', credentials: 'include', __dxOwn: true, __dxKept: !!kept,
       headers: { 'Content-Type': 'application/json', 'x-csrf-token': csrf() },
       body: JSON.stringify(body)
-    });
+    };
+    if (signal) init.signal = signal;
+    return fetch(apiUrl(url), init);
+  }
+  /** Runs fn(signal) and gives it up after ms: { value }, or { silent: true } when nothing came by then. */
+  async function withinTime(ms, fn) {
+    var ac = new AbortController(), t = null;
+    var silent = new Promise(function (r) { t = setTimeout(function () { r({ silent: true }); ac.abort(); }, ms); });
+    try { return await Promise.race([Promise.resolve(fn(ac.signal)).then(function (v) { return { value: v }; }), silent]); }
+    finally { clearTimeout(t); }
   }
   async function getMessages(convId, limit) {
     var g = await getJson('/api/conversations/' + convId + '/messages?limit=' + (limit || 40));
@@ -1805,11 +1814,22 @@
     }).catch(function () { return null; });
   }
 
+  // Two reads can be answered in the wrong order, and one held up for minutes shows the store as it was then. On December 31st such a read put
+  // three scheduled messages back that had just been sent, and they were then reported as not sent (R-224). So a read older than one already
+  // taken is thrown away, and one that gets no answer in PULL_MS ends; the next one is on its way anyway.
+  var PULL_MS = 20000;
+  var pullStarted = 0, pullTaken = 0;
   /** Read every Loop record, take what changed, and announce what an agent did. */
   async function pullShared() {
     if (sharedGone) return;
-    var g, began = deadSeq;
-    try { g = await getJson('/api/settings/client'); } catch (e) { return; }
+    var g, began = deadSeq, schedBegan = schedSeq, turn = ++pullStarted;
+    try {
+      var got = await withinTime(PULL_MS, function (signal) { return getJson('/api/settings/client', signal); });
+      if (got.silent) return;
+      g = got.value;
+    } catch (e) { return; }
+    if (turn < pullTaken) return;
+    pullTaken = turn;
     if (g.err === 404) { sharedGone = true; return; }
     if (g.err || !g.data || typeof g.data !== 'object') return;
     var next = {};
@@ -1827,7 +1847,7 @@
     takeUnsend(g.data);
     try { takeAcctReqs(g.data); } catch (e) { console.log('[dx] accounts request', e); }
     takeDrafts(g.data);
-    takeSched(g.data);
+    takeSched(g.data, schedBegan);
     provision(g.data).catch(function () {});
     try { themeKeep(g.data); } catch (e) { console.log('[dx] theme keep', e); }
     try { takeDead(g.data, began); } catch (e) { console.log('[dx] stopped chats', e); }
@@ -9827,12 +9847,21 @@
     await unsendMessage(convId, mid);
   }
   /** The message is out of Claude's queue: stop the running step, wait for the turn to end (10 seconds at most), send it again. */
+  /** Its running turn takes a message now. Then the message goes in first and the stop after it: stopping first let whatever else waited
+   *  start the next turn, and this message came after that (R-222). The launcher puts the message a stop belongs to ahead of the rest.
+   *  Claude only: with ChatGPT a message joins the turn that is then stopped, and nobody answers it. */
+  function readsMidturn(g) {
+    var rt = g.data && g.data.runtime;
+    if (String((g.data && g.data.extra && g.data.extra.backend) || '').toLowerCase() !== 'claude') return false;
+    return !!(rt && rt.supports_midturn_delivery && !(Number(rt.pending_confirmations) > 0));
+  }
   async function answerNowSend(t, convId, text) {
-    var turn = null;
+    var turn = null, stopAfter = false;
     if (!(await sendKept(t.kind === 'team' ? usualRoute(t) : '/api/conversations/' + convId + '/messages', text, async function () {
       var g = await getJson('/api/conversations/' + convId);
       turn = g.data && g.data.runtime && convBusy(g.data) ? g.data.runtime.turn_id : null;
       if (!turn) return;
+      if (readsMidturn(g)) { stopAfter = true; return; }
       var c = await postJson('/api/conversations/' + convId + '/cancel', { turn_id: turn });
       if (c && c.ok) {
         for (var i = 0; i < 20; i++) {
@@ -9842,10 +9871,30 @@
         }
       }
     }))) return;
+    if (stopAfter) await stopLaneStep(convId);
     if (t.kind === 'conv') applyUserSent(t, text);
     notify(t, turn ? '{who} stopped its step and is answering your message now.' : '{who} is answering your message now.', '"' + quoteOf(text) + '"');
   }
   function normText(x) { return String(x || '').replace(/\s+/g, ' ').trim(); }
+  // ---- the window isn't live (R-223, December 31st, 2026): patch 0027 says how the live connection stands. While it's down for more than a few
+  // seconds, one small line says so, and that nothing has to be done. It goes by itself.
+  var LIVE_SHOW_MS = 4000;
+  var liveEl = null, liveTimer = null;
+  function paintLive() {
+    clearTimeout(liveTimer); liveTimer = null;
+    var st = window.__aiondxLive;
+    var down = !!st && st.live === false, wait = down ? st.at + LIVE_SHOW_MS - Date.now() : 0;
+    if (down && wait > 0) { liveTimer = setTimeout(paintLive, wait + 50); return; }
+    if (!down || disabled()) { if (liveEl) { liveEl.remove(); liveEl = null; } return; }
+    if (liveEl) return;
+    liveEl = document.createElement('div');
+    liveEl.className = 'aiondx-live-off';
+    liveEl.setAttribute('role', 'status');
+    liveEl.setAttribute('data-testid', 'aiondx-live-off');
+    liveEl.textContent = 'Live updates are off. Reconnecting\u2026';
+    document.body.appendChild(liveEl);
+  }
+  window.addEventListener('aiondx-live', paintLive);
   /** Where a member's messages are on screen: its column, or the whole page when it is the member in front in the single view. */
   function rnContainer(t) {
     var cols = laneColumns();
@@ -10859,6 +10908,8 @@
     '.aiondx-rn-bolt{position:absolute;top:50%;right:calc(100% + 8px);transform:translateY(-50%);display:inline-flex;align-items:center;',
     '  justify-content:center;width:24px;height:24px;padding:0;border:1px solid var(--color-border-2);border-radius:50%;background:var(--color-bg-2);',
     '  color:rgb(var(--warning-6));cursor:pointer}',
+    '.aiondx-live-off{position:fixed;left:50%;top:52px;transform:translateX(-50%);z-index:1200;pointer-events:none;padding:5px 14px;border-radius:999px;font-size:12px;line-height:18px;',
+    'color:var(--color-text-1);background:var(--color-bg-5);border:1px solid var(--color-border-2);box-shadow:0 4px 14px rgba(0,0,0,.18)}',
     '.aiondx-rn-bolt:hover{background:rgba(var(--warning-6),.14);border-color:rgb(var(--warning-6))}',
     '.aiondx-rn-bolt[disabled]{opacity:.5;cursor:default}',
     '.aiondx-rn-bolt svg{width:13px;height:13px;display:block}',
@@ -12381,6 +12432,22 @@
   var schedBusy = {};       // id -> a send in flight
   var schedEls = {};        // target key -> its button wrapper
   var schedMenu = null;
+  // What this page changed since a settings read began is newer than what that read says (as with a Stop, deadMoved). Counted, not timed.
+  var schedSeq = 0, schedMoved = {};   // id -> the count at its last change here; Infinity until the store has it
+  var SCHED_SENT_LS = KEY_PREFIX + 'sched-sent';   // ids that went out: they never come back, also after a restart that the store missed
+  var SCHED_ANSWER_MS = 45000;      // a send with no answer by then is looked up in its chat
+  function schedSentIds() { try { var v = JSON.parse(localStorage.getItem(SCHED_SENT_LS) || '{}'); return v && typeof v === 'object' ? v : {}; } catch (e) { return {}; } }
+  function schedNoteSent(id) {
+    var all = schedSentIds(), keep = {};
+    Object.keys(all).forEach(function (k) { if (Date.now() - all[k] < 30 * 86400000) keep[k] = all[k]; });
+    keep[id] = Date.now();
+    try { localStorage.setItem(SCHED_SENT_LS, JSON.stringify(keep)); } catch (e) { /* full: the store's own copy is still removed */ }
+  }
+  function schedMark(id, put) {
+    schedMoved[id] = Infinity;
+    var mine = {}; schedMark[id] = mine;
+    return Promise.resolve(put).then(function (r) { if (r && r.ok && schedMark[id] === mine) schedMoved[id] = ++schedSeq; return r; });
+  }
   var schedMode = 'in';     // which way of saying when the menu shows: 'in' (days, hours, minutes) or 'at' (date and time)
   var ICON_SCHED = '<svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><circle cx="12" cy="13.5" r="6.5" stroke="currentColor" stroke-width="2"/>' +
     '<path d="M12 10.3v3.4l2.2 1.4M9.8 3.5h4.4M12 3.5V7" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
@@ -12425,7 +12492,7 @@
     schedSaveLocal(schedLocal().filter(function (r) { return r.id !== rec.id; }).concat([rec]));
     var body = {};
     body[SCHED_STORE + rec.id] = rec;
-    return putPrefs(body);
+    return schedMark(rec.id, putPrefs(body));
   }
   function schedRemove(id) {
     delete schedStore[id];
@@ -12433,15 +12500,21 @@
     schedSaveLocal(schedLocal().filter(function (r) { return r.id !== id; }));
     var body = {};
     body[SCHED_STORE + id] = null;
-    return putPrefs(body);
+    return schedMark(id, putPrefs(body));
   }
   var schedPruned = false;
-  function takeSched(data) {
-    var next = {};
+  function takeSched(data, began) {
+    var next = {}, sent = schedSentIds();
     Object.keys(data).forEach(function (k) {
       if (k.indexOf(SCHED_STORE) !== 0) return;
       var v = data[k];
-      if (validSched(v)) next[v.id] = v;
+      if (!validSched(v)) return;
+      if (sent[v.id]) { if (!(schedMoved[v.id] === Infinity)) schedRemove(v.id); return; }   // it went out: only its removal was lost
+      next[v.id] = v;
+    });
+    Object.keys(schedMoved).forEach(function (id) {
+      if (!(schedMoved[id] > began)) return;
+      if (schedStore[id]) next[id] = schedStore[id]; else delete next[id];
     });
     schedStore = next;
     // once a window, when the store has answered: copies of messages sent over 30 days ago, or of ones no longer waiting, go (0.28.12)
@@ -12566,28 +12639,81 @@
     var mine = Object.assign({}, rec, { claim: { by: WINDOW_ID, at: Date.now() } });
     var body = {};
     body[key] = mine;
-    await putPrefs(body);
-    var g = await getJson('/api/settings/client?keys=' + encodeURIComponent(key));
-    var got = g.data && g.data[key];
+    var r = await withinTime(15000, function () { return schedMark(rec.id, putPrefs(body)); });
+    if (r.silent) return false;
+    var g = await withinTime(15000, function (signal) { return getJson('/api/settings/client?keys=' + encodeURIComponent(key), signal); });
+    var got = !g.silent && g.value.data && g.value.data[key];
     if (got && got.claim && got.claim.by === WINDOW_ID) { schedStore[rec.id] = got; return true; }
     return false;
+  }
+  /** Whether its chat has the message already: a send whose answer was lost. true, false, or null when the chat can't be read now.
+   *  `since`: when the first try began. */
+  async function schedArrived(rec, t, since) {
+    var convId = t.kind === 'conv' ? t.convId : laneConv(t);
+    if (!convId && t.kind === 'team') { var m = await memberConversation(t); convId = m && m.convId; }
+    if (!convId) return null;
+    var got = await withinTime(15000, function () { return getMessages(convId, 100); });
+    if (got.silent || !got.value) return null;
+    var want = normText(rec.text), names = schedFiles(rec).map(fileNameOf).filter(Boolean);
+    return got.value.some(function (m) {
+      if (!m || m.position !== 'right' || Number(m.created_at) < since - 2000) return false;
+      var c = m.content;
+      if (typeof c === 'string' && c.charAt(0) === '{') { try { c = JSON.parse(c); } catch (e) { /* words that begin that way */ } }
+      if (c && typeof c === 'object') c = c.content;
+      var has = normText(c);
+      if (want ? has.slice(0, want.length) !== want : !names.length) return false;
+      return names.every(function (n) { return has.indexOf(normText(n)) >= 0; });
+    });
+  }
+  function schedDone(rec, t, found) {
+    schedNoteSent(rec.id);
+    schedRemove(rec.id);
+    if (rec.kept) schedDx('schedsent', { id: rec.id });
+    var late = Date.now() - rec.due > SCHED_LATE_MS;
+    notify(t, 'Scheduled message sent' + (late && !found ? ' late (it was due at ' + hhmm(rec.due) + ')' : '') + '.', schedSummary(rec));
+    applyUserSent(t, rec.text);
+    renderSched();
   }
   async function schedSend(rec) {
     if (schedBusy[rec.id]) return;
     var schedT = schedTarget(rec.scope);
     if (schedT && isDead(laneConv(schedT))) return;   // you stopped that chat: the message waits until you start it again
+    if (rec.claim && rec.claim.by !== WINDOW_ID && Date.now() - Number(rec.claim.at) < SCHED_CLAIM_MS) return;   // another window is at it
     schedBusy[rec.id] = true;
     try {
-      // 2026-10-31: opening AionDX never starts an agent. A message that came due more than SCHED_LATE_MS ago (AionDX was closed,
-      // or the PC was asleep) is not sent; it waits in the menu as failed, and Try again sends it.
-      if (Date.now() - rec.due > SCHED_LATE_MS) { schedFail(rec, 'it was due at ' + hhmm(rec.due) + ' and AionDX was not running, so it was not sent'); return; }
-      if (!(await schedClaim(rec))) return;
       var t = schedTarget(rec.scope);
       if (!t) { schedFail(rec, 'its chat is not known'); return; }
+      // Somebody began to send it before: this page, a page since reloaded, another window. Its chat says whether it arrived. Nothing is
+      // called failed, and nothing is sent again, before that has been asked.
+      var tried = Number(rec.tried) || (rec.claim ? Number(rec.claim.at) : 0);
+      if (tried) {
+        var there = await schedArrived(rec, t, tried);
+        if (there) { schedDone(rec, t, true); return; }
+        if (there === null) return;        // can't be read now: the next check asks again
+      }
+      // 2026-10-31: opening AionDX never starts an agent. A message that came due more than SCHED_LATE_MS ago (AionDX was closed,
+      // or the PC was asleep) is not sent; it waits in the menu as failed, and Try again sends it.
+      if (Date.now() - rec.due > SCHED_LATE_MS) {
+        schedFail(rec, tried ? 'AionDX began to send it at ' + hhmm(tried) + ' and it never reached the chat'
+          : 'it was due at ' + hhmm(rec.due) + ' and AionDX was not running, or the PC was asleep, so it was not sent');
+        return;
+      }
+      if (!(await schedClaim(rec))) return;
+      var began = Date.now();
       var body = { content: rec.text, files: schedFiles(rec) };
-      var r = t.kind === 'conv'
-        ? await postJson('/api/conversations/' + t.convId + '/messages', body)
-        : await postJson('/api/teams/' + t.teamId + '/agents/' + encodeURIComponent(t.slotId) + '/messages', body);
+      var url = t.kind === 'conv' ? '/api/conversations/' + t.convId + '/messages'
+        : '/api/teams/' + t.teamId + '/agents/' + encodeURIComponent(t.slotId) + '/messages';
+      var sent = null, r = null;
+      try { sent = await withinTime(Number(window.__aiondxSchedAnswerMs) || SCHED_ANSWER_MS, function (signal) { return postJson(url, body, false, signal); }); } catch (e) { sent = { silent: true }; }
+      if (sent.silent) {
+        // no answer: it can have arrived all the same. The record keeps when this began, so every later try asks the chat first.
+        console.log('[dx] scheduled message ' + rec.id + ': no answer after ' + (Date.now() - began) + ' ms');
+        var kept = Object.assign({}, schedStore[rec.id] || rec, { tried: tried || began, claim: null, due: Date.now() + 10000 });
+        schedStore[rec.id] = kept;
+        await schedPut(kept);
+        return;
+      }
+      r = sent.value;
       if (r.status === 401 || r.status === 403 || r.status === 404) { schedFail(rec, 'the chat refused it (' + r.status + ')'); return; }
       // a file that is gone or a message AionCore will not take is not retried every 5 seconds: it waits in the list, with AionCore's reason
       if (r.status === 400 || r.status === 422) {
@@ -12596,19 +12722,14 @@
         return;
       }
       if (!r.ok) return;   // transient: the next check tries again
-      schedRemove(rec.id);
-      if (rec.kept) schedDx('schedsent', { id: rec.id });
-      var late = Date.now() - rec.due > SCHED_LATE_MS;
-      notify(t, 'Scheduled message sent' + (late ? ' late (it was due at ' + hhmm(rec.due) + ')' : '') + '.', schedSummary(rec));
-      applyUserSent(t, rec.text);
-      renderSched();
+      schedDone(rec, t, false);
     } finally {
       delete schedBusy[rec.id];
     }
   }
   function schedFail(rec, reason) {
     var t = schedTarget(rec.scope);
-    var failed = Object.assign({}, rec, { failed: reason, claim: null });
+    var failed = Object.assign({}, rec, { failed: reason, claim: null, tried: Number(rec.tried) || (rec.claim ? Number(rec.claim.at) : 0) || undefined });
     schedStore[rec.id] = failed;
     schedPut(failed);
     if (t) notify(t, 'A scheduled message could not be sent: ' + reason + '.', schedSummary(rec));
@@ -12724,10 +12845,12 @@
       toast('Interrupted, and your message was sent first with its files.', '"' + quoteOf(text) + '"');
       return;
     }
+    var stopAfter = false;
     var sent = sendKept('/api/conversations/' + convId + '/messages', text, async function () {
       var g = await getJson('/api/conversations/' + convId);
       var turn = g.data && g.data.runtime && convBusy(g.data) ? g.data.runtime.turn_id : null;
-      if (turn) {
+      if (turn && readsMidturn(g)) stopAfter = true;
+      else if (turn) {
         var c = await postJson('/api/conversations/' + convId + '/cancel', { turn_id: turn });
         if (!c || !c.ok) return 'the agent could not be interrupted (HTTP ' + (c && c.status) + ')';
         // The turn ends within a moment; the message goes as soon as the chat is free (10 seconds at most).
@@ -12741,6 +12864,7 @@
     });
     setComposerValue(box, '');
     if (!(await sent)) return;
+    if (stopAfter) await stopLaneStep(convId);
     applyUserSent(t, text);
     toast('Interrupted, and your message was sent first.', '"' + quoteOf(text) + '"');
   }
@@ -13319,7 +13443,9 @@
       row.setAttribute('data-id', r.id);
       row.innerHTML = '<span class="aiondx-sched-item-when"></span><span class="aiondx-sched-item-text"></span>' +
         '<span class="aiondx-sched-item-btns"><button type="button" class="aiondx-bg-reset aiondx-sched-now">Send now</button><button type="button" class="aiondx-bg-reset aiondx-sched-cancel">Cancel</button></span>';
-      row.querySelector('.aiondx-sched-item-when').textContent = r.failed ? 'Failed: ' + r.failed : whenText(r.due);
+      var schedT = schedTarget(r.scope);
+      row.querySelector('.aiondx-sched-item-when').textContent = r.failed ? 'Failed: ' + r.failed : schedBusy[r.id] ? 'Sending\u2026'
+        : r.due <= Date.now() && schedT && isDead(laneConv(schedT)) ? 'Waits: you stopped this chat' : whenText(r.due);
       row.querySelector('.aiondx-sched-item-text').textContent = schedSummary(r);
       row.querySelector('.aiondx-sched-item-text').title = [r.text].concat(schedFiles(r).map(function (f) { return '\u2022 ' + fileNameOf(f); })).filter(Boolean).join('\n');
       var nowBtn = row.querySelector('.aiondx-sched-now');
@@ -16652,8 +16778,15 @@
   var WHATS_NEW = {
     // the release being built: its date is set the day it is released (the Changelog shows it). NEXT stands for a number not decided yet;
     // github-release.js refuses to publish it. The number goes here, in click-test.js, click-fed.js and the names of its pictures.
-    release: '0.28.25', date: '2026-12-25',
+    release: '0.28.26', date: '2026-12-31',
     items: [
+      ['Chats keep updating', 'Chats could stand still until you left them and came back, or pressed Ctrl+R. The window now notices that its live connection is gone, opens a new one and loads what it missed. If that takes more than a few seconds, a line at the top says so.'],
+      ['Scheduled messages', 'A scheduled message that went out could come back as \u201ccould not be sent\u201d. That is fixed. Before AionDX tries one again, also when you press Try again, it looks in the chat whether the message is there already.'],
+      ['The lightning button', 'Claude reads your message first after the stop, by itself. Messages from teammates that were waiting come after it.'],
+      ['Messages to a teammate that works on its own', 'After a stop or a background task, an agent can go on by itself. A message you send then goes into that work. It used to wait until the agent was done.'],
+    ],
+    // the releases before; their items follow for anyone updating from earlier
+    earlier: [{ release: '0.28.25', date: '2026-12-25', items: [
       ['Office previews ask first', 'If OfficeCLI is missing or too old, the preview of a Word, Excel or PowerPoint file asks before AionDX installs it. It names the version, the size and where it comes from.'],
       ['Codex and your projects', 'A project\u2019s own Codex settings count only after you\u2019ve trusted the project in Codex itself. If they\u2019re missing in a new chat, trust the project there once.'],
       ['MCP servers', 'In a chat that asks before it acts, only you switch an MCP server on, under Settings > Tools. For now, AionDX can tell only for Claude and Aion CLI that a chat never asks. Chats with any other agent always count as asking here.'],
@@ -16661,9 +16794,7 @@
       ['Claude\u2019s permission cards', '"Allow Always" now reads "Allow (this agent will ask again)", because Claude takes it for that one call. What it answers stays the same.'],
       ['Working with other PCs', 'An agent that works here for someone else\u2019s team is stopped if it doesn\u2019t run on the model you accepted. A PC of your own that you unpair stays in the list, so you can still revoke it.'],
       ['Discarding changes', 'Discard works again for file names with signs such as [ or #.'],
-    ],
-    // the releases before; their items follow for anyone updating from earlier
-    earlier: [{ release: '0.28.24', date: '2026-12-25', items: [
+    ] }, { release: '0.28.24', date: '2026-12-25', items: [
       ['The window\u2019s engine', 'AionDX\u2019s window now runs on Electron 45. Your chats, settings and sign-ins stay as they are.'],
       ['PDFs side by side', 'Open several PDFs from the file list and switch between their tabs. A click on a web link in a PDF opens your browser.'],
       ['Diagrams', 'A newer Mermaid draws the diagrams in chats and DX Docs. Block diagrams have room for their text, and C4 diagrams name the kind of thing in each box.'],

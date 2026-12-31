@@ -110,3 +110,4 @@ core-0081-skill-import-leftovers/0001-skill-import-leftovers.patch
 core-0084-agent-choices/0001-agent-choices.patch
 core-0089-codex-start/0001-codex-start.patch
 core-0068-clippy/0002-second.patch
+core-0090-live-window/0001-live-window.patch

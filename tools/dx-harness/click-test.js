@@ -2514,7 +2514,7 @@ async function pageTarget() {
       check(sc, 'one due while the app was closed is NOT sent when it opens (nothing starts an agent on open)',
         (await posts('/api/conversations/harness1/messages')).length === 0, JSON.stringify(await posts('/api/conversations/harness1/messages')));
       check(sc, 'and it is kept as failed, with the reason, for Try again',
-        await js(`(() => { const r = window.__aionDx && window.__aionDx.schedState ? window.__aionDx.schedState('late1') : null; return r ? /was not running, so it was not sent/.test(String(r.failed || '')) : 'no-hook'; })()`) !== false, '');
+        await js(`(() => { const r = window.__aionDx && window.__aionDx.schedState ? window.__aionDx.schedState('late1') : null; return r ? /was not running, or the PC was asleep, so it was not sent/.test(String(r.failed || '')) : 'no-hook'; })()`) !== false, '');
 
       // Another open window has claimed it: not sent here. A claim that went stale: sent.
       await putStore('aiondx.sched.claim1', { v: 1, id: 'claim1', scope: 'conv.harness1', text: 'claimed elsewhere', due: Date.now() - 1000, at: Date.now() - 5000, claim: { by: 'otherwin', at: Date.now() } });
@@ -2607,6 +2607,105 @@ async function pageTarget() {
       p = await posts('/api/teams/team1/agents/slotB/messages');
       check(sc, 'when due it goes to that member through the team', p.length === 1 && p[0].body.content === 'worker, rerun the seed check', JSON.stringify(p));
     } catch (e) { broke('sched', e); }
+
+    // ---- a scheduled message says what really became of it, and never goes out twice (R-224, December 31st, 2026) ----
+    try {
+      const sc = 'schedtruth';
+      await load('theme=light');
+      const left = async () => Object.keys(await store()).filter(k => k.indexOf('aiondx.sched.') === 0);
+      const sent = async () => (await posts('/api/conversations/harness1/messages')).filter(c => c.body && c.body.content === 'nightly numbers please').length;
+      const clear = () => js('document.querySelectorAll(".aiondx-toast").forEach(t => t.remove()); window.__calls.length = 0; 0');
+      const rec = (o) => Object.assign({ v: 1, id: 'truth1', scope: 'conv.harness1', text: 'nightly numbers please', due: Date.now() - 1000, at: Date.now() - 60000 }, o);
+      const KEY = 'aiondx.sched.truth1';
+      const hist = (at) => js(`(() => { const h = window.__stub.histories.harness1 || (window.__stub.histories.harness1 = []); (Array.isArray(h) ? h : h.messages).push({ id: 'arr' + ${at}, msg_id: 'arr' + ${at}, type: 'text', position: 'right', status: 'finish', content: { content: 'nightly numbers please' }, created_at: ${at} }); return 0; })()`);
+
+      // the morning of December 31st: a settings read that began before the message went out is answered after it
+      await putStore(KEY, rec({}));
+      await js('window.__aionDx.pullNow()');
+      await clear();
+      await js('window.__stub.settingsLate = 2500; window.__late = window.__aionDx.pullNow().then(() => true); window.__stub.settingsLate = 0; 0');
+      await js('window.__aionDx.fireSched()');
+      await sleep(1200);
+      check(sc, 'it goes out once and leaves the list', (await sent()) === 1 && (await left()).length === 0, JSON.stringify([await sent(), await left()]));
+      await js('window.__late');
+      await js('window.__aionDx.fireSched()');
+      await sleep(900);
+      check(sc, 'an older read of the settings that comes in late does not bring it back', (await left()).length === 0 && (await js("window.__aionDx.schedState ? !window.__aionDx.schedState('truth1') : true")), JSON.stringify(await store()));
+      check(sc, 'and nothing says that it was not sent', !(await toasts()).some(t => /could not be sent/.test(t)) && (await sent()) === 1, JSON.stringify(await toasts()));
+      // the store missed the removal: the record is still there after a restart
+      await putStore(KEY, rec({ due: Date.now() - 400000, claim: { by: 'gone', at: Date.now() - 400000 } }));
+      await load('theme=light&keep=1');
+      await clear();
+      await js('window.__aionDx.pullNow()');
+      await js('window.__aionDx.fireSched()');
+      await sleep(900);
+      check(sc, 'a record of one that went out is only cleared away, also after a restart', (await sent()) === 0 && (await left()).length === 0 && !(await toasts()).some(t => /could not be sent/.test(t)), JSON.stringify([await sent(), await left(), await toasts()]));
+
+      // a window began to send it and was gone before the answer; the chat has the message
+      const KEY2 = 'aiondx.sched.truth2', began = Date.now() - 600000;
+      await hist(began + 3000);
+      await putStore(KEY2, rec({ id: 'truth2', due: began, claim: { by: 'gone', at: began } }));
+      await js('window.__aionDx.pullNow()');
+      await clear();
+      await js('window.__aionDx.fireSched()');
+      await sleep(900);
+      check(sc, 'one that arrived though its answer was lost counts as sent: not failed, not sent again', (await sent()) === 0 && (await left()).length === 0 &&
+        (await toasts()).some(t => /^Scheduled message sent\./.test(t)), JSON.stringify([await sent(), await left(), await toasts()]));
+      // the same, but the chat does not have it
+      const later = Date.now() - 300000;
+      await putStore('aiondx.sched.truth3', rec({ id: 'truth3', due: later, claim: { by: 'gone', at: later } }));
+      await js('window.__aionDx.pullNow()');
+      await clear();
+      await js('window.__aionDx.fireSched()');
+      await sleep(900);
+      const t3 = (await store())['aiondx.sched.truth3'];
+      check(sc, 'one that never arrived is failed, with what happened as the reason', (await sent()) === 0 && t3 && /^AionDX began to send it at .+ and it never reached the chat$/.test(t3.failed || ''), JSON.stringify(t3));
+      // it does arrive after all, and the user presses Try again
+      await hist(later + 5000);
+      await clear();
+      await putStore('aiondx.sched.truth3', Object.assign({}, t3, { failed: null, claim: null, due: Date.now() }));
+      await js('window.__aionDx.pullNow()');
+      await js('window.__aionDx.fireSched()');
+      await sleep(900);
+      check(sc, 'Try again asks the chat first and does not send it twice', (await sent()) === 0 && (await left()).length === 0, JSON.stringify([await sent(), await left()]));
+
+      // the engine takes it and never answers
+      await js("window.__aiondxSchedAnswerMs = 700; window.__keepRoute = window.__stub.routes['POST /api/conversations/harness1/messages']; window.__stub.routes['POST /api/conversations/harness1/messages'] = { __hang: true }; 0");
+      await putStore('aiondx.sched.truth4', rec({ id: 'truth4', text: 'nightly numbers please', due: Date.now() - 1000 }));
+      await js('window.__aionDx.pullNow()');
+      await clear();
+      await js('window.__aionDx.fireSched()');
+      await sleep(2200);
+      const t4 = (await store())['aiondx.sched.truth4'];
+      check(sc, 'with no answer it is neither sent nor failed yet: the list keeps when the try began', (await sent()) === 1 && t4 && !t4.failed && t4.tried > 0 && t4.due > Date.now(), JSON.stringify(t4));
+      await js("window.__stub.routes['POST /api/conversations/harness1/messages'] = window.__keepRoute; delete window.__aiondxSchedAnswerMs; 0");
+      await hist(t4.tried + 200);   // the harness dates what it records 25 s back
+      await putStore('aiondx.sched.truth4', Object.assign({}, t4, { due: Date.now() - 1000 }));
+      await js('window.__aionDx.pullNow()');
+      await clear();
+      await js('window.__aionDx.fireSched()');
+      await sleep(1200);
+      check(sc, 'the next check finds it in the chat and is done', (await sent()) === 0 && (await left()).length === 0, JSON.stringify([await sent(), await left()]));
+    } catch (e) { broke('schedtruth', e); }
+
+    // ---- the window says when it isn't live (R-223) ----
+    try {
+      const sc = 'liveline';
+      await load('theme=light');
+      const line = () => js(`(() => { const e = document.querySelector('.aiondx-live-off'); if (!e) return null; const r = e.getBoundingClientRect(); return { text: e.textContent, w: r.width, h: r.height, bottom: innerHeight - r.bottom }; })()`);
+      const tell = (live, ago) => js(`(() => { window.__aiondxLive = { live: ${live}, at: Date.now() - ${ago} }; window.dispatchEvent(new Event('aiondx-live')); return 0; })()`);
+      await tell(false, 0);
+      await sleep(300);
+      check(sc, 'a short break shows nothing', (await line()) === null);
+      await tell(false, 6000);
+      await sleep(200);
+      const l = await line();
+      check(sc, 'after a few seconds one small line says so', l && /^Live updates are off\. Reconnecting/.test(l.text) && l.h > 10 && l.h < 60 && l.w < 420, JSON.stringify(l));
+      await shot('click-test-live-off');
+      await tell(true, 0);
+      await sleep(200);
+      check(sc, 'and it goes by itself when the connection is back', (await line()) === null);
+    } catch (e) { broke('liveline', e); }
 
     // ---- Send later takes the files in the box with the words (0.28.12, R-180) ----
     try {
@@ -4049,8 +4148,8 @@ async function pageTarget() {
       await humanClick('.aiondx-w-import');
       await sleep(700);
       const plan = await js('(window.__setupCalls[1] || {}).plan || null');
-      check(sc, 'Import sends exactly what stayed ticked', plan && JSON.stringify(plan.items) === JSON.stringify(['C:\\Users\\tester\\.claude\\CLAUDE.md', 'C:\\Users\\tester\\.claude\\agents']) &&
-        JSON.stringify(plan.mcp) === JSON.stringify([{ file: 'C:\\Users\\tester\\.claude.json', name: 'github' }]) && JSON.stringify(plan.wire) === JSON.stringify(['claude-code', 'antigravity']) &&
+      check(sc, 'Import sends exactly what stayed ticked', plan && JSON.stringify(plan.items) === JSON.stringify(['C:\\Home\\tester\\.claude\\CLAUDE.md', 'C:\\Home\\tester\\.claude\\agents']) &&
+        JSON.stringify(plan.mcp) === JSON.stringify([{ file: 'C:\\Home\\tester\\.claude.json', name: 'github' }]) && JSON.stringify(plan.wire) === JSON.stringify(['claude-code', 'antigravity']) &&
         plan.prefs === 'Answer briefly.', JSON.stringify(plan));
       v = await w();
       const done = await js(`[...document.querySelectorAll('.aiondx-welcome-done li')].map(l => l.textContent)`);
@@ -4367,7 +4466,7 @@ async function pageTarget() {
         window.confirm = (q) => { window.__pd.calls.push(['confirm', q]); return true; };
         window.aiondxSignin = { status: () => Promise.resolve({ ok: true, installed: true, loggedIn: true, renews: true, renewsUntil: new Date(2026, 11, 13, 9, 0).getTime() }) };
         window.aiondxPortable = {
-          status: () => Promise.resolve({ ok: true, userData: 'C:\\\\Users\\\\me\\\\AppData\\\\Roaming\\\\AionDX', portable: false, start: ${JSON.stringify(start)}, last: ${JSON.stringify(last)} }),
+          status: () => Promise.resolve({ ok: true, userData: 'C:\\\\Home\\\\me\\\\AppData\\\\Roaming\\\\AionDX', portable: false, start: ${JSON.stringify(start)}, last: ${JSON.stringify(last)} }),
           choose: () => { window.__pd.calls.push(['choose']); return Promise.resolve({ ok: true, to: 'H:\\\\Work\\\\AionDX-Data' }); },
           move: (to) => { window.__pd.calls.push(['move', to]); return Promise.resolve({ ok: true }); },
           letter: (h, w) => { window.__pd.calls.push(['letter', h, w]); return Promise.resolve({ ok: true }); },
@@ -4384,7 +4483,7 @@ async function pageTarget() {
       await addSection();
       await sleep(900);
       const stText = await js(`(document.querySelector('[data-testid="aiondx-drive-state"]') || {}).textContent`);
-      check(sc, 'with the bridge, Settings says where the chats are', /^Your chats are on this PC, in C:\\Users\\me\\AppData\\Roaming\\AionDX\.$/.test(stText || ''), stText);
+      check(sc, 'with the bridge, Settings says where the chats are', /^Your chats are on this PC, in C:\\Home\\me\\AppData\\Roaming\\AionDX\.$/.test(stText || ''), stText);
       await humanClick('[data-testid="aiondx-drive-move"]');
       await sleep(500);
       const calls = await js('window.__pd.calls');
@@ -4438,12 +4537,12 @@ async function pageTarget() {
         window.__pl = { calls: [], seq: [] };
         const items = [
           { kind: 'c', id: 'c1', name: 'Chat one', ws: 'H:\\\\Chats\\\\Chat one (c1)\\\\workspace', exists: true, placed: true, package: 'H:\\\\Chats\\\\Chat one (c1)', place: 'H:\\\\Chats', missing: false, convIds: ['c1'], updated: 30 },
-          { kind: 'c', id: 'convB', name: 'Draft plan', ws: 'C:\\\\Users\\\\me\\\\AppData\\\\Roaming\\\\AionDX\\\\aionui\\\\conversations\\\\convB', exists: true, placed: false, package: null, place: null, missing: false, convIds: ['convB'], updated: 20 },
+          { kind: 'c', id: 'convB', name: 'Draft plan', ws: 'C:\\\\Home\\\\me\\\\AppData\\\\Roaming\\\\AionDX\\\\aionui\\\\conversations\\\\convB', exists: true, placed: false, package: null, place: null, missing: false, convIds: ['convB'], updated: 20 },
           { kind: 'c', id: 'c3', name: 'Old notes', ws: 'E:\\\\Work\\\\c3', exists: false, placed: false, custom: true, package: null, place: null, missing: true, convIds: ['c3'], updated: 10 },
           { kind: 't', id: 'team1', name: 'Review team', members: 2, ws: 'C:\\\\x\\\\team', exists: true, placed: false, package: null, place: null, missing: false, convIds: ['m1', 'm2'], updated: 40 } ];
         window.aiondxPlaces = { call: (op, a) => {
           window.__pl.calls.push([op, a || {}]); window.__pl.seq.push(op);
-          if (op === 'status') return Promise.resolve({ ok: true, items, places: ['H:\\\\Chats'], groups: {}, home: 'C:\\\\Users\\\\me\\\\AppData\\\\Roaming\\\\AionDX', last: ${JSON.stringify(last || null)} });
+          if (op === 'status') return Promise.resolve({ ok: true, items, places: ['H:\\\\Chats'], groups: {}, home: 'C:\\\\Home\\\\me\\\\AppData\\\\Roaming\\\\AionDX', last: ${JSON.stringify(last || null)} });
           if (op === 'choose') return Promise.resolve({ ok: true, to: 'F:\\\\Picked' });
           if (op === 'move') return Promise.resolve({ ok: true, moved: a.items.map((i) => ({ kind: i.kind, id: i.id, name: i.id, package: a.to + '\\\\' + i.id, journal: 'j' })) });
           if (op === 'back') return Promise.resolve({ ok: true, back: a.items.map((i) => ({ kind: i.kind, id: i.id, name: i.id, journal: 'j' })) });
@@ -5234,12 +5333,13 @@ async function pageTarget() {
           hows: [...c.querySelectorAll('.aiondx-whatsnew-how')].map((e) => e.textContent) }; })()`);
       await load('theme=light');
       await sleep(2600);
-      check(sc, 'a brand-new install (nothing saved yet) shows no card, and marks this release seen', !(await card()) && (await js(`localStorage.getItem('aionui.dx.whatsnew.seen')`)) === '0.28.25');
+      check(sc, 'a brand-new install (nothing saved yet) shows no card, and marks this release seen', !(await card()) && (await js(`localStorage.getItem('aionui.dx.whatsnew.seen')`)) === '0.28.26');
       await js(`(() => { localStorage.removeItem('aionui.dx.whatsnew.seen'); localStorage.setItem('aionui.dx.someSetting', '1'); return 0; })()`);
       await load('theme=light&keepls=1');
       await sleep(2600);
       const c18 = await card();
-      const NEW2825 = ['Office previews ask first', 'Codex and your projects', 'MCP servers', 'Messages sent while a question is open', 'Claude\u2019s permission cards', 'Working with other PCs', 'Discarding changes'];
+      const NEW2826 = ['Chats keep updating', 'Scheduled messages', 'The lightning button', 'Messages to a teammate that works on its own'];
+      const NEW2825 = NEW2826.concat(['Office previews ask first', 'Codex and your projects', 'MCP servers', 'Messages sent while a question is open', 'Claude\u2019s permission cards', 'Working with other PCs', 'Discarding changes']);
       const NEW2824 = NEW2825.concat(['The window\u2019s engine', 'PDFs side by side', 'Diagrams', 'Your graphics chip']);
       const NEW2823 = NEW2824.concat(['Safer copies of your skills', 'CodeBuddy']);
       const NEW2822 = NEW2823.concat(['Team pages with many chats']);
@@ -5247,8 +5347,12 @@ async function pageTarget() {
       const NEW2820 = NEW2821.concat(['The card on which you allow a change']);
       const NEW2819 = NEW2820.concat(['Undo after moving a chat', 'Your own PCs']);
       const NEW2818 = NEW2819.concat(['The Remote label on a team page']);
-      check(sc, 'the update card of 0.28.25 says what is right now', c18 && c18.title === 'New in AionDX 0.28.25' && JSON.stringify(c18.names) === JSON.stringify(NEW2825) && c18.hows[0].length > 20, JSON.stringify(c18));
+      check(sc, 'the update card of 0.28.26 says what is right now', c18 && c18.title === 'New in AionDX 0.28.26' && JSON.stringify(c18.names) === JSON.stringify(NEW2826) && c18.hows[0].length > 20, JSON.stringify(c18));
       await clogShot('0.28.18', 'The Remote label on a team page', '[data-testid="aiondx-whatsnew"]');
+      await clogShot('0.28.26', 'Chats keep updating', '[data-testid="aiondx-whatsnew"]');
+      await clogShot('0.28.26', 'Scheduled messages', '[data-testid="aiondx-whatsnew"]');
+      await clogShot('0.28.26', 'The lightning button', '[data-testid="aiondx-whatsnew"]');
+      await clogShot('0.28.26', 'Messages to a teammate that works on its own', '[data-testid="aiondx-whatsnew"]');
       await clogShot('0.28.25', 'Office previews ask first', '[data-testid="aiondx-whatsnew"]');
       await clogShot('0.28.25', 'Codex and your projects', '[data-testid="aiondx-whatsnew"]');
       await clogShot('0.28.25', 'MCP servers', '[data-testid="aiondx-whatsnew"]');
@@ -5290,7 +5394,7 @@ async function pageTarget() {
       const NEW284 = ['Settings, made over', 'The Changelog', 'Tab colours in your docs', 'Pictures full screen', 'Fixes'];
       const NEW283 = ['AionDX settings', 'Chats that share a folder move together', 'Docs go where the chat goes', 'Request notes you can check', 'Ask-first chats are guarded', 'Fixes'];
       const how = (name) => c.hows[c.names.indexOf(name)];
-      check(sc, 'the update card explains pairing, permissions, teams and shared members on other PCs, what archiving a project stops, and what asks you now', c && c.title === 'New in AionDX 0.28.25' && JSON.stringify(c.names) === JSON.stringify(NEW2818.concat(NEWNEXT)) &&
+      check(sc, 'the update card explains pairing, permissions, teams and shared members on other PCs, what archiving a project stops, and what asks you now', c && c.title === 'New in AionDX 0.28.26' && JSON.stringify(c.names) === JSON.stringify(NEW2818.concat(NEWNEXT)) &&
         /Add a member from another PC/.test(how(NEWNEXT[3])) && /Requested until the owner of that PC accepts/.test(how(NEWNEXT[3])) && /only Claude agents/.test(how(NEWNEXT[3])) &&
         /Settings > Federation/.test(how(NEWNEXT[4])) && /Nothing runs until you accept/.test(how(NEWNEXT[4])) && /mode stays as you accepted it/.test(how(NEWNEXT[4])) && /press End under Members working here/.test(how(NEWNEXT[4])) &&
         /stops its agents at once/.test(how(NEWNEXT[5])) && /ends for good/.test(how(NEWNEXT[5])) &&
@@ -8077,7 +8181,7 @@ async function pageTarget() {
           date: c ? (c.querySelector('.aiondx-clog-date') || {}).textContent : '', hidAgents: getComputedStyle(document.getElementById('aionui-agents')).display }; })()`);
       check(sc, 'Settings > About > Changelog: the group renamed About, Changelog after About and marked, every release newest first with all its items, each asking for its picture',
         cl.group === 'About' && cl.next && cl.on && cl.page && JSON.stringify(cl.rels) === JSON.stringify(cl.want) && cl.items === cl.wantItems && cl.items >= 30 &&
-        cl.firstName === 'Office previews ask first' && /^\.\/aiondx-changelog\/v0-28-25-office-previews-ask-first-(light|dark)\.png$/.test(cl.pic) && /^(January|February|March|April|May|June|July|August|September|October|November|December) \d+(st|nd|rd|th), 20\d\d$/.test(cl.date), JSON.stringify(cl));
+        cl.firstName === 'Chats keep updating' && /^\.\/aiondx-changelog\/v0-28-26-chats-keep-updating-(light|dark)\.png$/.test(cl.pic) && /^(January|February|March|April|May|June|July|August|September|October|November|December) \d+(st|nd|rd|th), 20\d\d$/.test(cl.date), JSON.stringify(cl));
       await shot('changelog-light');
       await clogShot("0.28.4", "The Changelog", '[data-testid="aiondx-setnav-changelog"]');
       await page('agents');
@@ -8118,13 +8222,13 @@ async function pageTarget() {
       // Pictures: the page keeps the file path each one was loaded from.
       const DATA = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==';
       await js(`(() => { window.__stub.routes['POST /api/fs/image-base64'] = { success: true, data: ${JSON.stringify(DATA)} }; return 0; })()`);
-      await js(`(async () => { await fetch('http://127.0.0.1:1/api/fs/image-base64', { method: 'POST', body: JSON.stringify({ path: 'C:\\\\Users\\\\me\\\\pics\\\\one.png' }) });
+      await js(`(async () => { await fetch('http://127.0.0.1:1/api/fs/image-base64', { method: 'POST', body: JSON.stringify({ path: 'C:\\\\Home\\\\me\\\\pics\\\\one.png' }) });
         const img = document.createElement('img'); img.id = 'pic'; img.src = ${JSON.stringify(DATA)}; img.style.cssText = 'position:absolute;left:200px;top:300px;width:40px;height:40px;z-index:5'; document.body.appendChild(img);
         const other = document.createElement('img'); other.id = 'pic2'; other.src = ${JSON.stringify(DATA.replace('AAAAAAAAAAA', 'BBBBBBBBBBB') + 'zz')}; other.style.cssText = 'position:absolute;left:260px;top:300px;width:40px;height:40px;z-index:5'; document.body.appendChild(other);
         return 0; })()`);
       await sleep(400);
       await js(`document.getElementById('pic').dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true })); 0`);
-      check(sc, 'a picture loaded from a path knows that path when it is right-clicked', (await js(`window.__aionDx.imagePathAt(1, 1)`)) === 'C:\\Users\\me\\pics\\one.png', await js(`window.__aionDx.imagePathAt(1, 1)`));
+      check(sc, 'a picture loaded from a path knows that path when it is right-clicked', (await js(`window.__aionDx.imagePathAt(1, 1)`)) === 'C:\\Home\\me\\pics\\one.png', await js(`window.__aionDx.imagePathAt(1, 1)`));
       await js(`document.getElementById('pic2').dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true })); 0`);
       check(sc, 'a picture with no known file answers nothing', (await js(`window.__aionDx.imagePathAt(1, 1)`)) === '');
     } catch (e) { broke('links', e); }

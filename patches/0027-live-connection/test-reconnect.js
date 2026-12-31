@@ -89,6 +89,56 @@ function clockTest() {
   console.log('PASS single timer, increasing delays, cap, stable reset and shutdown');
 }
 
+// R-223: the engine drops the connection and no close ever arrives. The window asks, gets no answer, and opens a new one by itself.
+function silentTest() {
+  let clock = 0, look = null, told = 0;
+  const sockets = [], timers = new Set(), live = [];
+  class Socket extends EventTarget {
+    constructor() { super(); this.readyState = 0; this.sent = []; sockets.push(this); }
+    open() { this.readyState = 1; this.dispatchEvent(new Event('open')); }
+    send(text) { this.sent.push(JSON.parse(text).name); }
+    close() { this.readyState = 2; }                       // the other end never answers: no close event
+    say(name) { this.dispatchEvent(Object.assign(new Event('message'), { data: JSON.stringify({ name, data: {} }) })); }
+  }
+  const c = client({
+    WebSocket: Socket, performance: { now: () => clock }, Date,
+    setTimeout(fn, delay) { const task = { fn, delay }; timers.add(task); return task; }, clearTimeout(task) { timers.delete(task); },
+    setInterval(fn, every) { assert.equal(look, null); assert.equal(every, 15000); look = fn; return 1; }, clearInterval() { look = null; },
+    Pv: name => { told += name === 'realtime.reconnected'; }, console: { debug() {}, error() {}, warn() {} },
+  });
+  c.window.addEventListener('aiondx-live', () => live.push(c.window.__aiondxLive.live));
+  const pass = seconds => { for (let s = 0; s < seconds; s += 15) { clock += 15000; look(); } };
+  c.Si();
+  const first = sockets[0];
+  first.open();
+  pass(15);
+  assert.deepEqual(first.sent, []);                          // not quiet long enough to ask
+  pass(15);
+  assert.deepEqual(first.sent, ['ping']);
+  first.say('pong');
+  pass(15);
+  assert.equal(sockets.length, 1);                           // a quiet connection that answers stays
+  for (let i = 0; i < 20; i++) { first.say('message.stream'); pass(15); }
+  assert.deepEqual(first.sent, ['ping']);                    // a busy one is never asked
+  pass(15);
+  assert.equal(first.sent.length, 2);                        // from here on it is dead
+  pass(30);
+  assert.equal(first.readyState, 2);
+  assert.equal(timers.size, 1);
+  const [task] = timers; timers.delete(task); task.fn();
+  assert.equal(sockets.length, 2);
+  first.say('message.stream');                               // a late piece of the old one is nobody's
+  pass(45);                                                  // the new one doesn't come up either
+  assert.equal(timers.size, 1);
+  const [again] = timers; timers.delete(again); again.fn();
+  sockets[2].open();
+  assert.equal(told, 1);                                     // the chats are read again once
+  assert.deepEqual(live, [true, false, true]);
+  c.window.dispatchEvent(new Event('pagehide'));
+  assert.equal(look, null);
+  console.log('PASS a connection that died without a close is noticed and replaced, a quiet one is kept');
+}
+
 async function webTest() {
   const timers = new Set(), sockets = [];
   let refresh = false, signedIn = true, posts = 0, reads = 0;
@@ -434,5 +484,5 @@ function lateLogTest() {
   console.log('PASS late updates: one line in the log per chat and minute');
 }
 
-(async () => { clockTest(); lateLogTest(); await webTest(); await laneTest(); await rowsTest(); await waitingPiecesTest(); await pagesTest(); await hungLaneTest(); await serverTest(); })()
+(async () => { clockTest(); silentTest(); lateLogTest(); await webTest(); await laneTest(); await rowsTest(); await waitingPiecesTest(); await pagesTest(); await hungLaneTest(); await serverTest(); })()
   .catch(error => { console.error(error); process.exitCode = 1; });

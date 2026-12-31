@@ -66,8 +66,8 @@ choices item by item, write a plan file and pass `--plan`:
 
 ```json
 { "prefs": "Answer briefly.",
-  "items": ["C:\\Users\\me\\.claude\\CLAUDE.md", "C:\\Users\\me\\.claude\\agents"],
-  "mcp": [{ "file": "C:\\Users\\me\\.claude.json", "name": "github" }],
+  "items": ["C:\\Users\\<name>\\.claude\\CLAUDE.md", "C:\\Users\\<name>\\.claude\\agents"],
+  "mcp": [{ "file": "C:\\Users\\<name>\\.claude.json", "name": "github" }],
   "wire": ["claude-code", "codex", "antigravity", "gemini-cli", "qwen-code", "opencode"] }
 ```
 
